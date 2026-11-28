@@ -1,19 +1,26 @@
 using System.Globalization;
 using System.Net;
-using System.Text.Json;
 using Npgsql;
 
 namespace Ecnanib.Platform.Settings;
 
 /// <summary>
-/// Reads typed values from the parsed configuration file and collects every problem it finds, so
+/// Reads typed values from the configuration of the host and collects every problem it finds, so
 /// the application can report all wrong keys at once (NFR-CFG-4).
 /// </summary>
 /// <remarks>
-/// Keys are paths with <c>:</c> between levels, such as <c>Email:Port</c>, and ignore case, as in
-/// an appsettings file. A read that fails records a problem and returns an empty value, so reading
-/// continues; the caller discards the result when any problem was recorded. Problems name the key
-/// and the rule, never the value.
+/// <para>
+/// Keys are paths with <c>:</c> between levels, such as <c>Email:Port</c>, and ignore case, as
+/// the configuration does. A read that fails records a problem and returns an empty value, so
+/// reading continues; the caller discards the result when any problem was recorded. Problems name
+/// the key and the rule, never the value.
+/// </para>
+/// <para>
+/// The configuration holds every value as text, whichever source it came from, so a number or a
+/// flag is read from text: <c>7</c> in a file and <c>7</c> in an environment variable are the
+/// same. It also keeps less of a file than the file says. A list with nothing in it is the same
+/// as empty text, and an object with nothing in it is the same as <c>null</c>.
+/// </para>
 /// </remarks>
 internal sealed class SettingsReader
 {
@@ -21,33 +28,51 @@ internal sealed class SettingsReader
 
     private enum Kind
     {
-        Text,
-        Number,
-        Flag,
-        Null,
-        List,
-        Object,
+        /// <summary>Text, a number, or a flag, as text that is not empty.</summary>
+        Value,
+
+        /// <summary>Empty text, or a list with nothing in it.</summary>
+        Empty,
+
+        /// <summary><c>null</c>, or an object with nothing in it.</summary>
+        Nothing,
+
+        /// <summary>An object or a list that holds something.</summary>
+        Section,
     }
 
     private readonly record struct Node(Kind Kind, string? Text);
 
     private readonly Dictionary<string, Node> _nodes = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<string>> _children = new(StringComparer.OrdinalIgnoreCase);
-    private readonly List<string> _keysInFileOrder = [];
+    private readonly List<string> _keysInOrder = [];
 
-    // Keys the application asked for, with their parents. A key in the file that is not here is unknown.
+    // Keys the application asked for, with their parents. A key of a section that is not here is unknown.
     private readonly HashSet<string> _read = new(StringComparer.OrdinalIgnoreCase);
 
     // Keys already reported with the wrong shape. Whatever they contain is not reported again.
     private readonly HashSet<string> _closed = new(StringComparer.OrdinalIgnoreCase);
 
+    // Optional objects that are there with nothing in them. What they must hold is reported key by key.
+    private readonly HashSet<string> _presentAndEmpty = new(StringComparer.OrdinalIgnoreCase);
+
+    // Sections that the platform fills as well. A key of one that the application did not ask for is left alone.
+    private readonly HashSet<string> _shared = new(StringComparer.OrdinalIgnoreCase);
+
     private readonly List<SettingsProblem> _problems = [];
 
-    public SettingsReader(JsonElement root)
+    /// <param name="configuration">
+    /// The configuration of the host. Only the sections of <see cref="EcnanibSettings"/> are read
+    /// from it: it also holds the host's own keys, and every environment variable of the process.
+    /// </param>
+    public SettingsReader(IConfiguration configuration)
     {
-        foreach (var property in root.EnumerateObject())
+        foreach (var section in configuration.GetChildren())
         {
-            Add(parent: null, property.Name, property.Value);
+            if (EcnanibSettings.Sections.Contains(section.Key))
+            {
+                Add(section);
+            }
         }
     }
 
@@ -66,7 +91,7 @@ internal sealed class SettingsReader
 
     /// <summary>Required text that is not empty and is not a placeholder such as <c>&lt;the mail server&gt;</c>.</summary>
     public string Text(string key) =>
-        TryScalar(key, Kind.Text, "must be text", out var text) && IsFilledIn(key, text) ? text : string.Empty;
+        TryScalar(key, "must be text", out var text) && IsFilledIn(key, text) ? text : string.Empty;
 
     /// <summary>Text that may be left out or left empty.</summary>
     public string? OptionalText(string key)
@@ -134,7 +159,7 @@ internal sealed class SettingsReader
             ? $"must be a whole number, {minimum} or more"
             : $"must be a whole number from {minimum} to {maximum}";
 
-        if (!TryScalar(key, Kind.Number, rule, out var text))
+        if (!TryScalar(key, rule, out var text))
         {
             return 0;
         }
@@ -169,8 +194,22 @@ internal sealed class SettingsReader
         return number;
     }
 
-    public bool Flag(string key) =>
-        TryScalar(key, Kind.Flag, "must be true or false", out var text) && bool.Parse(text);
+    public bool Flag(string key)
+    {
+        const string rule = "must be true or false";
+
+        if (!TryScalar(key, rule, out var text))
+        {
+            return false;
+        }
+
+        if (!bool.TryParse(text, out var flag))
+        {
+            Problem(key, rule);
+        }
+
+        return flag;
+    }
 
     /// <summary>An absolute http or https address.</summary>
     public Uri Url(string key)
@@ -288,7 +327,7 @@ internal sealed class SettingsReader
     public Floored<decimal> Floor(string key, decimal above, decimal upTo)
     {
         var items = List(key);
-        if (!_nodes.TryGetValue(key, out var node) || node.Kind != Kind.List)
+        if (IsAbsent(key) || _closed.Contains(key))
         {
             return default;
         }
@@ -330,8 +369,34 @@ internal sealed class SettingsReader
     /// The keys of the items of a required list, in order. Each item is then read like any other
     /// key. <paramref name="emptyRule"/>, when given, is the problem reported for an empty list.
     /// </summary>
-    public IReadOnlyList<string> List(string key, string? emptyRule = null) =>
-        [.. Container(key, Kind.List, "must be a list", emptyRule).Select(index => Join(key, index))];
+    public IReadOnlyList<string> List(string key, string? emptyRule = null)
+    {
+        const string rule = "must be a list";
+
+        if (IsAbsent(key))
+        {
+            ReportMissing(key);
+            return [];
+        }
+
+        var positions = _children[key];
+        switch (_nodes[key].Kind)
+        {
+            // Text that is not empty is no list. Neither is an object, whose keys are names:
+            // the configuration keeps the items of a list under their positions.
+            case Kind.Value:
+            case Kind.Section when !positions.All(IsPosition):
+                WrongShape(key, rule);
+                return [];
+        }
+
+        if (positions.Count == 0 && emptyRule is not null)
+        {
+            Problem(key, emptyRule);
+        }
+
+        return [.. positions.Select(position => Join(key, position))];
+    }
 
     /// <summary>
     /// The names of the entries of a required object whose names are chosen in the file, such as
@@ -339,25 +404,62 @@ internal sealed class SettingsReader
     /// its name. <paramref name="emptyRule"/>, when given, is the problem reported when the object
     /// has no entries.
     /// </summary>
-    public IReadOnlyList<string> Map(string key, string? emptyRule = null) =>
-        Container(key, Kind.Object, "must be an object", emptyRule);
+    public IReadOnlyList<string> Map(string key, string? emptyRule = null)
+    {
+        MarkRead(key);
 
-    /// <summary>True when an optional object is present.</summary>
+        if (!_nodes.TryGetValue(key, out var node))
+        {
+            ReportMissing(key);
+            return [];
+        }
+
+        if (node.Kind is Kind.Value or Kind.Empty)
+        {
+            WrongShape(key, "must be an object");
+            return [];
+        }
+
+        var names = _children[key];
+        if (names.Count == 0 && emptyRule is not null)
+        {
+            Problem(key, emptyRule);
+        }
+
+        return names;
+    }
+
+    /// <summary>True when an optional object is present, with or without anything in it.</summary>
     public bool Has(string key)
     {
-        if (IsAbsent(key))
+        MarkRead(key);
+
+        if (!_nodes.TryGetValue(key, out var node))
         {
             return false;
         }
 
-        if (_nodes[key].Kind == Kind.Object)
+        switch (node.Kind)
         {
-            return true;
-        }
+            case Kind.Section:
+                return true;
 
-        WrongShape(key, "must be an object");
-        return false;
+            case Kind.Nothing:
+                _presentAndEmpty.Add(key);
+                return true;
+
+            default:
+                WrongShape(key, "must be an object");
+                return false;
+        }
     }
+
+    /// <summary>
+    /// Says that the platform fills a section as well, as it fills <c>ConnectionStrings</c> from
+    /// the variables that a hosting platform sets. A key of it that the application did not ask
+    /// for is then not reported as unknown.
+    /// </summary>
+    public void SharedWithThePlatform(string section) => _shared.Add(section);
 
     /// <summary>Reports a problem when the same item appears twice in a list, ignoring case.</summary>
     public void Distinct(string key, IEnumerable<string> items)
@@ -370,12 +472,17 @@ internal sealed class SettingsReader
     }
 
     /// <summary>
-    /// Reports every key in the file that the application did not ask for. Call it last. A key
+    /// Reports every key of a section that the application did not ask for. Call it last. A key
     /// inside an unknown or wrongly shaped key is not reported again.
     /// </summary>
+    /// <remarks>
+    /// A key beside the sections is not reported. The configuration has the host's own keys
+    /// there, such as <c>AllowedHosts</c> and <c>Kestrel</c>, and one for every environment
+    /// variable of the process.
+    /// </remarks>
     public void ReportUnknownKeys()
     {
-        foreach (var key in _keysInFileOrder)
+        foreach (var key in _keysInOrder)
         {
             if (_read.Contains(key))
             {
@@ -383,7 +490,7 @@ internal sealed class SettingsReader
             }
 
             var reportedWithParent = Parents(key).Any(parent =>
-                _closed.Contains(parent) || (_nodes.ContainsKey(parent) && !_read.Contains(parent)));
+                _closed.Contains(parent) || _shared.Contains(parent) || (_nodes.ContainsKey(parent) && !_read.Contains(parent)));
 
             if (!reportedWithParent)
             {
@@ -392,60 +499,32 @@ internal sealed class SettingsReader
         }
     }
 
-    private void Add(string? parent, string name, JsonElement element)
+    private void Add(IConfigurationSection section)
     {
-        var key = parent is null ? name : Join(parent, name);
+        var key = section.Path;
+        var children = section.GetChildren().ToList();
 
-        var node = element.ValueKind switch
+        // What a key holds beside its children is not looked at. A variable of the process that
+        // has the name of a section, as EMAIL has, is text at a key whose settings are below it.
+        var node = (children.Count, section.Value) switch
         {
-            JsonValueKind.Object => new Node(Kind.Object, null),
-            JsonValueKind.Array => new Node(Kind.List, null),
-            JsonValueKind.String => new Node(Kind.Text, element.GetString()),
-            JsonValueKind.Number => new Node(Kind.Number, element.GetRawText()),
-            JsonValueKind.True => new Node(Kind.Flag, bool.TrueString),
-            JsonValueKind.False => new Node(Kind.Flag, bool.FalseString),
-            _ => new Node(Kind.Null, null),
+            ( > 0, _) => new Node(Kind.Section, null),
+            (_, null) => new Node(Kind.Nothing, null),
+            (_, "") => new Node(Kind.Empty, string.Empty),
+            (_, var text) => new Node(Kind.Value, text),
         };
 
-        if (!_nodes.TryAdd(key, node))
+        _nodes.Add(key, node);
+        _keysInOrder.Add(key);
+        _children[key] = [.. children.Select(child => child.Key)];
+
+        foreach (var child in children)
         {
-            // The first one is kept. Marking the key as read keeps it out of the unknown keys.
-            _read.Add(key);
-            Problem(key, "appears more than once");
-            return;
-        }
-
-        _keysInFileOrder.Add(key);
-        if (parent is not null)
-        {
-            _children[parent].Add(name);
-        }
-
-        switch (node.Kind)
-        {
-            case Kind.Object:
-                _children[key] = [];
-                foreach (var property in element.EnumerateObject())
-                {
-                    Add(key, property.Name, property.Value);
-                }
-
-                break;
-
-            case Kind.List:
-                _children[key] = [];
-                var index = 0;
-                foreach (var item in element.EnumerateArray())
-                {
-                    Add(key, index.ToString(CultureInfo.InvariantCulture), item);
-                    index++;
-                }
-
-                break;
+            Add(child);
         }
     }
 
-    private bool TryScalar(string key, Kind expected, string rule, out string text)
+    private bool TryScalar(string key, string rule, out string text)
     {
         text = string.Empty;
 
@@ -456,7 +535,7 @@ internal sealed class SettingsReader
         }
 
         var node = _nodes[key];
-        if (node.Kind != expected)
+        if (node.Kind == Kind.Section)
         {
             WrongShape(key, rule);
             return false;
@@ -470,7 +549,7 @@ internal sealed class SettingsReader
     {
         number = 0;
 
-        if (!TryScalar(key, Kind.Number, rule, out var text))
+        if (!TryScalar(key, rule, out var text))
         {
             return false;
         }
@@ -501,29 +580,6 @@ internal sealed class SettingsReader
         return true;
     }
 
-    private IReadOnlyList<string> Container(string key, Kind expected, string rule, string? emptyRule)
-    {
-        if (IsAbsent(key))
-        {
-            ReportMissing(key);
-            return [];
-        }
-
-        if (_nodes[key].Kind != expected)
-        {
-            WrongShape(key, rule);
-            return [];
-        }
-
-        var names = _children[key];
-        if (names.Count == 0 && emptyRule is not null)
-        {
-            Problem(key, emptyRule);
-        }
-
-        return names;
-    }
-
     /// <summary>A number of a list, above and up to the given limits, or null when it is none.</summary>
     private decimal? Within(string item, decimal above, decimal upTo)
     {
@@ -547,7 +603,7 @@ internal sealed class SettingsReader
         where T : struct, IComparable<T>
     {
         var items = List(key);
-        if (!_nodes.TryGetValue(key, out var node) || node.Kind != Kind.List)
+        if (IsAbsent(key) || _closed.Contains(key))
         {
             return default;
         }
@@ -575,33 +631,39 @@ internal sealed class SettingsReader
         return new Bounded<T>(minimum.Value, @default.Value, maximum.Value);
     }
 
-    /// <summary>True when the key is not in the file or is null. Either way it now counts as asked for.</summary>
+    /// <summary>True when the configuration has no such key, or nothing at it. Either way it now counts as asked for.</summary>
     private bool IsAbsent(string key)
+    {
+        MarkRead(key);
+
+        return !_nodes.TryGetValue(key, out var node) || node.Kind == Kind.Nothing;
+    }
+
+    private void MarkRead(string key)
     {
         _read.Add(key);
         foreach (var parent in Parents(key))
         {
             _read.Add(parent);
         }
-
-        return !_nodes.TryGetValue(key, out var node) || node.Kind == Kind.Null;
     }
 
     private bool IsEmptyText(string key) =>
-        _nodes.TryGetValue(key, out var node) && node is { Kind: Kind.Text, Text: "" };
+        _nodes.TryGetValue(key, out var node) && node.Kind == Kind.Empty;
 
     /// <summary>Reports the highest missing level once, so a missing section is one problem, not one per key.</summary>
     private void ReportMissing(string key)
     {
         foreach (var level in Parents(key).Reverse().Append(key))
         {
-            if (!_nodes.TryGetValue(level, out var node) || node.Kind == Kind.Null)
+            if (!_nodes.TryGetValue(level, out var node)
+                || (node.Kind == Kind.Nothing && !_presentAndEmpty.Contains(level)))
             {
                 Problem(level, "is required");
                 return;
             }
 
-            if (level != key && node.Kind is not (Kind.Object or Kind.List))
+            if (level != key && node.Kind is Kind.Value or Kind.Empty)
             {
                 Problem(level, "must be an object");
                 return;
@@ -623,6 +685,10 @@ internal sealed class SettingsReader
             yield return key[..end];
         }
     }
+
+    /// <summary>True for the name that the configuration keeps an item of a list under: its position.</summary>
+    private static bool IsPosition(string name) =>
+        int.TryParse(name, NumberStyles.None, CultureInfo.InvariantCulture, out _);
 
     private static bool LooksLikeEmailAddress(string text)
     {

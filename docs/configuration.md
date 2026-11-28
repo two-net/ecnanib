@@ -1,40 +1,68 @@
 # Configuration
 
-Every application setting, secrets included, comes from one file: `appsettings.json` in the content root. The application reads its settings from nowhere else, and it refuses to start when the file is invalid (NFR-CFG-1 to -7).
+Ecnanib takes its settings the way any ASP.NET Core application does. They are in the configuration of the host, which `WebApplication.CreateBuilder` puts together from `appsettings.json`, the file of the environment, environment variables, and command-line arguments. The application adds no source and takes none out. It reads the settings from that configuration once, at startup, into typed settings, and it refuses to start when they are invalid (NFR-CFG-1 to -7).
 
 The rules below are enforced by tests in `tests/Ecnanib.Tests/Settings` and `tests/Ecnanib.Tests/Architecture`.
 
-## The file
+## Where settings come from
+
+The sources are the host's own, in the host's order. Each goes over those before it, key by key:
+
+| | Source | |
+|---|---|---|
+| 1 | `appsettings.json` | Every key, with its default. |
+| 2 | `appsettings.{Environment}.json` | The keys that differ in the environment that the application runs in, such as `appsettings.Development.json`. |
+| 3 | `Ecnanib.settings.json`, then `Ecnanib.settings.{Environment}.json` | Read the same way. The host of .NET 10 looks for them by the name of the application. |
+| 4 | User secrets | In the Development environment, once the project has an id for them: `dotnet user-secrets init`, then `dotnet user-secrets set "Email:Password" "..."`. |
+| 5 | Environment variables | `Limits__MaxAgentsPerUser=5`, with `__` between the levels of a key. |
+| 6 | Command-line arguments | `--Limits:MaxAgentsPerUser=5` |
+
+The files are in the content root, and each of them may be missing. The environment is `Production`, unless `ASPNETCORE_ENVIRONMENT`, `DOTNET_ENVIRONMENT`, or `--environment` names another. The launch profile names `Development`.
+
+How one source goes over another is the configuration's own way:
+
+- **An object is laid over an object key by key.** So a file of an environment holds only what differs:
+
+  ```json
+  { "Logging": { "MinimumLevel": "Debug" }, "Limits": { "MaxAgentsPerUser": 50 } }
+  ```
+
+- **A list is laid over a list item by item.** `"Symbols": ["ETHUSDT"]` over `["BTCUSDT", "SOLUSDT"]` gives `["ETHUSDT", "SOLUSDT"]`: the first item is replaced and the second stays, and an empty list changes nothing. A list that is to be shorter is written in one source only. A variable names an item by its position, as in `Binance__Symbols__0=ETHUSDT`.
+- **No object and no list is taken out.** A later source changes a value, and cannot remove what an earlier one has. An output of `Logging:Outputs` that `appsettings.json` names is on in every environment, and a master key that it lists stays listed.
+
+The variables that the runtime platform defines for itself keep their default behavior (NFR-CFG-3): those with the `ASPNETCORE_` and `DOTNET_` prefixes, such as `ASPNETCORE_ENVIRONMENT`, `ASPNETCORE_URLS`, and `ASPNETCORE_FORWARDEDHEADERS_ENABLED` for a deployment behind a proxy (see [security.md](security.md)), and the host switches `--environment` and `--contentRoot`. The application defines no variable of its own: a setting in a variable has the name of its key.
+
+The connection string is in `ConnectionStrings`, under the name of the database context, where a .NET application keeps it. So it also comes from where a hosting platform puts one: `ConnectionStrings__EcnanibDbContext`, or `CUSTOMCONNSTR_EcnanibDbContext`. Another connection string in that section is left alone.
+
+The configuration holds the host's own keys as well, such as `Kestrel` and `AllowedHosts`. They work as in any ASP.NET Core application, and the application does not validate them. The `Logging` section is the application's, with keys of its own: `Logging:LogLevel`, which a new ASP.NET Core project has, is reported as unknown. See [logging.md](logging.md).
+
+## The files
 
 | File | In source control | Purpose |
 |---|---|---|
 | `src/Ecnanib/appsettings.json` | Yes | Every key, with the defaults from the specification and values for development on one machine: a local database, a local mail server, and a master key that protects nothing real. |
-| `appsettings.json` of a deployment | No | The same keys with the deployment's own values. It holds the real database password and master encryption keys. |
+| `src/Ecnanib/appsettings.Development.json` | No. `.gitignore` names it. | A developer's own values for their machine: the keys that differ from the tracked file. |
+| `src/Ecnanib/appsettings.{Environment}.json` of another environment | As any file of the project | The keys that differ in that environment. None is tracked yet. |
 
-The build never copies the tracked file to `bin/` or into a published application, so its development values cannot reach a deployment by accident.
+They are content of the project, as in any ASP.NET Core project: a build copies them beside the application, and `dotnet publish` puts them into the published application. **So a published application carries the development values of the tracked file**, the master key that is in source control among them, until its deployment gives its own.
 
 ### After cloning
 
-```
-chmod 600 src/Ecnanib/appsettings.json
-```
-
-Git checks the file out readable by other accounts, and the application refuses that (see Permissions). The command is needed once.
-
-The file names a local database, which the application migrates when it starts, and a local mail server, which takes the email the application sends and delivers it nowhere. Start both with `docker compose up -d`. See [persistence.md](persistence.md) and [accounts.md](accounts.md).
+The tracked file names a local database, which the application migrates when it starts, and a local mail server, which takes the email the application sends and delivers it nowhere. Start both with `docker compose up -d`. See [persistence.md](persistence.md) and [accounts.md](accounts.md).
 
 The file also names `https://localhost:7109` as the address of the application, which is where the launch profile listens. Trust the development certificate once, with `dotnet dev-certs https --trust`. See [security.md](security.md).
 
+What a developer wants otherwise on their own machine goes into `appsettings.Development.json`, or into user secrets when it is a secret.
+
 ### For a deployment
 
-Put a copy of the tracked file in the folder the application runs from and replace its development values:
+A deployment gives its own values in any source: its own `appsettings.json` in place of the published one, a file of its environment over it, environment variables, or several of them. Its secrets belong in a source that is not in source control, and that only the account that runs the application can read. The application does not check who can read a file.
 
 ```
-chmod 600 appsettings.json
 openssl rand -base64 32
 ```
 
-The last command prints a master key for `Security:MasterKeys`. Never deploy the tracked master key.
+The command prints a master key for `Security:MasterKeys`. **Never deploy the tracked master key.** Master keys are laid over each other by their ids, so a key that a later source adds does not take the tracked one out: it stays listed, and a value that was encrypted with it would still be read. A deployment takes it out of the published `appsettings.json`, or replaces that file with its own.
 
 Install the client tools of PostgreSQL 18 beside the application, and let the role of the connection string create a database, with `ALTER ROLE ... CREATEDB`: the application backs the database up with the tools, and tests a restore in a database that it makes and drops. See [backups.md](backups.md).
 
@@ -105,59 +133,36 @@ Each of the four may also have a `FeedUrl`: the address of Binance's account eve
 
 `Availability` says what the availability of the service is held to, and what makes maintenance announced maintenance (NFR-REL-1, NFR-REL-6). `TargetPercent`, a number from 1 to 100, is the share of a month that the service is to be up for, in percent. `MaintenanceNoticeHours`, a whole number from 0 to 720, is how long before its start maintenance is announced for it to be announced in advance: what the service is down for during such maintenance is left out of its availability, and maintenance that is announced later is told of all the same, and counts. With 0, all that is announced before it starts is announced in advance. `LongestMaintenanceHours`, from 1 to 168, is how long maintenance that is announced lasts at the most. The tracked file has 99.5, 24, and 8. What is announced is no setting: an operator announces it while the application runs, and it is stored in the database (NFR-CFG-6). See "Availability" and "Announced maintenance" in [reliability.md](reliability.md).
 
-### Permissions
-
-On Linux and macOS the application does not start while the group or other accounts have any access to the file. Only the account that runs the application may read it: `chmod 600 appsettings.json`.
-
-Windows has no equivalent permission bits, so the application does not check there. Restrict the file's access list to the account that runs the application.
-
 ## Validation at startup
 
-The file is read once, before anything else starts. It is checked for required keys, types, ranges, and key lengths. On any error the application writes every wrong key to standard error and exits with code 1:
+The settings are read once, before anything else starts, from the configuration as all its sources make it. They are checked for required keys, forms, ranges, and key lengths. On any error the application writes every wrong key to standard error and exits with code 1:
 
 ```
 Ecnanib cannot start.
-The configuration file /srv/ecnanib/appsettings.json is invalid:
+The configuration is invalid:
   Security:MasterKeys:key-1: must be 32 random bytes in Base64, which is a 256-bit key
   Email:Port: must be a whole number from 1 to 65535
   Limits:MaxAgents: is not a known setting
 ```
 
-A report names keys and rules. It never prints a value, secret or not.
+A report names keys and rules. It never prints a value, secret or not, and it does not say which source a value is from.
 
-- **Every key is required**, except `Email:User` and `Email:Password`, each provider's `CatalogKey`, and the two entries of `Logging:Outputs`. Lists may be empty unless a rule says otherwise. There are no defaults in code: the defaults are the values in the tracked file.
-- **Unknown keys are errors.** A misspelled key is reported instead of ignored. This also keeps user preferences, agent settings, and runtime flags such as the global halt out of the file. They belong in the database (NFR-CFG-6).
-- **Types are those of JSON.** A number is written as a number, not as text.
+- **Every key is required**, except `Email:User` and `Email:Password`, each provider's `CatalogKey`, and the two entries of `Logging:Outputs`. Lists may be empty unless a rule says otherwise. There are no defaults in code: the defaults are the values in the tracked file. Without `appsettings.json` the host still starts, as any does, and every section is then reported as required.
+- **Unknown keys of a section are errors.** A misspelled key is reported instead of ignored, whichever source it is from. This also keeps user preferences, agent settings, and runtime flags such as the global halt out of the settings. They belong in the database (NFR-CFG-6). A key beside the sections is not the application's, and is not reported: the host's own keys are there, and one for every environment variable of the process.
+- **Every value is text.** The configuration holds it so, whichever source it is from, and a variable can give nothing else. So `"Port": "2525"` is the number, as `"Port": 2525` is.
 - **A placeholder is an error.** A value in the form `<...>` has not been filled in.
+- **Empty is the same as nothing.** The configuration does not tell an object with nothing in it from `null`, nor a list with nothing in it from empty text. A required section that is `{}` is reported as required.
 - As in any appsettings file, keys ignore letter case, and comments and trailing commas are allowed.
-- A change to the file takes effect at the next start, except for log levels.
-
-## Changes while the application runs
-
-`Logging:MinimumLevel` and `Logging:Overrides` take effect within a few seconds of saving the file, with no restart (NFR-CFG-7). The application logs the levels now in force. Every other key, the log outputs included, is read at the next start.
-
-The whole file is validated again when it changes. If it is invalid, the levels stay as they were, and the application logs a warning that names the wrong keys and rules, never a value. The next valid save applies. See [logging.md](logging.md).
+- A file that is not a JSON object, or that has a key twice, stops the application as well. The host reports that itself, with the name of the file.
+- A change takes effect at the next start, except for log levels.
 
 The rules for each key are next to its section in `src/Ecnanib/Platform/Settings`.
 
-## What is not a source of settings
+## Changes while the application runs
 
-The default ASP.NET Core host layers many configuration sources. `PlatformModule.CreateBuilder` removes all of them except the platform's own:
+The host reads a file of its configuration again when the file is saved, as it does by default. `Logging:MinimumLevel` and `Logging:Overrides` then take effect within a few seconds, with no restart (NFR-CFG-7), whether they are in `appsettings.json` or in the file of the environment. The application logs the levels now in force. Every other key, the log outputs included, is read at the next start: the typed settings are those of the start.
 
-| Source | Effect on settings |
-|---|---|
-| Environment variables | None |
-| Command-line arguments | None |
-| `appsettings.{Environment}.json` and other override files | None. There are no per-environment variants. |
-| User secrets, a vault, or any other secret store | None. No such source is added. |
-
-What the runtime platform defines for itself keeps its default behavior (NFR-CFG-3): variables with the `ASPNETCORE_` and `DOTNET_` prefixes, such as `ASPNETCORE_ENVIRONMENT`, `ASPNETCORE_URLS`, and `ASPNETCORE_FORWARDEDHEADERS_ENABLED` for a deployment behind a proxy (see [security.md](security.md)), and the host switches `--environment` and `--contentRoot`. They decide how the host runs. They hold no application setting, and the environment name does not select a file. The application defines no variable of its own.
-
-Settings never enter the host's `IConfiguration`. They are read from the file into `EcnanibSettings`, so nothing in the host's configuration can override them, and a dump of that configuration holds no secret.
-
-A platform variable cannot carry a section that belongs to the configuration file. `ASPNETCORE_Logging__LogLevel__Default`, for example, is dropped: the host's logger reads the host's configuration, so without this rule the variable would reach the log levels. Sections of the platform's own, such as `Kestrel`, are untouched.
-
-The connection string is in `ConnectionStrings`, under the name of the database context, where a .NET application keeps it. Other .NET applications also take that section from variables such as `ConnectionStrings__EcnanibDbContext`. Here such a variable has no effect, like any other: the connection string comes from the file.
+Every setting is validated again when the configuration changes. If it is invalid, the levels stay as they were, and the application logs a warning that names the wrong keys and rules, never a value. The next valid save applies. A save that is not JSON is the host's to deal with: it holds nothing of that file until the file can be read again, and says nothing. The levels stay as they were then too. See [logging.md](logging.md).
 
 ## Using a setting
 
@@ -181,6 +186,6 @@ Secrets are of type `Secret`, which prints as `***`. Call `Reveal()` at the poin
 
 1. Add it to the section's record in `src/Ecnanib/Platform/Settings` and read it in that record's `Read` method, with its rule.
 2. Add it to `src/Ecnanib/appsettings.json` with its default, or a value for development if each deployment supplies its own.
-3. Add it to the file of each deployment.
+3. Give it to each deployment that has its own `appsettings.json`, or that wants another value than the default.
 
 `TrackedFileTests` fails when the tracked file and the records disagree.

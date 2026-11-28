@@ -135,6 +135,6 @@ public class SeedDataTests
         using var directory = new SettingsDirectory(
             File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "appsettings.tracked.json")));
 
-        return SettingsFile.Load(directory.SettingsPath);
+        return directory.Load();
     }
 }

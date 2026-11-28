@@ -1,15 +1,16 @@
 using System.Net;
 using Ecnanib.Platform.Settings;
 using Ecnanib.Shared;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 
 namespace Ecnanib.Tests.Settings;
 
 /// <summary>
-/// The configuration file is read in full and validated for required keys, types, ranges, and key
-/// lengths. Every wrong key is reported, and no value is (NFR-CFG-1, NFR-CFG-4).
+/// The settings are read in full and validated for required keys, forms, ranges, and key lengths.
+/// Every wrong key is reported, and no value is (NFR-CFG-1, NFR-CFG-4).
 /// </summary>
-public class SettingsFileTests
+public class SettingsValidationTests
 {
     private const string Marker = "SECRET-MARKER";
 
@@ -144,15 +145,14 @@ public class SettingsFileTests
         { "ConnectionStrings:EcnanibDbContext", "null", "ConnectionStrings:EcnanibDbContext" },
         { "Email", "null", "Email" },
 
-        // Forms.
+        // Connection strings.
         { "ConnectionStrings:EcnanibDbContext", "\"db.example\"", "ConnectionStrings:EcnanibDbContext" },
         { "ConnectionStrings:EcnanibDbContext", "\"Host=db.example;Port=five\"", "ConnectionStrings:EcnanibDbContext" },
         { "ConnectionStrings:EcnanibDbContext", "\"Host=db.example;Passwrod=database-password\"", "ConnectionStrings:EcnanibDbContext" },
 
-        // Types.
-        { "Email:Port", "\"2525\"", "Email:Port" },
+        // Forms. The configuration holds every value as text, so "2525" is as good as 2525.
         { "Email:Port", "25.5", "Email:Port" },
-        { "Application:Name", "7", "Application:Name" },
+        { "Email:Port", "\"twenty-five\"", "Email:Port" },
         { "Application:RegistrationOpen", "\"yes\"", "Application:RegistrationOpen" },
         { "Application:Operators", "\"operator@ecnanib.example\"", "Application:Operators" },
         { "Application:RestrictedCountries", "\"AQ\"", "Application:RestrictedCountries" },
@@ -225,7 +225,6 @@ public class SettingsFileTests
         // number for each market, and not one for both.
         { "Experience:ShadowFeePercent:Spot", "-0.1", "Experience:ShadowFeePercent:Spot" },
         { "Experience:ShadowFeePercent:Futures", "1.01", "Experience:ShadowFeePercent:Futures" },
-        { "Experience:ShadowFeePercent:Spot", "\"0.1\"", "Experience:ShadowFeePercent:Spot" },
         { "Experience:ShadowFeePercent", "0.1", "Experience:ShadowFeePercent" },
         { "Retention:AuditDays", "-1", "Retention:AuditDays" },
 
@@ -247,14 +246,12 @@ public class SettingsFileTests
         { "Backup:RestoreTestDays", "366", "Backup:RestoreTestDays" },
         { "Backup:Directory", "\"\"", "Backup:Directory" },
         { "Backup:PgDump", "\"\"", "Backup:PgDump" },
-        { "Backup:PgRestore", "7", "Backup:PgRestore" },
 
         // The availability that a month is held to is a share of it, and maintenance is
         // announced by the hour: no notice is asked for with 0, and a week is the longest that
         // maintenance lasts (NFR-REL-1, NFR-REL-6).
         { "Availability:TargetPercent", "0.5", "Availability:TargetPercent" },
         { "Availability:TargetPercent", "100.1", "Availability:TargetPercent" },
-        { "Availability:TargetPercent", "\"99.5\"", "Availability:TargetPercent" },
         { "Availability:MaintenanceNoticeHours", "-1", "Availability:MaintenanceNoticeHours" },
         { "Availability:MaintenanceNoticeHours", "721", "Availability:MaintenanceNoticeHours" },
         { "Availability:MaintenanceNoticeHours", "1.5", "Availability:MaintenanceNoticeHours" },
@@ -317,7 +314,6 @@ public class SettingsFileTests
         { "AiProviders:Claude:Prices:0:Model", "\"\"", "AiProviders:Claude:Prices:0:Model" },
         { "AiProviders:Claude:Prices:0:Model", "\"claude-* gpt-*\"", "AiProviders:Claude:Prices:0:Model" },
         { "AiProviders:Claude:Prices:0:InputPerMillionTokens", "-0.01", "AiProviders:Claude:Prices:0:InputPerMillionTokens" },
-        { "AiProviders:Claude:Prices:0:InputPerMillionTokens", "\"3\"", "AiProviders:Claude:Prices:0:InputPerMillionTokens" },
         { "AiProviders:Claude:Prices:0:OutputPerMillionTokens", "1000000.01", "AiProviders:Claude:Prices:0:OutputPerMillionTokens" },
         { "AiProviders:Claude:Prices:0:Currency", "\"EUR\"", "AiProviders:Claude:Prices:0:Currency" },
         {
@@ -326,7 +322,8 @@ public class SettingsFileTests
                 + "{ \"Model\": \"CLAUDE-*\", \"InputPerMillionTokens\": 1, \"OutputPerMillionTokens\": 5 }]",
             "AiProviders:Claude:Prices"
         },
-        { "Binance:Spot:Demo", "{}", "Binance:Spot:Demo:BaseUrl" },
+        // An object with nothing in it is the same as null to the configuration.
+        { "Binance:Spot:Demo", "{}", "Binance:Spot:Demo" },
         // The address of an account event feed is that of a WebSocket (FR-BIN-7).
         { "Binance:Spot:Demo:FeedUrl", "\"https://spot-demo.example\"", "Binance:Spot:Demo:FeedUrl" },
         { "Binance:Futures:Live:FeedUrl", "\"feed.example/private\"", "Binance:Futures:Live:FeedUrl" },
@@ -349,7 +346,6 @@ public class SettingsFileTests
         { "Trading:Cycles", "{ \"MaxPerProvider\": 40 }", "Trading:Cycles:MaxPerKey" },
         { "Trading:Cycles:MaxPerProvider", "0", "Trading:Cycles:MaxPerProvider" },
         { "Trading:Cycles:MaxPerKey", "0", "Trading:Cycles:MaxPerKey" },
-        { "Trading:Cycles:MaxPerKey", "\"3\"", "Trading:Cycles:MaxPerKey" },
 
         // How many candles the data package of a cycle holds (FR-CYC-2): one at least, and no
         // more than one read of the exchange gives.
@@ -359,7 +355,6 @@ public class SettingsFileTests
         { "Trading:DataPackage:Candles", "499", "Trading:DataPackage:Candles" },
         { "Trading:DataPackage:ContextCandles", "0", "Trading:DataPackage:ContextCandles" },
         { "Trading:DataPackage:ContextCandles", "499", "Trading:DataPackage:ContextCandles" },
-        { "Trading:DataPackage:ContextCandles", "\"30\"", "Trading:DataPackage:ContextCandles" },
 
         // How much of the way to its liquidation price a position of the Futures market has
         // left when its user is told (FR-BIN-F5): a share of the way, which is some of it and
@@ -368,7 +363,6 @@ public class SettingsFileTests
         { "Trading:LiquidationWarningPercent", "0", "Trading:LiquidationWarningPercent" },
         { "Trading:LiquidationWarningPercent", "100", "Trading:LiquidationWarningPercent" },
         { "Trading:LiquidationWarningPercent", "12.5", "Trading:LiquidationWarningPercent" },
-        { "Trading:LiquidationWarningPercent", "\"25\"", "Trading:LiquidationWarningPercent" },
 
         // How many days pass at the least between two times that the roles of an agent are
         // reassigned by strength (FR-TEAM-10): whole days, one or more, and a year at the most.
@@ -376,19 +370,17 @@ public class SettingsFileTests
         { "Trading:RoleReassignmentDays", "0", "Trading:RoleReassignmentDays" },
         { "Trading:RoleReassignmentDays", "366", "Trading:RoleReassignmentDays" },
         { "Trading:RoleReassignmentDays", "1.5", "Trading:RoleReassignmentDays" },
-        { "Trading:RoleReassignmentDays", "\"7\"", "Trading:RoleReassignmentDays" },
 
         // How often the account entry points may be tried (NFR-SEC-4).
         { "Limits:SignIn", "null", "Limits:SignIn" },
         { "Limits:SignIn:PerClient", "0", "Limits:SignIn:PerClient" },
-        { "Limits:SignIn:PerAddress", "\"10\"", "Limits:SignIn:PerAddress" },
         { "Limits:Registration", "{ \"PerClient\": 10, \"Minutes\": 60 }", "Limits:Registration:PerAddress" },
         { "Limits:Registration:Minutes", "0", "Limits:Registration:Minutes" },
         { "Limits:PasswordReset:Minutes", "1441", "Limits:PasswordReset:Minutes" },
         { "Limits:PasswordReset:PerHour", "3", "Limits:PasswordReset:PerHour" },
 
-        // Keys the application does not know. Runtime flags, user preferences, and agent settings
-        // live in the database, so the file has no place for them (NFR-CFG-6).
+        // Keys of a section that the application does not know. Runtime flags, user preferences,
+        // and agent settings live in the database, so the sections have no place for them (NFR-CFG-6).
         { "Limits:MaxAgentsPerUsers", "10", "Limits:MaxAgentsPerUsers" },
         { "Trading:StaleSeconds:1W", "3600", "Trading:StaleSeconds:1W" },
         { "Trading:Cycles:MaxPerUser", "10", "Trading:Cycles:MaxPerUser" },
@@ -400,8 +392,6 @@ public class SettingsFileTests
         { "Trading:Conservative", "{ \"RiskPerTradePercent\": [0.1, 0.5, 1] }", "Trading:Conservative" },
         { "Logging:Outputs:Console:Colors", "true", "Logging:Outputs:Console:Colors" },
         { "Application:GlobalHalt", "true", "Application:GlobalHalt" },
-        { "Agents", "{ \"Default\": { \"Timeframe\": \"1H\" } }", "Agents" },
-        { "Users", "[ { \"Theme\": \"dark\" } ]", "Users" },
     };
 
     [Theory]
@@ -439,8 +429,10 @@ public class SettingsFileTests
             .With("Security:MasterKeys:k2", "c2hvcnQ=")
             .With("Limits:MaxAgents", 3)));
 
+        // The section of the connection string holds nothing then, which the configuration
+        // cannot tell from no section.
         Assert.Equal(
-            ["ConnectionStrings:EcnanibDbContext", "Security:MasterKeys:k2", "Email:Port", "Limits:MaxAgents"],
+            ["ConnectionStrings", "Security:MasterKeys:k2", "Email:Port", "Limits:MaxAgents"],
             invalid.Problems.Select(problem => problem.Key));
 
         foreach (var problem in invalid.Problems)
@@ -455,7 +447,7 @@ public class SettingsFileTests
         // Every text value becomes a marker, which makes addresses, levels, and keys invalid.
         using var directory = new SettingsDirectory(SettingsJson.Valid().WithEveryText($"{Marker} value"));
 
-        var invalid = Assert.Throws<InvalidSettingsException>(() => SettingsFile.Load(directory.SettingsPath));
+        var invalid = Assert.Throws<InvalidSettingsException>(() => directory.Load());
 
         Assert.True(invalid.Problems.Count > 10, "The markers were expected to break many keys.");
         Assert.DoesNotContain(Marker, invalid.Message);
@@ -556,78 +548,102 @@ public class SettingsFileTests
             .Replace("\"Minutes\": 40", "\"minutes\": 40, /* the last key, with a comma after it */");
         using var directory = new SettingsDirectory(text);
 
-        var settings = SettingsFile.Load(directory.SettingsPath);
+        var settings = directory.Load();
 
         Assert.Equal(7, settings.Limits.MaxAgentsPerUser);
         Assert.Equal(40, settings.Limits.PasswordReset.Minutes);
     }
 
     [Fact]
-    public void A_key_that_appears_twice_is_reported()
+    public void A_number_or_a_flag_may_be_written_as_text()
     {
-        var text = SettingsJson.Valid().ToString()
-            .Replace("\"MaxAgentsPerUser\": 7", "\"MaxAgentsPerUser\": 7, \"maxAgentsPerUser\": 8");
-        using var directory = new SettingsDirectory(text);
+        // The configuration holds every value as text, and an environment variable or a
+        // command-line argument can give nothing else. So "2525" is the number, as 2525 is.
+        var settings = Load(SettingsJson.Valid()
+            .With("Email:Port", "2525")
+            .With("Application:RegistrationOpen", "TRUE")
+            .With("Availability:TargetPercent", "99.5")
+            .WithJson("Trading:Aggressive:LeverageCap", """[ "2", "4", "8" ]"""));
 
-        var invalid = Assert.Throws<InvalidSettingsException>(() => SettingsFile.Load(directory.SettingsPath));
-
-        Assert.Equal([new SettingsProblem("Limits:maxAgentsPerUser", "appears more than once")], invalid.Problems);
+        Assert.Equal(2525, settings.Email.Port);
+        Assert.True(settings.Application.RegistrationOpen);
+        Assert.Equal(99.5m, settings.Availability.TargetPercent);
+        Assert.Equal(new Bounded<int>(2, 4, 8), settings.Trading.Aggressive.LeverageCap);
     }
 
     [Fact]
-    public void A_missing_file_is_reported_with_how_to_create_it()
+    public void A_key_beside_the_sections_is_left_alone()
     {
+        // The configuration of a host holds more than the settings: the host's own keys, and one
+        // for every environment variable of the process. They are not the application's to judge.
+        var settings = Load(SettingsJson.Valid()
+            .With("AllowedHosts", "ecnanib.example")
+            .WithJson("Kestrel", """{ "Limits": { "MaxRequestBodySize": 1024 } }""")
+            .With("PATH", "/usr/bin"));
+
+        Assert.Equal(7, settings.Limits.MaxAgentsPerUser);
+    }
+
+    [Fact]
+    public void A_variable_with_the_name_of_a_section_does_not_hide_the_section()
+    {
+        // EMAIL is a variable of many machines. The configuration then has text at the key
+        // Email, and the settings of the section below it.
+        using var directory = new SettingsDirectory(SettingsJson.Valid());
+        var configuration = new ConfigurationBuilder()
+            .AddJsonFile(directory.SettingsPath)
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["EMAIL"] = "someone@ecnanib.example" })
+            .Build();
+
+        var settings = EcnanibSettings.Load(configuration);
+
+        Assert.Equal("mail.example", settings.Email.Host);
+    }
+
+    [Fact]
+    public void Another_connection_string_is_left_alone()
+    {
+        // The section is the platform's as well: a hosting platform puts every connection
+        // string that it holds there, and they are not all this application's.
+        var settings = Load(SettingsJson.Valid()
+            .With("ConnectionStrings:Reporting", "Host=reports.example")
+            .With("ConnectionStrings:EcnanibDbContext_ProviderName", "Npgsql"));
+
+        Assert.StartsWith("Host=db.example", settings.ConnectionStrings.EcnanibDbContext.Reveal());
+    }
+
+    [Fact]
+    public void An_output_that_is_there_with_nothing_in_it_is_asked_for_what_it_must_hold()
+    {
+        var invalid = Assert.Throws<InvalidSettingsException>(
+            () => Load(SettingsJson.Valid().WithJson("Logging:Outputs:File", "{}")));
+
+        Assert.Equal(
+            ["Logging:Outputs:File:Path", "Logging:Outputs:File:Rolling", "Logging:Outputs:File:RetainedFiles"],
+            invalid.Problems.Select(problem => problem.Key));
+        Assert.All(invalid.Problems, problem => Assert.Equal("is required", problem.Rule));
+    }
+
+    [Fact]
+    public void Without_a_file_every_section_is_reported_as_required()
+    {
+        // A host starts without appsettings.json, as any ASP.NET Core application does. The
+        // settings then have to come from somewhere else, and here they come from nowhere.
         using var directory = new SettingsDirectory();
 
-        var invalid = Assert.Throws<InvalidSettingsException>(() => SettingsFile.Load(directory.SettingsPath));
+        var invalid = Assert.Throws<InvalidSettingsException>(() => directory.Load());
 
-        var problem = Assert.Single(invalid.Problems);
-        Assert.Null(problem.Key);
-        Assert.Contains("does not exist", problem.Rule);
-        Assert.Contains($"Put {SettingsFile.Name} in this folder", problem.Rule);
-        Assert.Contains(directory.SettingsPath, invalid.Message);
-    }
-
-    [Theory]
-    [InlineData("{ \"Database\": { \"ConnectionString\": \"SECRET-MARKER\" \n \"Oops\": tru", "not valid JSON at line 2")]
-    [InlineData("[ \"SECRET-MARKER\" ]", "must hold one JSON object")]
-    public void A_file_that_is_not_a_JSON_object_is_reported_without_quoting_it(string text, string rule)
-    {
-        using var directory = new SettingsDirectory(text);
-
-        var invalid = Assert.Throws<InvalidSettingsException>(() => SettingsFile.Load(directory.SettingsPath));
-
-        var problem = Assert.Single(invalid.Problems);
-        Assert.Null(problem.Key);
-        Assert.Contains(rule, problem.Rule);
-        Assert.DoesNotContain(Marker, invalid.Message);
-    }
-
-    [Fact]
-    public void A_file_that_other_accounts_can_access_is_refused()
-    {
-        Assert.SkipWhen(OperatingSystem.IsWindows(), "Windows has no permission bits to check; see docs/configuration.md.");
-
-        using var directory = new SettingsDirectory(SettingsJson.Valid());
-
-        foreach (var open in new[] { UnixFileMode.GroupRead, UnixFileMode.OtherRead, UnixFileMode.OtherWrite })
-        {
-#pragma warning disable CA1416 // Skipped on Windows above.
-            File.SetUnixFileMode(directory.SettingsPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | open);
-#pragma warning restore CA1416
-
-            var invalid = Assert.Throws<InvalidSettingsException>(() => SettingsFile.Load(directory.SettingsPath));
-
-            var problem = Assert.Single(invalid.Problems);
-            Assert.Null(problem.Key);
-            Assert.Contains("chmod 600", problem.Rule);
-        }
+        Assert.Equal(
+            typeof(EcnanibSettings).GetProperties().Select(section => section.Name).Order(),
+            invalid.Problems.Select(problem => problem.Key).Order());
+        Assert.All(invalid.Problems, problem => Assert.Equal("is required", problem.Rule));
+        Assert.StartsWith("The configuration is invalid:", invalid.Message);
     }
 
     private static EcnanibSettings Load(SettingsJson json)
     {
         using var directory = new SettingsDirectory(json);
 
-        return SettingsFile.Load(directory.SettingsPath);
+        return directory.Load();
     }
 }

@@ -21,7 +21,7 @@ public class TrackedFileTests
 
         // A problem here means the file and the settings model have drifted apart: a missing key,
         // an unknown key, or a default that is out of range.
-        var settings = SettingsFile.Load(directory.SettingsPath);
+        var settings = directory.Load();
 
         // SRS section 7 and Appendix B.
         Assert.Equal("Ecnanib", settings.Application.Name);

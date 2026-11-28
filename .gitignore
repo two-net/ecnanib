@@ -481,7 +481,8 @@ $RECYCLE.BIN/
 # Vim temporary swap files
 *.swp
 
-# A per-environment file is not a source of settings (docs/configuration.md), so a local one stays out.
+# A developer's own settings for the Development environment, which the host lays over
+# appsettings.json (docs/configuration.md). They are of one machine, so they stay out.
 appsettings.Development.json
 
 # The backups of the database, in the folder that the tracked configuration file names (docs/backups.md).

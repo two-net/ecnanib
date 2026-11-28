@@ -1,4 +1,5 @@
 using Ecnanib.Platform.Settings;
+using Microsoft.Extensions.Configuration;
 
 namespace Ecnanib.Tests.Settings;
 
@@ -8,11 +9,14 @@ namespace Ecnanib.Tests.Settings;
 /// </summary>
 internal sealed class SettingsDirectory : IDisposable
 {
+    /// <summary>The file that a host reads first, in its content root.</summary>
+    public const string FileName = "appsettings.json";
+
     public SettingsDirectory(string? settings = null)
     {
         if (settings is not null)
         {
-            Write(SettingsFile.Name, settings);
+            Write(FileName, settings);
         }
     }
 
@@ -24,19 +28,17 @@ internal sealed class SettingsDirectory : IDisposable
     public string Path { get; } = Directory.CreateTempSubdirectory("ecnanib-tests-").FullName;
 
     /// <summary>Where the application looks for its configuration file in this content root.</summary>
-    public string SettingsPath => System.IO.Path.Combine(Path, SettingsFile.Name);
+    public string SettingsPath => System.IO.Path.Combine(Path, FileName);
 
-    /// <summary>Writes a file that only the current account can access, as the application requires.</summary>
-    public void Write(string name, string content)
-    {
-        var path = System.IO.Path.Combine(Path, name);
-        File.WriteAllText(path, content);
+    public void Write(string name, string content) => File.WriteAllText(System.IO.Path.Combine(Path, name), content);
 
-        if (!OperatingSystem.IsWindows())
-        {
-            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-        }
-    }
+    /// <summary>
+    /// Reads and validates the settings of the file, and of nothing else: no file of an
+    /// environment, no environment variable, and no host. For a test of what a file may hold.
+    /// What a host adds to the file is in <see cref="ConfigurationSourcesTests"/>.
+    /// </summary>
+    public EcnanibSettings Load() =>
+        EcnanibSettings.Load(new ConfigurationBuilder().AddJsonFile(SettingsPath, optional: true).Build());
 
     public void Dispose() => Directory.Delete(Path, recursive: true);
 }

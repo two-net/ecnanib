@@ -31,8 +31,8 @@ public class Program
     public static int Main(string[] args) => Run(args, Console.Error);
 
     /// <summary>
-    /// Runs the application until it is stopped. When the configuration file is missing or
-    /// invalid it does not start: it writes which keys are wrong to <paramref name="errors"/>,
+    /// Runs the application until it is stopped. When the configuration is invalid it does
+    /// not start: it writes which keys are wrong to <paramref name="errors"/>,
     /// without their values, and returns a non-zero exit code (NFR-CFG-4). It also returns a
     /// non-zero exit code when an error stops the application, after logging it (NFR-LOG-6). A
     /// database that cannot be migrated is such an error: the application does not start (NFR-DAT-3).
@@ -51,7 +51,7 @@ public class Program
     /// </remarks>
     public static int Run(string[] args, TextWriter errors)
     {
-        // Settings come from the one configuration file and nowhere else. See docs/configuration.md.
+        // Settings come from the host's configuration, as any ASP.NET Core application has it. See docs/configuration.md.
         WebApplicationBuilder builder;
         try
         {

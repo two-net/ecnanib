@@ -103,9 +103,9 @@ internal static class ComponentRules
         // nothing may use.
         ReservedNamespaces: new Dictionary<string, IReadOnlySet<string>>
         {
-            // The host's configuration API. Every other area takes typed settings, which come
-            // from the one configuration file, so a setting cannot reach it from an environment
-            // variable or a command-line argument (NFR-CFG-2).
+            // The host's configuration API. Every other area takes typed settings, which the
+            // platform reads from the host's configuration once and validates, so no area
+            // reads a key that was not checked at startup (NFR-CFG-4).
             ["Microsoft.Extensions.Configuration"] = Only(Platform),
 
             // The logging library. Every other area writes through the host's ILogger, so no

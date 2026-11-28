@@ -54,7 +54,7 @@ Ecnanib is a free, hosted web service. A user creates trading agents, and each a
 - Binance Spot and USDⓈ-margined perpetual Futures, in Live and Demo environments.
 - Recording each AI provider's trading experience: track record and lessons.
 - A web UI with dark, light, and system themes, and animation.
-- Structured logging, PostgreSQL persistence, and single-file configuration.
+- Structured logging, PostgreSQL persistence, and appsettings-style configuration.
 
 **Out of scope for version 1**
 
@@ -143,7 +143,7 @@ Ecnanib never holds user funds. Funds stay in the user's Binance account, and Ec
 | C11 | Logging uses a structured logging library in the style of Serilog. |
 | C12 | The database is PostgreSQL, with automatic migrations, no partitioning, and a code-first ORM. |
 | C13 | The architecture is simple. |
-| C14 | Configuration is a single appsettings-style file, with no custom environment variables and no vault. |
+| C14 | Configuration is in the appsettings style, as a new project of the platform has it, with no custom environment variables and no vault. |
 | C15 | The product is free software as a service with users, no subscription, and no tenants. |
 
 ### 2.5 Assumptions and dependencies
@@ -157,7 +157,7 @@ Ecnanib never holds user funds. Funds stay in the user's Binance account, and Ec
 | A3 | "AI providers trading experience" means a measured track record per provider and model, plus lessons from past trades that are fed back into prompts. |
 | A4 | "Animation" means UI motion that communicates live state: the team at work, changing values, and transitions. |
 | A5 | Prompt sets are supplied by the system. Users can read them but not edit them. |
-| A6 | "Single config file" means one file with no per-environment variants. |
+| A6 | "Single config file" means the appsettings convention as a new project of the platform has it: one file, its per-environment variant over it, and the platform's other default sources over both. Confirmed by the product owner (Q7). |
 | A7 | An Operator role exists for safety controls. |
 | A8 | The UI language is English. |
 
@@ -497,13 +497,13 @@ All components run inside one application with one database (section 5.1).
 
 | ID | Requirement | Priority |
 |---|---|---|
-| NFR-CFG-1 | One hierarchical configuration file, in the style of an appsettings file, holds every application setting, including secrets: the database connection, master encryption keys, email credentials, and optional catalog credentials. | Must |
-| NFR-CFG-2 | The application does not read its settings from environment variables, command-line arguments, per-environment override files, or any vault or external secret store. | Must |
+| NFR-CFG-1 | One hierarchical configuration, in the style of an appsettings file, holds every application setting, including secrets: the database connection, master encryption keys, email credentials, and optional catalog credentials. Its base is the configuration file, which holds every key. | Must |
+| NFR-CFG-2 | The configuration has the default sources of the runtime platform, in its default order, with none added and none taken out: the configuration file, its per-environment variant, the platform's development secret store, environment variables, and command-line arguments. The application defines no environment variable of its own and reads no vault or external secret store. | Must |
 | NFR-CFG-3 | Environment variables that the runtime platform defines by default (for example its environment-name selector, such as ASPNETCORE_ENVIRONMENT) keep their default behavior. The application neither removes nor repurposes them, and adds none of its own. | Must |
-| NFR-CFG-4 | The file is validated at startup for required keys, types, ranges, and key lengths. On any error the application refuses to start and reports which keys are wrong, without printing secret values. | Must |
-| NFR-CFG-5 | A template of the file with placeholders is kept in source control. The real file is excluded from source control and is readable only by the account that runs the application. | Must |
+| NFR-CFG-4 | The settings, as all sources together give them, are validated at startup for required keys, forms, ranges, and key lengths. On any error the application refuses to start and reports which keys are wrong, without printing secret values. | Must |
+| NFR-CFG-5 | The configuration file in source control holds every key with its default, and no secret of a deployment. A deployment gives its secrets in a source that is not in source control, and restricts who can read it. | Must |
 | NFR-CFG-6 | User preferences, agent settings, and runtime flags such as the global halt are stored in the database, not in the file. | Must |
-| NFR-CFG-7 | Log levels can change without a restart when the file changes. Other changes take effect at restart. | Should |
+| NFR-CFG-7 | Log levels can change without a restart when the configuration file or its per-environment variant changes. Other changes take effect at restart. | Should |
 
 ### 5.3 Data and persistence
 
@@ -526,7 +526,7 @@ All components run inside one application with one database (section 5.1).
 | ID | Requirement | Priority |
 |---|---|---|
 | NFR-LOG-1 | The application uses a structured logging library in the style of Serilog: events are written from message templates with named properties, carry a level, can be enriched with context, and are sent to configurable outputs. | Must |
-| NFR-LOG-2 | Logging is configured only in the configuration file: minimum level, per-area overrides, and outputs. Console output and a daily rolling file with a retention limit are available at minimum. | Must |
+| NFR-LOG-2 | Logging is configured only in the configuration of NFR-CFG-1: minimum level, per-area overrides, and outputs. Console output and a daily rolling file with a retention limit are available at minimum. | Must |
 | NFR-LOG-3 | Events inside a request or a cycle carry correlation properties: request id, user id, agent id, cycle id, role, provider, model, and exchange order id where relevant. | Must |
 | NFR-LOG-4 | Secrets, API keys, tokens, and passwords never appear in logs. Masking is enforced in one central place and covered by an automated test. | Must |
 | NFR-LOG-5 | Every outbound call to an AI provider or to Binance is logged with its duration, outcome, and usage or request weight. Request and response bodies are logged only at debug level, which is off by default in production. | Must |
@@ -622,7 +622,7 @@ These are logical entities, not a physical schema. The physical schema follows f
 
 ## 7. Configuration file outline
 
-The outline below shows what the single configuration file contains. Key names and the JSON form are illustrative; section 5.2 is the requirement. Three-value lists are minimum, default, and maximum. Two-value lists are minimum and default.
+The outline below shows what the configuration file contains. Key names and the JSON form are illustrative; section 5.2 is the requirement. Three-value lists are minimum, default, and maximum. Two-value lists are minimum and default.
 
 ```json
 {
@@ -709,7 +709,7 @@ The outline below shows what the single configuration file contains. Key names a
 | C11. Logging library like Serilog | NFR-LOG-1 to NFR-LOG-7 |
 | C12. PostgreSQL, auto-migrate, no partition, code-first ORM | NFR-DAT-1 to NFR-DAT-5, NFR-DAT-10 |
 | C13. Simple architecture | NFR-ARC-1 to NFR-ARC-6 |
-| C14. Single config file, no env, no vault | NFR-CFG-1 to NFR-CFG-7, section 7 |
+| C14. Appsettings-style configuration, no custom env, no vault | NFR-CFG-1 to NFR-CFG-7, section 7 |
 | C15. SaaS, free, no subscription, no tenant, users | FR-ACC-5, FR-ACC-6, FR-ACC-7, section 2.1 |
 
 ---
@@ -720,7 +720,7 @@ The outline below shows what the single configuration file contains. Key names a
 
 | # | Risk | Treatment |
 |---|---|---|
-| R1 | **Secrets in one plain file.** With no vault and no environment variables, the master encryption keys and the database password sit in the configuration file. Anyone who can read that file and the database can decrypt every user's exchange and AI keys. | Restricted file permissions (NFR-CFG-5), key rotation (FR-KEY-7), refusal of keys that can withdraw (FR-KEY-4), and encouragement of IP-restricted keys. The owner should accept this risk explicitly. |
+| R1 | **Secrets in plain configuration.** With no vault, the master encryption keys and the database password sit in a file or in the environment of the deployment. Anyone who can read them and the database can decrypt every user's exchange and AI keys. | Access to them restricted by the deployment (NFR-CFG-5), key rotation (FR-KEY-7), refusal of keys that can withdraw (FR-KEY-4), and encouragement of IP-restricted keys. The owner should accept this risk explicitly. |
 | R2 | **Shared exchange limits.** Binance counts request limits per IP address, so all users share one budget, and IP-restricted keys need the service to have fixed outbound addresses. | Shared market data (FR-BIN-3), a service-wide limiter (FR-BIN-4), fixed outbound addresses, and load testing (NFR-PRF-3). Capacity has a ceiling per address. |
 | R3 | **Unproven trading ability.** Public tests through October 2026 show no AI model with a reliable trading edge, and results change between tests and model versions. The aggressive profile magnifies losses as well as gains. | Demo by default (FR-AGT-7), the Risk Guard (FR-RSK-3), measured experience instead of assumptions (FR-EXP-4), and clear disclosure (NFR-LEG-1). |
 | R4 | **Regulation.** A service that trades users' funds automatically may need licensing or registration in some countries, and Binance products are not available everywhere. | Legal review before launch (NFR-LEG-3). |
@@ -740,7 +740,7 @@ The outline below shows what the single configuration file contains. Key names a
 | Q4 | Must every agent use all four providers, or may a user with fewer keys run a reduced team (FR-TEAM-5)? |
 | Q5 | Should users be able to edit prompts or add their own instructions per agent? |
 | Q6 | Are the aggressive defaults and bounds in Appendix B acceptable? |
-| Q7 | Does "single config file" exclude per-environment variants, as assumed in NFR-CFG-2? |
+| Q7 | **Answered.** "Single config file" does not exclude per-environment variants. Configuration works as in a new project of the platform, with its default sources (A6, NFR-CFG-2). |
 | Q8 | Is the Operator role acceptable, and should operators be defined in the configuration file (FR-OPS-1)? |
 | Q9 | Is email and password the only sign-in method, or should sign-in through an external identity provider be added? |
 | Q10 | Is it acceptable for the Sentiment Analyst to rely on each provider's own live search (FR-CYC-3), or should Ecnanib supply a news feed? |

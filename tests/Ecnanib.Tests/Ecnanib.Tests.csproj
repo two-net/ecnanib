@@ -38,8 +38,9 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- The tracked configuration file, for TrackedFileTests. It gets another name here so that
-         no host started by a test can pick it up. -->
+    <!-- The tracked configuration file, for TrackedFileTests and the tests that read a value of
+         it, under a name of its own. The application's files reach this folder as content of
+         the project as well, and a host of a test has a content root of its own. -->
     <None Include="..\..\src\Ecnanib\appsettings.json" Link="appsettings.tracked.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 

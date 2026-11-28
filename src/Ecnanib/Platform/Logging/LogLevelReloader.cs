@@ -4,15 +4,20 @@ using Microsoft.Extensions.Primitives;
 namespace Ecnanib.Platform.Logging;
 
 /// <summary>
-/// Puts the log levels of the configuration file in force when the file changes, without a
-/// restart. Everything else in the file still takes effect at the next start (NFR-CFG-7).
+/// Puts the log levels of the configuration in force when the configuration changes, without a
+/// restart. Every other change still takes effect at the next start (NFR-CFG-7).
 /// </summary>
+/// <remarks>
+/// The host reads a file of its configuration again when the file is saved, as it does by
+/// default: <c>appsettings.json</c>, and the file of the environment. This follows the host, and
+/// watches no file itself.
+/// </remarks>
 internal sealed class LogLevelReloader(
-    IHostEnvironment environment,
+    IConfiguration configuration,
     LogLevels levels,
     ILogger<LogLevelReloader> logger) : IHostedService, IDisposable
 {
-    // An editor writes a file in several steps. Reading waits until they have stopped.
+    // One save can reach the configuration as several changes. Reading waits until they have stopped.
     private static readonly TimeSpan Settle = TimeSpan.FromMilliseconds(300);
 
     private readonly Lock _gate = new();
@@ -27,10 +32,7 @@ internal sealed class LogLevelReloader(
             _settled = new Timer(_ => Reload(), state: null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         }
 
-        // The content root's own file provider, so the platform's switch for file watching applies.
-        _watch = ChangeToken.OnChange(
-            () => environment.ContentRootFileProvider.Watch(SettingsFile.Name),
-            RestartTheWait);
+        _watch = ChangeToken.OnChange(configuration.GetReloadToken, RestartTheWait);
 
         return Task.CompletedTask;
     }
@@ -66,13 +68,13 @@ internal sealed class LogLevelReloader(
     {
         try
         {
-            // The whole file is validated, as at startup, and only the levels are taken from it.
-            var settings = SettingsFile.Load(Path.Combine(environment.ContentRootPath, SettingsFile.Name));
+            // Every setting is validated, as at startup, and only the levels are taken.
+            var settings = EcnanibSettings.Load(configuration);
 
             if (levels.Apply(settings.Logging))
             {
                 logger.LogInformation(
-                    "The configuration file changed. Log levels are now: minimum {MinimumLevel}, overrides {Overrides}. " +
+                    "The configuration changed. Log levels are now: minimum {MinimumLevel}, overrides {Overrides}. " +
                     "Any other change takes effect at the next start",
                     settings.Logging.MinimumLevel,
                     settings.Logging.Overrides);
@@ -80,20 +82,20 @@ internal sealed class LogLevelReloader(
             else
             {
                 logger.LogInformation(
-                    "The configuration file changed. Log levels are the same; any other change takes effect at the next start");
+                    "The configuration changed. Log levels are the same; any other change takes effect at the next start");
             }
         }
         catch (InvalidSettingsException invalid)
         {
             // A problem names a key and a rule, never a value.
             logger.LogWarning(
-                "The configuration file changed and is invalid, so log levels stay as they are: {Problems}",
+                "The configuration changed and is invalid, so log levels stay as they are: {Problems}",
                 invalid.Problems.Select(problem => problem.ToString()).ToList());
         }
         catch (Exception error)
         {
             // A timer callback has no caller to report to, and an error in it would end the process.
-            logger.LogWarning(error, "The configuration file changed but could not be read, so log levels stay as they are");
+            logger.LogWarning(error, "The configuration changed but could not be read, so log levels stay as they are");
         }
     }
 }

@@ -1,6 +1,6 @@
 # Logging
 
-Ecnanib writes structured log events: each one has a message template with named properties, a level, and the properties of the context it was written in. Levels and outputs come from the `Logging` section of the configuration file and from nowhere else (NFR-LOG-1 to -6).
+Ecnanib writes structured log events: each one has a message template with named properties, a level, and the properties of the context it was written in. Levels and outputs come from the `Logging` section of the configuration and from nowhere else (NFR-LOG-1 to -6). The section has the application's own keys, and not those of the host's logging: `Logging:LogLevel` is reported as an unknown key.
 
 The library is Serilog, behind the host's `ILogger<T>`. Only `Platform` uses Serilog directly (`src/Ecnanib/Platform/Logging`). The rules below are enforced by tests in `tests/Ecnanib.Tests/Logging` and `tests/Ecnanib.Tests/Architecture`.
 
@@ -36,7 +36,7 @@ The host's default outputs (console, debug, event source) are removed, so an out
 
 ### Changing levels without a restart
 
-Save the file with a new `MinimumLevel` or with overrides added, changed, or removed. The levels apply within a few seconds, to every logger, and the application logs them (NFR-CFG-7). To investigate one area, add an override for it and remove it afterwards:
+Save `appsettings.json`, or the file of the environment, with a new `MinimumLevel` or with overrides added, changed, or removed. The levels apply within a few seconds, to every logger, and the application logs them (NFR-CFG-7). To investigate one area, add an override for it and remove it afterwards:
 
 ```json
 "Overrides": {

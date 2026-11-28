@@ -6,8 +6,8 @@ using Microsoft.Extensions.Logging;
 namespace Ecnanib.Tests.Logging;
 
 /// <summary>
-/// Log levels change without a restart when the configuration file changes. Other changes take
-/// effect at restart (NFR-CFG-7).
+/// Log levels change without a restart when a file of the configuration changes. Other changes
+/// take effect at restart (NFR-CFG-7).
 /// </summary>
 public class LogLevelReloadTests
 {
@@ -111,18 +111,61 @@ public class LogLevelReloadTests
         Assert.Contains(application.Events(), written => written.Text("When") == "after the change");
     }
 
+    [Fact]
+    public async Task A_level_in_the_file_of_the_environment_takes_effect_without_a_restart_too()
+    {
+        // The application of a test runs in the Development environment. Its file is not
+        // there when the application starts, and the host reads it once it is.
+        using var application = new LoggedApplication(SettingsJson.Valid().With("Logging:MinimumLevel", "Warning"));
+        var logger = application.Logger("Ecnanib.Tests.Reload");
+        Assert.False(logger.IsEnabled(LogLevel.Information));
+
+        await ChangeFileAsync(
+            application,
+            """{ "Logging": { "MinimumLevel": "Information" } }""",
+            until: () => logger.IsEnabled(LogLevel.Information),
+            name: "appsettings.Development.json");
+
+        // Over appsettings.json, which still says Warning.
+        Assert.False(logger.IsEnabled(LogLevel.Debug));
+    }
+
+    [Fact]
+    public async Task A_save_that_is_not_JSON_changes_no_level_and_the_next_one_that_is_does()
+    {
+        using var application = new LoggedApplication(SettingsJson.Valid().With("Logging:MinimumLevel", "Warning"));
+        var logger = application.Logger("Ecnanib.Tests.Reload");
+
+        // The host cannot read the file, and holds nothing of it until it can again. The
+        // settings that the application started with are its own, and stay.
+        application.ContentRoot.Write(SettingsDirectory.FileName, $"{{ \"Logging\": {{ \"MinimumLevel\": \"{Marker}\" \n tru");
+        await Task.Delay(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+
+        Assert.False(logger.IsEnabled(LogLevel.Information));
+        Assert.True(logger.IsEnabled(LogLevel.Warning));
+        Assert.Equal(7, application.Services.GetRequiredService<LimitsSettings>().MaxAgentsPerUser);
+        Assert.DoesNotContain(Marker, application.LogText());
+
+        await ChangeFileAsync(
+            application,
+            SettingsJson.Valid().With("Logging:MinimumLevel", "Information"),
+            until: () => logger.IsEnabled(LogLevel.Information));
+    }
+
     /// <summary>
     /// Replaces the configuration file of a running application and waits for the effect. The file
     /// is written again every second while waiting, in case a change notification is lost.
     /// </summary>
-    private static Task ChangeFileAsync(LoggedApplication application, SettingsJson settings, Func<bool> until)
+    private static Task ChangeFileAsync(LoggedApplication application, SettingsJson settings, Func<bool> until) =>
+        ChangeFileAsync(application, settings.ToString(), until, SettingsDirectory.FileName);
+
+    private static Task ChangeFileAsync(LoggedApplication application, string text, Func<bool> until, string name)
     {
-        var text = settings.ToString();
-        application.ContentRoot.Write(SettingsFile.Name, text);
+        application.ContentRoot.Write(name, text);
 
         return Wait.UntilAsync(
             until,
             "the application noticing the changed configuration file",
-            again: () => application.ContentRoot.Write(SettingsFile.Name, text));
+            again: () => application.ContentRoot.Write(name, text));
     }
 }

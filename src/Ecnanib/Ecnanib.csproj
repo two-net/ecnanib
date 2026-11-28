@@ -8,13 +8,6 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- The configuration file holds secrets. The tracked one carries development defaults, so it
-         never leaves the project folder: not into build output and not into a published
-         application. A deployment supplies its own file. -->
-    <Content Update="appsettings.json" CopyToOutputDirectory="Never" CopyToPublishDirectory="Never" />
-  </ItemGroup>
-
-  <ItemGroup>
     <!-- PostgreSQL through Entity Framework Core. See docs/persistence.md. -->
     <PackageReference Include="EFCore.NamingConventions" Version="10.0.1" />
 
