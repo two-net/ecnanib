@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
 
 namespace Ecnanib.Tests.Persistence;
 
@@ -29,17 +30,20 @@ public class MigrationFailureTests
     }
 
     [Fact]
-    public void A_database_that_does_not_exist_is_logged_and_is_not_created()
+    public void A_database_that_does_not_exist_and_cannot_be_created_is_logged()
     {
+        // A role that may connect to the server, and may not create a database on it. A
+        // database that does not exist is created otherwise: see MigrationAtStartupTests.
+        var role = $"plain_{Guid.NewGuid():N}";
+        PostgresServer.SharedDatabase.Execute($"""CREATE ROLE "{role}" LOGIN PASSWORD '{Marker}'""");
         var name = $"missing_{Guid.NewGuid():N}";
 
-        var (exitCode, events, log) = Run(PostgresServer.ConnectionStringTo(name));
+        var (exitCode, events, log) = Run(
+            new NpgsqlConnectionStringBuilder(PostgresServer.ConnectionStringTo(name)) { Username = role, Password = Marker }.ConnectionString);
 
         Assert.Equal(1, exitCode);
-        AssertLoggedOnce(events, cause: "3D000");
-        Assert.DoesNotContain("database-password", log);
-
-        // The database is the deployment's to create. The application needs no right to.
+        AssertLoggedOnce(events, cause: "42501");
+        Assert.DoesNotContain(Marker, log);
         Assert.Equal(0L, PostgresServer.SharedDatabase.Scalar<long>($"SELECT count(*) FROM pg_database WHERE datname = '{name}'"));
     }
 

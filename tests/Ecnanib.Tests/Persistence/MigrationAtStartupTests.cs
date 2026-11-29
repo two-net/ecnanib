@@ -23,6 +23,7 @@ public class MigrationAtStartupTests
     private const string Applying = "Applying {MigrationCount} database migrations, from {FirstMigration} to {LastMigration}";
     private const string Migrated = "The database was migrated to {Migration}";
     private const string UpToDate = "The database is up to date at {Migration}";
+    private const string Created = "The database {Database} did not exist, and was created";
 
     [Fact]
     public async Task An_empty_database_is_migrated_before_anything_is_scheduled_or_served()
@@ -69,6 +70,61 @@ public class MigrationAtStartupTests
         // here has used the database since, which would have released it by the way. The lock
         // the application does hold while it runs is another one: see BackgroundWorkLockTests.
         Assert.Empty(database.SessionsHolding(DatabaseMigration.LockKey));
+    }
+
+    [Fact]
+    public void A_database_that_does_not_exist_is_created_and_migrated()
+    {
+        var database = Missing();
+        using var application = new LoggedApplication(LoggedApplication.Settings(), database: database);
+
+        _ = application.Services;
+
+        var created = Assert.Single(application.Events(), written => written.Template == Created);
+        Assert.Equal("Ecnanib.Platform.Persistence.DatabaseMigrator", created.Area);
+        Assert.Equal(database.Name, created.Text("Database"));
+
+        Assert.Equal(AllMigrations(), database.AppliedMigrations());
+        Assert.Single(application.Events(), written => written.Template == Migrated);
+
+        // Not even from the connection that the server refused, for a database that was not there.
+        Assert.DoesNotContain(application.Events(), written => written.Level is "Warning" or "Error" or "Fatal");
+    }
+
+    [Fact]
+    public void A_database_that_exists_is_not_said_to_be_created()
+    {
+        var database = PostgresServer.CreateDatabase();
+        using var application = new LoggedApplication(LoggedApplication.Settings(), database: database);
+
+        _ = application.Services;
+
+        Assert.DoesNotContain(application.Events(), written => written.Template == Created);
+    }
+
+    [Fact]
+    public async Task Two_instances_that_start_together_on_a_database_that_does_not_exist_create_and_migrate_it_once()
+    {
+        var database = Missing();
+        using var one = new LoggedApplication(LoggedApplication.Settings(), database: database);
+        using var two = new LoggedApplication(LoggedApplication.Settings(), database: database);
+
+        // Both may find the database missing and ask for it. The server creates it for one of
+        // them, and the other one must take that for an answer and not for a failure.
+        await Task.WhenAll(
+                Task.Run(() => one.Services, TestContext.Current.CancellationToken),
+                Task.Run(() => two.Services, TestContext.Current.CancellationToken))
+            .WaitAsync(TimeSpan.FromSeconds(60), TestContext.Current.CancellationToken);
+
+        Assert.Equal(AllMigrations(), database.AppliedMigrations());
+
+        var applied = new[] { one, two }.Count(application =>
+            application.Events().Any(written => written.Template == Migrated));
+        Assert.Equal(1, applied);
+
+        Assert.DoesNotContain(
+            one.Events().Concat(two.Events()),
+            written => written.Level is "Warning" or "Error" or "Fatal");
     }
 
     [Fact]
@@ -180,6 +236,10 @@ public class MigrationAtStartupTests
         Assert.StartsWith("The migration lock was not held by the session that released it", warning.Template);
         Assert.Equal(AllMigrations(), database.AppliedMigrations());
     }
+
+    /// <summary>A database of the test server that does not exist yet, under a name of its own.</summary>
+    private static TestDatabase Missing() =>
+        new(PostgresServer.ConnectionStringTo($"missing_{Guid.NewGuid():N}"));
 
     /// <summary>The migrations in the application, in order.</summary>
     private static IReadOnlyList<string> AllMigrations()

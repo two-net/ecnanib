@@ -2,6 +2,8 @@ using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.EntityFrameworkCore.Storage;
+using Npgsql;
 
 namespace Ecnanib.Platform.Persistence;
 
@@ -16,11 +18,13 @@ public static class DatabaseMigration
 
     /// <summary>
     /// Applies the migrations the database does not have yet, under a database lock, so that two
-    /// instances starting together do not both migrate (NFR-DAT-3, NFR-ARC-4). Call it before
-    /// the host starts: nothing is served or scheduled until it returns.
+    /// instances starting together do not both migrate (NFR-DAT-3, NFR-ARC-4). A database that
+    /// does not exist yet is created first. Call it before the host starts: nothing is served
+    /// or scheduled until it returns.
     /// </summary>
     /// <exception cref="DatabaseMigrationException">
-    /// The database could not be reached or a migration failed, so the application must not start.
+    /// The database could not be reached or created, or a migration failed, so the application
+    /// must not start.
     /// </exception>
     public static void MigrateDatabase(this IHost host)
     {
@@ -40,6 +44,11 @@ public sealed class DatabaseMigrationException(Exception cause)
 /// The lock and the migrations share a session, so the lock cannot be lost while the migrations
 /// go on: when the session ends, both end. The object-relational mapper's own lock covers less,
 /// because it is held only inside the transaction of a migration.
+/// </para>
+/// <para>
+/// A database that does not exist is created before the session is opened, and so before the
+/// lock, which belongs to a session of that database. Two instances that both find it missing
+/// may both ask for it: the server creates it once, and the other one goes on to the lock.
 /// </para>
 /// <para>
 /// A migration that is marked as destructive is preceded by a backup (NFR-DAT-11): the database
@@ -71,7 +80,7 @@ internal sealed class DatabaseMigrator(
 
             // Opened here, the connection stays open until it is closed here: everything below
             // runs on this one session.
-            database.OpenConnection();
+            Open(database);
             try
             {
                 var session = database.GetDbConnection();
@@ -98,6 +107,51 @@ internal sealed class DatabaseMigrator(
         {
             throw new DatabaseMigrationException(error);
         }
+    }
+
+    /// <summary>
+    /// Opens the session, and creates the database first when the server says that it is not there.
+    /// </summary>
+    /// <remarks>
+    /// The database is created only after the server refused it by its name. So a start on a
+    /// database that exists connects to nothing else, and needs no right that it did not need.
+    /// </remarks>
+    private void Open(DatabaseFacade database)
+    {
+        try
+        {
+            database.OpenConnection();
+        }
+        catch (PostgresException error) when (error.SqlState == PostgresErrorCodes.InvalidCatalogName)
+        {
+            Create(database);
+
+            database.OpenConnection();
+        }
+    }
+
+    /// <summary>
+    /// Creates the database of the connection string, empty, from the maintenance database of
+    /// the server, <c>postgres</c>. The role needs the right to create a database for it, and
+    /// without it the error of the server ends the start.
+    /// </summary>
+    private void Create(DatabaseFacade database)
+    {
+        var name = database.GetDbConnection().Database;
+
+        try
+        {
+            database.GetService<IRelationalDatabaseCreator>().Create();
+        }
+        catch (PostgresException error) when (
+            error.SqlState is PostgresErrorCodes.DuplicateDatabase or PostgresErrorCodes.UniqueViolation)
+        {
+            // Another instance that started together with this one created it meanwhile. The
+            // server answers so only once the database is there, and the lock decides the rest.
+            return;
+        }
+
+        logger.LogInformation("The database {Database} did not exist, and was created", name);
     }
 
     private void Apply(DatabaseFacade database)

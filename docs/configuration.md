@@ -64,7 +64,7 @@ openssl rand -base64 32
 
 The command prints a master key for `Security:MasterKeys`. **Never deploy the tracked master key.** Master keys are laid over each other by their ids, so a key that a later source adds does not take the tracked one out: it stays listed, and a value that was encrypted with it would still be read. A deployment takes it out of the published `appsettings.json`, or replaces that file with its own.
 
-Install the client tools of PostgreSQL 18 beside the application, and let the role of the connection string create a database, with `ALTER ROLE ... CREATEDB`: the application backs the database up with the tools, and tests a restore in a database that it makes and drops. See [backups.md](backups.md).
+Install the client tools of PostgreSQL 18 beside the application, and let the role of the connection string create a database, with `ALTER ROLE ... CREATEDB`: the application backs the database up with the tools, tests a restore in a database that it makes and drops, and creates its own database when the one that the connection string names does not exist. See [backups.md](backups.md) and "The database" in [persistence.md](persistence.md).
 
 `Security:MasterKeys` may list several keys, and `Security:ActiveKeyId` names the one that encrypts. To change the master key, add a key, name it active, keep the earlier one listed, and start the application: it encrypts every stored secret again with the new key, and its log says when the earlier one can be taken out. See "Changing the master key" in [security.md](security.md).
 

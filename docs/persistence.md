@@ -9,10 +9,16 @@ The object-relational mapper is Entity Framework Core with the Npgsql provider. 
 | Where | Database |
 |---|---|
 | Development | `docker compose up -d` starts PostgreSQL 18 with the database, user, and password that the tracked configuration file names. The backups need the client tools of PostgreSQL 18 on the machine as well: see "The tools" in [backups.md](backups.md). |
-| A deployment | An empty database and a role that owns it, named in `ConnectionStrings:EcnanibDbContext` of the deployment's configuration. The role may create a database, and the client tools of PostgreSQL 18 are installed where the application runs, both for the backups. See [configuration.md](configuration.md). |
+| A deployment | A database and a role that owns it, named in `ConnectionStrings:EcnanibDbContext` of the deployment's configuration. The database is empty, or not there yet: the application creates one that does not exist. The role may create a database, and the client tools of PostgreSQL 18 are installed where the application runs, both for the backups. See [configuration.md](configuration.md). |
 | Tests | A PostgreSQL container that the tests start themselves, and that is removed when the run ends. They need Docker running, with its command, and nothing else: the tools that back a database up are run inside the container. The container is given 512 megabytes of shared memory: PostgreSQL keeps the statistics of every database there, a database of a test stays until the run ends, and the databases of one run outgrow the 64 megabytes that a container has otherwise. |
 
-The application does not create its database. It creates and changes the tables inside it. Its role needs the right to create a database all the same, `CREATEDB`, for one other database: the scratch database that a restore is tested in, which the application makes and drops. See "Testing a restore" in [backups.md](backups.md).
+The application creates its database when the server says that it does not exist, and creates and changes the tables inside it. It asks for the database first, and creates it only when the server refuses it by its name: so a start on a database that exists connects to nothing else. The new database is empty, is made from the maintenance database of the server, `postgres`, and belongs to the role of the connection string. That role needs the right to create a database for it, `CREATEDB`, which it needs all the same for one other database: the scratch database that a restore is tested in, which the application makes and drops. See "Testing a restore" in [backups.md](backups.md).
+
+A name that is mistyped in the connection string is therefore a new, empty database, and not a refusal to start. The log says so, once, when it happens:
+
+```
+The database ecnanib did not exist, and was created
+```
 
 `ConnectionStrings:EcnanibDbContext` is the standard place of a .NET application's connection string, named after the context. It is checked with the rest of the configuration file: a value that is not a PostgreSQL connection string is reported there, by its key.
 
@@ -20,12 +26,14 @@ The application does not create its database. It creates and changes the tables 
 
 Before it serves a request or starts any scheduled work, the application brings the database to its model (NFR-DAT-3):
 
-1. It opens one session and takes a PostgreSQL advisory lock on it. If another instance holds the lock, it logs that it is waiting and tries again until the lock is free.
+1. It opens one session, after creating the database when it does not exist, and takes a PostgreSQL advisory lock on the session. If another instance holds the lock, it logs that it is waiting and tries again until the lock is free.
 2. When a pending migration is marked as destructive, it backs the database up (NFR-DAT-11). A database that no migration was applied to yet is not backed up. See "Destructive migrations" in [backups.md](backups.md).
 3. It applies the pending migrations on that same session, all in one transaction.
 4. It releases the lock, and only then starts the host.
 
 The lock and the migrations share a session, so the lock cannot be lost while a migration runs. Starting a second instance is safe: it waits, finds nothing pending, and starts (NFR-ARC-4). The lock shows in `pg_locks` as an advisory lock with the key `DatabaseMigration.LockKey`.
+
+The database is created before the lock is taken, because the lock belongs to a session of that database. Two instances that start together may both find it missing and both ask for it: the server creates it once, the other instance takes the server's answer that it is there, and the lock decides which of them migrates.
 
 Because the lock belongs to a session, the connection must be direct, or go through a connection pooler in session mode. Behind a pooler in transaction mode the session changes between commands, and the application logs a warning that it did not keep the lock.
 
@@ -50,7 +58,7 @@ The database is up to date at 20261111050450_Initial
 
 ### When it fails
 
-If the server cannot be reached, the database does not exist, the backup before a destructive migration fails, a migration fails, or the model is ahead of its migrations, the application does not start. It logs the error once, as `Critical`, with the cause in full, and exits with code 1. The migrations of one start run in a single transaction, so a failure leaves nothing half done. Fix the cause and start again.
+If the server cannot be reached, the database does not exist and cannot be created, the backup before a destructive migration fails, a migration fails, or the model is ahead of its migrations, the application does not start. It logs the error once, as `Critical`, with the cause in full, and exits with code 1. The migrations of one start run in a single transaction, so a failure leaves nothing half done. Fix the cause and start again.
 
 There is one exception. An operation that PostgreSQL cannot run inside a transaction, such as creating an index concurrently, ends that transaction, so a migration with one is applied in steps. No migration has one today.
 
