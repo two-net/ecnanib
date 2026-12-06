@@ -1,0 +1,11 @@
+# What `docker build` sends to the builder: nothing but the published application, which is all
+# that the Dockerfile copies.
+*
+!publish
+
+# What a publish on a developer's machine takes along from the folder of the project. None of it
+# is in source control, and none of it belongs in an image: a developer's own settings and their
+# secrets, the log files, and the backups of the database.
+publish/appsettings.Development.json
+publish/logs
+publish/backups
