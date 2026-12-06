@@ -77,7 +77,10 @@ internal sealed class BackgroundJobScheduler(
 
     // Set when it was said that the application stops before the work has ended, so that it is
     // said once: the host, a test, and what disposes the application may each stop this service.
-    private int _saidUnended;
+    // Whoever stops it beside another waits here until it is said: what stopped the application
+    // closes the outputs of the log next, and a line that is written after that is lost.
+    private readonly Lock _sayingUnended = new();
+    private bool _saidUnended;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -135,8 +138,15 @@ internal sealed class BackgroundJobScheduler(
     {
         await base.StopAsync(cancellationToken);
 
-        if (ExecuteTask is { IsCompleted: false } && Interlocked.Exchange(ref _saidUnended, 1) == 0)
+        lock (_sayingUnended)
         {
+            if (_saidUnended || ExecuteTask is not { IsCompleted: false })
+            {
+                return;
+            }
+
+            _saidUnended = true;
+
             logger.LogCritical(
                 "The application stops before its background work has ended, because the time that it has to stop in is over. Still running: {Jobs}",
                 Names(_jobs.Where(job => !job.Run.IsCompleted)));

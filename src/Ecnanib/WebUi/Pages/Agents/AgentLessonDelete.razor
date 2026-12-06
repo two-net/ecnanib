@@ -122,6 +122,10 @@ else if (_showForm)
 
         if (_lesson is null)
         {
+            // Nothing of the agent is drawn on the way to the page that says so. What was read
+            // may have been there at once, with this page still to be drawn: drawn with its
+            // form, and taken off again for that page, it would be answered with an error.
+            _agent = null;
             Navigation.NotFound();
 
             return;
