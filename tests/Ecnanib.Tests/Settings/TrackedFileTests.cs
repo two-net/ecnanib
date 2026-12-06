@@ -61,6 +61,14 @@ public class TrackedFileTests
         Assert.Equal(new Uri("wss://demo-ws-api.binance.com:443/ws-api/v3"), settings.Binance.FeedUrl(Market.Spot, TradingMode.Demo));
         Assert.Equal(new Uri("wss://fstream.binance.com/private"), settings.Binance.FeedUrl(Market.Futures, TradingMode.Live));
         Assert.Equal(new Uri("wss://demo-fstream.binance.com/private"), settings.Binance.FeedUrl(Market.Futures, TradingMode.Demo));
+
+        // Binance's own addresses of its public market streams, each reached over TLS
+        // (FR-NTF-2): the host alone, to which the gateway adds the streams that it reads, and
+        // on the Futures market the route that serves them.
+        Assert.Equal(new Uri("wss://stream.binance.com:9443"), settings.Binance.StreamUrl(Market.Spot, TradingMode.Live));
+        Assert.Equal(new Uri("wss://demo-stream.binance.com"), settings.Binance.StreamUrl(Market.Spot, TradingMode.Demo));
+        Assert.Equal(new Uri("wss://fstream.binance.com"), settings.Binance.StreamUrl(Market.Futures, TradingMode.Live));
+        Assert.Equal(new Uri("wss://demo-fstream.binance.com"), settings.Binance.StreamUrl(Market.Futures, TradingMode.Demo));
         Assert.Equal(70, settings.Binance.LimitSharePercent);
         Assert.Equal(5, settings.Binance.ReconcileMinutes);
 

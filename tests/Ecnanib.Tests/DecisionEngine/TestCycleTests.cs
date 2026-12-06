@@ -108,6 +108,79 @@ public class TestCycleTests
         Assert.Equal(record.Cycle.Id.ToString(), Assert.Single(cycles.Written(TeamLog.Area, TeamLog.Decided)).Text("CycleId"));
     }
 
+    [Fact]
+    public async Task A_test_cycle_says_what_it_finds_while_it_runs_as_any_cycle_does_and_comes_to_no_orders()
+    {
+        using var cycles = Application();
+        var (user, agent) = await AgentAsync(cycles);
+        var grace = await cycles.Application.RegisterVerifiedAsync(Grace);
+        var progress = cycles.Application.CycleProgress;
+
+        // The call of the Risk Manager does not end until the test lets it.
+        cycles.Models.Hold(Role.RiskManager);
+
+        var run = RunAsync(cycles, user, agent);
+
+        await cycles.Models.StartedAsync(Role.RiskManager);
+
+        // While it runs, it is told apart by its kind, and says what its analysts and its
+        // Strategist gave, as they were validated. Its team has decided nothing yet.
+        var running = Assert.Single(progress.OfAgent(user, agent));
+        var found = running.Findings!;
+
+        Assert.Equal((CycleKind.Test, LastHour, null), (running.Kind, running.ClosedAt, running.Outcome));
+        Assert.Equal(Bias.Bullish, found.Market!.Bias);
+        Assert.Equal(Bias.Neutral, found.Sentiment!.Read.Bias);
+        Assert.Equal((PlanAction.OpenLong, 59000m, 0.01m), (found.Plan!.Action, found.Plan.StopLoss, found.Plan.RiskFraction));
+        Assert.Null(found.Review);
+        Assert.Null(found.GoesOn);
+        Assert.Empty(found.Checks);
+
+        // It is its user's alone, as every cycle is.
+        Assert.Empty(progress.OfAgent(grace.Id, agent));
+
+        cycles.Models.Release(Role.RiskManager);
+
+        var result = await run;
+
+        // It has ended, and is kept for a moment as one that has: it settled nothing, and came
+        // to no orders, for it places none.
+        var ended = Assert.Single(progress.OfAgent(user, agent));
+
+        Assert.Equal((ended.CycleId, CycleKind.Test, CycleOutcome.Approved), (result.CycleId, ended.Kind, ended.Outcome));
+        Assert.Equal(
+            [CycleStep.DataPackage, CycleStep.Analysts, CycleStep.Strategist, CycleStep.RiskManager, CycleStep.RiskGuard, CycleStep.Recording],
+            ended.Steps.Select(reached => reached.Step));
+
+        // The Risk Guard checked what went on, as it does of any cycle, and the check says the
+        // size that an order would have had, with the prices that it follows from.
+        found = ended.Findings!;
+
+        var check = Assert.Single(found.Checks);
+
+        Assert.Equal((ReviewVerdict.Approve, PlanAction.OpenLong), (found.Review!.Verdict, found.GoesOn!.Action));
+        Assert.Equal(
+            (PlanAction.OpenLong, GuardVerdict.Accepted, 0.01m, 1, StandInMarket.LastPrice, 59000m),
+            (check.Action, check.Verdict, check.Quantity, check.Leverage, check.EntryPrice, check.StopLoss));
+
+        // Nothing was handed over to be placed, so nothing says why no entry was placed.
+        Assert.Null(found.NoEntry);
+        Assert.Empty(cycles.Orders.Placed);
+
+        // It is what its record keeps.
+        var record = cycles.Records.Of(agent);
+
+        Assert.Equal(
+            (record.Cycle.Outcome, record.Check.Check.Quantity, record.Check.Check.Leverage, record.Check.Check.EntryPrice),
+            (ended.Outcome, check.Quantity, check.Leverage, check.EntryPrice));
+
+        // Until its moment is over. Then nothing of it is kept in memory: its record has it.
+        Assert.Empty(progress.OfAgent(grace.Id, agent));
+
+        cycles.Clock.Set(Now + RunningCycle.KeptAfterEnd);
+        Assert.Empty(progress.OfAgent(user, agent));
+    }
+
     [Theory]
     [InlineData(AgentState.Draft)]
     [InlineData(AgentState.Running)]

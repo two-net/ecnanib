@@ -56,16 +56,25 @@ public class NotificationPageTests
         var markup = await client.PageAsync(Page);
         var page = AgentBrowser.Read(markup);
 
-        // How many there are, and how many of them are not read.
-        Assert.Contains("3 notifications, 2 not read, newest first. Page 1 of 1.", page);
+        // How many there are, and how many of them are not read, as the heading of their panel,
+        // and under them in which order they are.
+        Assert.Contains("<h2>3 notifications, 2 not read</h2>", page);
+        Assert.Contains("Newest first. Page 1 of 1.", page);
 
-        // Each with what it is about, when it was raised, whether it is read, and what it says:
-        // the newest first.
-        Assert.Contains($"<strong>Agent halted</strong>, {PageTimes.Utc.At(Morning.AddMinutes(3))}. Read.", page);
-        Assert.Contains($"<strong>Key invalid</strong>, {PageTimes.Utc.At(Morning.AddMinutes(2))}. Not read.", page);
-        Assert.Contains($"<strong>Order or protection failure</strong>, {PageTimes.Utc.At(Morning.AddMinutes(1))}. Not read.", page);
-        Assert.True(page.IndexOf("The agent was halted.", StringComparison.Ordinal) < page.IndexOf("What happened", StringComparison.Ordinal));
-        Assert.True(page.IndexOf("What happened", StringComparison.Ordinal) < page.IndexOf("The first thing", StringComparison.Ordinal));
+        // Each with what it is about, by the name of its agent where it is about one, what it
+        // says, whether it is read, and when it was raised: the newest first. One that is not
+        // read has the button that marks it.
+        Assert.Equal(
+            [
+                $"Swing: Agent halted The agent was halted. Read. State of the agent Swing {Short(Morning.AddMinutes(3))}",
+                $"Key invalid What happened <after> that & more. Not read. {Short(Morning.AddMinutes(2))} Mark as read",
+                $"Swing: Order or protection failure The first thing that happened. Not read. State of the agent Swing {Short(Morning.AddMinutes(1))} Mark as read",
+            ],
+            RowsOn(markup));
+
+        // How each is to be taken is a drawing and a colour beside those words: what stops an
+        // agent, or puts money at risk, went wrong.
+        Assert.Equal(3, Regex.Count(ContentOf(markup), "<span class=\"chip bad\"><svg "));
 
         // What a notification says is written as text, and never as markup (NFR-SEC-4).
         Assert.Contains("What happened &lt;after&gt; that &amp; more.", markup);
@@ -101,8 +110,10 @@ public class NotificationPageTests
 
         var page = AgentBrowser.Read(await client.PageAsync(Page));
 
-        Assert.Contains("2 notifications, 1 not read, newest first.", page);
-        Assert.Contains($"<strong>Order or protection failure</strong>, {PageTimes.Utc.At(Morning.AddMinutes(1))}. Read.", page);
+        Assert.Contains("<h2>2 notifications, 1 not read</h2>", page);
+        Assert.Contains(
+            $"Swing: Order or protection failure The first thing that happened. Read. State of the agent Swing {Short(Morning.AddMinutes(1))}",
+            RowsOn(page));
 
         // It stays on the page, and has no form any more: sent again, its form is the form of no page.
         Assert.Contains("The first thing that happened.", page);
@@ -142,7 +153,7 @@ public class NotificationPageTests
 
         // What she was shown is read. What she was not shown is not.
         Assert.Equal([(first, true), (second, true), (since, false)], await ReadAsync(application, ada.Id));
-        Assert.Contains("3 notifications, 1 not read, newest first.", AgentBrowser.Read(await client.PageAsync(Page)));
+        Assert.Contains("<h2>3 notifications, 1 not read</h2>", AgentBrowser.Read(await client.PageAsync(Page)));
 
         // A form that names no notification of hers marks nothing.
         var now = await client.PageAsync(Page);
@@ -176,19 +187,20 @@ public class NotificationPageTests
         var first = AgentBrowser.Read(await client.PageAsync(Page));
 
         // The newest 25, and the way to the older ones.
-        Assert.Contains("26 notifications, 26 not read, newest first. Page 1 of 2.", first);
+        Assert.Contains("<h2>26 notifications, 26 not read</h2>", first);
+        Assert.Contains("Newest first. Page 1 of 2.", first);
         Assert.Contains("What happened as number 26.", first);
         Assert.Contains("What happened as number 2.", first);
-        Assert.DoesNotContain("What happened as number 1.", first);
-        Assert.Contains("<a href=\"/notifications?page=2\">Older notifications</a>", first);
+        Assert.DoesNotContain("What happened as number 1.", ContentOf(first));
+        Assert.Matches("<a [^>]*href=\"/notifications\\?page=2\"[^>]*>Older notifications</a>", first);
         Assert.DoesNotContain("Newer notifications", first);
 
         var second = AgentBrowser.Read(await client.PageAsync($"{Page}?page=2"));
 
-        Assert.Contains("Page 2 of 2.", second);
+        Assert.Contains("Newest first. Page 2 of 2.", second);
         Assert.Contains("What happened as number 1.", second);
-        Assert.DoesNotContain("What happened as number 2.", second);
-        Assert.Contains("<a href=\"/notifications\">Newer notifications</a>", second);
+        Assert.DoesNotContain("What happened as number 2.", ContentOf(second));
+        Assert.Matches("<a [^>]*href=\"/notifications\"[^>]*>Newer notifications</a>", second);
         Assert.DoesNotContain("Older notifications", second);
 
         // A form of the second page leads back to the second page.
@@ -216,9 +228,9 @@ public class NotificationPageTests
 
         using var answer = await client.GetAsync($"{Page}{query}", Cancellation);
 
-        // Nothing else is shown in its place.
+        // Nothing else is shown in its place. The bar of the page says the newest, as on every page.
         Assert.Equal(HttpStatusCode.NotFound, answer.StatusCode);
-        Assert.DoesNotContain("Something that happened.", await answer.Content.ReadAsStringAsync(Cancellation));
+        Assert.DoesNotContain("Something that happened.", ContentOf(await answer.Content.ReadAsStringAsync(Cancellation)));
     }
 
     [Fact]
@@ -239,12 +251,12 @@ public class NotificationPageTests
         var shown = await client.PageAsync(Page);
         var page = AgentBrowser.Read(shown);
 
-        Assert.Contains("1 notification, 1 not read, newest first.", page);
+        Assert.Contains("<h2>1 notification, 1 not read</h2>", page);
         Assert.DoesNotContain("Something about the agent of Grace.", page);
         Assert.DoesNotContain(hers.ToString(), shown);
 
-        // The link of the bar says that its page is open, so it carries more than its address.
-        Assert.Matches("<a href=\"/notifications\" aria-current=\"page\">Notifications \\(1\\)</a>", shown);
+        // The button of the bar counts her own alone as well.
+        Assert.Contains("aria-label=\"Notifications, 1 new\"", shown);
 
         // The form of Grace's notification is the form of no page of Ada's.
         using (var marked = await SendAsync(client, Page, $"mark-read-{hers}"))
@@ -275,19 +287,30 @@ public class NotificationPageTests
 
         await client.SignInAsync(Ada);
 
-        // With nothing that is not read, the link says no number.
-        Assert.Contains("<a href=\"/notifications\">Notifications</a>", await client.PageAsync("/"));
+        // With nothing that is not read, the button of the bar says no number. What it opens
+        // leads to the page, and so does what the account of the user leads to.
+        var none = await client.PageAsync("/");
+
+        Assert.Contains("aria-label=\"Notifications\"", none);
+        Assert.DoesNotContain("class=\"dot\"", none);
+        Assert.Matches("<a href=\"/notifications\"[^>]*>All your notifications</a>", none);
+        Assert.Matches("<a href=\"/notifications\"[^>]*>Notifications</a>", none);
 
         var first = await application.GiveNotificationAsync(ada.Id, agentId: null, Morning.AddMinutes(1), "The first thing that happened.");
         await application.GiveNotificationAsync(ada.Id, agentId: null, Morning.AddMinutes(2), "The second thing that happened.");
 
-        Assert.Contains("<a href=\"/notifications\">Notifications (2)</a>", await client.PageAsync("/"));
-        Assert.Contains("<a href=\"/notifications\">Notifications (2)</a>", await client.PageAsync("/account"));
+        foreach (var path in new[] { "/", "/account" })
+        {
+            var two = await client.PageAsync(path);
+
+            Assert.Contains("aria-label=\"Notifications, 2 new\"", two);
+            Assert.Matches("<span class=\"dot\"[^>]*>2</span>", two);
+        }
 
         // What is read is not counted.
         await MarkAsync(application, first);
 
-        Assert.Contains("<a href=\"/notifications\">Notifications (1)</a>", await client.PageAsync("/"));
+        Assert.Contains("aria-label=\"Notifications, 1 new\"", await client.PageAsync("/"));
     }
 
     [Fact]
@@ -319,9 +342,9 @@ public class NotificationPageTests
         // of the notifications.
         var page = AgentBrowser.Read(await client.PageAsync(state));
 
-        Assert.DoesNotContain("The first thing that happened.", page);
-        Assert.Contains("The second thing that happened.", page);
-        Assert.Contains("The first thing that happened.", AgentBrowser.Read(await client.PageAsync(Page)));
+        Assert.DoesNotContain("The first thing that happened.", ContentOf(page));
+        Assert.Contains("The second thing that happened.", ContentOf(page));
+        Assert.Contains("The first thing that happened.", ContentOf(AgentBrowser.Read(await client.PageAsync(Page))));
     }
 
     [Fact]
@@ -334,7 +357,7 @@ public class NotificationPageTests
         using var client = application.CreateClient();
         await client.SignInAsync(Ada);
 
-        Assert.Contains("State of the agent Swing", await client.PageAsync(Page));
+        Assert.Contains("State of the agent Swing", ContentOf(await client.PageAsync(Page)));
 
         await using (var context = await application.Contexts.CreateDbContextAsync(Cancellation))
         {
@@ -343,9 +366,9 @@ public class NotificationPageTests
 
         var page = await client.PageAsync(Page);
 
-        // It belongs to the account, and not to the agent: it is still said, with no link to a
-        // page that is not there.
-        Assert.Contains("Something about the agent.", page);
+        // It belongs to the account, and not to the agent: it is still said, by what it is about
+        // alone, with no link to a page that is not there.
+        Assert.Equal([$"Order or protection failure Something about the agent. Not read. {Short(Morning.AddMinutes(1))} Mark as read"], RowsOn(page));
         Assert.DoesNotContain("State of the agent", page);
         Assert.DoesNotContain($"/agents/{agent}", page);
     }
@@ -390,6 +413,24 @@ public class NotificationPageTests
     /// <summary>Posts a form of a page with the token that the page carries, and gives the answer itself.</summary>
     private static async Task<HttpResponseMessage> SendAsync(HttpClient client, string path, string form) =>
         await client.SendFormAsync(path, form, Browser.AntiforgeryTokenIn(await client.PageAsync(path)));
+
+    /// <summary>A time as a row of the page says it: the day and the time of day, in the time zone of the page.</summary>
+    private static string Short(DateTimeOffset time) => $"{PageTimes.Utc.ShortDay(time)} {PageTimes.Utc.Clock(time)}";
+
+    /// <summary>The content of a page, without its frame: the bar of every page says the newest notifications too.</summary>
+    private static string ContentOf(string page) => Regex.Match(page, "<main\\b.*?</main>", RegexOptions.Singleline).Value;
+
+    /// <summary>
+    /// The notifications that a page lists, in the order that it has them, each as a person
+    /// reads it: what it is about, what it says, whether it is read, where it leads, when it
+    /// was raised, and its button.
+    /// </summary>
+    private static IReadOnlyList<string> RowsOn(string page) =>
+    [
+        .. Regex.Matches(Regex.Replace(page, "<!--.*?-->", string.Empty, RegexOptions.Singleline), "<li class=\"act[^\"]*\"[^>]*>(.*?)</li>", RegexOptions.Singleline)
+            .Select(row => Regex.Replace(row.Groups[1].Value, "<svg.*?</svg>", string.Empty, RegexOptions.Singleline))
+            .Select(row => WebUtility.HtmlDecode(Regex.Replace(Regex.Replace(row, "<[^>]+>", " "), "\\s+", " ").Trim())),
+    ];
 
     /// <summary>The names of the forms that a page has, in the order that they are on it.</summary>
     private static IReadOnlyList<string> FormsOn(string page) =>

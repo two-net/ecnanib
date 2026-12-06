@@ -1,0 +1,467 @@
+@using System.Security.Claims
+@using Ecnanib.Accounts
+@using Ecnanib.DecisionEngine
+@using Ecnanib.ExchangeGateway
+@using Ecnanib.Shared
+@using Ecnanib.WebUi.Pages.Markets
+@implements IDisposable
+@inject IExchangeMarketWatch Watch
+@inject IAgentCharts Charts
+
+@*
+    The market of an agent on its screen (FR-RPT-2, FR-BIN-3): the bar of its pair, or the chart
+    of its candles with the order book and the trades of the market. The figures are the public
+    market data of Binance for the market and the environment that the agent trades in, as the
+    market watch of the Exchange Gateway holds them: one reading serves every page that is
+    open, and no page asks Binance for anything by itself.
+
+    Written with its page, it says what the watch holds then. Over the connection of the page
+    it follows the watch, which tells it no oftener than twice a second what changed, and
+    writes that again (FR-NTF-2). The candles and their moving averages are worked out by the
+    Decision Engine, from the candles that the cycles of the agent are given (IAgentCharts): the
+    chart is drawn by a script from what this part writes, which computes nothing. When a
+    candle closes, the candles are read again. They are asked for by the user of the page:
+    the chart of an agent of another user is not found (NFR-SEC-3).
+
+    What is not known says so, and is never written as a number. A price that rose since it
+    was last written and one that fell are told apart by an arrow as well as a colour, where
+    the direction matters (FR-THM-5). The rows of the book and of the trades change several
+    times a second, so a screen reader is given a sentence in their place, which is not read
+    out as it changes. Its texts are in TerminalPages, and how a figure is written in
+    MarketFigures.
+*@
+
+@if (Part == TerminalPart.Pair)
+{
+    var ticker = _board?.Ticker;
+    var places = ticker is null ? 0 : MarketFigures.Places(ticker);
+
+    <section class="panel pair" aria-label="@TerminalPages.PairLabel(Of.Symbol)">
+        <div class="pair-sym">
+            <b>@Of.Base<span>@(Of.Quote.Length == 0 ? string.Empty : MarketsPages.Slash + Of.Quote)</span></b>
+
+            <div class="row g-6">
+                <span class="chip">@MarketsPages.KindOf(Of.Market)</span>
+                <span class="chip">@Of.Timeframe.Code()</span>
+            </div>
+        </div>
+
+        @if (ticker is null)
+        {
+            <div class="pair-px">
+                <b id="a-px" class="mut">@TerminalPages.NotKnown</b>
+                <span class="num" id="a-chg">@TerminalPages.Source(Of.Market, Of.Mode)</span>
+            </div>
+        }
+        else
+        {
+            <div class="pair-px">
+                <b id="a-px" class="@Amounts.ClassOf(_went)"><FigureText Of="@MarketFigures.PriceFigure(ticker.LastPrice, places)" /></b>
+                <span class="num @Amounts.ClassOf(ticker.Change)" id="a-chg">@TerminalPages.Moved(ticker.Change, ticker.ChangePercent, places)</span>
+            </div>
+
+            <div class="pair-cells">
+                @Cell(TerminalPages.High, "a-hi", MarketFigures.Price(ticker.High, places))
+                @Cell(TerminalPages.Low, "a-lo", MarketFigures.Price(ticker.Low, places))
+                @Cell(TerminalPages.Volume(Of.Base), "a-vb", MarketFigures.Volume(ticker.BaseVolume))
+                @Cell(TerminalPages.Volume(Of.Quote), "a-vq", MarketFigures.Volume(ticker.QuoteVolume))
+
+                @if (Of.Market == Market.Futures)
+                {
+                    var contract = ticker.Futures;
+
+                    @Cell(TerminalPages.MarkPrice, "a-mk", contract is null ? TerminalPages.NotKnown : MarketFigures.Price(contract.MarkPrice, places))
+                    @Cell(TerminalPages.IndexPrice, "a-ix", contract is null ? TerminalPages.NotKnown : MarketFigures.Price(contract.IndexPrice, places))
+                    @Cell(
+                        TerminalPages.Funding,
+                        "a-fd",
+                        contract is null ? TerminalPages.NotKnown : TerminalPages.FundingOf(MarketFigures.Funding(contract.FundingRate), _times.Clock(contract.NextFundingAt)),
+                        wide: true)
+                }
+            </div>
+        }
+    </section>
+}
+else
+{
+    var forming = Forming();
+    var closed = _chart?.Candles.Where(candle => candle.Closed).ToList() ?? [];
+
+    // The places that a price of the pair is written with: the most that its candles and the
+    // figures of its day need, so that a price reads the same in the chart, the book, and the trades.
+    var places = Math.Max(closed.Count == 0 ? 0 : ChartData.PlacesOf(closed), _board?.Ticker is { } known ? MarketFigures.Places(known) : 0);
+    var shown = forming ?? (closed.Count > 0 ? closed[^1] : null);
+
+    <div class="term">
+        <section class="panel t-chart" aria-labelledby="chart-heading">
+            <div class="panel-h">
+                <div class="row g-6-12">
+                    <h2 id="chart-heading">@TerminalPages.Candles(Of.Timeframe)</h2>
+
+                    <span class="ohlc" id="a-ohlc">
+                        @if (shown is not null)
+                        {
+                            <span>@TerminalPages.Open(ChartData.Price(shown.Candle.Open, places))</span>
+                            <span>@TerminalPages.HighOf(ChartData.Price(shown.Candle.High, places))</span>
+                            <span>@TerminalPages.LowOf(ChartData.Price(shown.Candle.Low, places))</span>
+                            <span>@TerminalPages.Close(ChartData.Price(shown.Candle.Close, places))</span>
+                        }
+                    </span>
+                </div>
+
+                <div class="lg" aria-hidden="true">
+                    <span><i class="cb"></i>@TerminalPages.UpCandle</span>
+                    <span><i class="cb d"></i>@TerminalPages.DownCandle</span>
+                    <span><i class="lk"></i>@TerminalPages.Ema20</span>
+                    <span><i class="lk s2"></i>@TerminalPages.Ema50</span>
+                </div>
+            </div>
+
+            <div class="t-chart-b">
+                @if (closed.Count == 0)
+                {
+                    <div class="empty">@TerminalPages.NoCandles</div>
+                }
+                else
+                {
+                    @* The script draws inside it, and what it drew stays when the page is written again. *@
+                    <div class="chart" id="a-chart" data-chart="candles" data-permanent
+                         data-candles="@ChartData.Candles(closed, Of.Timeframe, _times)"
+                         data-live="@ChartData.Live(forming, Of.Timeframe, _times)"
+                         data-first="@ChartData.Plain(ChartData.NumberOf(closed[0].Candle.OpenedAt, Of.Timeframe))"
+                         data-last="@(_board?.Ticker is { } last ? Amounts.Plain(last.LastPrice) : null)"
+                         data-dp="@places"
+                         data-lines="@ChartData.Lines(Lines, Of.Timeframe)"
+                         data-marks="@ChartData.Marks(Marks, Of.Timeframe)"
+                         data-names="@ChartData.Names(TerminalPages.ChartNames)"
+                         data-unit="@Of.Base"
+                         data-label="@TerminalPages.ChartLabel(Of.Symbol, Of.Timeframe)"></div>
+                }
+            </div>
+
+            @if (closed.Count > 0)
+            {
+                var rows = closed.TakeLast(Table).Reverse().ToList();
+
+                <details class="tv" id="a-tv">
+                    <summary>@TerminalPages.ShowAsTable(rows.Count)</summary>
+
+                    <div class="tblw" id="a-tvb" role="region" aria-labelledby="a-tvc" tabindex="0">
+                        <table class="tbl">
+                            <caption class="visually-hidden" id="a-tvc">@TerminalPages.CandleTable(Of.Symbol, Of.Timeframe)</caption>
+                            <thead>
+                                <tr>
+                                    <th scope="col">@TerminalPages.CandleHeading</th>
+                                    <th scope="col" class="r">@TerminalPages.OpenHeading</th>
+                                    <th scope="col" class="r">@TerminalPages.HighHeading</th>
+                                    <th scope="col" class="r">@TerminalPages.LowHeading</th>
+                                    <th scope="col" class="r">@TerminalPages.CloseHeading</th>
+                                    <th scope="col" class="r">@TerminalPages.VolumeHeading(Of.Base)</th>
+                                    <th scope="col" class="r">@TerminalPages.Ema20</th>
+                                    <th scope="col" class="r">@TerminalPages.Ema50</th>
+                                    <th scope="col" class="r">@TerminalPages.RsiHeading</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @foreach (var candle in rows)
+                                {
+                                    <tr @key="candle.Candle.OpenedAt">
+                                        <th scope="row">@_times.Short(candle.Candle.OpenedAt, Of.Timeframe)</th>
+                                        <td class="r">@ChartData.Price(candle.Candle.Open, places)</td>
+                                        <td class="r">@ChartData.Price(candle.Candle.High, places)</td>
+                                        <td class="r">@ChartData.Price(candle.Candle.Low, places)</td>
+                                        <td class="r">@ChartData.Price(candle.Candle.Close, places)</td>
+                                        <td class="r">@MarketFigures.Volume(candle.Candle.Volume)</td>
+                                        <td class="r">@(candle.Ema20 is { } fast ? ChartData.Price(fast, places) : TerminalPages.NotKnown)</td>
+                                        <td class="r">@(candle.Ema50 is { } slow ? ChartData.Price(slow, places) : TerminalPages.NotKnown)</td>
+                                        <td class="r">@(candle.Rsi14 is { } strength ? Amounts.Number(strength, 0) : TerminalPages.NotKnown)</td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </div>
+                </details>
+            }
+        </section>
+
+        <section class="panel t-book" id="a-book" aria-labelledby="book-heading">
+            <div class="panel-h">
+                <h2 id="book-heading">@TerminalPages.OrderBook</h2>
+                <span class="fine">@TerminalPages.Levels(Levels)</span>
+            </div>
+
+            @if (_board?.Depth?.Ladder(Levels) is { Bids.Count: > 0, Asks.Count: > 0 } ladder)
+            {
+                var most = Math.Max(ladder.Bids[^1].Total, ladder.Asks[^1].Total);
+
+                // Every amount of the book to the same places: the most that any of them needs.
+                var fine = ladder.Bids.Concat(ladder.Asks).Max(row => Amounts.PlacesOf(row.Quantity));
+
+                // And a level is never written with fewer places than it has.
+                places = Math.Max(places, ladder.Bids.Concat(ladder.Asks).Max(row => Amounts.PlacesOf(row.Price)));
+                var bids = ladder.BidShare is { } share ? (int)Math.Round(share * 100m) : 50;
+                var price = _board?.Ticker?.LastPrice;
+
+                <div class="ob-h">
+                    <span>@TerminalPages.PriceOf(Of.Quote)</span>
+                    <span>@TerminalPages.AmountOf(Of.Base)</span>
+                    <span>@TerminalPages.TotalOf(Of.Base)</span>
+                </div>
+
+                @* Asks from the highest down, so the best ask stands next to the middle row. *@
+                <div class="ob-a" aria-hidden="true">
+                    @foreach (var row in ladder.Asks.Reverse())
+                    {
+                        <div class="ob-row a" data-d="@Depth(row.Total, most)"><span>@ChartData.Price(row.Price, places)</span><span>@Amounts.Number(row.Quantity, fine)</span><span>@Amounts.Number(row.Total, fine)</span></div>
+                    }
+                </div>
+
+                <div class="ob-mid">
+                    <b class="@Amounts.ClassOf(_went)">@(price is { } traded ? Amounts.Arrow(_went) + ChartData.Price(traded, places) : TerminalPages.NotKnown)</b>
+                    <span>
+                        @if (Of.Market == Market.Futures && _board?.Ticker?.Futures is { } contract)
+                        {
+                            @TerminalPages.Mark(ChartData.Price(contract.MarkPrice, places))
+                        }
+                        else if (ladder.Spread is { } spread)
+                        {
+                            @TerminalPages.Spread(ChartData.Price(spread, places))
+                        }
+                    </span>
+                </div>
+
+                <div class="ob-b" aria-hidden="true">
+                    @foreach (var row in ladder.Bids)
+                    {
+                        <div class="ob-row b" data-d="@Depth(row.Total, most)"><span>@ChartData.Price(row.Price, places)</span><span>@Amounts.Number(row.Quantity, fine)</span><span>@Amounts.Number(row.Total, fine)</span></div>
+                    }
+                </div>
+
+                <div class="ob-ratio">
+                    <span>@TerminalPages.Bids(bids)</span>
+                    <div class="ob-rb" aria-hidden="true"><i data-basis="@bids"></i><i></i></div>
+                    <span>@TerminalPages.Asks(100 - bids)</span>
+                </div>
+
+                <p class="visually-hidden">@TerminalPages.BookSays(ChartData.Price(ladder.Bids[0].Price, places), ChartData.Price(ladder.Asks[0].Price, places), bids)</p>
+            }
+            else
+            {
+                <div class="empty">@TerminalPages.NoBook</div>
+            }
+        </section>
+
+        <section class="panel t-tape" id="a-tape" aria-labelledby="tape-heading">
+            <div class="panel-h">
+                <h2 id="tape-heading">@TerminalPages.MarketTrades</h2>
+            </div>
+
+            @{
+                var tape = Tape();
+            }
+
+            @if (tape.Count > 0)
+            {
+                var fine = tape.Max(row => Amounts.PlacesOf(row.Quantity));
+
+                <div class="tp-h">
+                    <span>@TerminalPages.PriceOf(Of.Quote)</span>
+                    <span>@TerminalPages.AmountOf(Of.Base)</span>
+                    <span>@TerminalPages.TimeHeading</span>
+                </div>
+
+                <div class="tp-list" aria-hidden="true">
+                    @foreach (var trade in tape)
+                    {
+                        @* Named for the stylesheet: a buy or a sell, and whether it is the agent's own. *@
+                        <div class="tp-row @((trade.Buy ? "buy" : "sell") + (trade.Own ? " own" : null))" @key="trade.Key">
+                            <span>@(trade.Buy ? Amounts.Arrow(1m) : Amounts.Arrow(-1m))@ChartData.Price(trade.Price, places)</span>
+                            <span>@Amounts.Number(trade.Quantity, fine)</span>
+                            <span>@(trade.Own ? TerminalPages.OwnFill : _times.ClockSecond(trade.At))</span>
+                        </div>
+                    }
+                </div>
+
+                <p class="visually-hidden">
+                    @TerminalPages.TradeSays(tape[0].Buy, ChartData.Price(tape[0].Price, places), Amounts.Number(tape[0].Quantity, fine), _times.ClockSecond(tape[0].At))
+                </p>
+            }
+            else
+            {
+                <div class="empty">@TerminalPages.NoTrades</div>
+            }
+        </section>
+    </div>
+
+    <p class="fine mt-8">@TerminalPages.Source(Of.Market, Of.Mode)</p>
+}
+
+@code {
+    // How many levels of each side the book shows, and how many candles the table under the chart.
+    private const int Levels = 9;
+    private const int Table = 12;
+
+    private SymbolBoard? _board;
+    private AgentChart? _chart;
+    private PageTimes _times = PageTimes.Utc;
+    private IDisposable? _followed;
+    private CandleInterval _interval;
+    private Guid? _userId;
+    private decimal? _last;
+    private decimal _went;
+    private bool _gone;
+    private bool _reading;
+
+    /// <summary>The market of the agent.</summary>
+    [Parameter, EditorRequired]
+    public TerminalMarketView Of { get; set; } = default!;
+
+    /// <summary>Which part of it is shown.</summary>
+    [Parameter, EditorRequired]
+    public TerminalPart Part { get; set; }
+
+    /// <summary>The lines of the open position, for the chart.</summary>
+    [Parameter]
+    public ChartLines? Lines { get; set; }
+
+    /// <summary>The marks of the closed trades, for the chart.</summary>
+    [Parameter]
+    public ChartMark[] Marks { get; set; } = [];
+
+    /// <summary>The latest executions of the agent.</summary>
+    [Parameter]
+    public AgentFill[] Fills { get; set; } = [];
+
+    /// <summary>The name of the time zone of the page.</summary>
+    [Parameter]
+    public string? TimeZone { get; set; }
+
+    [CascadingParameter]
+    private Task<AuthenticationState>? Authentication { get; set; }
+
+    protected override async Task OnInitializedAsync()
+    {
+        _interval = CandleIntervals.Of(Of.Timeframe);
+
+        // The user of the request that writes the page, and then of the connection of the page.
+        var user = Authentication is null ? new ClaimsPrincipal() : (await Authentication).User;
+
+        _userId = SignedInUser.IdOf(user);
+
+        if (RendererInfo.IsInteractive)
+        {
+            // Over the connection of the page: told what changed when the watch has heard something.
+            _followed = Watch.FollowSymbol(Of.Market, Of.Mode, Of.Symbol, _interval, Heard);
+        }
+        else
+        {
+            // With the page: nothing is followed for it, and the watch is asked to go on.
+            Watch.FollowSymbol(Of.Market, Of.Mode, Of.Symbol, _interval, static _ => { }).Dispose();
+        }
+
+        Take(Watch.Symbol(Of.Market, Of.Mode, Of.Symbol, _interval));
+
+        if (Part == TerminalPart.Term)
+        {
+            await ReadChartAsync();
+        }
+    }
+
+    protected override void OnParametersSet() => _times = PageTimes.In(TimeZone);
+
+    private void Heard(SymbolChange changed) =>
+        _ = InvokeAsync(async () =>
+        {
+            if (_gone)
+            {
+                return;
+            }
+
+            Take(Watch.Symbol(Of.Market, Of.Mode, Of.Symbol, _interval));
+
+            // A candle closed: the candles, and what is worked out from them, are read again.
+            if (Part == TerminalPart.Term && changed.HasFlag(SymbolChange.CandleClosed))
+            {
+                await ReadChartAsync();
+            }
+
+            StateHasChanged();
+        });
+
+    /// <summary>Takes what the watch holds, and says which way the price went since it was last written.</summary>
+    private void Take(SymbolBoard? board)
+    {
+        if (board?.Ticker is { } ticker)
+        {
+            if (_last is { } before && before != ticker.LastPrice)
+            {
+                _went = ticker.LastPrice - before;
+            }
+
+            _last = ticker.LastPrice;
+        }
+
+        _board = board;
+    }
+
+    /// <summary>Reads the candles of the agent, as its user: one reading at a time.</summary>
+    private async Task ReadChartAsync()
+    {
+        if (_reading || _userId is not { } userId)
+        {
+            return;
+        }
+
+        _reading = true;
+
+        try
+        {
+            _chart = await Charts.OfAgentAsync(userId, Of.AgentId, CancellationToken.None);
+        }
+        finally
+        {
+            _reading = false;
+        }
+    }
+
+    /// <summary>
+    /// The candle that is forming, with its moving averages, or null where there is none that
+    /// begins where the newest closed one ended: nothing is worked out across a missing candle.
+    /// </summary>
+    private ChartCandle? Forming() => _chart is { } chart && _board?.InProgress is { } forming ? chart.With(forming) : null;
+
+    /// <summary>
+    /// The trades of the market, newest first, with the executions of the agent among them by
+    /// their time. An execution of the agent is said once, as its own: the trade of the market
+    /// that it was is not told apart from the others, so both may stand.
+    /// </summary>
+    private IReadOnlyList<TapeRow> Tape()
+    {
+        var market = (_board?.Trades ?? []).Select(trade => new TapeRow(
+            $"m{trade.LastTradeId}", trade.BuyerIsTaker, trade.Price, trade.Quantity, trade.At, Own: false));
+        var own = Fills.Select(fill => new TapeRow($"o{fill.TradeId}", fill.Side == OrderSide.Buy, fill.Price, fill.Quantity, fill.At, Own: true));
+        var rows = market.Concat(own).OrderByDescending(row => row.At).Take(SymbolBoard.MostTrades).ToList();
+
+        // An execution that is older than every trade which the watch still holds belongs to
+        // another moment of the market, and is not shown among the trades of now.
+        return rows.Any(row => !row.Own) ? rows : [];
+    }
+
+    private static string Depth(decimal total, decimal most) => most > 0m ? Amounts.Number(total / most * 100m, 1) : Amounts.Number(0m, 1);
+
+    private static RenderFragment Cell(string name, string id, string value, bool wide = false) => __builder =>
+    {
+        <div class="@(wide ? "pcell w" : "pcell")">
+            <div class="l">@name</div>
+            <div class="v" id="@id">@value</div>
+        </div>
+    };
+
+    private sealed record TapeRow(string Key, bool Buy, decimal Price, decimal Quantity, DateTimeOffset At, bool Own);
+
+    public void Dispose()
+    {
+        _gone = true;
+        _followed?.Dispose();
+    }
+}

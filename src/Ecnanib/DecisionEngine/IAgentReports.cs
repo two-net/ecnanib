@@ -11,7 +11,8 @@ namespace Ecnanib.DecisionEngine;
 
 /// <summary>
 /// How one agent of a user has performed, for the screen of the agent: its performance figures,
-/// its equity over time, and its closed trades (FR-RPT-2). See docs/agent-screen.md.
+/// its equity over time and trade by trade, and its closed trades (FR-RPT-2). See
+/// docs/agent-screen.md.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -49,7 +50,12 @@ public interface IAgentReports
 /// <param name="Figures">Its performance figures, in the mode that it is in.</param>
 /// <param name="Curve">Its equity over time as it was recorded, in the mode that it is in.</param>
 /// <param name="Trades">One page of its closed trades.</param>
-public sealed record AgentReport(AgentEquity Equity, AgentFigures Figures, EquityCurve Curve, AgentTrades Trades);
+/// <param name="TradeCurve">
+/// Its equity after each of its closed trades, in the mode that it is in, oldest first: the
+/// newest <see cref="TradeCurves.MostPoints"/> of them at the most. See <see cref="TradeCurves"/>.
+/// </param>
+public sealed record AgentReport(
+    AgentEquity Equity, AgentFigures Figures, EquityCurve Curve, AgentTrades Trades, IReadOnlyList<TradePoint> TradeCurve);
 
 /// <summary>The performance figures of an agent in one mode (FR-RPT-2).</summary>
 /// <param name="NetResult">Its net profit or loss to date, with unrealized profit and loss, or null where its equity is not known.</param>
@@ -106,6 +112,70 @@ public sealed record EquityCurve(
     public static EquityCurve None { get; } = new(0, [], First: null, Latest: null, Lowest: null, Highest: null, LargestDrawdown: null);
 }
 
+/// <summary>The equity of an agent after one of its closed trades, as the trades alone say it.</summary>
+/// <param name="ClosedAt">When the trade was closed.</param>
+/// <param name="NetResult">What the trade made, less its fees, with its funding: its recorded net result.</param>
+/// <param name="Equity">
+/// The capital that the agent is allocated now, plus the net results of its closed trades up to
+/// this one and with it.
+/// </param>
+public sealed record TradePoint(DateTimeOffset ClosedAt, decimal NetResult, decimal Equity);
+
+/// <summary>
+/// The one rule for the equity of an agent trade by trade (FR-RPT-2): the capital that it is
+/// allocated, plus the running sum of the net results of its closed trades, in the order they
+/// closed in. It reads nothing: it is handed the trades.
+/// </summary>
+/// <remarks>
+/// <para>
+/// <b>It is a line of the trades, and not of the time.</b> <see cref="EquityCurve"/> is the equity
+/// as it was recorded, with unrealized profit and loss and under the capital of each moment.
+/// This one steps once for each closed trade, under the capital of now, so that a trade can be
+/// read off it: a capital that its user changed moves the whole line, and steps it nowhere.
+/// </para>
+/// <para>
+/// <b>It counts what the results of the trades say,</b> and so not what no trade says: the fee
+/// of an entry that opened nothing, and what the open position would make. A trade whose result
+/// is not recorded yet is not on it: a result is recorded some minutes after the close.
+/// </para>
+/// </remarks>
+public static class TradeCurves
+{
+    /// <summary>The most trades that a curve says: the newest of them. A line of more is no finer on a screen.</summary>
+    public const int MostPoints = EquityCurves.MostPoints;
+
+    /// <summary>The equity of an agent after each of some closed trades.</summary>
+    /// <param name="capital">The capital that the agent is allocated now.</param>
+    /// <param name="earlier">The sum of the net results of the trades that closed before the first of these, which are not said one by one.</param>
+    /// <param name="trades">The trades that are said, each with when it closed and its net result, in the order they closed in.</param>
+    /// <returns>A point for each trade, in that order, or none where the sums are beyond what can be worked out with.</returns>
+    public static IReadOnlyList<TradePoint> Of(
+        decimal capital, decimal earlier, IEnumerable<(DateTimeOffset ClosedAt, decimal NetResult)> trades)
+    {
+        ArgumentNullException.ThrowIfNull(trades);
+
+        try
+        {
+            var points = new List<TradePoint>();
+            var equity = capital + earlier;
+
+            foreach (var (closedAt, netResult) in trades)
+            {
+                equity += netResult;
+                points.Add(new TradePoint(closedAt, netResult, equity));
+            }
+
+            return points;
+        }
+        catch (OverflowException)
+        {
+            // Numbers that cannot be worked out with are no numbers of a market: no line is
+            // said of them, and nothing fails.
+            return [];
+        }
+    }
+}
+
 /// <summary>One page of the closed trades of an agent, latest close first.</summary>
 /// <param name="Total">How many positions the agent closed in all, in either mode.</param>
 /// <param name="Page">Which page it is, from 1.</param>
@@ -141,6 +211,14 @@ public sealed record AgentTrades(int Total, int Page, int Pages, IReadOnlyList<A
 /// Whether its result is an estimate: a part of it left the agent by no order of the agent, or
 /// not all of its result is what the exchange said.
 /// </param>
+/// <param name="Timeframe">
+/// The timeframe that the agent worked on when it was opened, which stays as it was when the
+/// agent is given another: how long it was held is so many candles of that length.
+/// </param>
+/// <param name="Leverage">
+/// The leverage that the service set for its symbol before the entry (FR-BIN-F2). Null on the
+/// Spot market, which has none, and for a position that was opened before the service kept it.
+/// </param>
 public sealed record AgentTrade(
     Guid PositionId,
     TradingMode Mode,
@@ -155,7 +233,9 @@ public sealed record AgentTrade(
     DateTimeOffset ClosedAt,
     ExitReason? ExitReason,
     AgentTradeResult? Result,
-    bool Estimate);
+    bool Estimate,
+    Timeframe Timeframe,
+    int? Leverage = null);
 
 /// <summary>The recorded result of a closed trade of an agent, in the asset that its symbol is priced in.</summary>
 /// <param name="NetResult">Its net profit or loss: what it made, less the fees, with the funding.</param>
@@ -373,9 +453,14 @@ internal sealed class AgentReports(
         var rows = await AgentResults.RowsAsync(context, agent, cancellationToken);
 
         // The protection of the position as it rests on the exchange, by the rule of the page
-        // of the agent: the price alone protects nothing.
+        // of the agent: the price alone protects nothing. And what else the records say of it,
+        // as IOpenPositions says it for the same screen: its fees and its funding so far, what
+        // was risked on it, and its margin as it was last read.
         var held = rows.Open is { } open
-            ? OpenPositions.Of(open, await RestingOrders.OfAsync(context, agent.Id, cancellationToken))
+            ? OpenPositions.Of(
+                open,
+                await RestingOrders.OfAsync(context, agent.Id, cancellationToken),
+                await OpenPositions.DetailAsync(context, open, cancellationToken))
             : null;
 
         // The equity of the agent over time, in its mode and its asset: the index of the key
@@ -427,6 +512,7 @@ internal sealed class AgentReports(
             experience.MinSamples);
 
         var trades = await TradesAsync(context, userId, closed, tradesPage, cancellationToken);
+        var tradeCurve = await TradeCurveAsync(context, userId, agent, cancellationToken);
 
         var equity = AgentEquities.Valued(agent, rows, held, prices, clock.GetUtcNow());
         var net = equity.Equity - equity.Capital;
@@ -442,7 +528,61 @@ internal sealed class AgentReports(
                 rows.FeesValued,
                 rows.Funding),
             EquityCurves.Of(recorded),
-            trades);
+            trades,
+            tradeCurve);
+    }
+
+    /// <summary>
+    /// The equity of an agent after each of its closed trades, in the mode that it is in and in
+    /// the asset that its symbol is priced in: the newest of them, oldest first. The line starts
+    /// from what the trades before them came to, which are not read one by one.
+    /// </summary>
+    private static async Task<IReadOnlyList<TradePoint>> TradeCurveAsync(
+        EcnanibDbContext context, Guid userId, Agent agent, CancellationToken cancellationToken)
+    {
+        var agentId = agent.Id;
+        var mode = agent.Mode;
+        var asset = agent.QuoteAsset;
+
+        // The recorded results of the positions that the agent closed there, asked for by owner.
+        // A result in another asset is no amount in this one, and is left out as the equity of
+        // the agent leaves it out. A position whose result is not recorded yet has no row.
+        var recorded =
+            from position in context.Set<Position>().AsNoTracking().OwnedBy(userId)
+            where position.AgentId == agentId && position.Mode == mode && position.QuoteAsset == asset && position.ClosedAt != null
+            join result in context.Set<PositionResult>().AsNoTracking().OwnedBy(userId) on position.Id equals result.PositionId
+            select new { position.Id, ClosedAt = position.ClosedAt!.Value, result.NetResult };
+
+        // In the order they closed in, which a track record goes by as well: two trades of one
+        // moment are told apart by their ids.
+        var newest = await recorded
+            .OrderByDescending(trade => trade.ClosedAt)
+            .ThenByDescending(trade => trade.Id)
+            .Take(TradeCurves.MostPoints)
+            .ToListAsync(cancellationToken);
+
+        if (newest.Count == 0)
+        {
+            return [];
+        }
+
+        newest.Reverse();
+
+        try
+        {
+            // What the trades before them came to: all of it, less what these came to. An agent
+            // with no more trades than a line says has none before them, and is not asked again.
+            var earlier = newest.Count < TradeCurves.MostPoints
+                ? 0m
+                : await recorded.SumAsync(trade => trade.NetResult, cancellationToken) - newest.Sum(trade => trade.NetResult);
+
+            return TradeCurves.Of(agent.AllocatedCapital, earlier, newest.Select(trade => (trade.ClosedAt, trade.NetResult)));
+        }
+        catch (OverflowException)
+        {
+            // Beyond what can be worked out with: no line is said then, and nothing fails.
+            return [];
+        }
     }
 
     /// <summary>One page of the closed positions of an agent, latest close first, each with what its orders and its result say of it.</summary>

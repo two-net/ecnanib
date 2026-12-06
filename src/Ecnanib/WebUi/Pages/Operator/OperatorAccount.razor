@@ -18,54 +18,60 @@
     One form at a time, named for what it does. Both are on the page while a form is answered,
     whatever the account is by then: a form that is not there cannot be answered, and one that is
     sent twice, or after another operator was first, switches nothing and leads back here. What
-    switches the account records it in the audit trail. Its texts are in OperatorAccountPages.
+    switches the account records it in the audit trail. All of it stands in one panel: how the
+    account stands, what the button does beside the button, and what is recorded as the fine
+    print under them. Its texts are in OperatorAccountPages.
 *@
 
 @if (_account is not null || _answers)
 {
     <PageTitle>@OperatorAccountPages.AccountTitle</PageTitle>
 
-    <h1>@OperatorAccountPages.AccountTitle</h1>
+    <PageHead Title="@OperatorAccountPages.AccountTitle">
+        <Crumb>
+            <a href="@WebUiModule.OperatorStatusPath">@Screens.OperatorStatus.Name</a> / <a href="@WebUiModule.OperatorAccountsPath">@OperatorAccountPages.Title</a>
+        </Crumb>
+    </PageHead>
 
-    @if (_account is { } account)
-    {
-        <p role="status">@OperatorAccountPages.Stands(account, Times)</p>
-
-        <p>@OperatorAccountPages.ShowsNothingElse</p>
-
-        @if (account is { IsOperator: true, DisabledAt: null })
+    <section class="panel">
+        @if (_account is { } account)
         {
-            <p>@OperatorAccountPages.OperatorsAccount</p>
+            <div class="panel-b stack g-6">
+                <p class="fw-6 fs-15" role="status">@OperatorAccountPages.Stands(account, Times)</p>
+
+                <p class="fine">@OperatorAccountPages.ShowsNothingElse</p>
+
+                @if (account is { IsOperator: true, DisabledAt: null })
+                {
+                    <div class="note"><Icon Of="IconName.Info" /><span>@OperatorAccountPages.OperatorsAccount</span></div>
+                }
+            </div>
         }
-    }
 
-    @if (_answers || _account is { DisabledAt: not null })
-    {
-        <p>@OperatorAccountPages.EnableMeans</p>
+        @if (_answers || _account is { DisabledAt: not null })
+        {
+            <form class="panel-b row jc-sb" method="post" @formname="@OperatorAccountPages.EnableForm" @onsubmit="() => SwitchAsync(disable: false)">
+                <AntiforgeryToken />
 
-        <form method="post" @formname="@OperatorAccountPages.EnableForm" @onsubmit="() => SwitchAsync(disable: false)">
-            <AntiforgeryToken />
+                <p class="mw-60">@OperatorAccountPages.EnableMeans</p>
 
-            <button type="submit">@OperatorAccountPages.Enable</button>
-        </form>
-    }
+                <button class="btn btn-primary" type="submit">@OperatorAccountPages.Enable</button>
+            </form>
+        }
 
-    @if (_answers || _account is { DisabledAt: null, IsOperator: false })
-    {
-        <p>@OperatorAccountPages.DisableMeans</p>
+        @if (_answers || _account is { DisabledAt: null, IsOperator: false })
+        {
+            <form class="panel-b row jc-sb" method="post" @formname="@OperatorAccountPages.DisableForm" @onsubmit="() => SwitchAsync(disable: true)">
+                <AntiforgeryToken />
 
-        <form method="post" @formname="@OperatorAccountPages.DisableForm" @onsubmit="() => SwitchAsync(disable: true)">
-            <AntiforgeryToken />
+                <p class="mw-60">@OperatorAccountPages.DisableMeans</p>
 
-            <button type="submit">@OperatorAccountPages.Disable</button>
-        </form>
-    }
+                <button class="btn btn-danger" type="submit">@OperatorAccountPages.Disable</button>
+            </form>
+        }
 
-    <p>@OperatorAccountPages.Recorded</p>
-
-    <p><a href="@WebUiModule.OperatorAccountsPath">@OperatorAccountPages.FindAnother</a></p>
-
-    <p><a href="@WebUiModule.OperatorStatusPath">@OperatorPages.BackToStatus</a></p>
+        <p class="fine pf">@OperatorAccountPages.Recorded</p>
+    </section>
 }
 
 @code {

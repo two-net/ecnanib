@@ -1,6 +1,7 @@
 using Ecnanib.Agents;
 using Ecnanib.DecisionEngine;
 using Ecnanib.ExchangeGateway;
+using Ecnanib.RiskGuard;
 using Ecnanib.Shared;
 using Ecnanib.Tests.Accounts;
 using Ecnanib.Tests.Agents;
@@ -50,11 +51,11 @@ public class AgentEquityTests
         var equities = await application.AgentEquities.OfUserAsync(ada.Id, Cancellation);
 
         // Each agent of the user, the oldest first, in the mode that it is in: no profit and no
-        // loss to date, nothing made in the day, and nothing held.
+        // loss to date, nothing made in the day, nothing held, and nothing of its limits used.
         Assert.Equal(
             [
-                new AgentEquity(first, TradingMode.Demo, "USDT", 1000m, Equity: 1000m, MadeToday: 0m, Position: null, Price: null),
-                new AgentEquity(second, TradingMode.Live, "USDT", 250.5m, Equity: 250.5m, MadeToday: 0m, Position: null, Price: null),
+                new AgentEquity(first, TradingMode.Demo, "USDT", 1000m, Equity: 1000m, MadeToday: 0m, Position: null, Price: null, Unused(1000m)),
+                new AgentEquity(second, TradingMode.Live, "USDT", 250.5m, Equity: 250.5m, MadeToday: 0m, Position: null, Price: null, Unused(250.5m)),
             ],
             equities);
 
@@ -112,26 +113,43 @@ public class AgentEquityTests
             OpenedAt: Morning.AddMinutes(-10));
 
         // Nobody follows the price, so the watch has none. The equity of the agent is not
-        // known, and neither is its day: they are not what is settled of them, and not nothing.
+        // known, and neither is its day, nor what it has used of its limits: they are not what
+        // is settled of them, and not nothing.
         var unknown = await application.AgentEquities.OfUserAsync(ada.Id, Cancellation);
 
         Assert.Equal(
             [
-                new AgentEquity(holds, TradingMode.Demo, "USDT", 1000m, Equity: null, MadeToday: null, position, Price: null),
-                new AgentEquity(idle, TradingMode.Demo, "USDT", 1000m, Equity: 1000m, MadeToday: 0m, Position: null, Price: null),
+                new AgentEquity(holds, TradingMode.Demo, "USDT", 1000m, Equity: null, MadeToday: null, position, Price: null, Limits: null),
+                new AgentEquity(idle, TradingMode.Demo, "USDT", 1000m, Equity: 1000m, MadeToday: 0m, Position: null, Price: null, Unused(1000m)),
             ],
             unknown);
         Assert.Null(unknown[0].Unrealized);
 
         // A page follows it by now, and the watch has read it: 0.01 that was entered at 100000
-        // would make 2.5 at 100250, with the 10.7 that the agent lost before.
+        // would make 2.5 at 100250, with the 10.7 that the agent lost before. The 8.2 that it
+        // is down is 0.82 percent of the 1000 that it had as the day began, and of its peak.
         var read = new WatchedPrice(100_250m, Morning.AddSeconds(-3));
         prices.Say(Bitcoin, read);
 
         var valued = (await application.AgentEquities.OfUserAsync(ada.Id, Cancellation))[0];
 
-        Assert.Equal(new AgentEquity(holds, TradingMode.Demo, "USDT", 1000m, Equity: 991.8m, MadeToday: -8.2m, position, read), valued);
+        Assert.Equal(
+            new AgentEquity(
+                holds,
+                TradingMode.Demo,
+                "USDT",
+                1000m,
+                Equity: 991.8m,
+                MadeToday: -8.2m,
+                position,
+                read,
+                new LossLimitUse(DayStartEquity: 1000m, PeakEquity: 1000m, 0.82m, DailyLimitPercent: 5m, 0.82m, DrawdownLimitPercent: 20m)),
+            valued);
         Assert.Equal(2.5m, valued.Unrealized);
+
+        // The position is said as the lists say it: without what else the records say of it,
+        // which the screen of its agent asks for.
+        Assert.Null(valued.Position!.Detail);
 
         // And a loss is a loss.
         prices.Say(Bitcoin, new WatchedPrice(99_400m, Morning.AddSeconds(-1)));
@@ -218,6 +236,239 @@ public class AgentEquityTests
         Assert.Equal(adasBefore, application.RowsOf(ada.Id));
         Assert.Equal(gracesBefore, application.RowsOf(grace.Id));
     }
+
+    [Fact]
+    public async Task What_an_agent_has_used_of_its_loss_limits_is_counted_from_its_equity_as_the_day_began_and_from_its_peak()
+    {
+        using var application = Application(out var clock, out _);
+        var ada = await application.RegisterVerifiedAsync(Ada);
+        var agent = await application.GiveAgentAsync(ada.Id, Morning.AddDays(-1));
+
+        // A position that its stop-loss closed two hours ago, in the same UTC day: the agent
+        // lost 10.7 of the 1000 that it had as the day began, which is its peak as well.
+        await application.GiveOrdersAsync(ada.Id, agent, cycleId: null, Morning.AddHours(-2));
+
+        var today = Assert.Single(await application.AgentEquities.OfUserAsync(ada.Id, Cancellation)).Limits;
+
+        // 1.07 percent of each, beside its daily loss limit of 5 percent and its drawdown limit
+        // of 20: a little more than a fifth of the one is used, and a twentieth of the other.
+        Assert.Equal(
+            new LossLimitUse(DayStartEquity: 1000m, PeakEquity: 1000m, 1.07m, DailyLimitPercent: 5m, 1.07m, DrawdownLimitPercent: 20m),
+            today);
+        Assert.Equal((0.214m, 0.0535m), (today!.DailyUsed, today.DrawdownUsed));
+
+        // The next UTC day begins with the equity that the agent has: nothing of its daily loss
+        // limit is used in it yet. Its peak is as it was, and so is what it is below it.
+        clock.Set(Morning.AddDays(1));
+
+        var tomorrow = Assert.Single(await application.AgentEquities.OfUserAsync(ada.Id, Cancellation)).Limits;
+
+        Assert.Equal(
+            new LossLimitUse(DayStartEquity: 989.3m, PeakEquity: 1000m, 0m, DailyLimitPercent: 5m, 1.07m, DrawdownLimitPercent: 20m),
+            tomorrow);
+        Assert.Equal((0m, 0.0535m), (tomorrow!.DailyUsed, tomorrow.DrawdownUsed));
+    }
+
+    [Theory]
+    [InlineData(1000, 1000, 1000, 0, 0)]
+    [InlineData(975, 1000, 1000, 0.5, 0.125)]
+    [InlineData(950, 1000, 1000, 1, 0.25)]
+    [InlineData(900, 1000, 1000, 1, 0.5)]
+    [InlineData(1100, 1000, 1000, 0, 0)]
+    [InlineData(960, 1000, 1200, 0.8, 1)]
+    [InlineData(700, 1000, 1200, 1, 1)]
+    public void A_limit_is_used_by_the_share_of_it_that_was_lost_and_never_by_more_than_all_of_it(
+        decimal equity, decimal equityAtDayStart, decimal peakEquity, decimal dailyUsed, decimal drawdownUsed)
+    {
+        // A daily loss limit of 5 percent, and a drawdown limit of 20. A gain uses nothing, a
+        // loss of the limit uses all of it, and a loss beyond it uses no more than that.
+        var use = LossLimitUse.Of(equity, equityAtDayStart, peakEquity, dailyLimitPercent: 5m, drawdownLimitPercent: 20m);
+
+        Assert.NotNull(use);
+        Assert.Equal((equityAtDayStart, peakEquity, 5m, 20m), (use.DayStartEquity, use.PeakEquity, use.DailyLimitPercent, use.DrawdownLimitPercent));
+        Assert.Equal((dailyUsed, drawdownUsed), (use.DailyUsed, use.DrawdownUsed));
+
+        // What it says was lost is what the rule of the Risk Guard measures.
+        Assert.Equal(
+            (LossLimits.LossPercent(equity, equityAtDayStart), LossLimits.LossPercent(equity, peakEquity)),
+            (use.DailyLossPercent, use.DrawdownPercent));
+    }
+
+    [Fact]
+    public void A_limit_that_is_used_up_is_a_limit_that_is_reached_at_every_equity()
+    {
+        decimal[] counted = [1000m, 333.33m, 0.07m, 123456.789m];
+        decimal[] limits = [5m, 2.5m, 20m, 0.1m];
+
+        foreach (var from in counted)
+        {
+            foreach (var limit in limits)
+            {
+                // Around the limit, a thousandth of a percent at a time, with the limit itself
+                // among them: where the one says that all of the limit is used, the other says
+                // that it is reached, and nowhere else.
+                for (var step = -2000; step <= 2000; step++)
+                {
+                    var equity = from - (from * (limit + (step / 1000m)) / 100m);
+                    var use = LossLimitUse.Of(equity, from, from, limit, limit);
+
+                    Assert.NotNull(use);
+                    Assert.True(
+                        (use.DailyUsed == 1m) == LossLimits.IsReached(equity, from, limit),
+                        $"An equity of {equity}, counted from {from} with a limit of {limit}, uses {use.DailyUsed} of the limit.");
+                    Assert.Equal(use.DailyUsed, use.DrawdownUsed);
+                    Assert.InRange(use.DailyUsed, 0m, 1m);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void What_is_used_of_a_limit_is_not_known_where_a_loss_is_counted_from_nothing_or_cannot_be_worked_out()
+    {
+        // An equity as the day began, or a peak, that is not above zero is nothing that a share
+        // can be taken of: no agent is halted for it, and no meter says it.
+        Assert.Null(LossLimitUse.Of(equity: 100m, equityAtDayStart: 0m, peakEquity: 1000m, 5m, 20m));
+        Assert.Null(LossLimitUse.Of(equity: 100m, equityAtDayStart: 1000m, peakEquity: -5m, 5m, 20m));
+
+        // Numbers that cannot be worked out with are no numbers of a market.
+        Assert.Null(LossLimitUse.Of(equity: decimal.MinValue, equityAtDayStart: decimal.MaxValue, peakEquity: 1000m, 5m, 20m));
+    }
+
+    [Fact]
+    public async Task The_agents_of_a_user_are_summed_up_for_a_list_with_how_their_trades_came_out_in_the_mode_that_each_is_in()
+    {
+        using var application = Application(out _, out _);
+        var ada = await application.RegisterVerifiedAsync(Ada);
+        var grace = await application.RegisterVerifiedAsync(Grace);
+        var trades = await application.GiveAgentAsync(ada.Id, Morning.AddDays(-3), name: "Trades");
+        var idle = await application.GiveAgentAsync(ada.Id, Morning.AddDays(-2), name: "Idle", symbol: "ETHUSDT");
+        var hers = await application.GiveAgentAsync(grace.Id, Morning.AddDays(-2), name: "Hers");
+
+        // Two trades that made more than nothing, one that lost, and one of exactly 0 R, which
+        // is neither a win nor a loss.
+        await application.GiveTradeAsync(ada.Id, trades, Morning.AddHours(-10), resultInR: 2m);
+        await application.GiveTradeAsync(ada.Id, trades, Morning.AddHours(-9), resultInR: 0.5m);
+        await application.GiveTradeAsync(ada.Id, trades, Morning.AddHours(-8), resultInR: -1m);
+        await application.GiveTradeAsync(ada.Id, trades, Morning.AddHours(-7), resultInR: 0m);
+
+        // What is closed, and is in no measure: a result that says no R, and one that is not recorded yet.
+        await application.GiveTradeAsync(ada.Id, trades, Morning.AddHours(-6), resultInR: null);
+        await application.GiveTradeAsync(ada.Id, trades, Morning.AddHours(-5), recorded: false);
+
+        // What is not counted at all: a win in the other mode, and a win of another user.
+        await application.GiveTradeAsync(ada.Id, trades, Morning.AddHours(-4), resultInR: 3m, mode: TradingMode.Live);
+        await application.GiveTradeAsync(grace.Id, hers, Morning.AddHours(-3), resultInR: 1m);
+
+        var summaries = await application.AgentEquities.SummariesOfUserAsync(ada.Id, Cancellation);
+
+        // The agents of the user, the oldest first, each with its equity as the dashboard reads it.
+        Assert.Equal([trades, idle], summaries.Select(summary => summary.Equity.AgentId));
+        Assert.Equal(await application.AgentEquities.OfUserAsync(ada.Id, Cancellation), summaries.Select(summary => summary.Equity));
+
+        // Six closed in Demo, four of them counted, two of those won: a win rate of a half.
+        Assert.Equal((6, 4, 2, 0.5m), (summaries[0].Closed, summaries[0].Counted, summaries[0].Won, summaries[0].WinRate));
+
+        // It is what the screen of the agent says of the same trades, by the rule of a track record.
+        var figures = (await application.AgentReports.OfAgentAsync(ada.Id, trades, tradesPage: 1, Cancellation))!.Figures;
+
+        Assert.Equal(
+            (figures.Closed, figures.Record.Trades, figures.Record.Wins, figures.Record.WinRate),
+            (summaries[0].Closed, summaries[0].Counted, summaries[0].Won, summaries[0].WinRate));
+
+        // An agent that closed nothing has no win rate, and no trend.
+        Assert.Equal((0, 0, 0, null), (summaries[1].Closed, summaries[1].Counted, summaries[1].Won, summaries[1].WinRate));
+        Assert.Empty(summaries[1].Trend);
+
+        // In Live the one trade of Live is counted, and nothing of Demo.
+        await using (var context = await application.Contexts.CreateDbContextAsync(Cancellation))
+        {
+            await context.Set<Agent>()
+                .Where(stored => stored.Id == trades)
+                .ExecuteUpdateAsync(row => row.SetProperty(stored => stored.Mode, TradingMode.Live), Cancellation);
+        }
+
+        var live = (await application.AgentEquities.SummariesOfUserAsync(ada.Id, Cancellation))[0];
+
+        Assert.Equal((TradingMode.Live, 1, 1, 1, 1m), (live.Equity.Mode, live.Closed, live.Counted, live.Won, live.WinRate));
+    }
+
+    [Fact]
+    public async Task The_trend_of_an_agent_is_the_newest_recordings_of_its_equity_in_its_mode_and_its_asset_oldest_first()
+    {
+        using var application = Application(out _, out _);
+        var ada = await application.RegisterVerifiedAsync(Ada);
+        var agent = await application.GiveAgentAsync(ada.Id, Morning.AddDays(-3));
+        var few = await application.GiveAgentAsync(ada.Id, Morning.AddDays(-2), name: "Few", symbol: "ETHUSDT");
+
+        // Two recordings more than a list draws, an hour apart, the last an hour ago: each a little higher.
+        const int Count = AgentSummary.TrendPoints + 2;
+
+        await application.GiveEquityAsync(
+            ada.Id, agent, [.. Enumerable.Range(0, Count).Select(hour => (Morning.AddHours(hour - Count), 1000m + hour))]);
+
+        // What says nothing of it, though it is newer: its equity in the other mode, and in an
+        // asset that its symbol was priced in before. And the equity of another agent.
+        await using (var context = await application.Contexts.CreateDbContextAsync(Cancellation))
+        {
+            context.Add(new EquitySnapshot(agent, ada.Id, TradingMode.Live, Morning.AddMinutes(-30), "USDT", 1000m, 7m));
+            context.Add(new EquitySnapshot(agent, ada.Id, TradingMode.Demo, Morning.AddMinutes(-20), "USDC", 1000m, 9m));
+            await context.SaveChangesAsync(Cancellation);
+        }
+
+        await application.GiveEquityAsync(ada.Id, few, (Morning.AddHours(-3), 990m), (Morning.AddHours(-5), 1000m));
+
+        var summaries = await application.AgentEquities.SummariesOfUserAsync(ada.Id, Cancellation);
+
+        // The newest 28 of the 30, in the order of time, as a line is drawn.
+        var trend = summaries[0].Trend;
+
+        Assert.Equal(AgentSummary.TrendPoints, trend.Count);
+        Assert.Equal(new EquityPoint(Morning.AddHours(2 - Count), 1002m, 1000m), trend[0]);
+        Assert.Equal(new EquityPoint(Morning.AddHours(-1), 1000m + Count - 1, 1000m), trend[^1]);
+        Assert.Equal(trend.OrderBy(point => point.At), trend);
+
+        // An agent with fewer has all of them.
+        Assert.Equal(
+            [new EquityPoint(Morning.AddHours(-5), 1000m, 1000m), new EquityPoint(Morning.AddHours(-3), 990m, 1000m)],
+            summaries[1].Trend);
+    }
+
+    [Fact]
+    public async Task The_summaries_of_a_user_are_of_their_own_agents_and_reading_them_writes_nothing()
+    {
+        using var application = Application(out _, out _);
+        var ada = await application.RegisterVerifiedAsync(Ada);
+        var grace = await application.RegisterVerifiedAsync(Grace);
+        var ofAda = await application.GiveAgentAsync(ada.Id, Morning.AddDays(-1), name: "Of Ada");
+        var ofGrace = await application.GiveAgentAsync(grace.Id, Morning.AddDays(-1), name: "Of Grace");
+
+        // A position of Grace that its stop-loss closed, with its result and the equity after it.
+        await application.GiveOrdersAsync(grace.Id, ofGrace, cycleId: null, Morning.AddHours(-2));
+
+        var adasBefore = application.RowsOf(ada.Id);
+        var gracesBefore = application.RowsOf(grace.Id);
+
+        // Each is asked for by owner: nothing of the agent of Grace is in what Ada is told.
+        var adas = Assert.Single(await application.AgentEquities.SummariesOfUserAsync(ada.Id, Cancellation));
+        var graces = Assert.Single(await application.AgentEquities.SummariesOfUserAsync(grace.Id, Cancellation));
+
+        Assert.Equal((ofAda, 0, 0, 0, 0), (adas.Equity.AgentId, adas.Closed, adas.Counted, adas.Won, adas.Trend.Count));
+        Assert.Equal((ofGrace, 1, 1, 0), (graces.Equity.AgentId, graces.Closed, graces.Counted, graces.Won));
+        Assert.Equal(new EquityPoint(Morning.AddHours(-2).AddMinutes(31), 989.3m, 1000m), Assert.Single(graces.Trend));
+        Assert.Empty(await application.AgentEquities.SummariesOfUserAsync(Guid.NewGuid(), Cancellation));
+
+        // It only reads.
+        Assert.Equal(adasBefore, application.RowsOf(ada.Id));
+        Assert.Equal(gracesBefore, application.RowsOf(grace.Id));
+    }
+
+    /// <summary>
+    /// The limits of an agent of these tests that has lost nothing, counted from a capital: a
+    /// daily loss limit of 5 percent and a drawdown limit of 20, with nothing of either used.
+    /// </summary>
+    private static LossLimitUse Unused(decimal capital) =>
+        new(DayStartEquity: capital, PeakEquity: capital, 0m, DailyLimitPercent: 5m, 0m, DrawdownLimitPercent: 20m);
 
     /// <summary>The application on a clock that the test moves, with the prices of the watch in the hands of the test.</summary>
     private static AccountsApplication Application(out TestClock clock, out StandInPrices prices)

@@ -420,6 +420,10 @@ internal sealed class AgentOrders(
 
             // The next close of the candles of the agent: the next cycle starts then.
             cycle.ClosedAt + agent.Timeframe.Length(),
+
+            // The leverage that the symbol has by now, which the position says from when it is
+            // opened: the Spot market has none.
+            spot ? null : leverage,
             pace.Token);
 
         if (entry is null)

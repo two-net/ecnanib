@@ -144,21 +144,27 @@ internal static class AccessibilityBrowserRun
         // The keyboard first, while the focus is where the page put it.
         var walk = await KeyboardWalk.FindingsAsync(page, Screens.FocusOnLoad);
 
+        await StandsStillAsync(page);
+
         var light = await page.RunAxe(new AxeRunOptions { RunOnly = RunOnlyOptions.Tags(Levels) });
 
         // A page that says nothing of its theme follows the device, so a device that is set to
         // dark shows the page as its dark theme does: no rule of the stylesheet asks the device.
-        await page.EmulateMediaAsync(new PageEmulateMediaOptions { ColorScheme = ColorScheme.Dark });
+        await TurnsAsync(page, ColorScheme.Dark);
 
         var dark = await page.RunAxe(new AxeRunOptions { RunOnly = RunOnlyOptions.Rules(OfColours) });
 
-        await page.EmulateMediaAsync(new PageEmulateMediaOptions { ColorScheme = ColorScheme.Light });
+        await TurnsAsync(page, ColorScheme.Light);
 
         var widths = new List<string>();
 
         foreach (var (size, called) in new[] { (DrivenBrowser.Phone, "at the width of a phone"), (TwiceTheSize, "at twice the size of a desk") })
         {
             await page.SetViewportSizeAsync(size.Width, size.Height);
+
+            // What the stylesheet gives a window of this width less room for is measured
+            // once it has that room, and not as it was laid out for the width before.
+            await StandsStillAsync(page);
 
             if (await SidewaysAsync(page) is { } wider)
             {
@@ -194,6 +200,51 @@ internal static class AccessibilityBrowserRun
         static string found(ScreenState of) =>
             string.Concat($"{of.Route}-{of.State}-{of.As}".Select(letter => char.IsLetterOrDigit(letter) ? char.ToLowerInvariant(letter) : '-')).Trim('-');
     }
+
+    /// <summary>
+    /// What axe finds in a part that is open over a page, such as what pops up from the bar or
+    /// a dialog: by the same rules as a page on a light one, and for its colours on a dark one.
+    /// No state of the list has such a part open, so the tests that open one ask for this.
+    /// </summary>
+    /// <param name="page">The page, with the part open.</param>
+    /// <param name="part">A selector of the part.</param>
+    public static async Task<IReadOnlyList<string>> AxeOnAsync(IPage page, string part)
+    {
+        await StandsStillAsync(page);
+
+        var light = await page.Locator(part).RunAxe(new AxeRunOptions { RunOnly = RunOnlyOptions.Tags(Levels) });
+
+        await TurnsAsync(page, ColorScheme.Dark);
+
+        var dark = await page.Locator(part).RunAxe(new AxeRunOptions { RunOnly = RunOnlyOptions.Rules(OfColours) });
+
+        await TurnsAsync(page, ColorScheme.Light);
+
+        return [.. Sentences(light.Violations), .. Sentences(dark.Violations).Select(found => $"On a dark page: {found}")];
+    }
+
+    /// <summary>Sets the device of the page to light or to dark, and waits until the page stands in those colours.</summary>
+    private static async Task TurnsAsync(IPage page, ColorScheme scheme)
+    {
+        await page.EmulateMediaAsync(new PageEmulateMediaOptions { ColorScheme = scheme });
+        await StandsStillAsync(page);
+    }
+
+    /// <summary>
+    /// Waits until nothing of the page changes its look any more, for a second at the most.
+    /// The stylesheet gives every change of a look a moment, the shortest there is where what
+    /// moves is reduced: a colour that is read within that moment is the one from before, so a
+    /// page that has just turned dark would be measured with light text on a dark ground, and
+    /// one whose window has just become narrow with the room that a wide one gives.
+    /// </summary>
+    public static Task StandsStillAsync(IPage page) =>
+        page.EvaluateAsync(
+            """
+            () => Promise.race([
+                Promise.allSettled(document.getAnimations().map(change => change.finished)),
+                new Promise(passed => setTimeout(passed, 1000)),
+            ]).then(() => new Promise(drawn => requestAnimationFrame(() => drawn(null))))
+            """);
 
     /// <summary>
     /// What makes a page wider than its window, or null for a page that fits: a table that is

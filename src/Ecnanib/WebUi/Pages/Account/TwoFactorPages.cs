@@ -14,6 +14,15 @@ public static class TwoFactorPages
     /// <summary>The title of the page of two-factor authentication, in the browser, and its heading.</summary>
     public static string Title => "Two-factor authentication";
 
+    /// <summary>The label beside that heading while two-factor authentication is on.</summary>
+    public static string On => "On";
+
+    /// <summary>The label beside it while two-factor authentication is off.</summary>
+    public static string Off => "Off";
+
+    /// <summary>What pops up on that page after two-factor authentication was turned off.</summary>
+    public static string TurnedOff => "Two-factor authentication is off";
+
     /// <summary>What that page says when it was just turned on, over the recovery codes.</summary>
     public static string TurnedOn =>
         "Two-factor authentication is on. From now on, signing in takes a code from your authenticator app after your " +

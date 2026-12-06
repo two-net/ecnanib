@@ -9,8 +9,11 @@ using Ecnanib.Tests.Agents;
 using Ecnanib.Tests.DecisionEngine;
 using Ecnanib.Tests.Experience;
 using Ecnanib.Tests.Logging;
+using Ecnanib.WebUi;
+using Ecnanib.WebUi.Layout;
 using Ecnanib.WebUi.Live;
 using Ecnanib.WebUi.Pages;
+using Ecnanib.WebUi.Pages.Agents;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 
@@ -21,7 +24,8 @@ namespace Ecnanib.Tests.LiveUpdates;
 /// without a manual refresh (FR-NTF-2), and a user receives updates only for their own agents.
 /// The feed of a page follows the signals of the user of its connection: it writes the parts of
 /// the page that tick, has the page ask for itself again when something that it shows changed,
-/// and stops when the session of the connection has ended. See docs/live-updates.md.
+/// when a price that it values at moved, or when its time has come by the clock, and stops when
+/// the session of the connection has ended. See docs/live-updates.md.
 /// </summary>
 /// <remarks>
 /// The page is a stand-in, which keeps what its feed asked of it: no browser is needed to see
@@ -480,11 +484,12 @@ public class LiveFeedTests
         feeding.Prices.Say(Bitcoin, new WatchedPrice(100_250m, Feeding.Morning));
         await AsksAsync(feeding, page, 1);
 
-        // What is read of it after that asks for nothing: the figures of the page say the time
-        // of their prices, and are worked out anew when something that the page shows changes.
+        // The watch reads a price that is followed once a second. Read again and unchanged, it
+        // asks for nothing: the page was written with it, and no figure of the page is another
+        // for it. What a price that moves has the page do is in the test after this one.
         for (var second = 1; second <= 3; second++)
         {
-            feeding.Prices.Say(Bitcoin, new WatchedPrice(100_250m + second, Feeding.Morning.AddSeconds(second)));
+            feeding.Prices.Say(Bitcoin, new WatchedPrice(100_250m, Feeding.Morning.AddSeconds(second)));
         }
 
         await TakenAsync(feeding, ada.User, spot, page);
@@ -503,6 +508,80 @@ public class LiveFeedTests
         // A page that is gone follows nothing.
         await feed.DisposeAsync();
         Assert.Empty(feeding.Prices.Followed);
+    }
+
+    [Fact]
+    public async Task A_page_that_values_what_its_user_holds_asks_for_itself_again_when_a_price_moves_at_most_every_two_seconds_and_not_when_it_is_read_again_unchanged()
+    {
+        using var feeding = new Feeding();
+        var application = feeding.Application;
+        var ada = await feeding.SignedInAsync(Ada);
+        var agent = await application.GiveAgentAsync(ada.User.Id, Feeding.Morning);
+        var page = new StandInPage("/dashboard");
+
+        await application.GiveTradeAsync(ada.User.Id, agent, Feeding.Morning, closed: false);
+
+        // The dashboard and the list of the agents say what their user is worth now (FR-RPT-1):
+        // each values what its user holds at the prices that are followed for it.
+        await using var feed = feeding.Open(ada.Connection, page, shows: LiveShows.Cycle, values: true);
+        feed.Follow();
+        await Wait.UntilAsync(() => feeding.Prices.Followed.Count == 1, "the feed to follow the price of the position");
+
+        // The first read of the price: the page asks for itself again, and is written with it.
+        feeding.Prices.Say(Bitcoin, new WatchedPrice(100_250m, Feeding.Morning));
+        await TakenAsync(feeding, ada.User, agent, page);
+        feeding.Clock.Advance(LiveFeed.AsksAfter);
+        await Wait.UntilAsync(() => page.Asked == 1, "the page to ask for itself again with the price that was first read");
+
+        // Read again and unchanged, second after second, it has the page ask for nothing: the
+        // page says that figure already.
+        for (var second = 1; second <= 3; second++)
+        {
+            feeding.Prices.Say(Bitcoin, new WatchedPrice(100_250m, Feeding.Morning.AddSeconds(second)));
+        }
+
+        await TakenAsync(feeding, ada.User, agent, page);
+        feeding.Clock.Advance(TimeSpan.FromSeconds(10));
+        await TakenAsync(feeding, ada.User, agent, page);
+        Assert.Equal(1, page.Asked);
+
+        // The price moves: what the page says its user is worth is no longer so, and the page
+        // asks for itself again, a moment later as on any change.
+        feeding.Prices.Say(Bitcoin, new WatchedPrice(100_260m, Feeding.Morning.AddSeconds(14)));
+        await TakenAsync(feeding, ada.User, agent, page);
+        Assert.Equal(1, page.Asked);
+
+        feeding.Clock.Advance(LiveFeed.AsksAfter);
+        await Wait.UntilAsync(() => page.Asked == 2, "the page to ask for itself again with the price that moved");
+
+        // A price that moves with every read does not have the page written for every tick:
+        // the page asks two seconds after it last did, and not before, however often the price
+        // moved meanwhile.
+        feeding.Prices.Say(Bitcoin, new WatchedPrice(100_270m, Feeding.Morning.AddSeconds(15)));
+        feeding.Prices.Say(Bitcoin, new WatchedPrice(100_280m, Feeding.Morning.AddSeconds(16)));
+        await TakenAsync(feeding, ada.User, agent, page);
+
+        feeding.Clock.Advance(LiveFeed.ValuesAtMostEvery - TimeSpan.FromMilliseconds(1));
+        feeding.Prices.Say(Bitcoin, new WatchedPrice(100_290m, Feeding.Morning.AddSeconds(17)));
+        await TakenAsync(feeding, ada.User, agent, page);
+        Assert.Equal(2, page.Asked);
+
+        feeding.Clock.Advance(TimeSpan.FromMilliseconds(1));
+        await Wait.UntilAsync(() => page.Asked == 3, "the page to ask for itself again, two seconds after it last did");
+
+        // Once, for everything that moved meanwhile: the page that it asked for is written with
+        // the price as it is now, and a price that stands asks for nothing more.
+        feeding.Prices.Say(Bitcoin, new WatchedPrice(100_290m, Feeding.Morning.AddSeconds(18)));
+        await TakenAsync(feeding, ada.User, agent, page);
+        feeding.Clock.Advance(TimeSpan.FromSeconds(10));
+        await TakenAsync(feeding, ada.User, agent, page);
+        Assert.Equal(3, page.Asked);
+
+        // So a figure of now is on the page within two seconds (FR-NTF-2), and a change that
+        // the page follows is asked for as before, whatever the prices do: a second after the
+        // page last asked.
+        Assert.Equal(TimeSpan.FromSeconds(2), LiveFeed.ValuesAtMostEvery);
+        Assert.Null(page.Failed);
     }
 
     [Fact]
@@ -532,8 +611,8 @@ public class LiveFeedTests
 
         Assert.Equal([Bitcoin, BitcoinMark], feeding.Prices.Followed.OrderBy(price => price.Kind));
 
-        // Its first read asks, and a read of the one that was read before does not.
-        feeding.Prices.Say(Bitcoin, new WatchedPrice(100_300m, Feeding.Morning.AddSeconds(1)));
+        // Its first read asks, and a read of the one that was read before, which has not moved, does not.
+        feeding.Prices.Say(Bitcoin, new WatchedPrice(100_250m, Feeding.Morning.AddSeconds(1)));
         await TakenAsync(feeding, ada.User, spot, page);
         feeding.Clock.Advance(TimeSpan.FromSeconds(5));
         await TakenAsync(feeding, ada.User, spot, page);
@@ -555,7 +634,7 @@ public class LiveFeedTests
     }
 
     [Fact]
-    public async Task The_screen_of_an_agent_values_what_the_agent_holds_at_the_one_price_that_it_follows_and_asks_for_itself_again_when_that_is_first_read()
+    public async Task The_side_of_the_screen_of_an_agent_follows_the_one_price_of_its_position_and_is_valued_over_its_connection_so_the_page_asks_for_nothing()
     {
         using var feeding = new Feeding();
         var application = feeding.Application;
@@ -567,10 +646,11 @@ public class LiveFeedTests
         await application.GiveTradeAsync(ada.User.Id, holds, Feeding.Morning, closed: false);
         await application.GiveTradeAsync(ada.User.Id, futures, Feeding.Morning, closed: false);
 
-        // The screen of one agent (FR-RPT-2): the cycles of the agent that run, its position
-        // with its price, and its equity, which is of what the agent holds at that price.
-        await using var feed = feeding.Open(
-            ada.Connection, page, holds, [LiveSubject.Holdings], LiveShows.Cycle | LiveShows.Position | LiveShows.Team, values: true);
+        // The part of the screen of one agent that stands beside its records (FR-RPT-2): the
+        // position of the agent with what it would make, its equity, and how much of its loss
+        // limits is used. The part works each of them out at the price that it is written
+        // with, so the page is not asked for again when a price is read.
+        await using var feed = feeding.Open(ada.Connection, page, holds, follows: [], LiveShows.Position);
 
         // As the page is written, nothing is followed.
         await feed.ReadAsync(TestContext.Current.CancellationToken);
@@ -583,35 +663,34 @@ public class LiveFeedTests
         await Wait.UntilAsync(() => feeding.Prices.Followed.Count == 1 && page.Shown == 1, "the feed to follow the price of the position");
 
         Assert.Equal([Bitcoin], feeding.Prices.Followed);
-        Assert.Equal(0, page.Asked);
 
-        // The first read of that price: the page was written without it, and asks for itself
-        // again. The price is written to the page over its connection as well.
-        feeding.Prices.Say(Bitcoin, new WatchedPrice(100_250m, Feeding.Morning));
-        await AsksAsync(feeding, page, 1);
-
-        Assert.Equal(100_250m, feed.State.Price!.Price);
-
-        // What is read of it after that is written to the page, and asks for nothing.
-        for (var second = 1; second <= 3; second++)
+        // Each price that is read is written to the page over its connection, the first as
+        // every one after it, with the position that it is valued for.
+        for (var second = 0; second <= 3; second++)
         {
+            var shown = page.Shown;
+
             feeding.Prices.Say(Bitcoin, new WatchedPrice(100_250m + second, Feeding.Morning.AddSeconds(second)));
+            await Wait.UntilAsync(() => page.Shown == shown + 1, $"the page to show the price of second {second}");
+
+            Assert.Equal(100_250m + second, feed.State.Price!.Price);
+            Assert.Equal(2.5m + (second * 0.01m), feed.State.Position!.UnrealizedAt(feed.State.Price.Price));
         }
 
-        await TakenAsync(feeding, ada.User, holds, page);
+        // And the page asked for nothing: no figure of it waits for a request.
         feeding.Clock.Advance(TimeSpan.FromSeconds(5));
-        await TakenAsync(feeding, ada.User, holds, page);
+        await TakenAsync(feeding, ada.User, holds, page, LiveSubject.Holdings);
 
-        Assert.Equal(100_253m, feed.State.Price!.Price);
-        Assert.Equal(1, page.Asked);
+        Assert.Equal(0, page.Asked);
 
         // The price of what the other agent holds is read for someone else: this page is told nothing of it.
         feeding.Prices.Say(BitcoinMark, new WatchedPrice(99_400m, Feeding.Morning.AddSeconds(4)));
-        await TakenAsync(feeding, ada.User, holds, page);
+        await TakenAsync(feeding, ada.User, holds, page, LiveSubject.Holdings);
         feeding.Clock.Advance(TimeSpan.FromSeconds(5));
-        await TakenAsync(feeding, ada.User, holds, page);
+        await TakenAsync(feeding, ada.User, holds, page, LiveSubject.Holdings);
 
-        Assert.Equal(1, page.Asked);
+        Assert.Equal(100_253m, feed.State.Price!.Price);
+        Assert.Equal(0, page.Asked);
         Assert.Null(page.Failed);
 
         // A page that is gone follows nothing.
@@ -632,24 +711,239 @@ public class LiveFeedTests
         // Another agent of its user holds a position, which is nothing of this page.
         await application.GiveTradeAsync(ada.User.Id, other, Feeding.Morning, closed: false);
 
-        await using var feed = feeding.Open(
-            ada.Connection, page, idle, [LiveSubject.Holdings], LiveShows.Cycle | LiveShows.Position | LiveShows.Team, values: true);
+        await using var feed = feeding.Open(ada.Connection, page, idle, follows: [], LiveShows.Position);
 
         feed.Follow();
         await Wait.UntilAsync(() => feeding.Prices.Followed.Count == 1 && page.Shown == 1, "the feed to follow the price of the symbol of the agent");
 
-        // The price of its symbol is followed, for the part of the page that says it, and no other.
+        // The price of its symbol is followed, for the position that the agent may come to hold, and no other.
         Assert.Equal([Bitcoin], feeding.Prices.Followed);
 
         // No figure of an agent that holds nothing is in a price: the price is written to the
         // page, and the page asks for nothing.
         feeding.Prices.Say(Bitcoin, new WatchedPrice(100_250m, Feeding.Morning));
-        await TakenAsync(feeding, ada.User, idle, page);
+        await TakenAsync(feeding, ada.User, idle, page, LiveSubject.Holdings);
         feeding.Clock.Advance(TimeSpan.FromSeconds(5));
-        await TakenAsync(feeding, ada.User, idle, page);
+        await TakenAsync(feeding, ada.User, idle, page, LiveSubject.Holdings);
 
+        Assert.Null(feed.State.Position);
         Assert.Equal(100_250m, feed.State.Price!.Price);
         Assert.Equal(0, page.Asked);
+    }
+
+    [Fact]
+    public async Task A_page_of_one_agent_that_values_what_the_agent_holds_follows_the_one_price_of_its_position_and_asks_for_itself_again_when_that_is_first_read_and_when_it_moves()
+    {
+        using var feeding = new Feeding();
+        var application = feeding.Application;
+        var ada = await feeding.SignedInAsync(Ada);
+        var holds = await application.GiveAgentAsync(ada.User.Id, Feeding.Morning, name: "Holds");
+        var futures = await application.GiveAgentAsync(ada.User.Id, Feeding.Morning, name: "Futures", market: Market.Futures);
+        var page = new StandInPage("/agents/holds/state");
+
+        await application.GiveTradeAsync(ada.User.Id, holds, Feeding.Morning, closed: false);
+        await application.GiveTradeAsync(ada.User.Id, futures, Feeding.Morning, closed: false);
+
+        // A page of one agent that says a figure of the agent which the page itself works out
+        // at a price. The screen of an agent is no such page any more: its side is valued over
+        // its connection. The feed holds this for a page that says so.
+        await using var feed = feeding.Open(
+            ada.Connection, page, holds, [LiveSubject.Holdings], LiveShows.Cycle | LiveShows.Position, values: true);
+
+        // As the page is written, nothing is followed.
+        await feed.ReadAsync(TestContext.Current.CancellationToken);
+        Assert.Empty(feeding.Prices.Followed);
+
+        // Once its connection is made, the price of its own position is followed, once, and
+        // the price of what another agent of its user holds is not.
+        feed.Follow();
+        await Wait.UntilAsync(() => feeding.Prices.Followed.Count == 1 && page.Shown == 1, "the feed to follow the price of the position");
+
+        Assert.Equal([Bitcoin], feeding.Prices.Followed);
+        Assert.Equal(0, page.Asked);
+
+        // The first read of that price: the page was written without it, and asks for itself
+        // again. The price is written to the page over its connection as well.
+        feeding.Prices.Say(Bitcoin, new WatchedPrice(100_250m, Feeding.Morning));
+        await AsksAsync(feeding, page, 1);
+
+        Assert.Equal(100_250m, feed.State.Price!.Price);
+
+        // Read again and unchanged, it is written to the page, and asks for nothing.
+        feeding.Prices.Say(Bitcoin, new WatchedPrice(100_250m, Feeding.Morning.AddSeconds(1)));
+        await TakenAsync(feeding, ada.User, holds, page);
+        feeding.Clock.Advance(TimeSpan.FromSeconds(5));
+        await TakenAsync(feeding, ada.User, holds, page);
+
+        Assert.Equal(1, page.Asked);
+
+        // It moves: the page asks for itself again, as a page of every agent does.
+        feeding.Prices.Say(Bitcoin, new WatchedPrice(100_253m, Feeding.Morning.AddSeconds(6)));
+        await AsksAsync(feeding, page, 2);
+
+        Assert.Equal(100_253m, feed.State.Price!.Price);
+
+        // The price of what the other agent holds is read for someone else: this page is told nothing of it.
+        feeding.Prices.Say(BitcoinMark, new WatchedPrice(99_400m, Feeding.Morning.AddSeconds(7)));
+        await TakenAsync(feeding, ada.User, holds, page);
+        feeding.Clock.Advance(TimeSpan.FromSeconds(5));
+        await TakenAsync(feeding, ada.User, holds, page);
+
+        Assert.Equal(2, page.Asked);
+        Assert.Null(page.Failed);
+
+        // A page that is gone follows nothing.
+        await feed.DisposeAsync();
+        Assert.Empty(feeding.Prices.Followed);
+    }
+
+    [Fact]
+    public async Task A_page_that_reads_something_again_as_time_passes_asks_for_itself_again_each_time_that_its_time_has_come_and_only_while_it_follows()
+    {
+        using var feeding = new Feeding();
+        var ada = await feeding.SignedInAsync(Ada);
+        var anyAgent = Guid.NewGuid();
+        var page = new StandInPage(WebUiModule.CatalogPath);
+        var every = TimeSpan.FromSeconds(15);
+
+        // A page that shows something which no row of its user says the change of, as how the
+        // service stands, or how far a sync of the catalog has come: it follows nothing, and
+        // reads that again every fifteen seconds for as long as it is open (FR-NTF-2).
+        await using var feed = feeding.Open(ada.Connection, page, shows: LiveShows.Cycle, every: (int)every.TotalSeconds);
+        feed.Follow();
+        await TakenAsync(feeding, ada.User, anyAgent, page);
+
+        // Not before its time has come: a millisecond before it, the page has asked for nothing.
+        feeding.Clock.Advance(every - LiveFeed.AsksAfter - TimeSpan.FromMilliseconds(1));
+        await TakenAsync(feeding, ada.User, anyAgent, page);
+        feeding.Clock.Advance(LiveFeed.AsksAfter);
+        await TakenAsync(feeding, ada.User, anyAgent, page);
+
+        Assert.Equal(0, page.Asked);
+
+        // Then it asks for itself again as on a signal: a moment later.
+        feeding.Clock.Advance(TimeSpan.FromMilliseconds(1));
+        await TakenAsync(feeding, ada.User, anyAgent, page);
+        feeding.Clock.Advance(LiveFeed.AsksAfter);
+        await Wait.UntilAsync(() => page.Asked == 1, "the page to ask for itself again when its time has come");
+
+        // And again each time that its time has come, with nothing that anyone did.
+        for (var time = 2; time <= 4; time++)
+        {
+            feeding.Clock.Advance(every - LiveFeed.AsksAfter - TimeSpan.FromMilliseconds(1));
+            await TakenAsync(feeding, ada.User, anyAgent, page);
+
+            Assert.Equal(time - 1, page.Asked);
+
+            feeding.Clock.Advance(TimeSpan.FromMilliseconds(1));
+            await TakenAsync(feeding, ada.User, anyAgent, page);
+            feeding.Clock.Advance(LiveFeed.AsksAfter);
+            await Wait.UntilAsync(() => page.Asked == time, $"the page to ask for itself again the {time}. time that its time has come");
+        }
+
+        // The request that the page makes then is its own, and no activity of its user, as
+        // the feed said to Accounts: a page that reads itself again by the clock does not keep
+        // the session of a browser alive that nobody sits at (NFR-SEC-1). The same request
+        // once more is one that nobody announced.
+        await ada.Browser.AskAgainAsync(page.Address);
+        Assert.Equal(Feeding.Morning, Assert.Single(StoredSession.All(feeding.Application.Database)).LastActiveAt);
+
+        await ada.Browser.AskAgainAsync(page.Address);
+        Assert.Equal(feeding.Clock.GetUtcNow(), Assert.Single(StoredSession.All(feeding.Application.Database)).LastActiveAt);
+
+        // A page whose connection is down is asked nothing, however often its time comes
+        // meanwhile, and asks once when the connection is back.
+        page.IsConnected = false;
+        feeding.Clock.Advance(every * 3);
+        await TakenAsync(feeding, ada.User, anyAgent, page);
+        feeding.Clock.Advance(LiveFeed.AsksAfter);
+        await TakenAsync(feeding, ada.User, anyAgent, page);
+
+        Assert.Equal(4, page.Asked);
+
+        page.IsConnected = true;
+        feed.Connected();
+        await TakenAsync(feeding, ada.User, anyAgent, page);
+        feeding.Clock.Advance(LiveFeed.AsksAfter);
+        await Wait.UntilAsync(() => page.Asked == 5, "the page to ask for itself again once its connection is back");
+
+        feeding.Clock.Advance(TimeSpan.FromSeconds(1));
+        await TakenAsync(feeding, ada.User, anyAgent, page);
+
+        Assert.Equal(5, page.Asked);
+
+        // A page that is gone reads nothing again.
+        await feed.DisposeAsync();
+        feeding.Clock.Advance(every * 3);
+        await Task.Delay(TimeSpan.FromMilliseconds(200), TestContext.Current.CancellationToken);
+
+        Assert.Equal(5, page.Asked);
+        Assert.Null(page.Failed);
+    }
+
+    [Fact]
+    public async Task No_page_asks_for_itself_again_by_the_clock_oftener_than_every_two_seconds_and_one_that_answers_a_form_does_not_at_all()
+    {
+        var request = new DefaultHttpContext().Request;
+        request.Method = "GET";
+        request.Path = "/catalog";
+
+        LiveView Of(TimeSpan? every) =>
+            LiveView.Of(request, agentId: null, [], LiveShows.None, market: null, mode: null, symbol: null, quoteAsset: null, since: 7, every: every);
+
+        // A page says how often, and the request that writes it takes no time under two
+        // seconds: a page that asked oftener would be written all the time.
+        Assert.Equal(2, LiveView.SoonestEvery);
+        Assert.Throws<ArgumentOutOfRangeException>(() => Of(TimeSpan.FromSeconds(1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Of(TimeSpan.FromMilliseconds(1999)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Of(TimeSpan.Zero));
+
+        // It travels as whole seconds, and never as fewer than the page said.
+        Assert.Equal((2, 3, 15), (Of(TimeSpan.FromSeconds(2)).EverySeconds, Of(TimeSpan.FromMilliseconds(2500)).EverySeconds, Of(TimeSpan.FromSeconds(15)).EverySeconds));
+
+        // A page that says none reads nothing again by the clock, and neither does one that
+        // answers a form: what the form answered would be gone from it.
+        Assert.Equal(0, Of(null).EverySeconds);
+
+        request.Method = "POST";
+
+        Assert.Equal(0, Of(TimeSpan.FromSeconds(15)).EverySeconds);
+
+        // What a page follows travels to its connection as text. A feed that is handed less
+        // than two seconds all the same asks every two seconds, and no oftener.
+        using var feeding = new Feeding();
+        var ada = await feeding.SignedInAsync(Ada);
+        var anyAgent = Guid.NewGuid();
+        var page = new StandInPage("/catalog");
+
+        await using var feed = feeding.Open(ada.Connection, page, shows: LiveShows.Cycle, every: 1);
+        feed.Follow();
+        await TakenAsync(feeding, ada.User, anyAgent, page);
+
+        // After one second its time has not come: had it, the page would ask a moment later.
+        feeding.Clock.Advance(TimeSpan.FromSeconds(1));
+        await TakenAsync(feeding, ada.User, anyAgent, page);
+        feeding.Clock.Advance(TimeSpan.FromSeconds(1) - TimeSpan.FromMilliseconds(1));
+        await TakenAsync(feeding, ada.User, anyAgent, page);
+
+        Assert.Equal(0, page.Asked);
+
+        // After two it has.
+        feeding.Clock.Advance(TimeSpan.FromMilliseconds(1));
+        await TakenAsync(feeding, ada.User, anyAgent, page);
+        feeding.Clock.Advance(LiveFeed.AsksAfter);
+        await Wait.UntilAsync(() => page.Asked == 1, "the page to ask for itself again after two seconds");
+
+        // And the next time two seconds after that, not one.
+        feeding.Clock.Advance(TimeSpan.FromSeconds(2) - LiveFeed.AsksAfter - TimeSpan.FromMilliseconds(1));
+        await TakenAsync(feeding, ada.User, anyAgent, page);
+
+        Assert.Equal(1, page.Asked);
+
+        feeding.Clock.Advance(TimeSpan.FromMilliseconds(1));
+        await TakenAsync(feeding, ada.User, anyAgent, page);
+        feeding.Clock.Advance(LiveFeed.AsksAfter);
+        await Wait.UntilAsync(() => page.Asked == 2, "the page to ask for itself again after two more seconds");
     }
 
     [Fact]
@@ -1087,6 +1381,130 @@ public class LiveFeedTests
     }
 
     [Fact]
+    public void The_desk_and_the_side_of_the_screen_of_an_agent_travel_to_its_connection_with_what_the_page_follows()
+    {
+        var request = new DefaultHttpContext().Request;
+        request.Method = "GET";
+        request.Path = "/agents/0191a0c3-6b1c-7c44-9a36-0d4d6a1c2b10/state";
+
+        var agentId = Guid.NewGuid();
+
+        IReadOnlyList<LiveRole> team =
+        [
+            new(Role.MarketAnalyst, "Claude Test (claude-test-model)", "claude", "Claude Test (claude-test-model)"),
+            new(Role.SentimentAnalyst, Model: null),
+            new(Role.Strategist, "gemini-test-model", "gemini", "gemini-test-model"),
+            new(Role.RiskManager, "grok-test-model", "grok", "grok-test-model"),
+        ];
+
+        // The desk of the agent at rest, with everything that a desk carries: a station in each
+        // state, a role without a model, the two stations that are no role, a rule that was
+        // kept, one that was not, and one that does not apply, and a ticket with its stamp.
+        var rest = new DeskView(
+            [
+                new DeskStation(Desks.MarketAnalyst, "Market Analyst", StationState.Done, "Bullish, normal volatility.", "claude", "Claude Test"),
+                new DeskStation(Desks.SentimentAnalyst, "Sentiment Analyst", StationState.Failed, "No valid result."),
+                new DeskStation(Desks.Strategist, "Strategist", StationState.Working, "Calling its model.", "gemini", "gemini-test-model"),
+                new DeskStation(Desks.RiskManager, "Risk Manager", StationState.Idle, "Waiting for the plan.", "grok", "grok-test-model"),
+                new DeskStation(Desks.RiskGuard, "Risk Guard", StationState.Skipped, "Not asked.", Note: "Fixed rules, not AI"),
+                new DeskStation(Desks.Exchange, "Exchange", StationState.Idle, "Nothing to send.", Note: "Binance Futures, Live"),
+            ],
+            "MA-ST:on SA-ST:on ST-RM:flow RM-RG:idle RG-EX:idle",
+            [new DeskRule(true, "The stop-loss is on the losing side."), new DeskRule(false, "The entry is too far."), new DeskRule(null, "No leverage on Spot.")],
+            new DeskTicket(
+                "0191a0c3",
+                Desks.RiskManager,
+                "OPEN LONG",
+                "BTCUSDT 4H",
+                [new DeskCell("Entry", "60,000"), new DeskCell("Stop", "59,000")],
+                "Approved",
+                Tone.Good,
+                Refused: true),
+            "With the Risk Manager");
+
+        var desk = new LiveDesk(
+            new DeskAgent("BTCUSDT", "BTC", Market.Futures, TradingMode.Live, Timeframe.FourHours, Runs: true), rest, "Vetoed", "Running", "Runner is at work");
+
+        // What the screen read of the agent for the part beside its records: money to the last
+        // place, a price, how much of the limits is used, and its figures, one of which leads on.
+        var side = new LiveSide(
+            "USDT",
+            "BTC",
+            Market.Futures,
+            Capital: 1000m,
+            Equity: 991.80000001m,
+            PricedAt: 100_250.5m,
+            new LossLimitUse(DayStartEquity: 1000m, PeakEquity: 1010.25m, DailyLossPercent: 0.82m, DailyLimitPercent: 5m, DrawdownPercent: 1.8267m, DrawdownLimitPercent: 20m),
+            [new SideFigure("Closed trades", "27"), new SideFigure("AI calls, 90 days", "12", "/usage?agent=0191a0c3-6b1c-7c44-9a36-0d4d6a1c2b10")],
+            "Risk per trade is 1.5% of equity.");
+
+        // The screen writes them with two of its parts: the desk with the cycles of the agent
+        // that run (FR-ANI-1), and the side with its position (FR-RPT-2).
+        var shown = LiveView.Of(
+            request, agentId, [], LiveShows.Cycle | LiveShows.Team, Market.Futures, TradingMode.Live, "BTCUSDT", "USDT", since: 7, team: team, desk: desk);
+        var beside = LiveView.Of(request, agentId, [], LiveShows.Position, Market.Futures, TradingMode.Live, "BTCUSDT", "USDT", since: 7, side: side);
+
+        // The framework writes what a page follows into the page as text, and reads it again
+        // as the connection of the page is made: each is the same on the other side, so the
+        // part is written over the connection as it was written with the page.
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var read = JsonSerializer.Deserialize<LiveView>(JsonSerializer.Serialize(shown, options), options);
+
+        Assert.NotNull(read?.Desk);
+        Assert.Null(read.Side);
+        Assert.Equal(team, read.Team);
+        Assert.Equal(desk.Agent, read.Desk.Agent);
+        Assert.Equal((desk.LastOutcome, desk.State, desk.Heading), (read.Desk.LastOutcome, read.Desk.State, read.Desk.Heading));
+        Assert.Equal(rest.Stations, read.Desk.Rest.Stations);
+        Assert.Equal(rest.Rules, read.Desk.Rest.Rules);
+        Assert.Equal((rest.Wires, rest.Dock), (read.Desk.Rest.Wires, read.Desk.Rest.Dock));
+
+        var ticket = Assert.IsType<DeskTicket>(read.Desk.Rest.Ticket);
+
+        Assert.Equal(
+            (rest.Ticket!.Id, rest.Ticket.At, rest.Ticket.Action, rest.Ticket.Tag, rest.Ticket.Stamp, rest.Ticket.StampTone, rest.Ticket.Refused),
+            (ticket.Id, ticket.At, ticket.Action, ticket.Tag, ticket.Stamp, ticket.StampTone, ticket.Refused));
+        Assert.Equal(rest.Ticket.Cells, ticket.Cells);
+
+        read = JsonSerializer.Deserialize<LiveView>(JsonSerializer.Serialize(beside, options), options);
+
+        Assert.NotNull(read?.Side);
+        Assert.Null(read.Desk);
+        Assert.Equal(
+            (side.Asset, side.BaseAsset, side.Market, side.Capital, side.Equity, side.PricedAt, side.Limits, side.LimitsNote),
+            (read.Side.Asset, read.Side.BaseAsset, read.Side.Market, read.Side.Capital, read.Side.Equity, read.Side.PricedAt, read.Side.Limits, read.Side.LimitsNote));
+        Assert.Equal(side.Figures, read.Side.Figures);
+
+        // An agent whose equity is not known has a side that says so, and a desk with no cycle
+        // on it has no ticket and no outcome: nothing stands in their place on the other side.
+        var unknown = LiveView.Of(
+            request,
+            agentId,
+            [],
+            LiveShows.Position,
+            Market.Spot,
+            TradingMode.Demo,
+            "BTCUSDT",
+            "USDT",
+            since: 7,
+            side: side with { Equity = null, PricedAt = null, Limits = null },
+            desk: desk with { Rest = rest with { Ticket = null, Rules = [] }, LastOutcome = null, Heading = null });
+
+        read = JsonSerializer.Deserialize<LiveView>(JsonSerializer.Serialize(unknown, options), options);
+
+        Assert.NotNull(read?.Side);
+        Assert.NotNull(read.Desk);
+        Assert.Equal((null, null, null), (read.Side.Equity, read.Side.PricedAt, read.Side.Limits));
+        Assert.Equal((null, null, null), (read.Desk.Rest.Ticket, read.Desk.LastOutcome, read.Desk.Heading));
+        Assert.Empty(read.Desk.Rest.Rules);
+
+        // A page that hands over neither has none.
+        var plain = LiveView.Of(request, agentId: null, [], LiveShows.None, market: null, mode: null, symbol: null, quoteAsset: null, since: 7);
+
+        Assert.Equal((null, null), (plain.Desk, plain.Side));
+    }
+
+    [Fact]
     public void The_time_zone_of_a_page_travels_to_its_connection_so_that_its_parts_say_a_time_as_the_page_does()
     {
         // A page whose device has said a time zone, in the cookie that the server keeps it in
@@ -1129,13 +1547,14 @@ public class LiveFeedTests
     /// <summary>
     /// Waits until a feed has taken every signal that was raised so far: one more is raised, of
     /// a step of a cycle of its agent, which a feed that shows the cycles answers by writing
-    /// its parts.
+    /// its parts. A feed that shows the position alone answers one of what its agent holds so.
     /// </summary>
-    private static async Task TakenAsync(Feeding feeding, StoredUser user, Guid agentId, StandInPage page)
+    private static async Task TakenAsync(
+        Feeding feeding, StoredUser user, Guid agentId, StandInPage page, LiveSubject answered = LiveSubject.CycleStep)
     {
         var shown = page.Shown;
 
-        feeding.Signals.Raise(user.Id, agentId, LiveSubject.CycleStep);
+        feeding.Signals.Raise(user.Id, agentId, answered);
 
         await Wait.UntilAsync(() => page.Shown > shown, "the feed to take the signals that were raised");
     }

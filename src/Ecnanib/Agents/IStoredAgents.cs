@@ -1,5 +1,6 @@
 using System.Globalization;
 using Ecnanib.Accounts;
+using Ecnanib.Experience;
 using Ecnanib.Platform.Settings;
 using Ecnanib.Shared;
 
@@ -51,16 +52,71 @@ public interface IStoredAgents
     Task<RoleChoices> RoleChoicesAsync(HttpContext request);
 
     /// <summary>
-    /// The models that have a strength score in each role on a market and a timeframe, from
-    /// what the user's own agents did, strongest first, with which of them the user can give a
-    /// role now: what a role is recommended from (FR-TEAM-4). Each says whether its score is of
-    /// Live or of Demo data (FR-EXP-9), and a model without enough samples is not among them
-    /// (FR-EXP-4). It only reads, and asks no provider.
+    /// The models that have a strength score in each role on a market and a timeframe, strongest
+    /// first, with which of them the user can give a role now: what a role is recommended from
+    /// (FR-TEAM-4). Each says whether its score is of Live or of Demo data (FR-EXP-9), and a
+    /// model without enough samples is not among them (FR-EXP-4). It only reads, and asks no
+    /// provider.
     /// </summary>
+    /// <remarks>
+    /// <b>The scores are of the scope that is asked for:</b> of what the user's own agents did,
+    /// or of the platform-wide board, which says a score only where enough users and samples
+    /// contribute, and nothing of one user (FR-EXP-10). The rule is the same for both,
+    /// <see cref="RoleRecommendations"/>: the strongest model of a role that the user's own key
+    /// can use. Whichever scope it is, <see cref="RoleRecommendations.Of(Role, Guid?)"/> says the
+    /// score of the model that a role has, where it has one, which is what a form shows beside
+    /// the model of a role.
+    /// </remarks>
     /// <param name="request">The request of the signed-in user.</param>
     /// <param name="market">The market of the agent.</param>
     /// <param name="timeframe">The timeframe of the agent.</param>
-    Task<RoleRecommendations> RoleRecommendationsAsync(HttpContext request, Market market, Timeframe timeframe);
+    /// <param name="scope">Whose samples the scores are of: the user's own, unless the platform is asked for.</param>
+    Task<RoleRecommendations> RoleRecommendationsAsync(
+        HttpContext request, Market market, Timeframe timeframe, StrengthScope scope = StrengthScope.Own);
+
+    /// <summary>
+    /// Gives each role of an agent the model that it is recommended, in one action (FR-TEAM-4):
+    /// by the scores of the agent's own market and timeframe, in the scope that is asked for. A
+    /// role that is recommended nothing keeps the model that it has, and nothing else of the
+    /// agent changes: not its other settings, not its state, and not its mode.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>It is the team change of the form of an agent,</b> and is held to what holds that: it
+    /// is made under the lock of the account, every model is held to what the user's own key can
+    /// use now (FR-CAT-6, FR-CAT-9), and for an agent in Live it is stored only when its user was
+    /// asked once more (FR-UI-3). It is recorded as the form records the model of a role: the
+    /// log has it, and the audit trail has no event for it (NFR-LOG-7 names none).
+    /// </para>
+    /// <para>
+    /// <b>All of it is stored, or nothing.</b> Where one role cannot be given its model, no role
+    /// is given one, and the answer says what is wrong, role by role.
+    /// </para>
+    /// <para>
+    /// The change applies from the agent's next cycle, in whatever state the agent is
+    /// (FR-AGT-8): it is a change of its user's, and waits for no open position to close.
+    /// </para>
+    /// </remarks>
+    /// <param name="request">The request of the signed-in user.</param>
+    /// <param name="agentId">The agent.</param>
+    /// <param name="scope">Whose samples the scores are of.</param>
+    /// <param name="confirmedForLive">
+    /// Whether the user was asked once more, and confirmed. It counts for an agent in Live, as
+    /// it does where the form of the agent is saved: the model of a role is not stored without
+    /// it (FR-UI-3).
+    /// </param>
+    /// <param name="shown">
+    /// The model that each role was recommended on the page that the user pressed the button
+    /// of, or null when the page says none. Where what is recommended under the lock is something
+    /// else, nothing is stored: a button stores the team that its page showed, and nothing that
+    /// its user did not see.
+    /// </param>
+    Task<ApplyTeamResult> ApplyRecommendedTeamAsync(
+        HttpContext request,
+        Guid agentId,
+        StrengthScope scope,
+        bool confirmedForLive,
+        IReadOnlyDictionary<Role, Guid>? shown = null);
 
     /// <summary>
     /// Creates an agent with what was entered, in Demo and in Draft. A user whose email address
@@ -334,6 +390,54 @@ public sealed record SaveAgentResult(
     /// <summary>What is wrong with what was chosen for the roles, by role. It is empty unless something is.</summary>
     public IReadOnlyDictionary<Role, RoleProblem> RoleProblems { get; } =
         RoleProblems ?? new Dictionary<Role, RoleProblem>();
+}
+
+/// <summary>How giving the roles of an agent their recommended models ended (FR-TEAM-4).</summary>
+public enum ApplyTeamOutcome
+{
+    /// <summary>Every role that was recommended another model has it now. It applies from the agent's next cycle (FR-AGT-8).</summary>
+    Applied,
+
+    /// <summary>No role is recommended another model than it has. Nothing was stored.</summary>
+    NothingToChange,
+
+    /// <summary>The user has no agent of that id.</summary>
+    NotFound,
+
+    /// <summary>
+    /// A role cannot be given the model that it is recommended: the user's own key can no
+    /// longer use it, or it can no longer be selected at all. Nothing was stored, for any role.
+    /// </summary>
+    Invalid,
+
+    /// <summary>
+    /// The agent is in Live, a role would be given another model, and its user was not asked
+    /// once more (FR-UI-3). Nothing was stored.
+    /// </summary>
+    NotConfirmedForLive,
+
+    /// <summary>
+    /// What is recommended is not what the page showed: the scores changed, a role was given
+    /// another model, or the agent was given another market or timeframe meanwhile. Nothing was
+    /// stored, and the page is shown again with what is recommended now.
+    /// </summary>
+    RecommendationChanged,
+}
+
+/// <summary>What giving the roles of an agent their recommended models gave.</summary>
+/// <param name="Outcome">How it ended.</param>
+/// <param name="Changed">The roles that were given another model, in the order of the roles. Empty unless the team was applied.</param>
+/// <param name="Problems">What is wrong with the model that a role is recommended, by role, when something is.</param>
+public sealed record ApplyTeamResult(
+    ApplyTeamOutcome Outcome,
+    IReadOnlyList<Role>? Changed = null,
+    IReadOnlyDictionary<Role, RoleProblem>? Problems = null)
+{
+    /// <summary>The roles that were given another model, in the order of the roles. It is empty unless the team was applied.</summary>
+    public IReadOnlyList<Role> Changed { get; } = Changed ?? [];
+
+    /// <summary>What is wrong with the model that a role is recommended, by role. It is empty unless something is.</summary>
+    public IReadOnlyDictionary<Role, RoleProblem> Problems { get; } = Problems ?? new Dictionary<Role, RoleProblem>();
 }
 
 /// <summary>How deleting an agent ended.</summary>

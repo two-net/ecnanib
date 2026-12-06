@@ -15,86 +15,109 @@
     experience record, which the catalog links each model to (FR-CAT-10): the track record of
     the model from the closed trades of the user who is signed in, in each role and in any role,
     filterable by market, timeframe, mode, and period (FR-EXP-2). It shows one mode, as a badge
-    under its heading, and leads to the other: Demo and Live are never added up (FR-EXP-9,
+    beside its heading, and leads to the other: Demo and Live are never added up (FR-EXP-9,
     FR-BIN-11). It states what the figures cannot tell whatever it has to show (FR-EXP-11).
     Under the records it shows the strength score of the model in each role, market, and
     timeframe, in the same mode, with its formula (FR-EXP-3, FR-EXP-4). A model is named by its
     id in the catalog, and a path that names none is answered with "not found", as an address is
     that names a choice which there is not. A model is never deleted, so the page of one that
     its provider no longer offers stays, and so does the page of one that no trade of the user
-    counts for: it says so. The records are asked for by owner. Its texts are in ExperiencePages.
+    counts for: it says so. The records are asked for by owner.
+
+    The head of the page names the model, with its mark and the badge of the mode, and leads
+    back to the experience screen. The records stand in a panel, and the strength scores in a
+    second one, each with what is to be known about its figures as the fine print under them.
+    Its texts are in ExperiencePages.
 *@
 
 @if (_model is not null && _view is not null && _strengths is not null && _filter is not null)
 {
     var scope = _view.Scope;
+    var name = CatalogPages.NameOf(_model);
 
-    <PageTitle>@ExperiencePages.TitleOf(CatalogPages.NameOf(_model))</PageTitle>
+    <PageTitle>@ExperiencePages.TitleOf(name)</PageTitle>
 
-    <h1>@ExperiencePages.TitleOf(CatalogPages.NameOf(_model))</h1>
+    <PageHead>
+        <Crumb>
+            <a href="@ExperiencePages.Path(_filter with { Role = null })">@ExperiencePages.Title</a>
+        </Crumb>
+        <Heading>
+            <div class="row">
+                <ProviderChip Provider="@_model.Provider" Model="@name" />
+                <h1>@ExperiencePages.TitleOf(name)</h1>
+                <ModeBadge Mode="@scope.Mode" />
+            </div>
 
-    <p>@ExperiencePages.BadgeLabel <ModeBadge Mode="@scope.Mode" /> @ExperiencePages.ModeExplained(scope) @ExperiencePages.NeverAddedUp <a href="@ExperiencePages.ModelPath(_model.Id, _filter with { Mode = ExperiencePages.OtherThan(scope.Mode) })">@ExperiencePages.OtherModeLink(scope)</a></p>
-
-    <p>@ExperiencePages.ModelOfProvider(_model.ProviderName) <code>@_model.Identifier</code>.</p>
-
-    <p>@ExperiencePages.StatusInCatalog(CatalogPages.Status(_model, Times))</p>
-
-    <ExperienceNotes />
+            <p class="sub">@ExperiencePages.ModelOfProvider(_model.ProviderName) <code>@_model.Identifier</code>. @ExperiencePages.StatusInCatalog(CatalogPages.Status(_model, Times))</p>
+        </Heading>
+        <ChildContent>
+            <a class="btn" href="@WebUiModule.CatalogPath">@ExperiencePages.BackToCatalogLink</a>
+        </ChildContent>
+    </PageHead>
 
     <ExperienceFilter Action="@WebUiModule.ModelExperiencePath(_model.Id)" Filter="@_filter" WithRole="false" />
 
-    <p>@ExperiencePages.PeriodExplained(scope, Times) @ExperiencePages.CountsForModel</p>
-
-    @if (ExperiencePages.Awaiting(scope) is { } awaiting)
-    {
-        <p role="note">@awaiting</p>
-    }
-
-    @if (ExperiencePages.WithoutR(scope) is { } withoutR)
-    {
-        <p role="note">@withoutR</p>
-    }
-
-    <h2 id="model-experience-roles">@ExperiencePages.ByRoleHeading</h2>
-
-    @if (scope.Trades == 0)
-    {
-        <p>@ExperiencePages.NoTradesOfModel(scope)</p>
-    }
-    else
-    {
-        @* The table is wider than a narrow screen, so it scrolls by itself, also by keyboard. *@
-        <div class="track-records" role="region" aria-labelledby="model-experience-roles" tabindex="0">
-            <table>
-                <caption>@ExperiencePages.RolesCaption(scope.Mode)</caption>
-                <thead>
-                    <tr>
-                        <th scope="col">@ExperiencePages.RoleHeading</th>
-                        <TrackRecordHeadings />
-                    </tr>
-                </thead>
-                <tbody>
-                    @foreach (var role in _view.Roles)
-                    {
-                        <tr>
-                            <th scope="row">@ExperiencePages.NameOf(role.Role)</th>
-                            <TrackRecordCells Record="@role.Record" />
-                        </tr>
-                    }
-                </tbody>
-            </table>
+    <div class="stack mt-14">
+        @* Which mode the page shows, and why, with what leads to the other one. *@
+        <div class="note">
+            <Icon Of="IconName.Info" />
+            <span>@ExperiencePages.ModeExplained(scope) @ExperiencePages.NeverAddedUp <a href="@ExperiencePages.ModelPath(_model.Id, _filter with { Mode = ExperiencePages.OtherThan(scope.Mode) })">@ExperiencePages.OtherModeLink(scope)</a></span>
         </div>
 
-        <p>@ExperiencePages.EstimatesExplained</p>
-    }
+        @if (ExperiencePages.Awaiting(scope) is { } awaiting)
+        {
+            <div class="note" role="note"><Icon Of="IconName.Info" /><span>@awaiting</span></div>
+        }
 
-    <p>@ExperiencePages.FollowsPositions</p>
+        @if (ExperiencePages.WithoutR(scope) is { } withoutR)
+        {
+            <div class="note" role="note"><Icon Of="IconName.Info" /><span>@withoutR</span></div>
+        }
 
-    <RoleStrengthsTable View="@_strengths" Filter="@_filter" HeadingId="model-experience-strengths" WithModel="false" />
+        <section class="panel">
+            <div class="panel-h">
+                <h2 id="model-experience-roles">@ExperiencePages.ByRoleHeading</h2>
+                <span class="fine">@ExperiencePages.PeriodExplained(scope, Times)</span>
+            </div>
 
-    <p><a href="@ExperiencePages.Path(_filter with { Role = null })">@ExperiencePages.OfEveryModelLink</a></p>
+            @if (scope.Trades == 0)
+            {
+                <div class="empty">@ExperiencePages.NoTradesOfModel(scope)</div>
 
-    <p><a href="@WebUiModule.CatalogPath">@ExperiencePages.BackToCatalogLink</a></p>
+                <p class="fine pf">@ExperiencePages.CountsForModel @ExperiencePages.FollowsPositions</p>
+            }
+            else
+            {
+                @* The table is wider than a narrow screen, so it scrolls by itself, also by keyboard. *@
+                <div class="tblw" role="region" aria-labelledby="model-experience-roles" tabindex="0">
+                    <table class="tbl">
+                        <caption class="visually-hidden">@ExperiencePages.RolesCaption(scope.Mode)</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col">@ExperiencePages.RoleHeading</th>
+                                <TrackRecordHeadings />
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var role in _view.Roles)
+                            {
+                                <tr>
+                                    <th scope="row">@ExperiencePages.NameOf(role.Role)</th>
+                                    <TrackRecordCells Record="@role.Record" />
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+
+                <p class="fine pf">@ExperiencePages.CountsForModel @ExperiencePages.EstimatesExplained @ExperiencePages.FollowsPositions</p>
+            }
+
+            <ExperienceNotes />
+        </section>
+
+        <RoleStrengthsTable View="@_strengths" Filter="@_filter" HeadingId="model-experience-strengths" WithModel="false" />
+    </div>
 }
 
 @code {

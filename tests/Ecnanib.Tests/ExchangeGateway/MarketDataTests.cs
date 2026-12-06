@@ -7,9 +7,9 @@ using Microsoft.Extensions.DependencyInjection;
 namespace Ecnanib.Tests.ExchangeGateway;
 
 /// <summary>
-/// The gateway reads the market data of Binance: candles, prices, and the rules of the symbols,
-/// and on the Futures market also the mark price, the funding rate, and the open interest
-/// (FR-BIN-3). Each is read with a call of Binance's public API that needs no credential, at the
+/// The gateway reads the market data of Binance: candles, prices, the statistics of a day, and
+/// the rules of the symbols, and on the Futures market also the mark price, the funding rate, and
+/// the open interest (FR-BIN-3). Each is read with a call of Binance's public API that needs no credential, at the
 /// address of its market in its environment (FR-BIN-1, FR-BIN-2), and an answer reads in whole
 /// or is a failure. Only closed candles are given (FR-CYC-1). That it is read once and shared is
 /// in <see cref="MarketDataSharingTests"/>, and for how long it is held in
@@ -186,6 +186,94 @@ public class MarketDataTests
 
     [Theory]
     [MemberData(nameof(BinanceCalls.MarketsAndEnvironments), MemberType = typeof(BinanceCalls))]
+    public async Task The_statistics_of_a_day_of_a_symbol_are_read_at_the_address_of_its_market(Market market, TradingMode mode)
+    {
+        var binance = BinanceCalls.ThatAnswers();
+        using var application = BinanceCalls.Behind(binance);
+        var data = application.Services.GetRequiredService<IExchangeMarketData>();
+
+        // To the digit: the price that the symbol last traded at, how far that is from the
+        // price of 24 hours before, which is below zero when the price fell, the same in
+        // percent, the highest and the lowest price, and how much was traded, in both assets.
+        Assert.Equal(
+            market == Market.Spot
+                ? new ExchangeTicker(
+                    ExchangeCallOutcome.Succeeded,
+                    LastPrice: 104250.01m,
+                    Change: -1250.99m,
+                    ChangePercent: -1.186m,
+                    High: 106012.34m,
+                    Low: 103800.1m,
+                    BaseVolume: 15012.80199m,
+                    QuoteVolume: 1574543210.4711063m,
+                    ReadAt: BinanceCalls.Now)
+                : new ExchangeTicker(
+                    ExchangeCallOutcome.Succeeded,
+                    LastPrice: 104251.7m,
+                    Change: 1112.7m,
+                    ChangePercent: 1.079m,
+                    High: 104985m,
+                    Low: 102200.1m,
+                    BaseVolume: 139557.816m,
+                    QuoteVolume: 14434878756.24m,
+                    ReadAt: BinanceCalls.Now),
+            await data.GetTickerAsync(market, mode, Symbol, TestContext.Current.CancellationToken));
+
+        // One call, for the one symbol: asked without one, Binance answers for every symbol of
+        // the market, at many times the weight.
+        var call = Assert.Single(binance.Calls);
+        Assert.Equal(
+            $"GET {BinanceCalls.AddressOf(market, mode)}/{(market == Market.Spot ? "api/v3/ticker/24hr" : "fapi/v1/ticker/24hr")}",
+            $"{call.Method} {call.Endpoint}");
+        Assert.Equal([("symbol", Symbol)], call.Query);
+        Assert.False(call.Headers.ContainsKey("X-MBX-APIKEY"));
+        Assert.Null(call.Body);
+    }
+
+    [Theory]
+
+    // Not what Binance sends, a figure that is a number and not text, one that is missing, and
+    // a symbol that has not traded, which has no price that it last traded at.
+    [InlineData("""[ { "symbol": "BTCUSDT", "lastPrice": "104250.01" } ]""")]
+    [InlineData("""{ "symbol": "BTCUSDT", "price": "104250.01" }""")]
+    [InlineData(
+        """
+        { "lastPrice": 104250.01, "priceChange": "-1250.99", "priceChangePercent": "-1.186", "highPrice": "106012.34",
+          "lowPrice": "103800.10", "volume": "15012.8", "quoteVolume": "1574543210.47" }
+        """)]
+    [InlineData(
+        """
+        { "lastPrice": "104250.01", "priceChange": "-1250.99", "priceChangePercent": "-1.186", "highPrice": "106012.34",
+          "lowPrice": "103800.10", "volume": "15012.8" }
+        """)]
+    [InlineData(
+        """
+        { "lastPrice": "104250.01", "priceChange": "down", "priceChangePercent": "-1.186", "highPrice": "106012.34",
+          "lowPrice": "103800.10", "volume": "15012.8", "quoteVolume": "1574543210.47" }
+        """)]
+    [InlineData(
+        """
+        { "lastPrice": "0.00000000", "priceChange": "0.00000000", "priceChangePercent": "0.000", "highPrice": "0.00000000",
+          "lowPrice": "0.00000000", "volume": "0.00000000", "quoteVolume": "0.00000000" }
+        """)]
+    public async Task Statistics_of_a_day_that_do_not_read_in_whole_are_a_failure_and_no_part_of_them_is_given(string answer)
+    {
+        var binance = new StandInSystem(_ => StandInSystem.Json(HttpStatusCode.OK, answer));
+        using var application = BinanceCalls.Behind(binance);
+        var data = application.Services.GetRequiredService<IExchangeMarketData>();
+
+        foreach (var market in new[] { Market.Spot, Market.Futures })
+        {
+            Assert.Equal(
+                new ExchangeTicker(ExchangeCallOutcome.Failed, null, null, null, null, null, null, null, null),
+                await data.GetTickerAsync(market, TradingMode.Live, Symbol, TestContext.Current.CancellationToken));
+        }
+
+        Assert.Equal(2, application.Events().Count(written => written.Area == BinanceCalls.GatewayArea && written.Text("Reason") == "NotExpected"));
+    }
+
+    [Theory]
+    [MemberData(nameof(BinanceCalls.MarketsAndEnvironments), MemberType = typeof(BinanceCalls))]
     public async Task The_symbols_of_a_market_are_read_with_one_call_for_all_of_them(Market market, TradingMode mode)
     {
         var binance = BinanceCalls.ThatAnswers();
@@ -336,14 +424,16 @@ public class MarketDataTests
         using var application = BinanceCalls.Behind(binance);
         var data = application.Services.GetRequiredService<IExchangeMarketData>();
 
-        // A funding rate below zero is one at which shorts pay longs. The next funding is at 16:00.
+        // A funding rate below zero is one at which shorts pay longs. The next funding is at
+        // 16:00. The index price, which the mark price is held to, comes with the same answer.
         Assert.Equal(
             new ExchangeMarkPrice(
                 ExchangeCallOutcome.Succeeded,
                 MarkPrice: 104250.64871234m,
                 FundingRate: -0.00003m,
                 NextFundingAt: new DateTimeOffset(2026, 11, 15, 16, 0, 0, TimeSpan.Zero),
-                ReadAt: BinanceCalls.Now),
+                ReadAt: BinanceCalls.Now,
+                IndexPrice: 104262.13871795m),
             await data.GetMarkPriceAsync(mode, Symbol, TestContext.Current.CancellationToken));
 
         var call = Assert.Single(binance.Calls);
@@ -351,6 +441,25 @@ public class MarketDataTests
         Assert.Equal([("symbol", Symbol)], call.Query);
         Assert.False(call.Headers.ContainsKey("X-MBX-APIKEY"));
         Assert.Null(call.Body);
+    }
+
+    [Theory]
+    [InlineData("""{ "markPrice": "104250.64871234", "lastFundingRate": "-0.00003000", "nextFundingTime": 1794758400000 }""")]
+    [InlineData("""{ "markPrice": "104250.64871234", "indexPrice": "", "lastFundingRate": "-0.00003000", "nextFundingTime": 1794758400000 }""")]
+    [InlineData("""{ "markPrice": "104250.64871234", "indexPrice": 104262.1, "lastFundingRate": "-0.00003000", "nextFundingTime": 1794758400000 }""")]
+    [InlineData("""{ "markPrice": "104250.64871234", "indexPrice": "0", "lastFundingRate": "-0.00003000", "nextFundingTime": 1794758400000 }""")]
+    public async Task A_mark_price_without_an_index_price_is_a_mark_price_all_the_same(string answer)
+    {
+        var binance = new StandInSystem(_ => StandInSystem.Json(HttpStatusCode.OK, answer));
+        using var application = BinanceCalls.Behind(binance);
+        var data = application.Services.GetRequiredService<IExchangeMarketData>();
+
+        // What values a position and triggers its protection goes by the mark price: an answer
+        // that leaves out what only a page shows fails nothing.
+        var read = await data.GetMarkPriceAsync(TradingMode.Live, Symbol, TestContext.Current.CancellationToken);
+
+        Assert.Equal((ExchangeCallOutcome.Succeeded, 104250.64871234m, -0.00003m), (read.Outcome, read.MarkPrice, read.FundingRate));
+        Assert.Null(read.IndexPrice);
     }
 
     [Theory]
@@ -437,6 +546,9 @@ public class MarketDataTests
             Assert.Equal(
                 new ExchangePrice(outcome, null, null),
                 await data.GetPriceAsync(market, TradingMode.Demo, Symbol, TestContext.Current.CancellationToken));
+            Assert.Equal(
+                new ExchangeTicker(outcome, null, null, null, null, null, null, null, null),
+                await data.GetTickerAsync(market, TradingMode.Demo, Symbol, TestContext.Current.CancellationToken));
         }
 
         Assert.Equal(
@@ -471,6 +583,7 @@ public class MarketDataTests
         // market has, which are those that an agent may trade, are without it.
         await Assert.ThrowsAsync<ArgumentException>(
             () => data.GetCandlesAsync(Market.Spot, TradingMode.Live, feeSymbol, CandleInterval.OneHour, cancellationToken));
+        await Assert.ThrowsAsync<ArgumentException>(() => data.GetTickerAsync(Market.Spot, TradingMode.Live, feeSymbol, cancellationToken));
         await Assert.ThrowsAsync<ArgumentException>(() => data.GetMarkPriceAsync(TradingMode.Live, feeSymbol, cancellationToken));
         await Assert.ThrowsAsync<ArgumentException>(() => data.GetOpenInterestAsync(TradingMode.Live, feeSymbol, cancellationToken));
 
@@ -501,6 +614,7 @@ public class MarketDataTests
             Assert.DoesNotContain("ETHUSDT", refused.Message);
 
             await Assert.ThrowsAsync<ArgumentException>(() => data.GetPriceAsync(Market.Futures, TradingMode.Demo, symbol, cancellationToken));
+            await Assert.ThrowsAsync<ArgumentException>(() => data.GetTickerAsync(Market.Spot, TradingMode.Demo, symbol, cancellationToken));
             await Assert.ThrowsAsync<ArgumentException>(() => data.GetMarkPriceAsync(TradingMode.Live, symbol, cancellationToken));
             await Assert.ThrowsAsync<ArgumentException>(() => data.GetOpenInterestAsync(TradingMode.Demo, symbol, cancellationToken));
         }
@@ -515,6 +629,8 @@ public class MarketDataTests
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
             () => data.GetCandlesAsync(Market.Spot, TradingMode.Live, Symbol, (CandleInterval)7, cancellationToken));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => data.GetPriceAsync((Market)7, TradingMode.Live, Symbol, cancellationToken));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => data.GetTickerAsync((Market)7, TradingMode.Live, Symbol, cancellationToken));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => data.GetTickerAsync(Market.Futures, (TradingMode)7, Symbol, cancellationToken));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => data.GetSymbolsAsync((Market)7, TradingMode.Live, cancellationToken));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => data.GetSymbolsAsync(Market.Futures, (TradingMode)7, cancellationToken));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => data.GetMarkPriceAsync((TradingMode)7, Symbol, cancellationToken));
@@ -534,23 +650,27 @@ public class MarketDataTests
         int Used(Market market) =>
             limits.Usage().Single(limit => limit.Name == market.ToString() && limit.Environment == TradingMode.Live).Used;
 
-        // On the Spot market: candles 2, a price 2, and the symbols 20.
+        // On the Spot market: candles 2, a price 2, the statistics of a day 2, and the symbols 20.
         await data.GetCandlesAsync(Market.Spot, TradingMode.Live, Symbol, CandleInterval.OneDay, TestContext.Current.CancellationToken);
         Assert.Equal(2, Used(Market.Spot));
         await data.GetPriceAsync(Market.Spot, TradingMode.Live, Symbol, TestContext.Current.CancellationToken);
         Assert.Equal(4, Used(Market.Spot));
+        await data.GetTickerAsync(Market.Spot, TradingMode.Live, Symbol, TestContext.Current.CancellationToken);
+        Assert.Equal(6, Used(Market.Spot));
         await data.GetSymbolsAsync(Market.Spot, TradingMode.Live, TestContext.Current.CancellationToken);
-        Assert.Equal(24, Used(Market.Spot));
+        Assert.Equal(26, Used(Market.Spot));
 
         // On the Futures market: candles 2, which is what Binance counts for 499 rows, and 1
-        // for each of a price, the symbols, the mark price, and the open interest.
+        // for each of a price, the statistics of a day, the symbols, the mark price, and the
+        // open interest.
         await data.GetCandlesAsync(Market.Futures, TradingMode.Live, Symbol, CandleInterval.OneDay, TestContext.Current.CancellationToken);
         Assert.Equal(2, Used(Market.Futures));
         await data.GetPriceAsync(Market.Futures, TradingMode.Live, Symbol, TestContext.Current.CancellationToken);
+        await data.GetTickerAsync(Market.Futures, TradingMode.Live, Symbol, TestContext.Current.CancellationToken);
         await data.GetSymbolsAsync(Market.Futures, TradingMode.Live, TestContext.Current.CancellationToken);
         await data.GetMarkPriceAsync(TradingMode.Live, Symbol, TestContext.Current.CancellationToken);
         await data.GetOpenInterestAsync(TradingMode.Live, Symbol, TestContext.Current.CancellationToken);
-        Assert.Equal(6, Used(Market.Futures));
+        Assert.Equal(7, Used(Market.Futures));
 
         // The other environment has budgets of its own, of which nothing is used.
         Assert.All(limits.Usage().Where(limit => limit.Environment == TradingMode.Demo), limit => Assert.Equal(0, limit.Used));
@@ -624,10 +744,21 @@ public class MarketDataTests
         Assert.Throws<ArgumentException>(() => new ExchangePrice(ExchangeCallOutcome.Succeeded, 1.5m, null));
         Assert.Throws<ArgumentException>(() => new ExchangePrice(ExchangeCallOutcome.Failed, 1.5m, null));
 
+        Assert.Equal(-1.186m, new ExchangeTicker(ExchangeCallOutcome.Succeeded, 1.5m, -0.5m, -1.186m, 2m, 1m, 10m, 15m, at).ChangePercent);
+        Assert.Throws<ArgumentException>(() => new ExchangeTicker(ExchangeCallOutcome.Succeeded, 1.5m, -0.5m, null, 2m, 1m, 10m, 15m, at));
+        Assert.Throws<ArgumentException>(() => new ExchangeTicker(ExchangeCallOutcome.Succeeded, 1.5m, -0.5m, -1.186m, 2m, 1m, 10m, 15m, null));
+        Assert.Throws<ArgumentException>(() => new ExchangeTicker(ExchangeCallOutcome.Failed, 1.5m, null, null, null, null, null, null, null));
+        Assert.Throws<ArgumentException>(() => new ExchangeTicker(ExchangeCallOutcome.RateLimited, null, null, null, null, null, null, 15m, null));
+
         Assert.Equal(at, new ExchangeMarkPrice(ExchangeCallOutcome.Succeeded, 1.5m, -0.0001m, at, at).NextFundingAt);
         Assert.Throws<ArgumentException>(() => new ExchangeMarkPrice(ExchangeCallOutcome.Succeeded, 1.5m, null, at, at));
         Assert.Throws<ArgumentException>(() => new ExchangeMarkPrice(ExchangeCallOutcome.Succeeded, 1.5m, 0m, null, at));
         Assert.Throws<ArgumentException>(() => new ExchangeMarkPrice(ExchangeCallOutcome.TimedOut, null, null, at, null));
+
+        // The index price is there when the exchange said one, with a read that succeeded alone.
+        Assert.Null(new ExchangeMarkPrice(ExchangeCallOutcome.Succeeded, 1.5m, -0.0001m, at, at).IndexPrice);
+        Assert.Equal(1.6m, new ExchangeMarkPrice(ExchangeCallOutcome.Succeeded, 1.5m, -0.0001m, at, at, 1.6m).IndexPrice);
+        Assert.Throws<ArgumentException>(() => new ExchangeMarkPrice(ExchangeCallOutcome.Failed, null, null, null, null, 1.6m));
 
         Assert.Equal(0m, new ExchangeOpenInterest(ExchangeCallOutcome.Succeeded, 0m, at).OpenInterest);
         Assert.Throws<ArgumentException>(() => new ExchangeOpenInterest(ExchangeCallOutcome.Failed, 10m, null));

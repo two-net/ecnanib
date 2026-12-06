@@ -18,7 +18,13 @@ namespace Ecnanib.Tests.Performance;
 /// The measure is the one that the operator status screen shows, so this is what an operator
 /// reads of a service that runs. How the screens answer while the cycles of 500 agents run is in
 /// <see cref="LoadTests"/>.
+/// <para>
+/// It runs while no other test does: beside the thousands of tests of this assembly, what the
+/// measure would say is how busy the machine of the tests is, and not how long the application
+/// takes.
+/// </para>
 /// </remarks>
+[Collection(MeasuredAloneCollection.Name)]
 public class ScreenResponseTests
 {
     /// <summary>
@@ -86,4 +92,14 @@ public class ScreenResponseTests
 
     private static string Said(AnswerTimes times) =>
         times.BeyondLongest ? "more than a minute" : $"{times.Percentile?.TotalMilliseconds} ms";
+}
+
+/// <summary>
+/// Tests that measure how long the application takes to answer. The processors belong to the
+/// whole test process, so these tests do not run alongside any other.
+/// </summary>
+[CollectionDefinition(Name, DisableParallelization = true)]
+public sealed class MeasuredAloneCollection
+{
+    public const string Name = "Measured alone";
 }

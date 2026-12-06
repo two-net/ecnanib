@@ -1,147 +1,584 @@
 @attribute [Route(WebUiModule.ExperiencePath)]
 @attribute [Authorize]
 @using Ecnanib.Accounts
+@using Ecnanib.Agents
+@using Ecnanib.Catalog
 @using Ecnanib.Experience
+@using Ecnanib.Platform.Settings
+@using Ecnanib.Shared
 @using Ecnanib.WebUi.Pages.Agents
 @using Ecnanib.WebUi.Pages.Catalog
 @inject ITrackRecords Records
 @inject IRoleStrengths Strengths
+@inject IBoardRecords Board
+@inject IBoardStrengths BoardStrengths
+@inject IBoardContribution Contribution
+@inject IStoredAgents Agents
+@inject ExperienceSettings Settings
 @inject NavigationManager Navigation
 
 @*
-    Rendered on the server for each request, and never interactive. The experience screen: the
-    track record of each AI provider and of each model, from the closed trades of the user who
-    is signed in, filterable by role, market, timeframe, mode, and period (FR-EXP-2, FR-UI-2).
-    Demo and Live are never added up: the screen shows one mode, as a badge under its heading,
-    says why it is that one, and leads to the other (FR-EXP-9, FR-BIN-11). It states what the
-    figures cannot tell whatever it has to show (FR-EXP-11). Under the records it shows the
-    strength score of each model in each role, market, and timeframe, in the same mode and by the
-    same filter, with its formula (FR-EXP-3, FR-EXP-4). The filter is in the address, and an
-    address that names a choice which there is not is answered with "not found". The records
-    are asked for by owner, and a model is named by the catalog, which is the same for everyone.
-    Its texts are in ExperiencePages.
+    Rendered on the server for each request, and never interactive. The experience screen
+    (FR-UI-2): how each model has done in one role, as its strength, which is the measure of the
+    role damped toward zero for a small sample, with the formula (FR-EXP-3, FR-EXP-4); the
+    recommended team of one agent, which one press applies (FR-TEAM-4); and under them the track
+    record of each AI provider and of each model (FR-EXP-2), and the strength scores themselves,
+    each of one market and one timeframe.
+
+    The screen has two scopes. "You" is of what the agents of the user who is signed in did, and
+    of nothing of anyone else (NFR-SEC-3). "Platform" is the platform-wide board (FR-EXP-10): the
+    same figures from what the agents of every user who has not left the board did, where enough
+    users and samples contribute. A row that too few contribute to is in no answer, so it is not
+    on the page at all, and neither is a number of what is left out. The scope shows no user, no
+    agent of anyone else, no balance, and no single trade, and a model leads nowhere there: the
+    page of a model is of the reader's own trades. A form of the scope leaves the board, or comes
+    back to it: that is the choice of the user who is signed in, and of nobody else.
+
+    The screen shows one mode, Demo unless its address asks for Live, and leads to the other:
+    nothing of one mode is on the page of the other, and the two are never added up (FR-EXP-9,
+    FR-BIN-11). The recommended team alone goes by the rule of a recommendation, Live data where
+    there is enough and otherwise Demo data, and says of each score which it is.
+
+    A row of the table of strength adds up every market or every timeframe that is left open,
+    which goes beyond the strength score of the specification, and says so. The rows are in the
+    order of the providers and the models, and never of a strength: the screen ranks nothing, and
+    the bar and the figure of a row say its strength. A row below the minimum sample says "Not
+    enough data", with no bar and no figure.
+
+    Everything that the screen shows is in its address, and every choice is a link or a form
+    that asks for the screen by an address, so it works before a script runs. An address that
+    names what there is not, or an agent that is none of the user's, is answered with "not
+    found". The one form that changes an agent is the button of the recommended team: it carries
+    the team that the page showed, so that it stores what its user saw or nothing, and for an
+    agent in Live it asks once more, with a box to tick (FR-UI-3). It answers with the screen
+    again, by its address, with a notice of what it did, or with why it did nothing (NFR-USA-2).
+    The forms are on the page whenever one is posted, whatever the screen would show by then.
+
+    It states what the figures cannot tell whatever it has to show (FR-EXP-11). See
+    docs/experience.md. Its texts are in ExperiencePages, and those of the platform in BoardPages.
 *@
 
-@if (_view is not null && _strengths is not null && _filter is not null)
+@if (_shown && _view is { } view)
 {
-    var scope = _view.Scope;
+    var platform = view.Scope == StrengthScope.Platform;
 
     <PageTitle>@ExperiencePages.Title</PageTitle>
 
-    <h1>@ExperiencePages.Title</h1>
-
-    <p>@ExperiencePages.BadgeLabel <ModeBadge Mode="@scope.Mode" /> @ExperiencePages.ModeExplained(scope) @ExperiencePages.NeverAddedUp <a href="@ExperiencePages.Path(_filter with { Mode = ExperiencePages.OtherThan(scope.Mode) })">@ExperiencePages.OtherModeLink(scope)</a></p>
-
-    <p>@ExperiencePages.Explained</p>
-
-    <ExperienceNotes />
-
-    <ExperienceFilter Action="@WebUiModule.ExperiencePath" Filter="@_filter" />
-
-    <p>@ExperiencePages.PeriodExplained(scope, Times) @ExperiencePages.CountsFor(_filter.Role)</p>
-
-    @if (ExperiencePages.Awaiting(scope) is { } awaiting)
-    {
-        <p role="note">@awaiting</p>
-    }
-
-    @if (ExperiencePages.WithoutR(scope) is { } withoutR)
-    {
-        <p role="note">@withoutR</p>
-    }
-
-    <h2 id="experience-providers">@ExperiencePages.ByProviderHeading</h2>
-
-    @if (_view.Providers.Count == 0)
-    {
-        <p>@ExperiencePages.NoTrades(scope)</p>
-    }
-    else
-    {
-        @* The table is wider than a narrow screen, so it scrolls by itself, also by keyboard. *@
-        <div class="track-records" role="region" aria-labelledby="experience-providers" tabindex="0">
-            <table>
-                <caption>@ExperiencePages.ProvidersCaption(scope.Mode)</caption>
-                <thead>
-                    <tr>
-                        <th scope="col">@CatalogPages.ProviderHeading</th>
-                        <TrackRecordHeadings />
-                    </tr>
-                </thead>
-                <tbody>
-                    @foreach (var provider in _view.Providers)
-                    {
-                        <tr>
-                            <th scope="row">@provider.ProviderName</th>
-                            <TrackRecordCells Record="@provider.Record" />
-                        </tr>
-                    }
-                </tbody>
-            </table>
+    <PageHead Title="@ExperiencePages.Title" Sub="@ExperiencePages.Sub">
+        <div class="seg" id="x-mode" role="group" aria-label="@ExperiencePages.ModeLabel">
+            @foreach (var mode in Modes)
+            {
+                <a href="@ExperiencePages.PathOf(view with { Mode = mode })" aria-current="@(mode == view.Mode ? "page" : null)">@AgentPages.NameOf(mode)</a>
+            }
         </div>
-    }
+    </PageHead>
 
-    <h2 id="experience-models">@ExperiencePages.ByModelHeading</h2>
-
-    @if (_view.Models.Count == 0)
-    {
-        <p>@ExperiencePages.NoTrades(scope)</p>
-    }
-    else
-    {
-        <div class="track-records" role="region" aria-labelledby="experience-models" tabindex="0">
-            <table>
-                <caption>@ExperiencePages.ModelsCaption(scope.Mode)</caption>
-                <thead>
-                    <tr>
-                        <th scope="col">@CatalogPages.ModelHeading</th>
-                        <th scope="col">@CatalogPages.ProviderHeading</th>
-                        <TrackRecordHeadings />
-                    </tr>
-                </thead>
-                <tbody>
-                    @foreach (var model in _view.Models)
-                    {
-                        <tr>
-                            @* The page of the model says its record by role, for the same trades. *@
-                            <th scope="row"><a href="@ExperiencePages.ModelPath(model.Model.Id, _filter)">@CatalogPages.NameOf(model.Model)</a></th>
-                            <td>@model.Model.ProviderName</td>
-                            <TrackRecordCells Record="@model.Record" />
-                        </tr>
-                    }
-                </tbody>
-            </table>
+    <div class="xh">
+        <div class="seg" id="x-role" role="group" aria-label="@ExperiencePages.RoleLabel">
+            @foreach (var role in AgentRoleRules.All)
+            {
+                <a href="@ExperiencePages.PathOf(view with { Role = role })" aria-current="@(role == view.Role ? "page" : null)">@ExperiencePages.NameOf(role)</a>
+            }
         </div>
+
+        <div class="seg" id="x-scope" role="group" aria-label="@ExperiencePages.ScopeLabel">
+            @foreach (var scope in Scopes)
+            {
+                <a href="@ExperiencePages.PathOf(view with { Scope = scope })" aria-current="@(scope == view.Scope ? "page" : null)">@ExperiencePages.NameOf(scope)</a>
+            }
+        </div>
+
+        @* A choice that changes sends the form where scripts run, and its button does where they do not. *@
+        <form method="get" action="@WebUiModule.ExperiencePath" data-auto aria-label="@ExperiencePages.MarketAndTimeframe">
+            @foreach (var choice in ExperiencePages.ChoicesOf(view, ExperiencePages.MarketKey, ExperiencePages.TimeframeKey))
+            {
+                <input type="hidden" name="@choice.Key" value="@choice.Value" />
+            }
+
+            <label class="visually-hidden" for="x-mk">@ExperiencePages.MarketLabel</label>
+            <select class="in" id="x-mk" name="@ExperiencePages.MarketKey">
+                <option value="">@ExperiencePages.AllMarkets</option>
+                @foreach (var market in Enum.GetValues<Market>())
+                {
+                    <option value="@ExperiencePages.Token(market)" selected="@(view.Market == market)">@AgentPages.NameOf(market)</option>
+                }
+            </select>
+
+            <label class="visually-hidden" for="x-tf">@ExperiencePages.TimeframeLabel</label>
+            <select class="in" id="x-tf" name="@ExperiencePages.TimeframeKey">
+                <option value="">@ExperiencePages.AllTimeframes</option>
+                @foreach (var timeframe in Timeframes.All)
+                {
+                    <option value="@timeframe.Code()" selected="@(view.Timeframe == timeframe)">@timeframe.Code()</option>
+                }
+            </select>
+
+            <noscript><button class="btn" type="submit">@ExperiencePages.Show</button></noscript>
+        </form>
+    </div>
+
+    <section class="panel mt-14">
+        <div class="panel-h">
+            <h2 id="x-h">@ExperiencePages.StrengthAs(view.Role)</h2>
+            <span class="fine mono">@ExperiencePages.Formula(Settings.Damping)</span>
+        </div>
+
+        @if (_rows.Count == 0)
+        {
+            <div class="empty">@(platform ? BoardPages.NoStrengths(view.Mode, Settings.Board) : ExperiencePages.NoStrengths(view.Mode))</div>
+        }
+        else
+        {
+            @* The table is wider than a narrow screen, so it scrolls by itself, also by keyboard. *@
+            <div class="tblw" role="region" aria-labelledby="x-h" tabindex="0">
+                <table class="tbl">
+                    <caption class="visually-hidden">@(platform ? BoardPages.StrengthCaption(view.Role, view.Mode) : ExperiencePages.StrengthCaption(view.Role, view.Mode))</caption>
+                    <thead>
+                        <tr>
+                            <th scope="col">@CatalogPages.ModelHeading</th>
+                            <th scope="col" class="r">@ExperiencePages.SamplesHeading</th>
+                            <th scope="col" class="r">@ExperiencePages.MeasureHeadingOf(view.Role)</th>
+                            <th scope="col" colspan="2">@ExperiencePages.StrengthColumn</th>
+                            <th scope="col" class="r">@ExperiencePages.TeamTradesHeading</th>
+                            <th scope="col" class="r">@ExperiencePages.WinRateHeading</th>
+                            <th scope="col" class="r">@ExperiencePages.AverageResultHeading</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var row in _rows)
+                        {
+                            var name = ExperiencePages.NameInTable(row.Model);
+
+                            <tr>
+                                <th scope="row">
+                                    <div class="row nw">
+                                        <ProviderChip Provider="@row.Model.Provider" Model="@name" />
+
+                                        @if (platform)
+                                        {
+                                            <span class="@NameClassOf(row.Model)">@name</span>
+                                        }
+                                        else
+                                        {
+                                            @* The page of the model says its record by role, by the same choices. *@
+                                            <a class="@NameClassOf(row.Model)" href="@ExperiencePages.ModelPath(row.Model.Id, view.Filter)">@name</a>
+                                        }
+                                    </div>
+                                </th>
+                                <td class="r">@ExperiencePages.Samples(row)</td>
+
+                                @if (!row.Enough)
+                                {
+                                    @* Below the minimum sample: it says so in words, with no bar and no figure (FR-EXP-4). *@
+                                    <td colspan="3"><span class="fine">@ExperiencePages.NotEnoughData</span></td>
+                                }
+                                else if (row.Score is not { } score)
+                                {
+                                    <td class="r">@ExperiencePages.MeasureOf(row)</td>
+                                    <td colspan="2"><span class="fine">@ExperiencePages.NotAvailable</span></td>
+                                }
+                                else
+                                {
+                                    var says = ExperiencePages.StrengthFrom(row.Role, score, row.Measure.Samples);
+
+                                    <td class="r">@ExperiencePages.MeasureOf(row)</td>
+                                    <td>
+                                        @* As wide as the strength says, on the side of its sign: the figure beside it says the same in digits. *@
+                                        <div class="xbar" role="img" aria-label="@says" title="@says">
+                                            <div class="neg"><i data-w="@(score < 0m ? ExperiencePages.BarWidth(score, _furthest) : "0")"></i></div>
+                                            <div class="pos"><i data-w="@(score > 0m ? ExperiencePages.BarWidth(score, _furthest) : "0")"></i></div>
+                                        </div>
+                                    </td>
+                                    <td class="r">@ExperiencePages.StrengthOf(row.Role, score)</td>
+                                }
+
+                                @if (_teams.GetValueOrDefault(row.Model.Id) is { Trades: > 0 } teams)
+                                {
+                                    <td class="r">@Amounts.Count(teams.Trades)</td>
+                                    <td class="r">@ExperiencePages.WinRateOfTeams(teams)</td>
+                                    <td class="@ExperiencePages.AverageClassOf(teams)">@ExperiencePages.AverageOfTeams(teams)</td>
+                                }
+                                else if (platform)
+                                {
+                                    @* A record that too few contribute to is not shown, and neither is how many trades it would count. *@
+                                    <td colspan="3" class="r"><span class="fine">@BoardPages.NotShown</span></td>
+                                }
+                                else
+                                {
+                                    <td class="r">@Amounts.Count(0)</td>
+                                    <td class="r">@ExperiencePages.NoFigure</td>
+                                    <td class="r">@ExperiencePages.NoFigure</td>
+                                }
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+
+        @if (platform)
+        {
+            <p class="fine pf">@BoardPages.ScopeNote(_contributes ?? true) @BoardPages.StrengthsShown(Settings.Board) @ExperiencePages.Pooled(view.Market, view.Timeframe) @ExperiencePages.StrengthUnit(view.Role) @ExperiencePages.TeamsExplained @ExperiencePages.NeverAddedUp</p>
+        }
+        else
+        {
+            <p class="fine pf">@ExperiencePages.OwnScope(Settings.MinSamples) @ExperiencePages.Pooled(view.Market, view.Timeframe) @ExperiencePages.StrengthUnit(view.Role) @ExperiencePages.TeamsExplained @ExperiencePages.NeverAddedUp</p>
+        }
+
+        <ExperienceNotes />
+    </section>
+
+    <section class="panel mt-16">
+        <div class="panel-h">
+            <h2>@ExperiencePages.RecommendedHeading</h2>
+
+            <div class="row x-acts">
+                @if (_agent is not null)
+                {
+                    @* The mode of the agent that the button would change, which is its own and not that of the page (FR-UI-3). *@
+                    <ModeBadge Mode="@_agent.Mode" />
+                }
+
+                @if (_agents.Count > 0)
+                {
+                    <form method="get" action="@WebUiModule.ExperiencePath" data-auto>
+                        @foreach (var choice in ExperiencePages.ChoicesOf(view, ExperiencePages.AgentKey))
+                        {
+                            <input type="hidden" name="@choice.Key" value="@choice.Value" />
+                        }
+
+                        <label class="visually-hidden" for="x-agent">@ExperiencePages.AgentLabel</label>
+                        <select class="in w-auto" id="x-agent" name="@ExperiencePages.AgentKey">
+                            <option value="">@ExperiencePages.ChooseAgent</option>
+                            @foreach (var agent in _agents)
+                            {
+                                <option value="@ExperiencePages.Token(agent.Id)" selected="@(agent.Id == view.Agent)">@agent.Name</option>
+                            }
+                        </select>
+
+                        <noscript><button class="btn btn-sm" type="submit">@ExperiencePages.Show</button></noscript>
+                    </form>
+                }
+
+                @if (_agent is not null && _team.Count > 0)
+                {
+                    <form method="post" @formname="@ExperiencePages.ApplyForm" @onsubmit="ApplyAsync">
+                        <AntiforgeryToken />
+
+                        @* The team that the page shows, which the button stores, or nothing. *@
+                        <input type="hidden" name="@ExperiencePages.ShownField" value="@ExperiencePages.ShownAs(_team)" />
+
+                        @if (_agent.Mode == TradingMode.Live)
+                        {
+                            <div class="choice">
+                                <input type="checkbox" id="x-live" name="@ExperiencePages.ConfirmedField" value="@ExperiencePages.Ticked" />
+                                <label for="x-live">@ExperiencePages.ConfirmLive</label>
+                            </div>
+                        }
+
+                        <button class="btn btn-primary btn-sm" type="submit" id="x-apply">@ExperiencePages.Apply</button>
+                    </form>
+                }
+                else
+                {
+                    <button class="btn btn-primary btn-sm" type="button" id="x-apply" disabled>@(_agent is null ? ExperiencePages.Apply : ExperiencePages.AlreadyMatches)</button>
+                }
+            </div>
+        </div>
+
+        <div class="panel-b stack g-10">
+            @if (_notApplied is not null)
+            {
+                <p class="form-error" role="alert">@_notApplied</p>
+            }
+
+            @if (_agent is null)
+            {
+                <div class="empty" id="x-team">
+                    @if (_agents.Count == 0)
+                    {
+                        <text><a href="@WebUiModule.NewAgentPath">@ExperiencePages.CreateAgent</a> @ExperiencePages.ToSeeATeam</text>
+                    }
+                    else
+                    {
+                        @ExperiencePages.ChooseAgentFirst
+                    }
+                </div>
+            }
+            else if (_recommendations is not null)
+            {
+                <div class="rteam" id="x-team">
+                    @foreach (var role in AgentRoleRules.All)
+                    {
+                        var slot = SlotOf(_recommendations, _agent, role);
+
+                        <div class="rslot">
+                            <span class="fine">@ExperiencePages.NameOf(role)</span>
+
+                            <div class="who">
+                                @if (slot.Provider is { } provider && slot.Model is not null)
+                                {
+                                    <ProviderChip Provider="@provider" Model="@slot.Model" />
+                                    <span>@slot.Model</span>
+                                }
+                                else
+                                {
+                                    <span>@ExperiencePages.NoModel</span>
+                                }
+                            </div>
+
+                            <span class="fine">@slot.Strength</span>
+                            <span class="fine">@slot.Standing</span>
+                        </div>
+                    }
+                </div>
+
+                <p class="fine">@ExperiencePages.RecommendedFor(_agent.Market, _agent.Timeframe, _recommendations.MinSamples, view.Scope)</p>
+            }
+        </div>
+    </section>
+
+    @* What the screen shows besides the reference design: the track records, by the period that is chosen here. *@
+    <div class="stack mt-16">
+        @if (_records is not null)
+        {
+            @if (ExperiencePages.Awaiting(_records.Scope) is { } awaiting)
+            {
+                <div class="note" role="note"><Icon Of="IconName.Info" /><span>@awaiting</span></div>
+            }
+
+            @if (ExperiencePages.WithoutR(_records.Scope) is { } withoutR)
+            {
+                <div class="note" role="note"><Icon Of="IconName.Info" /><span>@withoutR</span></div>
+            }
+        }
+
+        <form class="xh" method="get" action="@WebUiModule.ExperiencePath" data-auto aria-label="@ExperiencePages.FilterHeading">
+            @foreach (var choice in ExperiencePages.ChoicesOf(view, ExperiencePages.PeriodKey))
+            {
+                <input type="hidden" name="@choice.Key" value="@choice.Value" />
+            }
+
+            <label class="visually-hidden" for="x-period">@ExperiencePages.PeriodLabel</label>
+            <select class="in" id="x-period" name="@ExperiencePages.PeriodKey">
+                @foreach (var period in TrackPeriods.All)
+                {
+                    <option value="@ExperiencePages.Token(period)" selected="@(view.Period == period)">@ExperiencePages.Describe(period)</option>
+                }
+            </select>
+
+            <noscript><button class="btn" type="submit">@ExperiencePages.Show</button></noscript>
+
+            <span class="fine">@ExperiencePages.PeriodExplained(_closedFrom, Times) @(platform ? BoardPages.CountsFor(view.Role) : ExperiencePages.CountsFor(view.Role))</span>
+        </form>
+
+        <section class="panel">
+            <div class="panel-h">
+                <h2 id="experience-providers">@ExperiencePages.ByProviderHeading</h2>
+            </div>
+
+            @if (_providers.Count == 0)
+            {
+                <div class="empty">@NoRecord(providers: true)</div>
+            }
+            else
+            {
+                <div class="tblw" role="region" aria-labelledby="experience-providers" tabindex="0">
+                    <table class="tbl">
+                        <caption class="visually-hidden">@(platform ? BoardPages.ProvidersCaption(view.Mode) : ExperiencePages.ProvidersCaption(view.Mode))</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col">@CatalogPages.ProviderHeading</th>
+                                <TrackRecordHeadings />
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var provider in _providers)
+                            {
+                                <tr>
+                                    <th scope="row">@provider.ProviderName</th>
+                                    <TrackRecordCells Record="@provider.Record" />
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            }
+
+            <p class="fine pf">@(platform ? BoardPages.Explained : ExperiencePages.Explained)</p>
+        </section>
+
+        <section class="panel">
+            <div class="panel-h">
+                <h2 id="experience-models">@ExperiencePages.ByModelHeading</h2>
+            </div>
+
+            @if (_models.Count == 0)
+            {
+                <div class="empty">@NoRecord(providers: false)</div>
+            }
+            else
+            {
+                <div class="tblw" role="region" aria-labelledby="experience-models" tabindex="0">
+                    <table class="tbl">
+                        <caption class="visually-hidden">@(platform ? BoardPages.ModelsCaption(view.Mode) : ExperiencePages.ModelsCaption(view.Mode))</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col">@CatalogPages.ModelHeading</th>
+                                <th scope="col">@CatalogPages.ProviderHeading</th>
+                                <TrackRecordHeadings />
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var model in _models)
+                            {
+                                <tr>
+                                    @if (platform)
+                                    {
+                                        <th scope="row">@CatalogPages.NameOf(model.Model)</th>
+                                    }
+                                    else
+                                    {
+                                        <th scope="row"><a href="@ExperiencePages.ModelPath(model.Model.Id, view.Filter)">@CatalogPages.NameOf(model.Model)</a></th>
+                                    }
+
+                                    <td>@model.Model.ProviderName</td>
+                                    <TrackRecordCells Record="@model.Record" />
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            }
+
+            @if (_board is not null)
+            {
+                <p class="fine pf">@BoardPages.NeverShows(_board.Scope) @ExperiencePages.EstimatesExplained @BoardPages.Follows</p>
+            }
+            else
+            {
+                <p class="fine pf">@ExperiencePages.EstimatesExplained @ExperiencePages.FollowsPositions</p>
+            }
+        </section>
+
+        @if (_slices is not null)
+        {
+            <RoleStrengthsTable View="@_slices" Filter="@view.Filter" HeadingId="experience-strengths" Scope="@view.Scope" Heading="@ExperiencePages.SlicesHeading" />
+        }
+
+        @if (_contributes is { } contributes)
+        {
+            <section class="panel">
+                <div class="panel-h">
+                    <h2 id="board-contribution">@BoardPages.ContributionHeading</h2>
+                </div>
+
+                @* One form at a time, named for what it does: the other is the form of no page until the choice is made. *@
+                <div class="panel-b stack g-10">
+                    <p>@(contributes ? BoardPages.Contributing : BoardPages.LeftOut)</p>
+
+                    <p>@BoardPages.LeavingKeeps</p>
+
+                    @if (contributes)
+                    {
+                        <form method="post" @formname="@BoardPages.LeaveForm" @onsubmit="() => SetAsync(contributes: false)">
+                            <AntiforgeryToken />
+
+                            <button class="btn" type="submit">@BoardPages.Leave</button>
+                        </form>
+                    }
+                    else
+                    {
+                        <form method="post" @formname="@BoardPages.ReturnForm" @onsubmit="() => SetAsync(contributes: true)">
+                            <AntiforgeryToken />
+
+                            <button class="btn" type="submit">@BoardPages.Return</button>
+                        </form>
+                    }
+                </div>
+            </section>
+        }
+
+        @* What the closed trades taught, which is the other half of experience (FR-EXP-8), the catalog, and the agents. *@
+        <div class="row g-16">
+            <a href="@WebUiModule.LessonsPath">@LessonPages.Link</a>
+            <a href="@WebUiModule.CatalogPath">@Screens.Catalog.Name</a>
+            <a href="@WebUiModule.AgentsPath">@ExperiencePages.AgentsLink</a>
+        </div>
+    </div>
+}
+else if (_posted)
+{
+    @* A form that was sent is answered by what it does, whatever the screen would show by now:
+       the button of a team that is recommended no longer is answered as the first press was. The
+       screen is not worked out for an answer that leads back to it. *@
+    <form method="post" @formname="@ExperiencePages.ApplyForm" @onsubmit="ApplyAsync">
+        <AntiforgeryToken />
+    </form>
+
+    @if (_contributes is true)
+    {
+        <form method="post" @formname="@BoardPages.LeaveForm" @onsubmit="() => SetAsync(contributes: false)">
+            <AntiforgeryToken />
+        </form>
     }
-
-    <p>@ExperiencePages.EstimatesExplained</p>
-
-    <p>@ExperiencePages.FollowsPositions</p>
-
-    <RoleStrengthsTable View="@_strengths" Filter="@_filter" HeadingId="experience-strengths" />
-
-    @* What the closed trades taught, which is the other half of experience (FR-EXP-8). *@
-    <p><a href="@WebUiModule.LessonsPath">@LessonPages.Link</a></p>
-
-    @* The same record across all users, by the same filter (FR-EXP-10). *@
-    <p><a href="@BoardPages.Path(_filter)">@BoardPages.Link</a></p>
-
-    <p><a href="@WebUiModule.CatalogPath">@Screens.Catalog.Name</a></p>
-
-    <p><a href="@WebUiModule.AgentsPath">@ExperiencePages.AgentsLink</a></p>
+    else if (_contributes is false)
+    {
+        <form method="post" @formname="@BoardPages.ReturnForm" @onsubmit="() => SetAsync(contributes: true)">
+            <AntiforgeryToken />
+        </form>
+    }
 }
 
 @code {
+    // The two modes in the order that the screen offers them: Demo, which it shows unless it is asked, first.
+    private static readonly TradingMode[] Modes = [TradingMode.Demo, TradingMode.Live];
+
+    // The two scopes in the order of the reference design.
+    private static readonly StrengthScope[] Scopes = [StrengthScope.Platform, StrengthScope.Own];
+
     /// <summary>The times of the page: every time is written in its time zone (NFR-USA-3). See docs/times.md.</summary>
     [CascadingParameter]
     private PageTimes Times { get; set; } = PageTimes.Utc;
 
-    private TrackRecordFilter? _filter;
-    private TrackRecordView? _view;
-    private RoleStrengthView? _strengths;
+    private ExperienceView? _view;
+    private bool _shown;
+    private bool _posted;
+
+    // The agents of the user, and the one whose recommended team the screen shows.
+    private IReadOnlyList<AgentView> _agents = [];
+    private AgentView? _agent;
+    private RoleRecommendations? _recommendations;
+    private IReadOnlyDictionary<Role, ScoredModel> _team = new Dictionary<Role, ScoredModel>();
+    private string? _notApplied;
+
+    // The table of strength: its rows, how far from zero the strongest of them is, and the
+    // record of the teams of each model, in any role.
+    private IReadOnlyList<ModelStrength> _rows = [];
+    private decimal _furthest;
+    private IReadOnlyDictionary<Guid, TrackRecord> _teams = new Dictionary<Guid, TrackRecord>();
+
+    // The track records: those of the user, or those of the board, and never both.
+    private TrackRecordView? _records;
+    private BoardView? _board;
+    private IReadOnlyList<ProviderTrackRecord> _providers = [];
+    private IReadOnlyList<ModelTrackRecord> _models = [];
+    private DateTimeOffset? _closedFrom;
+    private RoleStrengthView? _slices;
+
+    // Whether the trades of the user are counted on the board, in the scope of the platform.
+    private bool? _contributes;
 
     [CascadingParameter]
     private HttpContext? HttpContext { get; set; }
+
+    /// <summary>The team that the page recommended when its button was pressed, as the form carries it.</summary>
+    [SupplyParameterFromForm(Name = ExperiencePages.ShownField)]
+    private string? ShownEntry { get; set; }
+
+    /// <summary>The box that confirms the change for an agent in Live, when it is ticked.</summary>
+    [SupplyParameterFromForm(Name = ExperiencePages.ConfirmedField)]
+    private string? ConfirmedEntry { get; set; }
 
     protected override async Task OnInitializedAsync()
     {
@@ -150,23 +587,236 @@
             return;
         }
 
-        // An address that names a choice which there is not is not found: the page shows what
+        // An address that names a choice which there is not is not found: the screen shows what
         // its address asks for, and never something else in its place.
-        _filter = ExperiencePages.FilterOf(request.Request.Query);
+        _view = ExperiencePages.Of(request.Request.Query);
 
-        if (_filter is null)
+        if (_view is null)
         {
             Navigation.NotFound();
 
             return;
         }
 
-        // Experience may not use Accounts, so it is handed the user who is signed in, and works
-        // out the records from the trades of that user alone.
-        _view = await Records.OfUserAsync(SignedInUser.RequiredIdOf(request), _filter, request.RequestAborted);
+        if (HttpMethods.IsPost(request.Request.Method))
+        {
+            // A form of the screen, which what it does answers. The screen reads the trades of
+            // the user, and in the scope of the platform those of every user, and is not worked
+            // out for an answer that leads back to it. Which form the board has is one row.
+            _posted = true;
 
-        // The strength scores are of the mode that the page shows, which the records above
-        // say: a page shows one mode, and never both (FR-EXP-9, FR-BIN-11).
-        _strengths = await Strengths.OfUserAsync(SignedInUser.RequiredIdOf(request), _filter, _view.Scope.Mode, request.RequestAborted);
+            if (_view.Scope == StrengthScope.Platform)
+            {
+                _contributes = await Contribution.OfUserAsync(SignedInUser.RequiredIdOf(request), request.RequestAborted);
+            }
+
+            return;
+        }
+
+        await ReadAsync(request, _view);
     }
+
+    /// <summary>Reads what the screen shows, for the user of the session.</summary>
+    private async Task ReadAsync(HttpContext request, ExperienceView view)
+    {
+        // Experience may not use Accounts, so it is handed the user who is signed in, and works
+        // out its figures from what the agents of that user did.
+        var userId = SignedInUser.RequiredIdOf(request);
+        var cancellation = request.RequestAborted;
+
+        _agents = (await Agents.ListAsync(request)).Agents;
+        _agent = view.Agent is { } chosen ? _agents.FirstOrDefault(agent => agent.Id == chosen) : null;
+
+        if (view.Agent is not null && _agent is null)
+        {
+            // An agent of another user is not found, like one that does not exist.
+            Navigation.NotFound();
+
+            return;
+        }
+
+        // The mode is the one of the screen, which its address says: a record chooses none here.
+        var filter = view.Filter;
+
+        // The teams of a model are counted in any role, and of all time, as its strength is.
+        var ofTeams = filter with { Role = null, Period = TrackPeriod.AllTime };
+
+        if (view.Scope == StrengthScope.Platform)
+        {
+            // The board takes no user: its figures are of everyone who has not left it, where
+            // enough users and samples contribute.
+            _board = await Board.OfEveryoneAsync(filter, cancellation);
+            (_providers, _models, _closedFrom) = (_board.Providers, _board.Models, _board.Scope.ClosedFrom);
+            _teams = TeamsOf((await Board.OfEveryoneAsync(ofTeams, cancellation)).Models);
+            _rows = await BoardStrengths.OfRoleAsync(view.Role, view.Market, view.Timeframe, view.Mode, cancellation);
+            _slices = await BoardStrengths.OfEveryoneAsync(filter, view.Mode, cancellation);
+
+            // The one thing of the scope that is of a user: whether the reader has left the board.
+            _contributes = await Contribution.OfUserAsync(userId, cancellation);
+        }
+        else
+        {
+            _records = await Records.OfUserAsync(userId, filter, cancellation);
+            (_providers, _models, _closedFrom) = (_records.Providers, _records.Models, _records.Scope.ClosedFrom);
+            _teams = TeamsOf((await Records.OfUserAsync(userId, ofTeams, cancellation)).Models);
+            _rows = await Strengths.OfRoleAsync(userId, view.Role, view.Market, view.Timeframe, view.Mode, cancellation);
+            _slices = await Strengths.OfUserAsync(userId, filter, view.Mode, cancellation);
+        }
+
+        // The bars stand to the strength that is furthest from zero, on either side.
+        _furthest = _rows.Select(row => Math.Abs(row.Score ?? 0m)).DefaultIfEmpty().Max();
+
+        if (_agent is not null)
+        {
+            // By the market and the timeframe of the agent, whatever the screen is filtered by:
+            // a recommendation is of one market and one timeframe (FR-EXP-4).
+            _recommendations = await Agents.RoleRecommendationsAsync(request, _agent.Market, _agent.Timeframe, view.Scope);
+            _team = _recommendations.RecommendedTeam(_agent.Roles);
+        }
+
+        _shown = true;
+    }
+
+    private async Task ApplyAsync()
+    {
+        if (HttpContext is not { } request || _view is not { } view)
+        {
+            return;
+        }
+
+        if (view.Agent is not { } agentId)
+        {
+            // The button of no agent: the screen as its address shows it.
+            Navigation.NavigateTo(ExperiencePages.PathOf(view));
+
+            return;
+        }
+
+        // The agent of the address, among those of the user of the session, for its name. What
+        // applies the team asks for it by owner again, under the lock.
+        var agent = await Agents.FindAsync(request, agentId);
+
+        var result = agent is null
+            ? new ApplyTeamResult(ApplyTeamOutcome.NotFound)
+            : await Agents.ApplyRecommendedTeamAsync(
+                request,
+                agentId,
+                view.Scope,
+                confirmedForLive: string.Equals(ConfirmedEntry, ExperiencePages.Ticked, StringComparison.Ordinal),
+                ExperiencePages.ShownOf(ShownEntry));
+
+        switch (result.Outcome)
+        {
+            case ApplyTeamOutcome.Applied when agent is not null:
+                // The screen as it is now, by a request that changes nothing: a reload of it sends no form again.
+                Flash.Say(request, Tone.Good, ExperiencePages.TeamUpdated(agent.Name), ExperiencePages.RolesReassigned(result.Changed.Count));
+                Navigation.NavigateTo(ExperiencePages.PathOf(view));
+
+                return;
+
+            case ApplyTeamOutcome.NotFound:
+                // The agent was deleted, on another browser, since the page was shown: the
+                // screen with no agent chosen, which is what there is.
+                Flash.Say(request, Tone.Warning, ExperiencePages.AgentGone, ExperiencePages.NothingWasChanged);
+                Navigation.NavigateTo(ExperiencePages.PathOf(view with { Agent = null }));
+
+                return;
+
+            case ApplyTeamOutcome.NothingToChange:
+                _notApplied = ExperiencePages.NothingToChange;
+                break;
+
+            case ApplyTeamOutcome.NotConfirmedForLive when agent is not null:
+                _notApplied = ExperiencePages.NotConfirmed(agent.Name);
+                break;
+
+            case ApplyTeamOutcome.Invalid:
+                _notApplied = ExperiencePages.NotApplied(result.Problems);
+                break;
+
+            default:
+                _notApplied = ExperiencePages.RecommendationChanged;
+                break;
+        }
+
+        // Nothing was stored. The screen again, with why, and with what is recommended now.
+        await ReadAsync(request, view);
+    }
+
+    private async Task SetAsync(bool contributes)
+    {
+        if (HttpContext is not { } request || _view is not { } view)
+        {
+            return;
+        }
+
+        // The choice of the user of the session, and of no other: no form names a user.
+        await Contribution.SetAsync(SignedInUser.RequiredIdOf(request), contributes, request.RequestAborted);
+
+        // The screen as it is now, by the address that it was asked for by. A reload of it sends
+        // no form again.
+        Navigation.NavigateTo(ExperiencePages.PathOf(view));
+    }
+
+    /// <summary>The record of the teams of each model, by the id of the model.</summary>
+    private static IReadOnlyDictionary<Guid, TrackRecord> TeamsOf(IReadOnlyList<ModelTrackRecord> models) =>
+        models.ToDictionary(model => model.Model.Id, model => model.Record);
+
+    /// <summary>What a panel of track records says when it has none to show.</summary>
+    private string NoRecord(bool providers) => (_board, _records) switch
+    {
+        ({ } board, _) => providers ? BoardPages.NoProviders(board.Scope) : BoardPages.NoModels(board.Scope),
+        (_, { } records) => ExperiencePages.NoTrades(records.Scope),
+        _ => string.Empty,
+    };
+
+    /// <summary>The name that the stylesheet knows the name of a model by that its provider no longer offers, or none.</summary>
+    private static string? NameClassOf(CatalogModel model) => model.Status == AiModelStatus.Unavailable ? "mut" : null;
+
+    /// <summary>
+    /// What one role of the recommended team says: the model that it is recommended, or the one
+    /// that it keeps, with the strength score that the model is gone by, and how that stands to
+    /// what the role has now. The rule is RoleRecommendations', which the button goes by as well.
+    /// </summary>
+    private Slot SlotOf(RoleRecommendations recommendations, AgentView agent, Role role)
+    {
+        var held = agent.Roles.FirstOrDefault(given => given.Role == role);
+        var heldName = held is null ? null : AgentPages.NameOf(held.Identifier, held.DisplayName);
+        var current = recommendations.Of(role, held?.ModelId);
+
+        if (_team.TryGetValue(role, out var recommended))
+        {
+            return new Slot(
+                recommended.Slice.Model.Provider,
+                CatalogPages.NameOf(recommended.Slice.Model),
+                ExperiencePages.StrengthFrom(recommended),
+                ExperiencePages.Now(heldName, current));
+        }
+
+        var strongest = recommendations.StrongestFor(role);
+
+        if (held is null)
+        {
+            // A role with no model, which nothing is recommended for: its user gives it one.
+            return new Slot(
+                null, null, strongest is null ? ExperiencePages.NotEnoughToRecommend : ExperiencePages.NothingAboveZero, ExperiencePages.GiveItAModel);
+        }
+
+        // The role keeps its model: it has the strongest that it can be given, nothing can be
+        // recommended for it, or what can be does not score above what it has.
+        return new Slot(
+            held.Provider,
+            heldName,
+            current is not null
+                ? ExperiencePages.StrengthFrom(current)
+                : strongest is null ? ExperiencePages.NotEnoughToRecommend : ExperiencePages.NotEnoughData,
+            strongest is not null && strongest.ModelId != held.ModelId ? ExperiencePages.NothingScoresAbove : ExperiencePages.AlreadyInPlace);
+    }
+
+    /// <summary>One role of the recommended team, as the screen writes it.</summary>
+    /// <param name="Provider">The provider of the model that the role shows, or null when it shows none.</param>
+    /// <param name="Model">The name of that model.</param>
+    /// <param name="Strength">The strength score that the model is gone by, or why there is none.</param>
+    /// <param name="Standing">How the model stands to what the role has now.</param>
+    private sealed record Slot(AiProviderCode? Provider, string? Model, string Strength, string Standing);
 }

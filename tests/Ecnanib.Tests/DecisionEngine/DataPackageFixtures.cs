@@ -290,6 +290,9 @@ internal sealed class StandInMarket(TimeProvider clock) : IExchangeMarketData
             : new ExchangeSymbols(SymbolsOutcome, [], null));
     }
 
+    public Task<ExchangeTicker> GetTickerAsync(Market market, TradingMode mode, string symbol, CancellationToken cancellationToken) =>
+        throw new NotSupportedException("Neither a data package nor the check of a plan asks for the statistics of a day.");
+
     /// <summary>A candle that began at a moment, with prices and a volume that go by when it began.</summary>
     private static ExchangeCandle CandleOf(DateTimeOffset opened, TimeSpan length)
     {

@@ -498,6 +498,227 @@ public class CycleRecordTests
     }
 
     [Fact]
+    public async Task Each_of_the_latest_cycles_of_a_user_says_why_it_ended_as_it_did_as_far_as_its_calls_say()
+    {
+        using var application = new AccountsApplication(clock: new TestClock(Close));
+        var ada = await application.RegisterVerifiedAsync(Ada);
+        var grace = await application.RegisterVerifiedAsync(Grace);
+        var agent = await application.GiveAgentAsync(ada.Id, Close);
+        var hers = await application.GiveAgentAsync(grace.Id, Close, name: "Hers");
+
+        const string Planned = "A pullback into support, with the trend.";
+
+        Func<Role, string> holds = role =>
+            role == Role.Strategist
+                ? TeamAnswers.Plan("hold", entryType: null, stopLoss: null, takeProfit: null, riskFraction: null, rationale: "No edge at this level.")
+                : TeamAnswers.Of(role);
+
+        static GivenCall Gave(Role role, int hour, int attempt = 1) => new(role, Close.AddHours(hour).AddSeconds(3 + attempt), Attempt: attempt);
+
+        static GivenCall GaveNone(Role role, int hour, int attempt, RoleCallOutcome outcome = RoleCallOutcome.TimedOut) =>
+            new(role, Close.AddHours(hour).AddSeconds(3 + attempt), InputTokens: null, OutputTokens: null, outcome, Attempt: attempt);
+
+        // Nine cycles of Ada's agent, an hour apart. A plan that was approved and placed.
+        await application.GiveCycleAsync(ada.Id, agent, Close);
+
+        // A plan to hold, with what the Strategist said of it.
+        await application.GiveCycleAsync(ada.Id, agent, Close.AddHours(1), CycleOutcome.Hold, orders: false, answers: holds);
+
+        // A plan that the Risk Guard accepted, and whose entry was not placed.
+        await application.GiveCycleAsync(ada.Id, agent, Close.AddHours(2), orders: false, noEntry: NoEntryReason.Margin);
+
+        // A Strategist that gave no valid result, also when it was called once more.
+        await application.GiveCallsAsync(
+            ada.Id,
+            agent,
+            Close.AddHours(3),
+            [
+                Gave(Role.MarketAnalyst, 3),
+                Gave(Role.SentimentAnalyst, 3),
+                GaveNone(Role.Strategist, 3, 1, RoleCallOutcome.InvalidResult),
+                GaveNone(Role.Strategist, 3, 2),
+            ]);
+
+        // A Sentiment Analyst that gave none: the cycle went on, with sentiment marked unavailable.
+        await application.GiveCallsAsync(
+            ada.Id,
+            agent,
+            Close.AddHours(4),
+            [
+                Gave(Role.MarketAnalyst, 4),
+                GaveNone(Role.SentimentAnalyst, 4, 1),
+                GaveNone(Role.SentimentAnalyst, 4, 2),
+                Gave(Role.Strategist, 4),
+                Gave(Role.RiskManager, 4),
+            ]);
+
+        // A Sentiment Analyst that gave none, and a Risk Manager that gave none: the cycle
+        // ended with the Risk Manager.
+        await application.GiveCallsAsync(
+            ada.Id,
+            agent,
+            Close.AddHours(5),
+            [
+                Gave(Role.MarketAnalyst, 5),
+                GaveNone(Role.SentimentAnalyst, 5, 1),
+                GaveNone(Role.SentimentAnalyst, 5, 2),
+                Gave(Role.Strategist, 5),
+                GaveNone(Role.RiskManager, 5, 1, RoleCallOutcome.Failed),
+            ]);
+
+        // A Market Analyst whose key was refused: the cycle ended with it, and the Strategist was never called.
+        await application.GiveCallsAsync(
+            ada.Id,
+            agent,
+            Close.AddHours(6),
+            [GaveNone(Role.MarketAnalyst, 6, 1, RoleCallOutcome.AuthenticationFailed), Gave(Role.SentimentAnalyst, 6)]);
+
+        // A Strategist whose first call timed out, and whose second gave the plan: no role failed.
+        await application.GiveCallsAsync(
+            ada.Id,
+            agent,
+            Close.AddHours(7),
+            [
+                Gave(Role.MarketAnalyst, 7),
+                Gave(Role.SentimentAnalyst, 7),
+                GaveNone(Role.Strategist, 7, 1),
+                Gave(Role.Strategist, 7, 2),
+                Gave(Role.RiskManager, 7),
+            ]);
+
+        // And a cycle whose calls are kept no longer (NFR-DAT-5): the row of the cycle alone.
+        await application.CycleRecords.StoreAsync(
+            new DecisionCycle(
+                Guid.CreateVersion7(),
+                agent,
+                ada.Id,
+                TradingMode.Demo,
+                Close.AddHours(8),
+                Close.AddHours(8).AddSeconds(2),
+                Close.AddHours(8).AddSeconds(30),
+                CycleOutcome.Approved,
+                dataPackage: null,
+                noEntry: NoEntryReason.QuoteBalance),
+            [],
+            [],
+            TestContext.Current.CancellationToken);
+
+        // A cycle of Grace, with a plan of its own words.
+        await application.GiveCycleAsync(
+            grace.Id,
+            hers,
+            Close.AddHours(9),
+            answers: role => role == Role.Strategist ? TeamAnswers.Plan(rationale: "Hers alone.") : TeamAnswers.Of(role));
+
+        var before = application.RowsOf(ada.Id);
+        var latest = await application.RecordedCycles.LatestOfUserAsync(ada.Id, TradingMode.Demo, TestContext.Current.CancellationToken);
+
+        // Latest close first, each with what its plan does and why, in the Strategist's own
+        // words, the role that gave no valid result, and why no entry was placed. They are the
+        // values of the record: no word of the service is among them.
+        Assert.Equal(
+            [
+                (8, new CycleReason(null, null, null, NoEntryReason.QuoteBalance)),
+                (7, new CycleReason(PlanAction.OpenLong, Planned, null, null)),
+                (6, new CycleReason(null, null, Role.MarketAnalyst, null)),
+                (5, new CycleReason(PlanAction.OpenLong, Planned, Role.RiskManager, null)),
+                (4, new CycleReason(PlanAction.OpenLong, Planned, Role.SentimentAnalyst, null)),
+                (3, new CycleReason(null, null, Role.Strategist, null)),
+                (2, new CycleReason(PlanAction.OpenLong, Planned, null, NoEntryReason.Margin)),
+                (1, new CycleReason(PlanAction.Hold, "No edge at this level.", null, null)),
+                (0, new CycleReason(PlanAction.OpenLong, Planned, null, null)),
+            ],
+            latest.Select(cycle => ((int)(cycle.Cycle.ClosedAt - Close).TotalHours, cycle.Reason!)));
+
+        // Nothing of the cycle of Grace is among them, and she reads her own alone (NFR-SEC-3).
+        Assert.DoesNotContain(latest, cycle => cycle.Reason!.Rationale == "Hers alone.");
+        Assert.Equal(
+            [new CycleReason(PlanAction.OpenLong, "Hers alone.", null, null)],
+            (await application.RecordedCycles.LatestOfUserAsync(grace.Id, TradingMode.Demo, TestContext.Current.CancellationToken))
+            .Select(cycle => cycle.Reason));
+
+        // Reading changes nothing.
+        Assert.Equal(before, application.RowsOf(ada.Id));
+    }
+
+    [Fact]
+    public async Task The_latest_cycles_of_an_agent_are_read_with_its_test_cycles_where_whoever_asks_says_so()
+    {
+        using var application = new AccountsApplication(clock: new TestClock(Close));
+        var ada = await application.RegisterVerifiedAsync(Ada);
+        var grace = await application.RegisterVerifiedAsync(Grace);
+        var agent = await application.GiveAgentAsync(ada.Id, Close);
+
+        var cycles = application.RecordedCycles;
+        var cancellation = TestContext.Current.CancellationToken;
+
+        // Twenty cycles of the agent, an hour apart. Every fourth was run by its user as a
+        // test, the latest among them.
+        var ids = new List<Guid>();
+
+        for (var hour = 0; hour < 20; hour++)
+        {
+            ids.Add(await application.GiveCycleAsync(
+                ada.Id,
+                agent,
+                Close.AddHours(hour),
+                hour % 2 == 0 ? CycleOutcome.Approved : CycleOutcome.Hold,
+                orders: false,
+                kind: hour % 4 == 3 ? CycleKind.Test : CycleKind.Scheduled));
+        }
+
+        // With its test cycles: the latest 18 of the 20, from the latest close down, each told
+        // apart by its kind (FR-CYC-12).
+        var all = await cycles.LatestRecordsAsync(ada.Id, agent, count: 18, includeTests: true, cancellation);
+
+        Assert.Equal(Enumerable.Range(2, 18).Reverse().Select(hour => ids[hour]), all.Select(cycle => cycle.Id));
+        Assert.Equal(
+            Enumerable.Range(2, 18).Reverse().Select(hour => hour % 4 == 3 ? CycleKind.Test : CycleKind.Scheduled),
+            all.Select(cycle => cycle.Kind));
+        Assert.Equal(CycleKind.Test, all[0].Kind);
+
+        // Each is the complete record of its cycle, as one cycle is read, of a test cycle as
+        // of any other: every role's output, and the Risk Guard result with every rule.
+        Assert.All(all, cycle =>
+        {
+            Assert.Equal(Enum.GetValues<Role>(), cycle.Calls.Select(call => call.Role));
+            Assert.Equal(Enum.GetValues<GuardRule>(), Assert.Single(cycle.Checks).Rules.Select(rule => rule.Rule));
+            Assert.Equal(cycle.Kind, cycle.Checks[0].Kind);
+            Assert.Empty(cycle.Orders);
+        });
+
+        var alone = await cycles.FindAsync(ada.Id, agent, all[0].Id, cancellation);
+
+        Assert.NotNull(alone);
+        Assert.Equal(
+            (alone.ClosedAt, alone.Outcome, alone.Kind, alone.Calls.Count, alone.Checks.Count),
+            (all[0].ClosedAt, all[0].Outcome, all[0].Kind, all[0].Calls.Count, all[0].Checks.Count));
+
+        // What a test cycle found is read from its record as that of any cycle is.
+        var found = CycleFindings.Of(all[0]);
+
+        Assert.Equal((PlanAction.OpenLong, ReviewVerdict.Approve), (found.Plan!.Action, found.Review!.Verdict));
+        Assert.Equal(GuardVerdict.Accepted, Assert.Single(found.Checks).Verdict);
+
+        // Without them, it is the read that says nothing of test cycles: the 15 cycles that a
+        // candle close started, and no other.
+        var scheduled = await cycles.LatestRecordsAsync(ada.Id, agent, count: 18, includeTests: false, cancellation);
+
+        Assert.Equal(15, scheduled.Count);
+        Assert.All(scheduled, cycle => Assert.Equal(CycleKind.Scheduled, cycle.Kind));
+        Assert.Equal(
+            scheduled.Select(cycle => cycle.Id),
+            (await cycles.LatestRecordsAsync(ada.Id, agent, count: 18, cancellation)).Select(cycle => cycle.Id));
+
+        // Fewer are read where fewer are asked for, and none where none can be.
+        Assert.Equal([ids[19], ids[18]], (await cycles.LatestRecordsAsync(ada.Id, agent, count: 2, includeTests: true, cancellation)).Select(cycle => cycle.Id));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => cycles.LatestRecordsAsync(ada.Id, agent, count: 0, includeTests: true, cancellation));
+
+        // The cycles of the agent of another user are not found, test cycles or not (NFR-SEC-3).
+        Assert.Empty(await cycles.LatestRecordsAsync(grace.Id, agent, count: 18, includeTests: true, cancellation));
+    }
+
+    [Fact]
     public async Task The_latest_cycles_of_an_agent_are_read_as_complete_records_latest_first_without_its_test_cycles()
     {
         using var application = new AccountsApplication(clock: new TestClock(Close));

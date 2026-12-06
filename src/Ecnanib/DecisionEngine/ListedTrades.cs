@@ -62,6 +62,7 @@ internal static class ListedTrades
                 position.ClosedAt,
                 position.ExitReason,
                 position.MadeAtExchange,
+                position.Leverage,
                 Recorded = result != null,
                 NetResult = (decimal?)result.NetResult,
                 Fees = (decimal?)result.Fees,
@@ -124,7 +125,9 @@ internal static class ListedTrades
                                 trade.ResultInR,
                                 TimeSpan.FromSeconds(trade.HoldingSeconds ?? 0L))
                             : null,
-                        Estimate: trade.MadeAtExchange is not null || trade.Complete == false));
+                        Estimate: trade.MadeAtExchange is not null || trade.Complete == false,
+                        trade.Timeframe,
+                        trade.Leverage));
             }),
         ];
     }

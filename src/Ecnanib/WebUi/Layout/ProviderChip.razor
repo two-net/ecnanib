@@ -1,0 +1,25 @@
+@using Ecnanib.Shared
+
+@*
+    The mark of a model in a role: two letters of its provider, in the colour that the pages
+    give that provider. It is the pages' own mark and no logo of anyone (NFR-LEG-4): see "Names
+    and logos" in docs/legal.md. It says the model by its name, to a pointer that rests on it
+    and to a screen reader alike (NFR-USA-1), and the model is named in words wherever the page
+    has room for them.
+*@
+
+<span class="@ProviderMarks.ClassOf(Small)" data-p="@Provider.Value" role="img" aria-label="@Model" title="@Model">@ProviderMarks.LettersOf(Provider)</span>
+
+@code {
+    /// <summary>The provider of the model.</summary>
+    [Parameter, EditorRequired]
+    public AiProviderCode Provider { get; set; }
+
+    /// <summary>The name of the model, as the page says it.</summary>
+    [Parameter, EditorRequired]
+    public string Model { get; set; } = string.Empty;
+
+    /// <summary>Whether the mark is the smaller one of a list.</summary>
+    [Parameter]
+    public bool Small { get; set; }
+}

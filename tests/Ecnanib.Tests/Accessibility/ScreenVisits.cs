@@ -24,7 +24,12 @@ internal interface IVisit
     /// sent all the same: the states of a form that was refused are what the server says of it.
     /// It follows where the answer leads.
     /// </summary>
-    /// <param name="form">The name of the form, which the form carries in its <c>_handler</c> field.</param>
+    /// <param name="form">
+    /// The name of the form, which the form carries in its <c>_handler</c> field. A form that is
+    /// posted to an address of its own carries none, and is named by that address: the button
+    /// of the theme and the button that pauses the pages are such forms. Where a page has more
+    /// than one form of the name, the one that has the button which a field names is answered.
+    /// </param>
     /// <param name="fields">What is entered.</param>
     Task SubmitAsync(string form, params (string Name, string Value)[] fields);
 
@@ -66,15 +71,24 @@ internal sealed class ReadVisit(HttpClient client) : IVisit
     {
         var page = _page ?? throw new VisitFailedException($"No page is open, so there is no form \"{form}\" to answer.");
 
-        var posted = page.QuerySelectorAll("form").FirstOrDefault(candidate =>
-            candidate.QuerySelector($"input[name='{Handler}']")?.GetAttribute("value") == form)
+        bool Names(IElement button) => fields.Any(field =>
+            button.GetAttribute("name") == field.Name && (button.GetAttribute("value") ?? string.Empty) == field.Value);
+
+        // The forms of the name: by what they carry as their name, or by where they are posted
+        // to. Of more than one, the one that has the button which a field names.
+        var named = page.QuerySelectorAll("form")
+            .Where(candidate => candidate.QuerySelector($"input[name='{Handler}']")?.GetAttribute("value") == form
+                || (form.StartsWith('/') && candidate.GetAttribute("action") == form))
+            .ToList();
+
+        var posted = named.FirstOrDefault(candidate => candidate.QuerySelectorAll("button, input[type='submit']").Where(IsSubmit).Any(Names))
+            ?? named.FirstOrDefault()
             ?? throw new VisitFailedException($"The page at {Address} has no form called \"{form}\".");
 
         var buttons = posted.QuerySelectorAll("button, input[type='submit']").Where(IsSubmit).ToList();
 
         // The button that a field names, or the one that does what the form is for.
-        var pressed = buttons.FirstOrDefault(button => fields.Any(field =>
-                button.GetAttribute("name") == field.Name && (button.GetAttribute("value") ?? string.Empty) == field.Value))
+        var pressed = buttons.FirstOrDefault(Names)
             ?? buttons.FirstOrDefault(button => !button.HasAttribute("name"))
             ?? buttons.FirstOrDefault();
 

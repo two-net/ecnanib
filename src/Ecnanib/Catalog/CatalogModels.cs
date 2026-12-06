@@ -137,5 +137,7 @@ internal sealed class CatalogModels(ModelEligibility eligibility, IDbContextFact
             model.Status,
             model.LastSeenAt,
             Selectable: model.Status == AiModelStatus.Active && eligibility.IsEligible(model.Provider, model.Identifier),
-            LiveSearch: eligibility.SearchesLive(model.Provider, model.Identifier));
+            LiveSearch: eligibility.SearchesLive(model.Provider, model.Identifier),
+            FirstSeenAt: model.FirstSeenAt,
+            MissedSyncs: model.MissedSyncs);
 }

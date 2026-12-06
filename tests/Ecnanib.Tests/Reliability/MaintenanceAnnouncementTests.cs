@@ -32,7 +32,7 @@ public class MaintenanceAnnouncementTests
 
     private const string NoneAnnounced = "No maintenance is announced.";
     private const string Done = "<p class=\"form-done\" role=\"status\">The maintenance is announced. Every page tells of it from now on.</p>";
-    private const string Banner = "<section class=\"site-notice\" aria-label=\"Maintenance\">";
+    private const string Banner = "<section class=\"banner warn\" aria-label=\"Maintenance\">";
 
     private const string AnnouncedTemplate =
         "User {UserId} announced maintenance {MaintenanceId} from {StartsAt} to {EndsAt}. Announced in advance: {InAdvance}. It acts on no agent";
@@ -71,7 +71,8 @@ public class MaintenanceAnnouncementTests
         Assert.Contains("An announcement pauses no agent, takes no order off the exchange, and closes no position.", before);
         Assert.Contains("announced at least 12 hours before it starts", before);
         Assert.Contains(NoneAnnounced, before);
-        Assert.Contains("<button type=\"submit\">Announce maintenance</button>", before);
+        Assert.Contains(" type=\"submit\">Announce maintenance</button>", before);
+        Assert.Contains($"<a href=\"{WebUiModule.OperatorStatusPath}\">Operator</a>", before);
         Assert.DoesNotContain(Banner, before);
         Assert.Empty(StoredMaintenance.All(application.Database));
 
@@ -85,14 +86,15 @@ public class MaintenanceAnnouncementTests
         Assert.DoesNotContain(NoneAnnounced, page);
         Assert.Matches(
             "<th scope=\"row\" id=\"maintenance-1\">28 November 2026, 02:00 UTC</th>\\s*<td>28 November 2026, 04:00 UTC</td>\\s*" +
-            "<td>Announced</td>\\s*<td>Yes</td>",
+            "<td><span class=\"chip\">Announced</span></td>\\s*<td>Yes</td>",
             page);
         Assert.Contains(">Cancel</button>", page);
         Assert.DoesNotContain(">End now</button>", page);
-        Assert.Contains(
-            Banner + "<p role=\"status\">Maintenance is announced from 28 November 2026, 02:00 UTC to 28 November 2026, 04:00 UTC. " +
-            "The service may not answer during it. Open positions keep their protective orders on the exchange, and no position is " +
-            "closed for it.</p></section>",
+        Assert.Matches(
+            Told(
+                "Maintenance is announced from 28 November 2026, 02:00 UTC to 28 November 2026, 04:00 UTC. " +
+                "The service may not answer during it. Open positions keep their protective orders on the exchange, and no position is " +
+                "closed for it."),
             page);
 
         // It is a row of the database, with when it was announced, and that this was in advance:
@@ -134,8 +136,8 @@ public class MaintenanceAnnouncementTests
             "<p class=\"form-done\" role=\"status\">The maintenance is announced. Every page tells of it from now on. It was announced " +
             "later than 12 hours before it starts, so what the service is down for during it counts.</p>",
             page);
-        Assert.Matches("<td>Announced</td>\\s*<td>No: it was announced late</td>", page);
-        Assert.Contains(Banner + "<p role=\"status\">Maintenance is announced from 26 November 2026, 12:00 UTC", page);
+        Assert.Matches("<td><span class=\"chip\">Announced</span></td>\\s*<td>No: it was announced late</td>", page);
+        Assert.Matches(ToldFrom("Maintenance is announced from 26 November 2026, 12:00 UTC"), page);
 
         Assert.False(Assert.Single(StoredMaintenance.All(application.Database)).InAdvance);
         Assert.False(Assert.Single(application.Events(), written => written.Template == AnnouncedTemplate)["InAdvance"].GetBoolean());
@@ -197,11 +199,12 @@ public class MaintenanceAnnouncementTests
 
         var underWay = await client.PageAsync(Page);
 
-        Assert.Contains(
-            Banner + "<p role=\"status\">Maintenance is under way until 28 November 2026, 04:00 UTC. The service may not answer for a " +
-            "while. Open positions keep their protective orders on the exchange, and no position is closed for it.</p></section>",
+        Assert.Matches(
+            Told(
+                "Maintenance is under way until 28 November 2026, 04:00 UTC. The service may not answer for a " +
+                "while. Open positions keep their protective orders on the exchange, and no position is closed for it."),
             underWay);
-        Assert.Matches("<td>Under way</td>\\s*<td>Yes</td>", underWay);
+        Assert.Matches("<td><span class=\"chip warn\">Under way</span></td>\\s*<td>Yes</td>", underWay);
         Assert.Contains(">End now</button>", underWay);
         Assert.DoesNotContain(">Cancel</button>", underWay);
 
@@ -257,7 +260,7 @@ public class MaintenanceAnnouncementTests
         // names what says so. What was typed is kept.
         Assert.Equal(Page, path);
         Assert.Contains($"<p id=\"{field}-error\" class=\"field-error\">{says}</p>", page);
-        Assert.Matches($"<input id=\"{field}\"[^>]* aria-invalid=\"true\" aria-describedby=\"{field}-error {field}-hint\"", page);
+        Assert.Matches($"<input [^>]*id=\"{field}\"[^>]* aria-invalid=\"true\" aria-describedby=\"{field}-error {field}-hint\"", page);
         Assert.Equal(1, System.Text.RegularExpressions.Regex.Count(page, "aria-invalid=\"true\""));
         Assert.Contains($"value=\"{starts}\"", page);
         Assert.DoesNotContain(Done, page);
@@ -521,6 +524,18 @@ public class MaintenanceAnnouncementTests
 
         Assert.Contains(Banner, await visitor.PageAsync("/"));
     }
+
+    /// <summary>
+    /// The banner with a sentence, as a page writes it, for a search of the page: the drawing
+    /// of a warning, which says nothing, and then the sentence.
+    /// </summary>
+    private static string Told(string sentence) =>
+        ToldFrom(sentence) + System.Text.RegularExpressions.Regex.Escape("</p></section>");
+
+    /// <summary>The banner with the start of a sentence, for a search of the page.</summary>
+    private static string ToldFrom(string start) =>
+        "(?s)" + System.Text.RegularExpressions.Regex.Escape(Banner) + "<svg [^>]*aria-hidden=\"true\"[^>]*>.*?</svg>\\s*"
+        + System.Text.RegularExpressions.Regex.Escape($"<p role=\"status\">{start}");
 
     [Fact]
     public async Task The_page_shows_nothing_of_any_user()

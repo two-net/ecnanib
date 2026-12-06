@@ -17,37 +17,48 @@
 {
     <PageTitle>@AgentStatePages.DeleteTitle(_agent.Name)</PageTitle>
 
-    <h1>@AgentStatePages.DeleteTitle(_agent.Name)</h1>
+    <DialogPage Title="@AgentStatePages.DeleteTitle(_agent.Name)">
+        <form method="post" @formname="@AgentPages.DeleteForm" @onsubmit="DeleteAsync">
+            <AntiforgeryToken />
 
-    <p>@AgentPages.ModeLabel <ModeBadge Mode="@_agent.Mode" /> @AgentPages.TradesIn(_agent.Mode)</p>
+            <div class="modal-b">
+                <p>@AgentPages.ModeLabel <ModeBadge Mode="@_agent.Mode" /> @AgentPages.TradesIn(_agent.Mode)</p>
 
-    @if (_notDeleted is not null)
-    {
-        <p class="form-error" role="alert">@_notDeleted</p>
-    }
+                @if (_notDeleted is not null)
+                {
+                    <p class="form-error" role="alert">@_notDeleted</p>
+                }
 
-    @if (_agent.StructureCanChange)
-    {
-        <p>@AgentStatePages.DeleteExplained</p>
-    }
-    else if (_notDeleted is null)
-    {
-        <p role="status">@NotNow(_agent)</p>
-    }
+                @if (_agent.StructureCanChange)
+                {
+                    <p>@AgentStatePages.DeleteExplained</p>
+                }
+                else if (_notDeleted is null)
+                {
+                    <p role="status">@NotNow(_agent)</p>
+                }
+            </div>
+
+            <div class="modal-f">
+                <a class="btn" href="@WebUiModule.AgentsPath" data-close>@AgentStatePages.KeepAgent</a>
+
+                @if (_showForm)
+                {
+                    <button class="btn btn-danger" type="submit">@AgentStatePages.Delete</button>
+                }
+            </div>
+        </form>
+    </DialogPage>
 }
-
-@if (_showForm)
+else if (_showForm)
 {
+    @* A form that is sent twice finds no agent the second time. It is on the page all the same,
+       so that it is answered as the first one was: by the list of the agents. *@
     <form method="post" @formname="@AgentPages.DeleteForm" @onsubmit="DeleteAsync">
         <AntiforgeryToken />
 
-        <button type="submit">@AgentStatePages.Delete</button>
+        <button class="btn btn-danger" type="submit">@AgentStatePages.Delete</button>
     </form>
-}
-
-@if (_agent is not null)
-{
-    <p><a href="@WebUiModule.AgentsPath">@AgentStatePages.KeepAgent</a></p>
 }
 
 @code {

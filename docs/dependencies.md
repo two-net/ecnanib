@@ -12,15 +12,42 @@ The rule of the build is `Directory.Build.props`, at the root. The scan is the w
 |---|---|
 | The NuGet packages of the application, `src/Ecnanib`: those that the project references, and those that they bring | Yes: 38 packages when this was written |
 | The NuGet packages of the tests, `tests/Ecnanib.Tests`, which are never deployed but run on the machines that build | Yes: 92 packages |
+| The six fonts that the application serves, `src/Ecnanib/wwwroot/fonts` | No: a font is no code, and no advisory is published for one. See "The fonts" |
 | Everything else that the application runs on or is built with | No: see "Not built yet" |
 
-The application has no other code of a third party: `wwwroot` holds its own files alone.
+The application has no other code of a third party. `wwwroot` holds the application's own stylesheet and its own scripts, and beside them six fonts, which are the work of others: see "The fonts".
 
 | Rule | Detail |
 |---|---|
 | **What is known comes from the package source,** nuget.org. | It carries the advisories of the GitHub Advisory Database for the packages that it serves. Both the build and the scan ask it, with the SDK's own audit, so they know the same. |
 | **Every package of the graph is asked about,** and not only those that a project names. | `NuGetAuditMode` is `all`. Most of the packages are brought by another. |
 | **An advisory of any severity counts:** low, moderate, high, and critical. | `NuGetAuditLevel` is `low`. |
+
+## The fonts
+
+The pages are set in the fonts of the reference design. The reference carries them inside its one page. The application serves the same six as files of its own site, under `src/Ecnanib/wwwroot/fonts`, and the stylesheet of the pages, `app.css`, declares each and loads it from there.
+
+| File | Family | Weight | The work of |
+|---|---|---|---|
+| `barlow-400.woff2` | Barlow | 400 | The Barlow Project Authors |
+| `barlow-500.woff2` | Barlow | 500 | The Barlow Project Authors |
+| `barlow-600.woff2` | Barlow | 600 | The Barlow Project Authors |
+| `barlow-semi-condensed-600.woff2` | Barlow Semi Condensed | 600 | The Barlow Project Authors |
+| `jetbrains-mono-400.woff2` | JetBrains Mono | 400 | The JetBrains Mono Project Authors |
+| `jetbrains-mono-500.woff2` | JetBrains Mono | 500 | The JetBrains Mono Project Authors |
+
+Barlow is the text of the pages, Barlow Semi Condensed their headings and badges, and JetBrains Mono the prices of the market and what a ticket says.
+
+| Rule | Detail |
+|---|---|
+| **Each is under the SIL Open Font License 1.1.** | https://openfontlicense.org. The licence lets a font be used and be passed on with software, and asks that each copy carries the copyright notice and the licence. |
+| **The notice is at the top of `app.css`,** above the rules that declare the fonts. | It names each family, whose work it is, and the licence with its address, and goes wherever the stylesheet goes. It is the notice that the reference carries. |
+| **The six are listed, and no other font is served.** | `BrandRules.Fonts` in `tests/Ecnanib.Tests/Legal`, each by its address, with its family and its weight. `BrandRuleTests` holds that the application serves these and no other, that `app.css` declares each once as the list says and loads nothing else, and that the notice names each family with whose work it is. |
+| **This document names each of them.** | `BrandRuleTests` reads it: a font that is listed and that the table above does not name, with its family and whose work it is, fails the test. |
+| **A font is loaded from this site alone.** | `url(fonts/…)`, which the content security policy of every answer allows as a file of the application: see "What every answer tells the browser" in [security.md](security.md). No page asks another site for a font, so no other site learns of a visit. |
+| **A page reads without them.** | Each family names fonts of the device after itself, and a font that is on its way does not hold the text back: `font-display: swap`. |
+
+To add a font, or to take another weight: read the terms that it is under, add its file, list it in `BrandRules.Fonts`, declare it in `app.css` under a notice that names it, and name it in the table above. Why a font is not served without that is in "Names and logos" in [legal.md](legal.md).
 
 ## The build
 
@@ -154,6 +181,8 @@ When it fails because the advisory is no longer served, or the package is gone, 
 
 - **The .NET runtime and the SDK,** on the machine that runs the application and on the one that builds it. Neither is a package. `dotnet sdk check` says whether what a machine has is current, and keeping it so is the deployment's.
 - **PostgreSQL and its client tools:** the deployment's too.
+- **The text of the licence of the fonts, as a file that goes with them.** The stylesheet carries the copyright notice, and names the licence with its address. Whether a copy is to carry the text of the licence itself beside that is the owner's to settle, with counsel: it is among what is not built in [legal.md](legal.md).
+- **A check of the font files themselves:** that a file is the font that its name says, and what the file says of its own licence. The tests hold the names, the notice, and what is served.
 - **The tool `dotnet-ef` of `dotnet-tools.json`, the images of `compose.yaml`, and the browser that Playwright downloads.** The audit of the SDK sees none of them. None is deployed.
 - **The actions of the workflow.** They are named by commit, are updated by hand, and are not scanned.
 - **Packages that are deprecated or out of date, with no known vulnerability:** `dotnet package list --deprecated` and `--outdated` say them.

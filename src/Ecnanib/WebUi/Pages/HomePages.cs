@@ -9,34 +9,71 @@ namespace Ecnanib.WebUi.Pages;
 /// </summary>
 public static class HomePages
 {
-    /// <summary>The title of the page in the browser. Its heading is the name of the service.</summary>
+    /// <summary>The title of the page in the browser.</summary>
     public static string Title => "AI trading agents on Binance";
 
-    /// <summary>What the service is.</summary>
-    public static string What =>
-        "Ecnanib is a free service for AI trading agents on Binance. You create agents, and each agent trades one symbol, " +
-        "on Spot or on USDⓈ-margined perpetual Futures, on one timeframe.";
+    /// <summary>The heading of the page: what the service is, in two short sentences.</summary>
+    public static string Headline => "Four AI models. One trading desk.";
 
-    /// <summary>Who decides, and what holds the decisions.</summary>
-    public static string Who =>
-        "A team of four AI roles runs each agent, with models of Claude, Gemini, GPT, and Grok, and with your own API keys. " +
-        "Every plan of the team is checked against fixed limits, which the AI cannot override.";
+    /// <summary>What the service does, under that heading: who decides, and what holds the decisions.</summary>
+    public static string Lede =>
+        "Ecnanib runs every trading agent as a team: two analysts, a strategist, and a risk manager, each filled by the Claude, " +
+        "Gemini, GPT, or Grok model you pick. Fixed rules size every order, and no model can override them.";
+
+    /// <summary>The heading of the desk of the page while it shows the team of a new agent, as an illustration (FR-ANI-7).</summary>
+    public static string TeamHeading => "The team of a new agent";
+
+    /// <summary>The heading of the desk of the page while it shows the first agent of its user, by the name of that agent.</summary>
+    public static string AtWork(string agentName) => $"{agentName} is at work";
 
     /// <summary>
-    /// What the illustration of the team says under it (FR-ANI-7): whose team it is, and the
-    /// order that the roles work in, in words, so that nothing relies on what moves (FR-THM-5).
-    /// It holds for whatever provider the configuration file gives a role, also when it gives
-    /// one provider two roles.
+    /// What the page says under the desk: how a cycle goes from one station to the next, in
+    /// words, so that nothing relies on what moves (FR-THM-5).
     /// </summary>
-    public static string TeamCaption =>
-        "The team of a new agent. The Market Analyst and the Sentiment Analyst work at the same time, " +
-        "then the Strategist, then the Risk Manager. You choose the model of each role, and can give a role to another provider.";
+    public static string CycleExplained =>
+        "A cycle starts each time a candle closes. The two analysts report, the Strategist writes a ticket, the Risk Manager " +
+        "stamps it, the Risk Guard checks every limit, and only then does an order reach the exchange.";
 
     /// <summary>
     /// Whose model fills a role of that team, by the name of the provider as the catalog has it:
     /// <c>A model of Claude</c>. The name says which provider it is, and nothing else (NFR-LEG-4).
     /// </summary>
     public static string ModelOf(string providerName) => $"A model of {providerName}";
+
+    /// <summary>What the station of the Risk Guard says in the illustration: what it is there for.</summary>
+    public static string RiskGuardJob => "Checks every plan against fixed limits and works out the size of the order.";
+
+    /// <summary>What the station of the exchange says in the illustration.</summary>
+    public static string ExchangeJob => "Places the entry and its protective orders on Binance, or nothing at all.";
+
+    /// <summary>What the station of the exchange says in place of a model, in the illustration: both markets of Binance.</summary>
+    public static string ExchangeNote => "Binance Spot and Futures";
+
+    /// <summary>The first of the four ways into the service: the screen of an agent.</summary>
+    public static string TerminalTitle => "Open an agent’s terminal";
+
+    /// <summary>What that screen holds.</summary>
+    public static string TerminalSays =>
+        "Chart, order book, trades, and open orders for its pair, next to every decision the team made.";
+
+    /// <summary>The second: the markets.</summary>
+    public static string MarketsTitle => "Browse the markets";
+
+    /// <summary>What the markets hold.</summary>
+    public static string MarketsSays => "Spot and perpetual pairs with live prices. Start a new agent from any row.";
+
+    /// <summary>The third: the experience.</summary>
+    public static string ExperienceTitle => "Assign roles by strength";
+
+    /// <summary>What the experience is for.</summary>
+    public static string ExperienceSays => "Compare models by measured results in each role, then apply the recommended team.";
+
+    /// <summary>The fourth: the model catalog.</summary>
+    public static string CatalogTitle => "See the model catalog";
+
+    /// <summary>What the catalog holds.</summary>
+    public static string CatalogSays =>
+        "The models of each provider, as the catalog syncs them, and what each can do.";
 
     /// <summary>What is at stake, before the link to the risk disclosure.</summary>
     public static string Risk =>
@@ -52,13 +89,16 @@ public static class HomePages
     public static string RegistrationClosed => "Registration is closed. No new accounts are being accepted at the moment.";
 
     /// <summary>The text of the link that leads a visitor to sign in.</summary>
-    public static string SignInLink => "Sign in to your account";
+    public static string SignInLink => "Sign in";
 
     /// <summary>The text of the link that leads a user who is signed in to their dashboard.</summary>
-    public static string DashboardLink => "Go to your dashboard";
+    public static string DashboardLink => "Open the dashboard";
 
-    /// <summary>The text of the link that leads a user who is signed in to their agents.</summary>
-    public static string AgentsLink => "Go to your agents";
+    /// <summary>The text of the link that leads a user to the screen of their first agent.</summary>
+    public static string AgentLink => "Follow this agent";
+
+    /// <summary>The text of the link that leads a user who has no agent yet to create one.</summary>
+    public static string NewAgentLink => "Create an agent";
 
     /// <summary>The heading of the page that says there is no page at an address.</summary>
     public static string NotFoundTitle => "Page not found";

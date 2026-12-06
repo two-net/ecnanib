@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Ecnanib.Accounts;
 using Ecnanib.Tests.Accounts;
+using Ecnanib.Tests.Agents;
 using Ecnanib.Tests.Notifications;
 using Ecnanib.WebUi;
 using Ecnanib.WebUi.Layout;
@@ -42,9 +43,10 @@ public sealed class BrowserOfTheRun : IAsyncDisposable
 /// AA, on a light page, and its colours again on a dark one; the page is walked with the
 /// keyboard; and it is looked at for scrolling sideways at the width of a phone and at twice
 /// the size of a desk. Once in a run: where the focus is when a page opens and after a form,
-/// that the link past the bar and the menu of a narrow screen work by keyboard, that the
-/// notice before a session ends comes, is answered, and lets the session end, and that a page
-/// which follows is paused and follows again. See docs/accessibility.md.
+/// that the link past the bar, the navigation of a narrow screen, and what pops up from the bar
+/// work by keyboard, that the notice before a session ends comes, is answered, and lets the
+/// session end, and that the button of the strip pauses the pages and has them follow again.
+/// See docs/accessibility.md.
 /// </summary>
 /// <remarks>
 /// These tests drive a browser, and are skipped unless the run was told to: set
@@ -136,6 +138,8 @@ public partial class AccessibilityBrowserTests(BrowserOfTheRun run) : IClassFixt
 
     [Theory]
     [InlineData("<a href=\"/one\">One</a> <p contenteditable=\"true\">Typed in.</p>", "", "which is no control of the page")]
+    [InlineData("<a href=\"/one\">One</a> <div tabindex=\"0\">A stop that says nothing of itself.</div>", "", "which is no control of the page")]
+    [InlineData("<a href=\"/one\">One</a> <svg role=\"img\" tabindex=\"0\" width=\"20\" height=\"20\"></svg>", "", "which is no control of the page")]
     [InlineData("<a href=\"/one\">One</a>", "a:focus-visible { outline: none; }", "without the line that says so")]
     [InlineData("<a href=\"/one\">One</a>", "a:focus-visible { outline: 2px solid #f4f4f4; }", "contrast of")]
     [InlineData("<a href=\"/one\">One</a> <a href=\"/two\" tabindex=\"1\">Two</a> <a href=\"/three\">Three</a>", "", "comes first in the page")]
@@ -153,8 +157,13 @@ public partial class AccessibilityBrowserTests(BrowserOfTheRun run) : IClassFixt
 
         Assert.Contains(found, finding => finding.Contains(phrase, StringComparison.Ordinal));
 
-        // And a page that has nothing of the kind is walked through without a word.
-        await page.SetContentAsync(Planted("<a href=\"/one\">One</a> <button type=\"button\">Two</button>"));
+        // And a page that has nothing of the kind is walked through without a word: its
+        // controls, and the two kinds of stop that are none, a named part that scrolls and a
+        // named chart.
+        await page.SetContentAsync(Planted(
+            "<a href=\"/one\">One</a> <button type=\"button\">Two</button> " +
+            "<div role=\"region\" aria-label=\"A table that scrolls\" tabindex=\"0\">Three</div> " +
+            "<svg role=\"img\" aria-label=\"A chart\" tabindex=\"0\" width=\"20\" height=\"20\"></svg>"));
         await page.FocusAsync("h1");
 
         Assert.Empty(await KeyboardWalk.FindingsAsync(page, "h1"));
@@ -174,17 +183,20 @@ public partial class AccessibilityBrowserTests(BrowserOfTheRun run) : IClassFixt
         await page.GotoAsync("/");
         await FocusSettlesAsync(page);
 
-        Assert.Equal("h1", await FocusAsync(page));
+        Assert.Equal("H1", await page.EvaluateAsync<string>("() => document.activeElement.tagName"));
         Assert.Equal("none", await page.EvaluateAsync<string>("() => getComputedStyle(document.activeElement).outlineStyle"));
 
-        // Back through the bar to the first link of the page, which shows while it has the focus.
-        for (var back = 0; back < 10 && !(await FocusAsync(page)).StartsWith("a.skip-link", StringComparison.Ordinal); back++)
+        // Back through the strip and the bar to the first link of the page, which shows while it has the focus.
+        for (var back = 0; back < 12 && !(await FocusAsync(page)).StartsWith("a.skip-link", StringComparison.Ordinal); back++)
         {
             await page.Keyboard.PressAsync("Shift+Tab");
         }
 
         Assert.Equal("a.skip-link", await FocusAsync(page));
         Assert.Equal(Screens.SkipLink, await page.EvaluateAsync<string>("() => document.activeElement.textContent"));
+
+        await RestsAsync(page);
+
         Assert.True(
             await page.EvaluateAsync<bool>("() => document.activeElement.getBoundingClientRect().top >= 0"),
             "The link past the bar has the focus and does not show.");
@@ -228,7 +240,7 @@ public partial class AccessibilityBrowserTests(BrowserOfTheRun run) : IClassFixt
         await page.WaitForSelectorAsync("main .form-error");
         await FocusSettlesAsync(page);
 
-        Assert.Equal("p.form-error", await FocusAsync(page));
+        Assert.StartsWith("p.form-error", await FocusAsync(page), StringComparison.Ordinal);
         Assert.Equal("The email address or the password is not right.", await page.EvaluateAsync<string>("() => document.activeElement.textContent"));
 
         // A form that names fields as wrong, and says nothing above it: the first of them has
@@ -242,7 +254,7 @@ public partial class AccessibilityBrowserTests(BrowserOfTheRun run) : IClassFixt
         await page.WaitForSelectorAsync("#email-error");
         await FocusSettlesAsync(page);
 
-        Assert.Equal("input#email", await FocusAsync(page));
+        Assert.StartsWith("input#email", await FocusAsync(page), StringComparison.Ordinal);
         Assert.True(await OutlinedAsync(page), "The field that was refused has the focus without the line that says so.");
         Assert.Equal(
             "Enter an email address, such as name@example.com.",
@@ -251,12 +263,16 @@ public partial class AccessibilityBrowserTests(BrowserOfTheRun run) : IClassFixt
     }
 
     [Fact]
-    public async Task The_menu_of_a_narrow_screen_opens_and_closes_by_the_keyboard()
+    public async Task The_navigation_of_a_narrow_screen_and_what_pops_up_from_the_bar_open_and_close_by_the_keyboard()
     {
         DrivenBrowser.IsAskedFor();
 
         using var application = new AccountsApplication(listens: true);
-        await application.RegisterVerifiedAsync(Ada);
+        var ada = await application.RegisterVerifiedAsync(Ada);
+
+        // Something that the user was told, so that the notifications have something to list.
+        await application.GiveNotificationAsync(ada.Id, agentId: null, DateTimeOffset.UtcNow);
+
         await using var phone = await (await run.StartedAsync()).OpenAsync(application.ListeningAt, DrivenBrowser.Phone);
         var page = await phone.NewPageAsync();
         var said = Listen(page);
@@ -264,38 +280,89 @@ public partial class AccessibilityBrowserTests(BrowserOfTheRun run) : IClassFixt
         await SignInAsync(page, Ada);
         await page.GotoAsync(WebUiModule.DashboardPath);
         await FocusSettlesAsync(page);
+        await page.WaitForLoadStateAsync(LoadState.NetworkIdle);
+        await page.EvaluateAsync("() => { window.asked = 0; Blazor.addEventListener('enhancedload', () => { window.asked++; }); }");
 
-        // Closed, what it holds does not show and is no stop of the keyboard.
-        var menu = page.Locator("details.site-menu");
+        // At this width the navigation is at the foot of the screen, and the one of the bar is not shown.
+        Assert.True(await page.Locator("nav.bnav").IsVisibleAsync(), "The navigation at the foot of a narrow screen is not shown.");
+        Assert.False(await page.Locator("header nav").IsVisibleAsync(), "The navigation of the bar is shown on a narrow screen.");
+
+        // The further pages, behind their button, what the account leads to, behind its own,
+        // and the notifications: each with where its first link leads, or with its first button.
+        (string Button, string Part, string? First)[] parts =
+        [
+            (MainLayout.MoreButtonId, MainLayout.MorePopId, WebUiModule.CatalogPath),
+            (MainLayout.AccountButtonId, MainLayout.AccountPopId, WebUiModule.AccountPath),
+            (LiveBell.BellId, LiveBell.PopId, null),
+        ];
+
+        foreach (var (button, part, first) in parts)
+        {
+            var held = page.Locator($"#{part}");
+
+            // Closed, what it holds does not show and is no stop of the keyboard.
+            Assert.False(await held.IsVisibleAsync(), $"#{part} shows before its button opened it.");
+
+            // What opens it is a stop of the keyboard, and Enter opens it: the browser does, by itself.
+            await page.FocusAsync($"#{button}");
+            Assert.True(await OutlinedAsync(page), $"#{button} has the focus without the line that says so.");
+
+            var asked = await page.EvaluateAsync<int>("() => window.asked");
+
+            await page.Keyboard.PressAsync("Enter");
+            await held.WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = Soon });
+
+            if (part == LiveBell.PopId)
+            {
+                // The notifications are read as their user opens them: the mark of the button
+                // goes, and the page, which follows what its user is told, asks for itself
+                // again. What popped up stays open over a page that only did that.
+                await page.Locator($"#{LiveBell.BellId} .dot").WaitForAsync(new() { State = WaitForSelectorState.Detached, Timeout = Soon });
+                await page.WaitForFunctionAsync("was => window.asked > was", asked, new() { Timeout = Soon });
+                await AccessibilityBrowserRun.StandsStillAsync(page);
+
+                Assert.True(
+                    await held.IsVisibleAsync(),
+                    "The notifications were put away under their user when the page asked for itself again, which it does as they are read.");
+            }
+
+            // While it is open it is held to what a page is held to, on a light and on a dark
+            // one: no state of the list of the screens has it open.
+            var found = await AccessibilityBrowserRun.AxeOnAsync(page, $"#{part}");
+
+            Assert.True(found.Count == 0, $"#{part} does not pass axe while it is open:{Environment.NewLine}{string.Join(Environment.NewLine, found)}");
+
+            // What it holds comes next for the keyboard, in its order.
+            await page.Keyboard.PressAsync("Tab");
+
+            Assert.Equal(first, await page.EvaluateAsync<string?>("() => document.activeElement.getAttribute('href')"));
+            Assert.True(
+                await page.EvaluateAsync<bool>($"() => document.getElementById('{part}').contains(document.activeElement)"),
+                $"After #{button}, the keyboard is not in what it opened.");
+            Assert.True(await OutlinedAsync(page), $"What #{part} holds has the focus without the line that says so.");
+
+            // Escape puts it away, and the focus is back at the button that opened it.
+            await page.Keyboard.PressAsync("Escape");
+            await held.WaitForAsync(new() { State = WaitForSelectorState.Hidden, Timeout = Soon });
+
+            Assert.Equal(button, await page.EvaluateAsync<string>("() => document.activeElement.id"));
+        }
+
+        // The account holds the button that signs out, which shows only while the account is open.
         var signOut = page.Locator($"#{Screens.SignOutFormId} button");
 
         Assert.False(await signOut.IsVisibleAsync());
 
-        // What opens it is a stop of the keyboard, and Enter opens it.
-        await page.FocusAsync("details.site-menu > summary");
-        Assert.True(await OutlinedAsync(page), "What opens the menu has the focus without the line that says so.");
-
+        await page.FocusAsync($"#{MainLayout.AccountButtonId}");
         await page.Keyboard.PressAsync("Enter");
+        await signOut.WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = Soon });
 
-        Assert.NotNull(await menu.GetAttributeAsync("open"));
-        Assert.True(await signOut.IsVisibleAsync());
+        Assert.Equal(Screens.SignOut, await signOut.TextContentAsync());
 
-        // What it holds comes next: the button that signs out, and then the links.
-        await page.Keyboard.PressAsync("Tab");
-        Assert.Equal("button", await FocusAsync(page));
-        Assert.Equal(Screens.SignOut, await page.EvaluateAsync<string>("() => document.activeElement.textContent"));
+        await page.Keyboard.PressAsync("Escape");
+        await signOut.WaitForAsync(new() { State = WaitForSelectorState.Hidden, Timeout = Soon });
 
-        await page.Keyboard.PressAsync("Tab");
-        Assert.Equal(WebUiModule.DashboardPath, await page.EvaluateAsync<string>("() => document.activeElement.getAttribute('href')"));
-
-        // And the same key closes it again.
-        await page.FocusAsync("details.site-menu > summary");
-        await page.Keyboard.PressAsync("Enter");
-
-        Assert.Null(await menu.GetAttributeAsync("open"));
-        Assert.False(await signOut.IsVisibleAsync());
-
-        // The page does not scroll sideways at this width, open or closed.
+        // The page does not scroll sideways at this width, with a part open or without.
         Assert.True(await page.EvaluateAsync<bool>("() => document.documentElement.scrollWidth <= document.documentElement.clientWidth"));
         Assert.Empty(said);
     }
@@ -384,10 +451,14 @@ public partial class AccessibilityBrowserTests(BrowserOfTheRun run) : IClassFixt
 
             Assert.EndsWith(WebUiModule.AccountPath, page.Url);
 
-            // It comes again, and the other button signs her out at once: it sends the form of the bar.
+            // It comes again, and the other button signs her out at once: it sends the form of
+            // the bar, which leads to the start page. The connection of the page hears that its
+            // session has ended, and has the page asked for anew, which leads to the page that
+            // signs in: whichever of the two comes first, she is a visitor there.
             await OpensAsync(page);
             await page.ClickAsync("#session-warning button:not([formaction])");
-            await page.WaitForURLAsync(url => new Uri(url).AbsolutePath == "/", new() { Timeout = Soon });
+            await page.WaitForURLAsync(url => new Uri(url).AbsolutePath is "/" or SessionAuthentication.SignInPath, new() { Timeout = Soon });
+            await page.WaitForSelectorAsync($"header a[href='{SessionAuthentication.SignInPath}']", new() { Timeout = Soon });
 
             Assert.Equal(0, await page.Locator($"#{Screens.SignOutFormId}").CountAsync());
             Assert.Equal(0, await page.Locator("#session-warning").CountAsync());
@@ -439,24 +510,22 @@ public partial class AccessibilityBrowserTests(BrowserOfTheRun run) : IClassFixt
         await page.GotoAsync(WebUiModule.AppearancePath);
 
         Assert.Contains("its time zone is Asia/Tokyo, which is UTC+9 now.", await page.TextContentAsync("main") ?? string.Empty);
-        Assert.True(await page.IsCheckedAsync("#times-device"));
+        Assert.Equal("true", await page.GetAttributeAsync("main button[name='Times'][value='device']", "aria-pressed"));
 
         // UTC is one choice away, and back: the form carries what the device says now, so the
         // page that comes back says it still.
-        await page.CheckAsync("#times-utc");
-        await page.ClickAsync("main form:has(#times-utc) button[type=submit]");
-        await page.WaitForSelectorAsync("#times-utc:checked", new() { Timeout = Soon });
+        await page.ClickAsync("main button[name='Times'][value='utc']");
+        await page.WaitForSelectorAsync("main button[name='Times'][value='utc'][aria-pressed='true']", new() { Timeout = Soon });
 
-        await page.CheckAsync("#times-device");
-        await page.ClickAsync("main form:has(#times-device) button[type=submit]");
-        await page.WaitForSelectorAsync("#times-device:checked", new() { Timeout = Soon });
+        await page.ClickAsync("main button[name='Times'][value='device']");
+        await page.WaitForSelectorAsync("main button[name='Times'][value='device'][aria-pressed='true']", new() { Timeout = Soon });
 
         Assert.Contains("its time zone is Asia/Tokyo, which is UTC+9 now.", await page.TextContentAsync("main") ?? string.Empty);
         Assert.Empty(said);
     }
 
     [Fact]
-    public async Task A_page_that_follows_is_paused_by_its_link_and_follows_again()
+    public async Task The_button_of_the_strip_pauses_the_pages_by_the_keyboard_and_has_them_follow_again()
     {
         DrivenBrowser.IsAskedFor();
 
@@ -466,54 +535,62 @@ public partial class AccessibilityBrowserTests(BrowserOfTheRun run) : IClassFixt
         var page = await hers.NewPageAsync();
         var said = Listen(page);
 
-        // The connections that the page makes, and which of them are closed again.
+        // The connections that the pages make.
         var made = 0;
-        var closed = 0;
 
-        page.WebSocket += (_, connection) =>
-        {
-            Interlocked.Increment(ref made);
-            connection.Close += (_, _) => Interlocked.Increment(ref closed);
-        };
+        page.WebSocket += (_, _) => Interlocked.Increment(ref made);
 
         await SignInAsync(page, Ada);
         await page.GotoAsync(WebUiModule.DashboardPath);
         await FocusSettlesAsync(page);
 
-        // A page that follows makes its one connection, and says that it follows.
-        await UntilAsync(() => made == 1, "The dashboard made no connection.");
+        // A page of a user makes its one connection, for everything of it that follows.
+        await UntilAsync(() => made >= 1, "The dashboard made no connection.");
 
-        var link = page.Locator(".live-pause a");
-        var status = page.Locator(".live-pause [role=status]");
+        var before = made;
+        var button = page.Locator($"#{MainLayout.LiveButtonId}");
 
-        Assert.Equal(LivePages.Follows, await status.TextContentAsync());
-        Assert.Equal(LivePages.Pause, await link.TextContentAsync());
+        Assert.Equal(Screens.PauseLive, await button.GetAttributeAsync("aria-label"));
 
-        // Its link pauses it, by keyboard: the page is the same page, the focus stays on the
-        // link, which is then the other one, and what the page says of itself has changed.
-        await link.FocusAsync();
-        Assert.True(await OutlinedAsync(page), "The link that pauses has the focus without the line that says so.");
+        // Its button pauses the pages, by keyboard: the page comes back as it is then, and the
+        // button is the other one, which says so in its name.
+        await button.FocusAsync();
+        Assert.True(await OutlinedAsync(page), "The button that pauses has the focus without the line that says so.");
 
-        await page.EvaluateAsync("() => { window.stayed = true; }");
         await page.Keyboard.PressAsync("Enter");
-        await page.WaitForURLAsync($"**{WebUiModule.DashboardPath}?{LivePages.PauseKey}={LivePages.Paused}");
-        await page.WaitForFunctionAsync($"() => document.querySelector('.live-pause a')?.textContent === '{LivePages.Resume}'", null, new() { Timeout = Soon });
+        await page.WaitForSelectorAsync($"#{MainLayout.LiveButtonId}[value='{DeviceLive.Following}']", new() { Timeout = Soon });
+        await FocusSettlesAsync(page);
 
-        Assert.True(await page.EvaluateAsync<bool>("() => window.stayed === true"), "The browser left the page to pause it.");
-        Assert.True(await page.EvaluateAsync<bool>("() => document.activeElement === document.querySelector('.live-pause a')"), "The link that paused the page lost the focus.");
-        Assert.StartsWith("Live updates are paused. This page shows what was so at ", await status.TextContentAsync());
+        Assert.EndsWith(WebUiModule.DashboardPath, page.Url, StringComparison.Ordinal);
+        Assert.Equal(Screens.ResumeLive, await button.GetAttributeAsync("aria-label"));
+        Assert.StartsWith(
+            "Live updates are paused. The pages show what was so at ",
+            await page.TextContentAsync("div.strip p.simnote") ?? string.Empty,
+            StringComparison.Ordinal);
 
-        // The connection is given up within moments, and the page makes no other.
-        await UntilAsync(() => closed == 1, "The paused dashboard kept its connection.");
-        Assert.Equal(1, made);
+        // The button is a form that is sent, so the page that followed is gone, and its
+        // connection with it. The page that came back paused makes none, and has no part that
+        // waits for one: this page, and the next that the browser goes to.
+        await page.WaitForLoadStateAsync(LoadState.NetworkIdle);
 
-        // The same link has it follow again, with a connection of its own.
+        Assert.Equal(before, made);
+        Assert.Equal(0, await page.Locator("div.live-parts:not([data-live='paused'])").CountAsync());
+
+        await page.GotoAsync(WebUiModule.AgentsPath);
+        await FocusSettlesAsync(page);
+        await page.WaitForLoadStateAsync(LoadState.NetworkIdle);
+
+        Assert.Equal(Screens.ResumeLive, await button.GetAttributeAsync("aria-label"));
+        Assert.Equal(before, made);
+
+        // The same button has the pages follow again, with a connection of their own.
+        await button.FocusAsync();
         await page.Keyboard.PressAsync("Enter");
-        await page.WaitForFunctionAsync($"() => document.querySelector('.live-pause a')?.textContent === '{LivePages.Pause}'", null, new() { Timeout = Soon });
-        await UntilAsync(() => made == 2, "The dashboard that follows again made no connection.");
+        await page.WaitForSelectorAsync($"#{MainLayout.LiveButtonId}[value='{DeviceLive.Paused}']", new() { Timeout = Soon });
+        await UntilAsync(() => made > before, "The page that follows again made no connection.");
 
-        Assert.EndsWith(WebUiModule.DashboardPath, page.Url);
-        Assert.Equal(LivePages.Follows, await status.TextContentAsync());
+        Assert.EndsWith(WebUiModule.AgentsPath, page.Url, StringComparison.Ordinal);
+        Assert.Equal(Screens.PauseLive, await button.GetAttributeAsync("aria-label"));
         Assert.Empty(said);
     }
 
@@ -540,17 +617,83 @@ public partial class AccessibilityBrowserTests(BrowserOfTheRun run) : IClassFixt
         // framework, which the browser takes away then: the script of the pages puts it back.
         await page.EvaluateAsync("() => { window.asked = 0; Blazor.addEventListener('enhancedload', () => { window.asked++; }); }");
         await application.GiveNotificationAsync(ada.Id, agentId: null, DateTimeOffset.UtcNow);
-        await page.WaitForFunctionAsync("() => window.asked > 0 && document.querySelector('.notification') !== null", null, new() { Timeout = Soon });
+        await page.WaitForFunctionAsync("() => window.asked > 0 && document.querySelector('main ul.notifications li') !== null", null, new() { Timeout = Soon });
 
         Assert.Equal("h1#notifications-heading", await FocusAsync(page));
 
         // A control that has the focus keeps it by itself, also when the page changes around it.
-        await page.FocusAsync(".live-pause a");
+        await page.FocusAsync($"#{MainLayout.LiveButtonId}");
         await application.GiveNotificationAsync(ada.Id, agentId: null, DateTimeOffset.UtcNow);
-        await page.WaitForFunctionAsync("() => document.querySelectorAll('.notification').length > 1", null, new() { Timeout = Soon });
+        await page.WaitForFunctionAsync("() => document.querySelectorAll('main ul.notifications li').length > 1", null, new() { Timeout = Soon });
 
-        Assert.Equal("a", await FocusAsync(page));
-        Assert.Equal(LivePages.Pause, await page.EvaluateAsync<string>("() => document.activeElement.textContent"));
+        Assert.Equal(MainLayout.LiveButtonId, await page.EvaluateAsync<string>("() => document.activeElement.id"));
+        Assert.Equal(Screens.PauseLive, await page.EvaluateAsync<string>("() => document.activeElement.getAttribute('aria-label')"));
+        Assert.Empty(said);
+    }
+
+    [Fact]
+    public async Task A_dialog_that_opens_over_a_page_takes_the_keyboard_passes_axe_and_gives_the_focus_back()
+    {
+        DrivenBrowser.IsAskedFor();
+
+        using var application = AgentsApplication.With(new StandInMarketData(), listens: true);
+        var ada = await application.RegisterVerifiedAsync(Ada);
+        await application.GiveAgentAsync(ada.Id, DateTimeOffset.UtcNow, name: "Sketch");
+        await using var hers = await (await run.StartedAsync()).OpenAsync(application.ListeningAt);
+        var page = await hers.NewPageAsync();
+        var said = Listen(page);
+
+        await SignInAsync(page, Ada);
+        await page.GotoAsync(WebUiModule.AgentsPath);
+        await FocusSettlesAsync(page);
+
+        // A link that leads to a page which asks once more. Where the scripts of the page run,
+        // what that page asks is shown over this one: the states of the screens open such a
+        // page at its own address, so what opens over a page is held here.
+        var link = page.Locator("main a[data-modal][href$='/delete']");
+
+        await link.FocusAsync();
+        await page.Keyboard.PressAsync("Enter");
+
+        var dialog = page.Locator($"#{MainLayout.ModalRootId} dialog[open]");
+
+        await dialog.WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = Soon });
+
+        // The page stays, behind a dialog of the browser, which keeps the keyboard inside it.
+        Assert.EndsWith(WebUiModule.AgentsPath, page.Url, StringComparison.Ordinal);
+        Assert.True(await dialog.EvaluateAsync<bool>("dialog => dialog.matches(':modal')"), "What opened over the page is no dialog that keeps the keyboard.");
+
+        // It is named by its heading, which is no second first heading of the page.
+        Assert.Equal(
+            "Delete the agent Sketch",
+            await dialog.EvaluateAsync<string>("dialog => document.getElementById(dialog.getAttribute('aria-labelledby'))?.textContent ?? ''"));
+        Assert.Equal(1, await page.Locator("h1").CountAsync());
+
+        // The focus is inside it, on what leaves things as they are, and shows.
+        Assert.True(await dialog.EvaluateAsync<bool>("dialog => dialog.contains(document.activeElement)"), "The dialog opened without the focus.");
+        Assert.True(await dialog.EvaluateAsync<bool>("dialog => document.activeElement.hasAttribute('data-close')"), "The dialog opened with the focus on what deletes.");
+        Assert.True(await OutlinedAsync(page), "What has the focus in the dialog shows no line that says so.");
+
+        var found = await AccessibilityBrowserRun.AxeOnAsync(page, $"#{MainLayout.ModalRootId} dialog[open]");
+
+        Assert.True(found.Count == 0, $"The dialog does not pass axe while it is open:{Environment.NewLine}{string.Join(Environment.NewLine, found)}");
+
+        // The keyboard goes round inside it, and never to the page behind it.
+        for (var stop = 0; stop < 4; stop++)
+        {
+            await page.Keyboard.PressAsync("Tab");
+
+            Assert.True(
+                await page.EvaluateAsync<bool>("() => document.activeElement === document.body || document.querySelector('dialog[open]').contains(document.activeElement)"),
+                $"The keyboard left the dialog for {await FocusAsync(page)}.");
+        }
+
+        // Escape puts it away, nothing was done, and the focus is back on the link that opened it.
+        await page.Keyboard.PressAsync("Escape");
+        await dialog.WaitForAsync(new() { State = WaitForSelectorState.Detached, Timeout = Soon });
+
+        Assert.True(await link.EvaluateAsync<bool>("link => document.activeElement === link"), "The link that opened the dialog did not get the focus back.");
+        Assert.Equal(1, await page.Locator("main tbody tr").CountAsync());
         Assert.Empty(said);
     }
 
@@ -619,14 +762,33 @@ public partial class AccessibilityBrowserTests(BrowserOfTheRun run) : IClassFixt
             }
             """);
 
-    /// <summary>Whether what has the focus shows the line of the stylesheet around it: two pixels, solid.</summary>
-    private static Task<bool> OutlinedAsync(IPage page) =>
-        page.EvaluateAsync<bool>(
+    /// <summary>Whether what has the focus shows the line of the stylesheet around it, once it has come to rest: two pixels, solid.</summary>
+    private static async Task<bool> OutlinedAsync(IPage page)
+    {
+        await RestsAsync(page);
+
+        return await page.EvaluateAsync<bool>(
             """
             () => {
                 const look = getComputedStyle(document.activeElement);
                 return look.outlineStyle === "solid" && parseFloat(look.outlineWidth) >= 2;
             }
+            """);
+    }
+
+    /// <summary>
+    /// Waits until what has the focus has come to rest. The stylesheet gives every change of a
+    /// look a moment, the shortest there is where what moves is reduced: until it is over, the
+    /// browser says the look from before, without the line and with the link past the bar out
+    /// of sight.
+    /// </summary>
+    private static Task RestsAsync(IPage page) =>
+        page.EvaluateAsync(
+            """
+            () => Promise.race([
+                Promise.allSettled(document.activeElement.getAnimations().map(change => change.finished)),
+                new Promise(passed => setTimeout(passed, 500)),
+            ]).then(() => null)
             """);
 
     /// <summary>

@@ -48,7 +48,20 @@ public class AgentReportTests
         var report = await application.AgentReports.OfAgentAsync(ada.Id, agent, tradesPage: 1, Cancellation);
 
         Assert.NotNull(report);
-        Assert.Equal(new AgentEquity(agent, TradingMode.Demo, "USDT", 1000m, Equity: 1000m, MadeToday: 0m, Position: null, Price: null), report.Equity);
+
+        // It has lost nothing of its limits either: a daily loss limit of 5 percent, and a drawdown limit of 20.
+        Assert.Equal(
+            new AgentEquity(
+                agent,
+                TradingMode.Demo,
+                "USDT",
+                1000m,
+                Equity: 1000m,
+                MadeToday: 0m,
+                Position: null,
+                Price: null,
+                new LossLimitUse(DayStartEquity: 1000m, PeakEquity: 1000m, 0m, DailyLimitPercent: 5m, 0m, DrawdownLimitPercent: 20m)),
+            report.Equity);
 
         // Nothing made and nothing lost, of no trade, for no fee and no funding.
         var figures = report.Figures;
@@ -58,9 +71,10 @@ public class AgentReportTests
 
         Assert.Equal(EquityCurve.None, report.Curve);
 
-        // The first page of its trades is always there, and holds none.
+        // The first page of its trades is always there, and holds none: so no trade steps its equity.
         Assert.Equal((0, 1, 1), (report.Trades.Total, report.Trades.Page, report.Trades.Pages));
         Assert.Empty(report.Trades.Trades);
+        Assert.Empty(report.TradeCurve);
     }
 
     [Fact]
@@ -123,7 +137,9 @@ public class AgentReportTests
                     ClosedAt: Morning.AddMinutes(-5),
                     ExitReason.TakeProfit,
                     Result: null,
-                    Estimate: false),
+                    Estimate: false,
+                    Timeframe.OneHour,
+                    Leverage: null),
                 new AgentTrade(
                     won,
                     TradingMode.Demo,
@@ -138,7 +154,9 @@ public class AgentReportTests
                     ClosedAt: Morning.AddHours(-1),
                     ExitReason.TakeProfit,
                     new AgentTradeResult(NetResult: 20m, Fees: 0m, Funding: 0m, ResultInR: 2m, TimeSpan.FromHours(1)),
-                    Estimate: false),
+                    Estimate: false,
+                    Timeframe.OneHour,
+                    Leverage: null),
                 new AgentTrade(
                     lost,
                     TradingMode.Demo,
@@ -153,7 +171,9 @@ public class AgentReportTests
                     ClosedAt: Morning.AddMinutes(-90),
                     ExitReason.StopLoss,
                     new AgentTradeResult(NetResult: -10.7m, Fees: 0.5m, Funding: -0.1m, ResultInR: -1.07m, TimeSpan.FromMinutes(30)),
-                    Estimate: false),
+                    Estimate: false,
+                    Timeframe.OneHour,
+                    Leverage: null),
             ],
             report.Trades.Trades);
     }
@@ -406,6 +426,156 @@ public class AgentReportTests
         // It only reads: no equity is recorded for asking, which is for what watches the loss limits.
         Assert.Equal(adasBefore, application.RowsOf(ada.Id));
         Assert.Equal(gracesBefore, application.RowsOf(grace.Id));
+    }
+
+    [Fact]
+    public async Task The_equity_after_each_closed_trade_is_the_capital_with_the_net_results_of_the_trades_up_to_it_in_the_mode_of_the_agent()
+    {
+        using var application = Application(out _);
+        var ada = await application.RegisterVerifiedAsync(Ada);
+        var agent = await application.GiveAgentAsync(ada.Id, Morning.AddDays(-1));
+
+        // A position that its stop-loss closed at half past seven, which lost 10.7, and a trade
+        // that made 2 R, which is 20, an hour before the morning.
+        await application.GiveOrdersAsync(ada.Id, agent, cycleId: null, Morning.AddHours(-2));
+        await application.GiveTradeAsync(ada.Id, agent, Morning.AddHours(-1), resultInR: 2m);
+
+        // What steps nothing: a trade whose result is not recorded yet, one of the other mode,
+        // and the position that the agent holds.
+        await application.GiveTradeAsync(ada.Id, agent, Morning.AddMinutes(-5), recorded: false);
+        await application.GiveTradeAsync(ada.Id, agent, Morning.AddMinutes(-40), resultInR: 5m, mode: TradingMode.Live);
+        await application.GiveTradeAsync(ada.Id, agent, Morning, holdingSeconds: 600, closed: false);
+
+        var report = await application.AgentReports.OfAgentAsync(ada.Id, agent, tradesPage: 1, Cancellation);
+
+        // In the order they closed in: the capital of 1000 less 10.7, and then with 20.
+        Assert.NotNull(report);
+        Assert.Equal(
+            [
+                new TradePoint(Morning.AddMinutes(-90), NetResult: -10.7m, Equity: 989.3m),
+                new TradePoint(Morning.AddHours(-1), NetResult: 20m, Equity: 1009.3m),
+            ],
+            report.TradeCurve);
+
+        // Its user switches it to Live: there the one trade of Live is its line, from the same capital.
+        await using (var context = await application.Contexts.CreateDbContextAsync(Cancellation))
+        {
+            await context.Set<Position>().Where(position => position.ClosedAt == null).ExecuteDeleteAsync(Cancellation);
+            await context.Set<Agent>()
+                .Where(stored => stored.Id == agent)
+                .ExecuteUpdateAsync(row => row.SetProperty(stored => stored.Mode, TradingMode.Live), Cancellation);
+        }
+
+        var live = await application.AgentReports.OfAgentAsync(ada.Id, agent, tradesPage: 1, Cancellation);
+
+        Assert.NotNull(live);
+        Assert.Equal([new TradePoint(Morning.AddMinutes(-40), NetResult: 50m, Equity: 1050m)], live.TradeCurve);
+    }
+
+    [Fact]
+    public async Task The_line_of_the_trades_says_the_newest_of_them_and_starts_from_what_the_earlier_ones_came_to()
+    {
+        using var application = Application(out _);
+        var ada = await application.RegisterVerifiedAsync(Ada);
+        var agent = await application.GiveAgentAsync(ada.Id, Morning.AddDays(-1));
+
+        // Three trades more than a line says, a minute apart, each of which made 10.
+        const int Count = TradeCurves.MostPoints + 3;
+
+        await application.GiveTradesAsync(ada.Id, agent, Count, latest: Morning.AddMinutes(-1), roles: []);
+
+        var curve = (await application.AgentReports.OfAgentAsync(ada.Id, agent, tradesPage: 1, Cancellation))!.TradeCurve;
+
+        // The newest 240, oldest first. The three before them are in where the line starts:
+        // 1000 with their 30, and with the 10 of the first that is said.
+        Assert.Equal(TradeCurves.MostPoints, curve.Count);
+        Assert.Equal(new TradePoint(Morning.AddMinutes(-TradeCurves.MostPoints), NetResult: 10m, Equity: 1040m), curve[0]);
+        Assert.Equal(new TradePoint(Morning.AddMinutes(-1), NetResult: 10m, Equity: 1000m + (Count * 10m)), curve[^1]);
+        Assert.Equal(curve.OrderBy(point => point.ClosedAt), curve);
+    }
+
+    [Fact]
+    public async Task A_trade_says_the_timeframe_that_its_agent_worked_on_and_the_leverage_that_its_position_had()
+    {
+        using var application = Application(out _);
+        var ada = await application.RegisterVerifiedAsync(Ada);
+        var agent = await application.GiveAgentAsync(ada.Id, Morning.AddDays(-1), market: Market.Futures, timeframe: Timeframe.FourHours);
+
+        // A position of Futures that was opened at a leverage of 3, and one from before the
+        // service kept the leverage of a position.
+        var leveraged = await GivePositionAsync(application, ada.Id, agent, Morning.AddHours(-2), Market.Futures, Timeframe.FourHours, leverage: 3);
+        var before = await GivePositionAsync(application, ada.Id, agent, Morning.AddHours(-9), Market.Futures, Timeframe.FourHours, leverage: null);
+
+        // And one that the agent closed on Spot, on candles of an hour, before its user gave it another market and timeframe.
+        var onSpot = await GivePositionAsync(application, ada.Id, agent, Morning.AddHours(-20), Market.Spot, Timeframe.OneHour, leverage: null);
+
+        var trades = (await application.AgentReports.OfAgentAsync(ada.Id, agent, tradesPage: 1, Cancellation))!.Trades.Trades;
+
+        // Each says what was so when it was opened, and keeps saying it.
+        Assert.Equal(
+            [
+                (leveraged, Market.Futures, Timeframe.FourHours, 3),
+                (before, Market.Futures, Timeframe.FourHours, null),
+                (onSpot, Market.Spot, Timeframe.OneHour, (int?)null),
+            ],
+            trades.Select(trade => (trade.PositionId, trade.Market, trade.Timeframe, trade.Leverage)));
+    }
+
+    [Fact]
+    public async Task The_report_says_the_open_position_with_what_else_the_records_say_of_it_as_the_position_of_the_page_says_it()
+    {
+        using var application = Application(out _);
+        var ada = await application.RegisterVerifiedAsync(Ada);
+        var agent = await application.GiveAgentAsync(ada.Id, Morning.AddDays(-1));
+
+        await application.GiveTradeAsync(ada.Id, agent, Morning, holdingSeconds: 600, closed: false);
+
+        var report = await application.AgentReports.OfAgentAsync(ada.Id, agent, tradesPage: 1, Cancellation);
+        var onThePage = await application.OpenPositions.OfAgentAsync(ada.Id, agent, Cancellation);
+
+        // The screen of the agent has one position, whichever of the two it asks: 0.01 that was
+        // entered at 100000 is worth 1000.
+        Assert.NotNull(report);
+        Assert.NotNull(onThePage);
+        Assert.Equal(onThePage, report.Equity.Position);
+        Assert.Equal(1000m, report.Equity.Position!.Detail!.Value);
+    }
+
+    /// <summary>
+    /// Gives an agent a closed position of a market and a timeframe, at a leverage or at none,
+    /// with no orders and no result: a test of what a trade says of its position needs neither.
+    /// </summary>
+    /// <returns>The id of the position.</returns>
+    private static async Task<Guid> GivePositionAsync(
+        AccountsApplication application, Guid userId, Guid agentId, DateTimeOffset closedAt, Market market, Timeframe timeframe, int? leverage)
+    {
+        await using var context = await application.Contexts.CreateDbContextAsync(Cancellation);
+
+        var position = new Position(
+            Guid.CreateVersion7(),
+            agentId,
+            userId,
+            TradingMode.Demo,
+            market,
+            "BTCUSDT",
+            "USDT",
+            timeframe,
+            PositionSide.Long,
+            entryPrice: 100_000m,
+            quantity: 0.01m,
+            stopLoss: 99_000m,
+            takeProfit: null,
+            openedAt: closedAt.AddHours(-1),
+            closedAt,
+            ExitReason.TeamClose,
+            alertedAt: null,
+            fundingDueAt: null,
+            leverage: leverage);
+
+        context.Add(position);
+        await context.SaveChangesAsync(Cancellation);
+
+        return position.Id;
     }
 
     /// <summary>The application on a clock that stands at the morning, with the prices of the watch in the hands of the test.</summary>

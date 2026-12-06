@@ -61,14 +61,19 @@ public partial class TimeZoneCoverageTests(ZonedPages pages) : IClassFixture<Zon
             "written over the connection of its page is handed them as a parameter. See docs/times.md.");
 
         // The states do show times, on the screens that have some: a list that came to nothing
-        // would hold nothing.
-        Assert.Superset(
-            new SortedSet<string>(StringComparer.Ordinal) { "/dashboard", "/agents/{Id:guid}/state", "/agents/{Id:guid}/cycles", "/account/keys" },
-            shown);
+        // would hold nothing. The screens that write the time of day alone, or the day alone,
+        // as the dashboard and the lists do, are not among them: such a time says no time zone.
+        string[] known = ["/agents/{Id:guid}/state", "/agents/{Id:guid}/cycles/{CycleId:guid}", "/agents/{Id:guid}/risk-checks", "/account/keys"];
+
+        Assert.True(
+            known.All(shown.Contains),
+            $"A screen that writes moments with their day shows none of them. These do: {string.Join(", ", shown)}");
     }
 
     // A moment as a page writes one: a day, a time of day, and whatever follows it up to the
-    // end of what says how far the time zone is from UTC.
-    [GeneratedRegex(@"\b\d{1,2} [A-Z][a-z]+ \d{4}, \d\d:\d\d(?::\d\d)?(?: (?<offset>UTC(?:[+-]\d{1,2}(?::\d\d)?)?))?")]
+    // end of what says how far the time zone is from UTC. It begins where no digit stands
+    // before it, also where a word does: a moment that opens a part of a page stands right
+    // after what the part before it says, with nothing between the two but their elements.
+    [GeneratedRegex(@"(?<!\d)\d{1,2} [A-Z][a-z]+ \d{4}, \d\d:\d\d(?::\d\d)?(?: (?<offset>UTC(?:[+-]\d{1,2}(?::\d\d)?)?))?")]
     private static partial Regex Time();
 }

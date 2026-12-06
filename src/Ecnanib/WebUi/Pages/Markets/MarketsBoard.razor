@@ -1,0 +1,341 @@
+@using Ecnanib.ExchangeGateway
+@using Ecnanib.Shared
+@using Ecnanib.WebUi.Live
+@using Ecnanib.WebUi.Pages.Agents
+@implements IDisposable
+@inject IExchangeMarketWatch Watch
+
+@*
+    What the list of the markets shows, and what moves on it: the figures of each pair, as the
+    market watch of the Exchange Gateway holds them (FR-BIN-3). Written with its page, it says
+    what the watch holds then. Over the connection of the page it follows the watch, which
+    tells it no oftener than twice a second, and writes the figures again: no page asks Binance
+    for anything by itself, and one reading serves every page that is open.
+
+    The market and the order are links, so the address of the page says them and they work on
+    a browser whose scripts have not run. The search is a form that the address answers too;
+    over the connection, the list is searched as its user types. A figure that is not known
+    says so, and is never written as a number. A price that rose since it was last written and
+    one that fell are told apart by their colour, and how far a pair moved in a day by its sign
+    and its arrow as well (FR-THM-5).
+
+    Its texts are in MarketsPages, and how a figure is written in MarketFigures.
+*@
+
+<PageHead Title="@MarketsPages.Title" Sub="@MarketsPages.Sub">
+    <div class="mk-tools">
+        <nav class="seg" id="m-market" aria-label="@MarketsPages.MarketChoice">
+            @foreach (var market in Markets)
+            {
+                <a href="@MarketsPages.PathOf(Shown with { Market = market })" aria-current="@(market == View.Market ? "page" : null)">@AgentPages.NameOf(market)</a>
+            }
+        </nav>
+
+        <form method="get" action="@WebUiModule.MarketsPath" role="search">
+            @foreach (var kept in Kept())
+            {
+                <input type="hidden" name="@kept.Key" value="@kept.Value" />
+            }
+
+            <input class="in" id="m-q" type="search" name="@MarketsPages.QueryKey" value="@_query" maxlength="@MarketsPages.LongestQuery"
+                   placeholder="@MarketsPages.SearchPair" aria-label="@MarketsPages.SearchPair" autocomplete="off" @oninput="Typed" />
+
+            <noscript><button class="btn btn-sm" type="submit">@MarketsPages.Search</button></noscript>
+        </form>
+    </div>
+</PageHead>
+
+<section class="panel">
+    @* The table is wider than a narrow screen, so it scrolls by itself, also by keyboard. *@
+    <div class="tblw" role="region" aria-labelledby="m-caption" tabindex="0">
+        <table class="tbl">
+            <caption class="visually-hidden" id="m-caption">@MarketsPages.Caption(View.Market)</caption>
+            <thead id="m-head">
+                <tr>
+                    @Sorted(MarketSort.Pair, MarketsPages.PairHeading, null)
+                    @Sorted(MarketSort.Price, MarketsPages.PriceHeading, "r")
+                    @Sorted(MarketSort.Change, MarketsPages.ChangeHeading, "r")
+                    <th scope="col" class="r c-s">@MarketsPages.HighHeading</th>
+                    <th scope="col" class="r c-s">@MarketsPages.LowHeading</th>
+                    @Sorted(MarketSort.Volume, MarketsPages.VolumeHeading(Quote), "r c-s")
+
+                    @if (Futures)
+                    {
+                        <th scope="col" class="r c-m">@MarketsPages.FundingHeading</th>
+                    }
+
+                    <th scope="col" class="c-m">@MarketsPages.TrendHeading</th>
+                    <th scope="col" class="c-s">@MarketsPages.AgentsHeading</th>
+                    <th scope="col"><span class="visually-hidden">@MarketsPages.ActionsHeading</span></th>
+                </tr>
+            </thead>
+            <tbody id="m-body">
+                @{
+                    var rows = Rows();
+                }
+
+                @if (rows.Count == 0)
+                {
+                    <tr>
+                        <td colspan="@(Futures ? 10 : 9)"><div class="empty">@(Pairs.Length == 0 ? MarketsPages.NoPairs(View.Market) : MarketsPages.NoMatch)</div></td>
+                    </tr>
+                }
+
+                @foreach (var (pair, ticker) in rows)
+                {
+                    var places = ticker is null ? 0 : MarketFigures.Places(ticker);
+
+                    <tr @key="pair.Symbol">
+                        <th scope="row">
+                            <div class="mk-pair">
+                                <span class="mk-ic" aria-hidden="true">@pair.Base</span>
+                                <div><b>@pair.Base<span>@Slash(pair)</span></b><small>@MarketsPages.KindOf(View.Market)</small></div>
+                            </div>
+                        </th>
+
+                        @if (ticker is null)
+                        {
+                            <td class="r mut">@MarketsPages.NotKnown</td>
+                            <td class="r mut">@MarketsPages.NotKnown</td>
+                            <td class="r mut c-s">@MarketsPages.NotKnown</td>
+                            <td class="r mut c-s">@MarketsPages.NotKnown</td>
+                            <td class="r mut c-s">@MarketsPages.NotKnown</td>
+
+                            @if (Futures)
+                            {
+                                <td class="r mut c-m">@MarketsPages.NotKnown</td>
+                            }
+
+                            <td class="c-m"></td>
+                        }
+                        else
+                        {
+                            <td class="r pxm @Amounts.ClassOf(_went.GetValueOrDefault(pair.Symbol))"><FigureText Of="@MarketFigures.PriceFigure(ticker.LastPrice, places)" /></td>
+                            <td class="r @Amounts.ClassOf(ticker.ChangePercent)">@MarketFigures.Change(ticker.ChangePercent)</td>
+                            <td class="r pxm c-s">@MarketFigures.Price(ticker.High, places)</td>
+                            <td class="r pxm c-s">@MarketFigures.Price(ticker.Low, places)</td>
+                            <td class="r pxm c-s">@MarketFigures.Volume(ticker.QuoteVolume)</td>
+
+                            @if (Futures)
+                            {
+                                @if (ticker.Futures is { } contract)
+                                {
+                                    <td class="r pxm c-m">@MarketFigures.Funding(contract.FundingRate)</td>
+                                }
+                                else
+                                {
+                                    <td class="r mut c-m">@MarketsPages.NotKnown</td>
+                                }
+                            }
+
+                            <td class="c-m">
+                                <Sparkline Values="@TrendOf(ticker)" Price="true" Label="@MarketsPages.TrendOf(pair.Symbol, Sparkline.Rises(TrendOf(ticker)))" />
+                            </td>
+                        }
+
+                        <td class="c-s">
+                            @if (pair.Agents.Length == 0)
+                            {
+                                <span class="mut">@MarketsPages.NoAgents</span>
+                            }
+                            else
+                            {
+                                <div class="mk-ag">
+                                    @foreach (var agent in pair.Agents)
+                                    {
+                                        <a class="chip" href="@WebUiModule.AgentStatePath(agent.Id)">@agent.Name</a>
+                                    }
+                                </div>
+                            }
+                        </td>
+                        <td class="r">
+                            @if (CanCreate)
+                            {
+                                <a class="btn btn-sm" href="@MarketsPages.NewAgentPath(View.Market, pair.Symbol)" aria-label="@MarketsPages.NewAgentOn(pair.Symbol)">@MarketsPages.NewAgent</a>
+                            }
+                        </td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    </div>
+</section>
+
+<p class="fine mt-10 mw-96">@MarketsPages.Source @Says()</p>
+
+@code {
+    private static readonly Market[] Markets = [Market.Spot, Market.Futures];
+
+    private MarketBoard _board = new(MarketFeedState.Starting, []);
+    private PageTimes _times = PageTimes.Utc;
+    private IDisposable? _followed;
+    private Market? _follows;
+    private bool _gone;
+
+    // What the pairs are searched for: what the address says, until its user types.
+    private string _query = string.Empty;
+    private string? _asked;
+
+    // What each pair last traded at when it was last written, and which way it went since.
+    private readonly Dictionary<string, decimal> _last = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, decimal> _went = new(StringComparer.Ordinal);
+
+    /// <summary>What the page shows, as its address says it.</summary>
+    [Parameter, EditorRequired]
+    public MarketsView View { get; set; } = MarketsView.Usual;
+
+    /// <summary>The pairs of the market, each with the agents of the user that trade it.</summary>
+    [Parameter, EditorRequired]
+    public MarketPair[] Pairs { get; set; } = [];
+
+    /// <summary>Whether the user may create an agent.</summary>
+    [Parameter]
+    public bool CanCreate { get; set; }
+
+    /// <summary>The name of the time zone of the page.</summary>
+    [Parameter]
+    public string? TimeZone { get; set; }
+
+    private bool Futures => View.Market == Market.Futures;
+
+    // What the page shows now: what its address says, with what its user typed since.
+    private MarketsView Shown => View with { Query = _query };
+
+    // The asset that the volumes are in, where every pair is priced in the same.
+    private string? Quote => Pairs.Select(pair => pair.Quote).Distinct(StringComparer.Ordinal).ToList() is [var one] ? one : null;
+
+    protected override void OnParametersSet()
+    {
+        _times = PageTimes.In(TimeZone);
+
+        // What the address searches for takes the place of what was typed only when it changes.
+        if (!string.Equals(_asked, View.Query, StringComparison.Ordinal))
+        {
+            _asked = View.Query;
+            _query = View.Query;
+        }
+
+        if (_follows == View.Market)
+        {
+            return;
+        }
+
+        _followed?.Dispose();
+        _followed = null;
+        _follows = View.Market;
+        _last.Clear();
+        _went.Clear();
+
+        if (RendererInfo.IsInteractive)
+        {
+            // Over the connection of the page: told when the watch has heard something.
+            _followed = Watch.FollowMarket(View.Market, TickerPrices.Of, Heard);
+        }
+        else
+        {
+            // With the page: nothing is followed for it, and the watch is asked to go on.
+            Watch.FollowMarket(View.Market, TickerPrices.Of, static () => { }).Dispose();
+        }
+
+        Take(Watch.Board(View.Market, TickerPrices.Of));
+    }
+
+    private void Heard() =>
+        _ = InvokeAsync(() =>
+        {
+            if (!_gone && _follows is { } market)
+            {
+                Take(Watch.Board(market, TickerPrices.Of));
+                StateHasChanged();
+            }
+        });
+
+    /// <summary>Takes what the watch holds, and says of each price which way it went since it was last written.</summary>
+    private void Take(MarketBoard board)
+    {
+        foreach (var ticker in board.Tickers)
+        {
+            if (_last.TryGetValue(ticker.Symbol, out var before) && before != ticker.LastPrice)
+            {
+                _went[ticker.Symbol] = ticker.LastPrice - before;
+            }
+
+            _last[ticker.Symbol] = ticker.LastPrice;
+        }
+
+        _board = board;
+    }
+
+    private void Typed(ChangeEventArgs typed) => _query = MarketsPages.Searched(typed.Value as string);
+
+    /// <summary>What the form of the search keeps of the address: the market and the order.</summary>
+    private IReadOnlyDictionary<string, string?> Kept() => MarketsPages.QueryOf(View with { Query = string.Empty });
+
+    /// <summary>The pairs that the page shows, in its order, each with what the watch holds of it.</summary>
+    private IReadOnlyList<(MarketPair Pair, SymbolTicker? Ticker)> Rows()
+    {
+        var held = _board.Tickers.ToDictionary(ticker => ticker.Symbol, StringComparer.Ordinal);
+        var rows = Pairs
+            .Where(pair => _query.Length == 0 || pair.Symbol.Contains(_query, StringComparison.OrdinalIgnoreCase))
+            .Select(pair => (Pair: pair, Ticker: held.GetValueOrDefault(pair.Symbol)))
+            .ToList();
+
+        if (View.Sort == MarketSort.Pair)
+        {
+            return [.. View.Ascending ? rows.OrderBy(row => row.Pair.Symbol, StringComparer.Ordinal) : rows.OrderByDescending(row => row.Pair.Symbol, StringComparer.Ordinal)];
+        }
+
+        decimal By(SymbolTicker ticker) => View.Sort switch
+        {
+            MarketSort.Price => ticker.LastPrice,
+            MarketSort.Change => ticker.ChangePercent,
+            _ => ticker.QuoteVolume,
+        };
+
+        // A pair whose figures are not known comes last either way round, by its name.
+        var known = rows.Where(row => row.Ticker is not null);
+        var unknown = rows.Where(row => row.Ticker is null).OrderBy(row => row.Pair.Symbol, StringComparer.Ordinal);
+
+        return
+        [
+            .. View.Ascending
+                ? known.OrderBy(row => By(row.Ticker!)).ThenBy(row => row.Pair.Symbol, StringComparer.Ordinal)
+                : known.OrderByDescending(row => By(row.Ticker!)).ThenBy(row => row.Pair.Symbol, StringComparer.Ordinal),
+            .. unknown,
+        ];
+    }
+
+    /// <summary>The heading of a column that the pairs can be sorted by: a link to the page in that order.</summary>
+    private RenderFragment Sorted(MarketSort sort, string heading, string? classes) => __builder =>
+    {
+        var sorts = View.Sort == sort;
+
+        <th scope="col" class="@classes" aria-sort="@(sorts ? View.Ascending ? "ascending" : "descending" : null)">
+            <a href="@MarketsPages.PathOf(Shown.SortedBy(sort))">@heading<span class="sortc" aria-hidden="true">@(sorts ? MarketsPages.SortMark(View.Ascending) : string.Empty)</span></a>
+        </th>
+    };
+
+    /// <summary>Where the price of a pair has been going: its closes of the last hours, and what it last traded at.</summary>
+    /// <remarks>Nothing while the closes have not been read: one price is no line.</remarks>
+    private static IReadOnlyList<decimal> TrendOf(SymbolTicker ticker) => ticker.Trend.Count == 0 ? [] : [.. ticker.Trend, ticker.LastPrice];
+
+    private static string Slash(MarketPair pair) => pair.Quote.Length == 0 ? string.Empty : MarketsPages.Slash + pair.Quote;
+
+    private string Says()
+    {
+        if (_board.Tickers.Count == 0)
+        {
+            return MarketsPages.NothingKnown;
+        }
+
+        var readAt = _times.TimeOfDaySecond(_board.Tickers.Max(ticker => ticker.At));
+
+        return _board.State == MarketFeedState.Stale ? MarketsPages.LastKnownAt(readAt) : MarketsPages.AsOf(readAt);
+    }
+
+    public void Dispose()
+    {
+        _gone = true;
+        _followed?.Dispose();
+    }
+}

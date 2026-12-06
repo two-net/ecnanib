@@ -7,41 +7,46 @@
 @*
     Rendered on the server for each request, and never interactive: the code travels in a form
     post. The form is on the page whatever the account says, so that a form which is posted from a
-    page left open is answered. Its texts are in TwoFactorPages.
+    page left open is answered. It is written as a dialog, which opens over the security among
+    the preferences where the scripts have run: see DialogPage. Its texts are in TwoFactorPages.
 *@
 
 <PageTitle>@TwoFactorPages.TurnOffTitle</PageTitle>
 
-<h1>@TwoFactorPages.TurnOffTitle</h1>
+<DialogPage Title="@TwoFactorPages.TurnOffTitle">
+    <form method="post" @formname="turn-off" @onsubmit="TurnOffAsync">
+        <AntiforgeryToken />
 
-<p>@TwoFactorPages.TurnOffExplained</p>
+        <div class="modal-b">
+            <p>@TwoFactorPages.TurnOffExplained</p>
 
-@if (_outcome is TwoFactorChangeOutcome.CodesRefused)
-{
-    <p class="form-error" role="alert">@AccountPages.CodesRefused((int)TwoFactorRules.RefusedFor.TotalMinutes)</p>
-}
+            @if (_outcome is TwoFactorChangeOutcome.CodesRefused)
+            {
+                <p class="form-error" role="alert">@AccountPages.CodesRefused((int)TwoFactorRules.RefusedFor.TotalMinutes)</p>
+            }
 
-<form method="post" @formname="turn-off" @onsubmit="TurnOffAsync">
-    <AntiforgeryToken />
+            <div class="fld">
+                <label for="code">@AccountPages.CodeLabel</label>
+                @* One field for both kinds of code, so it is not limited to digits. A code is never written back into the page. *@
+                <input class="in" id="code" name="Code" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" required
+                       aria-invalid="@PageFields.Invalid(_outcome is TwoFactorChangeOutcome.WrongCode)"
+                       aria-describedby="@PageFields.DescribedBy(PageFields.ErrorOf("code", _outcome is TwoFactorChangeOutcome.WrongCode), "code-hint")"
+                       autofocus="@(_outcome is TwoFactorChangeOutcome.WrongCode)" />
+                <span class="hint" id="code-hint">@AccountPages.CodeHint</span>
+                @if (_outcome is TwoFactorChangeOutcome.WrongCode)
+                {
+                    <p id="code-error" class="field-error">@AccountPages.CodeNotRight</p>
+                }
+            </div>
+        </div>
 
-    <div class="field">
-        <label for="code">@AccountPages.CodeLabel</label>
-        @* One field for both kinds of code, so it is not limited to digits. A code is never written back into the page. *@
-        <input id="code" name="Code" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" required
-               aria-invalid="@PageFields.Invalid(_outcome is TwoFactorChangeOutcome.WrongCode)"
-               aria-describedby="@PageFields.DescribedBy(PageFields.ErrorOf("code", _outcome is TwoFactorChangeOutcome.WrongCode), "code-hint")"
-               autofocus="@(_outcome is TwoFactorChangeOutcome.WrongCode)" />
-        <p id="code-hint" class="field-hint">@AccountPages.CodeHint</p>
-        @if (_outcome is TwoFactorChangeOutcome.WrongCode)
-        {
-            <p id="code-error" class="field-error">@AccountPages.CodeNotRight</p>
-        }
-    </div>
-
-    <button type="submit">@TwoFactorPages.TurnOff</button>
-</form>
-
-<p><a href="/account/two-factor">@TwoFactorPages.KeepOnLink</a></p>
+        <div class="modal-f">
+            @* Left to the script of the dialog, and to the browser where no script runs: the navigation of the framework would take the link first, and leave the dialog open. *@
+            <a class="btn" href="/account/two-factor" data-enhance-nav="false" data-close>@TwoFactorPages.KeepOnLink</a>
+            <button class="btn btn-danger" type="submit">@TwoFactorPages.TurnOff</button>
+        </div>
+    </form>
+</DialogPage>
 
 @code {
     private TwoFactorChangeOutcome? _outcome;
@@ -71,6 +76,12 @@
         }
 
         _outcome = await TwoFactorAuthentication.TurnOffAsync(request, Code ?? string.Empty);
+
+        if (_outcome is TwoFactorChangeOutcome.Done)
+        {
+            // Said once, on the page that the browser is sent to.
+            Flash.Say(request, Tone.Info, TwoFactorPages.TurnedOff);
+        }
 
         if (_outcome is TwoFactorChangeOutcome.Done or TwoFactorChangeOutcome.NotOn)
         {

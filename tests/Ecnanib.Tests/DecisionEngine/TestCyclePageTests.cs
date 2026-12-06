@@ -70,15 +70,16 @@ public partial class TestCyclePageTests
 
         // One form of its own, with one button, and the token against request forgery.
         Assert.Single(Form().Matches(page), form => form.Value.Contains(AgentBrowser.TestCyclePage(agent), StringComparison.Ordinal));
-        Assert.Contains("<button type=\"submit\">Run a test cycle</button>", page);
+        Assert.Matches(DialogMarkup.Button("Run a test cycle"), page);
         Assert.Contains("name=\"__RequestVerificationToken\"", page);
         Assert.Contains($"name=\"_handler\" value=\"{AgentBrowser.TestCycleForm}\"", page);
 
-        // The page of the state of the agent and the list of its cycles lead to it.
-        var link = $"<a href=\"{AgentBrowser.TestCyclePage(agent)}\">Run a test cycle</a>";
-
-        Assert.Contains(link, await client.PageAsync(AgentBrowser.AgentStatePage(agent)));
-        Assert.Contains(link, await client.PageAsync(CyclesPage(agent)));
+        // The list of the cycles of the agent leads to it. The screen of the agent runs a test
+        // cycle with a form of its own, among the controls of its head: see AgentTerminalPageTests.
+        Assert.Matches(DialogMarkup.Link(AgentBrowser.TestCyclePage(agent), "Run a test cycle"), await client.PageAsync(CyclesPage(agent)));
+        Assert.Contains(
+            new Control("Run a test cycle", ControlKind.Form, AgentBrowser.TestCycleForm),
+            TerminalMarkup.ControlsOn(TerminalMarkup.Open(await client.PageAsync(AgentBrowser.AgentStatePage(agent)))));
 
         // Reading the pages runs nothing: no model was called, and nothing is recorded.
         Assert.Equal(0, providers.Calls);
@@ -108,15 +109,19 @@ public partial class TestCyclePageTests
         Assert.Contains("<title>Cycle of the agent Swing</title>", page);
 
         // The timeline says that it is a test cycle, and that it placed no orders.
-        Assert.Contains($"<p class=\"cycle-kind cycle-kind-test\"><strong>Test cycle.</strong> {CyclePages.TestCycleRan}</p>", read);
+        Assert.Contains($"<span><strong>Test cycle.</strong> {CyclePages.TestCycleRan}</span>", read);
+        Assert.Contains("<span class=\"chip\">Test</span>", page);
 
-        // The record is full: the data package, every role output, the Risk Guard result, and
-        // the final outcome (FR-CYC-10). Where its orders would stand, it says that it placed none.
+        // The record is full: how it ended, the data package, every role output, the Risk
+        // Guard result, and the final outcome (FR-CYC-10). Where its orders would stand, it
+        // says that it placed none.
         Assert.Equal(
             [
+                "Outcome",
                 "The candle closed",
                 "The test cycle started",
                 "Data package",
+                "The team",
                 "Market Analyst",
                 "Sentiment Analyst",
                 "Strategist",
@@ -125,7 +130,7 @@ public partial class TestCyclePageTests
                 "No order",
                 "The test cycle ended: Approved",
             ],
-            Heading().Matches(read).Select(heading => heading.Groups[1].Value));
+            Headings(read));
         Assert.Contains(CyclePages.TestStarted, read);
         Assert.Contains("It was the latest closed candle of the agent's timeframe when the test cycle was run.", read);
         Assert.Equal(
@@ -151,15 +156,17 @@ public partial class TestCyclePageTests
         // The list tells it apart from the cycle that a candle close started, latest close first.
         var list = await client.PageAsync(CyclesPage(agent));
 
-        Assert.Equal(["Test", "Scheduled"], Kind().Matches(list).Select(kind => kind.Groups[1].Value));
+        // The test cycle is marked as one, and the other is not.
+        Assert.Equal(
+            [(CyclePage(agent, cycle.Id), true), (CyclePage(agent, scheduled), false)],
+            Listed().Matches(list).Select(row => (row.Groups[1].Value, row.Value.Contains("<span class=\"chip\">Test</span>", StringComparison.Ordinal))));
         Assert.Contains(CyclePages.TestsListed, AgentBrowser.Read(list));
-        Assert.Contains($"<a href=\"{CyclePage(agent, cycle.Id)}\">Timeline</a>", list);
 
         // The timeline of that other cycle says nothing of a test.
         var other = AgentBrowser.Read(await client.PageAsync(CyclePage(agent, scheduled)));
 
         Assert.DoesNotContain("Test cycle.", other);
-        Assert.Contains("The cycle started", Heading().Matches(other).Select(heading => heading.Groups[1].Value));
+        Assert.Contains("The cycle started", Headings(other));
         Assert.DoesNotContain("test cycle", other);
 
         // The page of the risk checks says of which cycle each check is.
@@ -194,8 +201,8 @@ public partial class TestCyclePageTests
         Assert.Equal(CycleOutcome.Failed, cycle.Outcome);
         Assert.Equal(CyclePage(agent, cycle.Id), path);
         Assert.Equal(
-            ["The candle closed", "The test cycle started", "Data package", "No order", "The test cycle ended: Failed"],
-            Heading().Matches(read).Select(heading => heading.Groups[1].Value));
+            ["Outcome", "The candle closed", "The test cycle started", "Data package", "No order", "The test cycle ended: Failed"],
+            Headings(read));
         Assert.Equal(
             "A test cycle places no order. Nothing of a plan went on to the Risk Guard either.",
             Assert.Single(NoOrder().Matches(read)).Groups[1].Value);
@@ -224,7 +231,7 @@ public partial class TestCyclePageTests
         Assert.Contains($"<a href=\"{AgentBrowser.AgentPage(agent)}\">Settings of the agent</a>", page);
 
         // The form is there to try again, once the team is whole.
-        Assert.Contains("<button type=\"submit\">Run a test cycle</button>", page);
+        Assert.Matches(DialogMarkup.Button("Run a test cycle"), page);
 
         // No model is paid for a cycle that cannot be completed, and nothing is recorded.
         Assert.Equal(0, providers.Calls);
@@ -244,7 +251,7 @@ public partial class TestCyclePageTests
         // says what the mode means for it, under the badge of the mode.
         Assert.Contains(AgentBrowser.Badge(TradingMode.Live), read);
         Assert.Contains("The agent is in Live. A test cycle places no order in your real Binance account either.", read);
-        Assert.Contains("<button type=\"submit\">Run a test cycle</button>", read);
+        Assert.Matches(DialogMarkup.Button("Run a test cycle"), read);
     }
 
     /// <summary>
@@ -335,17 +342,41 @@ public partial class TestCyclePageTests
         public int Calls => Volatile.Read(ref _calls);
     }
 
-    [GeneratedRegex(@"<h2[^>]*>([^<]*)</h2>")]
+    /// <summary>
+    /// The headings of the parts of a timeline, in the order of the page: those of its parts,
+    /// and under them those of the calls of the roles. The mark of a model beside a role is no
+    /// word of its heading.
+    /// </summary>
+    private static IReadOnlyList<string> Headings(string read) =>
+    [
+        .. Heading().Matches(DialogMarkup.ContentOf(read))
+            .Select(heading => Space().Replace(Tag().Replace(ModelMark().Replace(heading.Groups[1].Value, string.Empty), string.Empty), " ").Trim()),
+    ];
+
+    [GeneratedRegex(@"<h[23][^>]*>(.*?)</h[23]>", RegexOptions.Singleline)]
     private static partial Regex Heading();
 
-    [GeneratedRegex(@"<p class=""timeline-time"">([^<]*)</p>")]
+    // The mark of a model, which stands beside the role in its heading.
+    [GeneratedRegex(@"<span class=""pc[^>]*>[^<]*</span>")]
+    private static partial Regex ModelMark();
+
+    [GeneratedRegex("<[^>]+>")]
+    private static partial Regex Tag();
+
+    [GeneratedRegex(@"\s+")]
+    private static partial Regex Space();
+
+    // A moment to the second, with how long after the close or the start it was: what a part of a timeline says of when it happened.
+    [GeneratedRegex(@">\s*(\d{1,2} [A-Z][a-z]+ \d{4}, \d{2}:\d{2}:\d{2} UTC, [^<]*?)\s*</(?:span|p)>")]
     private static partial Regex Times();
 
-    [GeneratedRegex(@"<p class=""no-order"">([^<]*)</p>")]
+    // What the part that is headed "No order" says.
+    [GeneratedRegex(@"<h2>No order</h2>\s*</div>\s*<div class=""panel-b"">\s*<p>([^<]*)</p>")]
     private static partial Regex NoOrder();
 
-    [GeneratedRegex(@"<span class=""cycle-kind cycle-kind-[a-z]+"">([^<]*)</span>")]
-    private static partial Regex Kind();
+    // A row of the list of the cycles: one link, to the timeline of its cycle.
+    [GeneratedRegex(@"<li class=""dec""[^>]*>\s*<a href=""([^""]*)"">.*?</a>\s*</li>", RegexOptions.Singleline)]
+    private static partial Regex Listed();
 
     [GeneratedRegex("<form[^>]*>")]
     private static partial Regex Form();

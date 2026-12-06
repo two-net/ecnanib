@@ -1,0 +1,50 @@
+@using Ecnanib.WebUi.Live
+
+@*
+    The prices of the strip of every page, with where they are from and when they were read
+    (FR-BIN-3). What they are and how they are written is TickerPrices' to say. Here is when
+    they are given a connection: for a user who is signed in, unless they paused the pages of
+    this device (NFR-USA-1). A visitor has no connection, and is shown the prices as they were
+    when the page was written: the one push channel of the application is for its users
+    (NFR-ARC-6, FR-NTF-2).
+
+    The part is the same on every page, so it stays as the browser goes from one to the other.
+    It stands in an element of its own in every case: the framework takes the element that holds
+    a part with a connection for another kind of element than one that holds none.
+*@
+
+<AuthorizeView>
+    <Authorized>
+        @if (Paused)
+        {
+            <div class="live-parts" data-live="paused">
+                <LiveTicker TimeZone="@Times.ZoneId" Paused="true" />
+            </div>
+        }
+        else
+        {
+            <div class="live-parts">
+                <LiveTicker @key="TickerId" @rendermode="InteractiveServer" TimeZone="@Times.ZoneId" />
+            </div>
+        }
+    </Authorized>
+    <NotAuthorized>
+        <div class="live-parts" data-live="written">
+            <LiveTicker TimeZone="@Times.ZoneId" />
+        </div>
+    </NotAuthorized>
+</AuthorizeView>
+
+@code {
+    /// <summary>The id of the prices of the strip, which the stylesheet knows them by.</summary>
+    public const string TickerId = "ticker";
+
+    /// <summary>The times of the page: every time is written in its time zone (NFR-USA-3).</summary>
+    [CascadingParameter]
+    private PageTimes Times { get; set; } = PageTimes.Utc;
+
+    [CascadingParameter]
+    private HttpContext? HttpContext { get; set; }
+
+    private bool Paused => HttpContext is { } request && DeviceLive.IsPaused(request.Request);
+}

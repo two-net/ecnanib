@@ -1,0 +1,114 @@
+@using Ecnanib.Notifications
+@using Ecnanib.WebUi.Pages.Notifications
+
+@*
+    What the bar of every page shows of what its user was told (FR-NTF-1): a button with how
+    many notifications are not read, and behind it the newest of them, each with what it is
+    about, what it says, and when. One about an agent leads to the screen of that agent. It is
+    written with the page, and again over the connection of the page when a notification is
+    raised or read, so the number is of now without a manual refresh (FR-NTF-2).
+
+    What the button opens is the browser's own to open and to put away, also by keyboard and
+    with Escape, so it works on a page whose scripts have not run. The script of the frame marks
+    the notifications as read when their user opens them, by the form that the frame holds for
+    it: see shell.js and MainLayout.
+
+    A notification that is raised while the page is open is said once more, as a notice that
+    pops up at the foot of the page: the newest that are not read stand here for that, where
+    nobody sees them, and the script of what opens over a page shows each once: see overlays.js.
+
+    Its texts are in Screens and NotificationPages. Every time is in the time zone of the page,
+    which the strip names (NFR-USA-3).
+*@
+
+<button class="btn btn-ic btn-ghost bell" id="@BellId" type="button" popovertarget="@PopId" aria-label="@Screens.NotificationsButton(Unread)">
+    <Icon Of="IconName.Bell" />
+    @if (Unread > 0)
+    {
+        <span class="dot" data-change="@Unread">@Screens.UnreadMark(Unread)</span>
+    }
+</button>
+
+<div class="pop" id="@PopId" popover role="dialog" aria-label="@Screens.NotificationsHeading" data-seen="@Newest">
+    <div class="panel-h">
+        <h2>@Screens.NotificationsHeading</h2>
+        <button class="btn btn-sm btn-ghost" type="button" popovertarget="@PopId" popovertargetaction="hide">@Screens.Close</button>
+    </div>
+
+    <div>
+        @if (Latest.Count == 0)
+        {
+            <div class="empty">@Screens.NoNotifications</div>
+        }
+
+        @foreach (var notification in Latest)
+        {
+            var tone = Tones.Of(notification.Type);
+            var agent = AgentOf(notification);
+
+            if (agent is not null && notification.AgentId is { } agentId)
+            {
+                <a class="act plain" href="@WebUiModule.AgentStatePath(agentId)" data-key="@notification.Id">
+                    <span class="chip @Tones.ChipClassOf(tone)"><Icon Of="@Tones.IconOf(tone)" /></span>
+                    <span><b class="fw-5">@NotificationPages.Heading(notification.Type, agent)</b><span class="fine blk">@notification.Content</span></span>
+                    <span class="t">@Times.Clock(notification.CreatedAt)</span>
+                </a>
+            }
+            else
+            {
+                <div class="act" data-key="@notification.Id">
+                    <span class="chip @Tones.ChipClassOf(tone)"><Icon Of="@Tones.IconOf(tone)" /></span>
+                    <span><b class="fw-5">@NotificationPages.Heading(notification.Type, null)</b><span class="fine blk">@notification.Content</span></span>
+                    <span class="t">@Times.Clock(notification.CreatedAt)</span>
+                </div>
+            }
+        }
+    </div>
+
+    <p class="fine pf"><a href="@WebUiModule.NotificationsPath">@NotificationPages.AllLink</a></p>
+</div>
+
+@* What is said once more as it is raised: the newest that are not read. Nobody sees it here. *@
+<div hidden data-toasts>
+    @foreach (var notification in Latest.Where(told => !told.IsRead).Take(Announced))
+    {
+        var tone = Tones.Of(notification.Type);
+
+        <div class="toast @Tones.ToastClassOf(tone)" data-toast="@notification.Id" data-at="@notification.CreatedAt.ToUnixTimeMilliseconds()">
+            <i class="ti"><Icon Of="@Tones.IconOf(tone)" /></i>
+            <b>@NotificationPages.Heading(notification.Type, AgentOf(notification))</b>
+            <span>@notification.Content</span>
+        </div>
+    }
+</div>
+
+@code {
+    /// <summary>The id of the button, which the stylesheet and the script of the frame know it by.</summary>
+    public const string BellId = "bell-btn";
+
+    /// <summary>The id of what the button opens.</summary>
+    public const string PopId = "bell-pop";
+
+    // How many notifications are said once more at the most: a page shows three notices at a time.
+    private const int Announced = 3;
+
+    /// <summary>What the user was told, or null where nothing was read.</summary>
+    [Parameter]
+    public LiveTold? Told { get; set; }
+
+    /// <summary>The times of the page.</summary>
+    [Parameter, EditorRequired]
+    public PageTimes Times { get; set; } = PageTimes.Utc;
+
+    private IReadOnlyList<NotificationView> Latest => Told?.Glance.Latest ?? [];
+
+    private int Unread => Told?.Glance.Unread ?? 0;
+
+    // The newest notification that is listed: opening the list marks what was raised no later as read.
+    private Guid? Newest => Latest.Count > 0 ? Latest[0].Id : null;
+
+    // The name of the agent that a notification is about, or null when it is about none, or
+    // about one that was deleted since.
+    private string? AgentOf(NotificationView notification) =>
+        notification.AgentId is { } agentId && Told is not null && Told.Agents.TryGetValue(agentId, out var name) ? name : null;
+}

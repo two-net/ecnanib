@@ -4,15 +4,16 @@
     The figures of some calls, as the cells of a row: how many calls were made, how many of them
     their provider counted no tokens for, the tokens of the others, the live searches, and what
     the tokens are estimated to cost (FR-RPT-3). What is not known says so: no cell is left
-    blank, and none says zero for it.
+    blank, and none says zero for it. A figure stands at the right of its column, as the figures
+    of every table do.
 *@
 
-<td>@UsagePages.Whole(Figures.Calls)</td>
-<td>@UsagePages.Whole(Figures.NotCounted)</td>
-<td>@UsagePages.Tokens(Figures.InputTokens)</td>
-<td>@UsagePages.Tokens(Figures.OutputTokens)</td>
-<td>@UsagePages.Whole(Figures.LiveSearches)</td>
-<td>@UsagePages.Cost(Figures.EstimatedCost)</td>
+<td class="r">@UsagePages.Whole(Figures.Calls)</td>
+<td class="r">@UsagePages.Whole(Figures.NotCounted)</td>
+<td class="r">@UsagePages.Tokens(Figures.InputTokens)</td>
+<td class="r">@UsagePages.Tokens(Figures.OutputTokens)</td>
+<td class="r">@UsagePages.Whole(Figures.LiveSearches)</td>
+<td class="r">@UsagePages.Cost(Figures.EstimatedCost)</td>
 
 @code {
     /// <summary>The figures that the cells are of.</summary>

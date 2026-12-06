@@ -27,7 +27,8 @@ public class TextRuleTests
             "Move each to the text class of its screen, as a property or a method, and have the component ask for it there. " +
             "A constant of a text class is found as well: the compiler copies it into the page. Where the value is no text " +
             $"but a name that code uses, list its attribute in {nameof(TextRules)}.{nameof(TextRules.AttributesThatAreNoText)}, " +
-            $"or its parameter in {nameof(TextRules.ParametersThatAreNoText)}. See docs/texts.md.");
+            $"its parameter in {nameof(TextRules.ParametersThatAreNoText)}, or the argument of the method that it is handed to " +
+            $"in {nameof(TextRules.ArgumentsThatAreNoText)}. See docs/texts.md.");
     }
 
     [Fact]
@@ -54,10 +55,22 @@ public class TextRuleTests
         Assert.All(TextRules.ParametersThatAreNoText, listed =>
             Assert.False(string.IsNullOrWhiteSpace(listed.Value), $"{listed.Key} does not say what it holds in place of a text."));
 
+        // The same of an argument of a method: one that no component hands a literal to is a hole.
+        var arguments = TextRules.ArgumentsThatAreNoText.Keys.Except(read.Arguments).Order(StringComparer.Ordinal).ToList();
+
+        Assert.True(
+            arguments.Count == 0,
+            $"These are listed in {nameof(TextRules)}.{nameof(TextRules.ArgumentsThatAreNoText)}, and no component hands them a literal: " +
+            $"{string.Join(", ", arguments)}");
+
+        Assert.All(TextRules.ArgumentsThatAreNoText, listed =>
+            Assert.False(string.IsNullOrWhiteSpace(listed.Value), $"{listed.Key} does not say what it holds in place of a text."));
+
         // A person is read what these say, so none of them is ever listed.
         Assert.DoesNotContain("aria-label", TextRules.AttributesThatAreNoText);
         Assert.DoesNotContain("alt", TextRules.AttributesThatAreNoText);
         Assert.DoesNotContain("placeholder", TextRules.AttributesThatAreNoText);
+        Assert.DoesNotContain("title", TextRules.AttributesThatAreNoText);
         Assert.DoesNotContain("lang", TextRules.AttributesThatAreNoText);
     }
 
@@ -69,9 +82,12 @@ public class TextRuleTests
         // Each where it is: between the tags of markup, in an attribute of markup, as content
         // on either side of a value, in an attribute that is joined with a value, in what is
         // put into a part, in a parameter of a part, as a member of an enum that is written by
-        // its name, in the code of a page, and as a constant of a text class.
+        // its name, in the code of a page, as a constant of a text class, and in what a method
+        // of the page is handed, as it writes a part and as it makes something in its code.
         Assert.Equal(
             [
+                "PlantedArgument: A label of its own",
+                "PlantedArgument: DEMO",
                 "PlantedAttribute: Copy",
                 "PlantedCell: Why it failed",
                 "PlantedCode: High",
@@ -95,14 +111,20 @@ public class TextRuleTests
         var read = ReadPlanted();
 
         // A property of a text class, a constant that names a form, the names of classes, an id
-        // that is put together, signs and digits, what an exception and a log are told, a
-        // record that the compiler writes out, and the names of the code.
+        // that is put together, signs and digits, what an exception and a log are told, what a
+        // value is compared with, a record that the compiler writes out, and the names of the code.
         Assert.DoesNotContain(read.Texts, text => text.Component is "PlantedClean" or "PlantedShell");
 
         // What is listed is not found, and is known to be there.
         Assert.Contains("data-mode", read.Attributes);
         Assert.Contains("PlantedShell.Selector", read.Parameters);
         Assert.DoesNotContain(read.Texts, text => text.Text == "main h1");
+
+        // So is what a method is handed as an argument that is listed: an id as a part is
+        // written, and a code in capitals where the page makes something. The argument beside
+        // each, which is not listed, is found above.
+        Assert.Equal(["PlantedArgument.Cell(id)", "PlantedStation(Code)"], read.Arguments.Order(StringComparer.Ordinal));
+        Assert.DoesNotContain(read.Texts, text => text.Text is "cell-high" or "RG");
     }
 
     [Theory]
@@ -135,5 +157,6 @@ public class TextRuleTests
         typeof(TextRuleTests).Assembly,
         Planted,
         new HashSet<string> { "class", "id", "data-mode" },
-        new HashSet<string> { "PlantedShell.Selector" });
+        new HashSet<string> { "PlantedShell.Selector" },
+        new HashSet<string> { "PlantedArgument.Cell(id)", "PlantedStation(Code)" });
 }

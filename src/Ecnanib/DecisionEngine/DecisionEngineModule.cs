@@ -138,6 +138,16 @@ public static class DecisionEngineModule
         // The checks of the Risk Guard that were stored for an agent, as its user reads them.
         services.AddSingleton<IRiskCheckRecords, RiskCheckRecords>();
 
+        // The orders of an agent, as its user reads them: those that are not over, those that
+        // are, a page at a time, the orders of one cycle, also while it runs, and the latest
+        // executions, in the mode that the agent is in (FR-RPT-2, FR-BIN-11). It only reads.
+        services.AddSingleton<IOrderRecords, OrderRecords>();
+
+        // What the Risk Guard would size for the settings of an agent, on an example entry at
+        // the price of now, for the form of an agent (FR-RSK-5). The size is the Risk Guard's
+        // own. It reads the shared market data alone, holds no credential, and leads to no order.
+        services.AddSingleton<ISizingEstimates, SizingEstimates>();
+
         // One role of a team in a cycle: its prompt, the call of its model with the key of the
         // agent's user, the validation of its answer, and the one call more (FR-TEAM-9).
         services.AddSingleton<RoleRuns>();
@@ -178,6 +188,12 @@ public static class DecisionEngineModule
         // The candles that a cycle starts with, asked for until they reach its close (FR-CYC-1).
         services.AddSingleton<ClosedCandles>();
 
+        // The candles of an agent as its screen draws them: the newest closed ones of its symbol
+        // and timeframe, each with the indicators that the system computes, by the rule of the
+        // data package, so that the newest says what the team is told (FR-RPT-2, FR-CYC-2). It
+        // is asked for by owner, reads the shared candles of the market data, and stores nothing.
+        services.AddSingleton<IAgentCharts, AgentCharts>();
+
         // Starts the cycles at every quarter hour, which the scheduler of the platform runs: it
         // skips the closes that passed while the application was down (FR-CYC-8), and the job
         // queues the cycles of a close with the limits of the configuration file (FR-CYC-11).
@@ -191,6 +207,11 @@ public static class DecisionEngineModule
         // Where the calls to the models are paused now, which the gateway keeps and an operator
         // status screen shows (NFR-REL-4, FR-OPS-2).
         services.AddSingleton<ICallPauses, CallPauses>();
+
+        // How many calls of the roles were made in the last day, and how many of them did not
+        // end with a valid result, counted from the recorded calls for the operator status
+        // screen (FR-OPS-2). Of every user, as two numbers, and with nothing of any (FR-OPS-5).
+        services.AddSingleton<IRoleCallRates, RoleCallRates>();
 
         // Runs a test cycle of an agent for its user, on demand: it produces a full decision
         // record, which its kind tells apart, and places no orders (FR-CYC-12). It runs inside

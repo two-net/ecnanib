@@ -5,14 +5,21 @@
 
 <PageTitle>@HomePages.ErrorTitle</PageTitle>
 
-<h1>@HomePages.ErrorHeading</h1>
+<PageHead Title="@HomePages.ErrorHeading" />
 
-<p>@HomePages.ErrorRecorded</p>
+<section class="panel narrow">
+    <div class="panel-b stack">
+        <p>@HomePages.ErrorRecorded</p>
 
-@if (Reference is not null)
-{
-    <p>@HomePages.ErrorReference <code>@Reference</code></p>
-}
+        @if (Reference is not null)
+        {
+            <div class="note">
+                <Icon Of="IconName.Info" />
+                <span>@HomePages.ErrorReference <code>@Reference</code></span>
+            </div>
+        }
+    </div>
+</section>
 
 @code {
     [CascadingParameter]

@@ -36,9 +36,17 @@ public class GlobalHaltTests
     private const string OnForm = "halt-on";
     private const string OffForm = "halt-off";
 
-    private const string OnButton = "<button type=\"submit\">Switch the global halt on</button>";
-    private const string OffButton = "<button type=\"submit\">Switch the global halt off</button>";
+    private const string StatusPage = WebUiModule.OperatorStatusPath;
+
+    // The end of each button, whatever the stylesheet knows it by.
+    private const string OnButton = " type=\"submit\">Turn on the halt</button>";
+    private const string OffButton = " type=\"submit\">Turn off the halt</button>";
     private const string IsOff = "The global halt is off.";
+
+    // What the frame of every page says while the halt is on, and what a page says once after a switch.
+    private const string OnEveryPage = "Global halt is on. No agent opens a new position. Open positions stay managed and protected.";
+    private const string SaidOn = "<b>Global halt is on</b>\\s*<span>New entries are blocked for every agent\\.</span>";
+    private const string SaidOff = "<b>Global halt is off</b>\\s*<span>Agents can open positions again\\.</span>";
 
     private const string Target = "runtime-flag:global-halt";
 
@@ -62,30 +70,50 @@ public class GlobalHaltTests
         var olive = await application.RegisterVerifiedAsync(Olive);
         await client.SignInAsync(Olive);
 
-        // The screen of an operator leads to the page, which says what the halt does, that it
-        // is off, and has the one button. Nothing is stored for a halt that was never switched.
-        Assert.Matches($"<a href=\"{HaltPage}\"[^>]*>Global halt</a>", await client.PageAsync(WebUiModule.OperatorStatusPath));
+        // The screen of an operator leads to the page, with the switch of the halt and, where no
+        // script runs, with the link beside it. The page asks whether the halt is to be turned
+        // on, says what that does and that the halt is off, and has the one button, with what
+        // leads back beside it. Nothing is stored for a halt that was never switched.
+        var status = await client.PageAsync(StatusPage);
+
+        Assert.Matches($"<input [^>]*data-modal=\"{HaltPage}\"", status);
+        Assert.Matches($"<a href=\"{HaltPage}\"[^>]*>Change the global halt</a>", status);
 
         var before = await client.PageAsync(HaltPage);
 
-        Assert.Contains("<h1>Global halt</h1>", before);
-        Assert.Contains("While the global halt is on, no agent opens a new position. Open positions are still managed and protected.", before);
+        Assert.Contains("<title>Turn on the global halt?</title>", before);
+        Assert.Matches("<h1 [^>]*>Turn on the global halt\\?</h1>", before);
+        Assert.Contains("No agent will open a new position until you turn it off. Open positions stay managed and protected.", before);
+        Assert.Contains("The halt acts on the agents of every user, and on those in Live, which trade with real money.", before);
         Assert.Contains(IsOff, before);
         Assert.Contains(OnButton, before);
         Assert.DoesNotContain(OffButton, before);
+        Assert.Contains($"<a class=\"btn\" href=\"{StatusPage}\" data-close>Cancel</a>", before);
+        Assert.DoesNotContain(OnEveryPage, before);
         Assert.Empty(StoredFlag.All(application.Database));
         Assert.False((await application.GlobalHalt.StateAsync(TestContext.Current.CancellationToken)).On);
 
         clock.Set(Morning.AddMinutes(5));
         var (path, page) = await client.SubmitAsync(HaltPage, OnForm);
 
-        // She is back on the page, which says that the halt is on, since when, and has the
-        // button that switches it off.
-        Assert.Equal(HaltPage, path);
-        Assert.Contains("The global halt is on, since 26 November 2026, 09:05 UTC.", page);
-        Assert.Contains(OffButton, page);
-        Assert.DoesNotContain(OnButton, page);
-        Assert.DoesNotContain(IsOff, page);
+        // She is led to the screen of an operator, by a request that changes nothing. Its frame
+        // says that the halt is on, as the frame of every page does from then on, and the page
+        // says once what was switched.
+        Assert.Equal(StatusPage, path);
+        Assert.Contains(OnEveryPage, page);
+        Assert.Matches(SaidOn, page);
+        Assert.DoesNotMatch(SaidOn, await client.PageAsync(StatusPage));
+
+        // The page of the halt asks whether it is to be turned off now: it says since when the
+        // halt is on, and has the button that switches it off.
+        var after = await client.PageAsync(HaltPage);
+
+        Assert.Matches("<h1 [^>]*>Turn off the global halt\\?</h1>", after);
+        Assert.Contains("The global halt is on, since 26 November 2026, 09:05 UTC.", after);
+        Assert.Contains("While the global halt is on, no agent opens a new position. Open positions are still managed and protected.", after);
+        Assert.Contains(OffButton, after);
+        Assert.DoesNotContain(OnButton, after);
+        Assert.DoesNotContain(IsOff, after);
 
         // It is a row of the database, with who switched it and when (NFR-CFG-6).
         Assert.Equal(
@@ -126,12 +154,19 @@ public class GlobalHaltTests
         clock.Set(Morning.AddMinutes(10));
         var (path, page) = await client.SubmitAsync(HaltPage, OffForm);
 
-        // The page says that it is off, and no longer since when it was on.
-        Assert.Equal(HaltPage, path);
-        Assert.Contains(IsOff, page);
-        Assert.Contains(OnButton, page);
-        Assert.DoesNotContain(OffButton, page);
-        Assert.DoesNotContain("since", page, StringComparison.Ordinal);
+        // She is led to the screen of an operator, whose frame says nothing of a halt any more,
+        // and which says once what was switched. The page of the halt says that it is off, and
+        // no longer since when it was on.
+        Assert.Equal(StatusPage, path);
+        Assert.DoesNotContain(OnEveryPage, page);
+        Assert.Matches(SaidOff, page);
+
+        var after = await client.PageAsync(HaltPage);
+
+        Assert.Contains(IsOff, after);
+        Assert.Contains(OnButton, after);
+        Assert.DoesNotContain(OffButton, after);
+        Assert.DoesNotContain("since", ContentOf(after), StringComparison.Ordinal);
 
         // The one row of the flag is overwritten: it is state, and the trail has the history.
         Assert.Equal(
@@ -165,11 +200,13 @@ public class GlobalHaltTests
         var token = Browser.AntiforgeryTokenIn(await client.PageAsync(HaltPage));
 
         // Switched off while it is off: a halt that was never switched has no row, and gets
-        // none for it. She is led back to the page, which says what the halt is.
+        // none for it. She is led to the screen of an operator, which says nothing of a switch:
+        // none was made. The page of the halt says what the halt is.
         var (path, page) = await client.PostAsync(HaltPage, OffForm, token);
 
-        Assert.Equal(HaltPage, path);
-        Assert.Contains(IsOff, page);
+        Assert.Equal(StatusPage, path);
+        Assert.DoesNotMatch(SaidOff, page);
+        Assert.Contains(IsOff, await client.PageAsync(HaltPage));
         Assert.Empty(StoredFlag.All(application.Database));
         Assert.DoesNotContain(StoredAuditEvent.All(application.Database), audited => audited.Target == Target);
 
@@ -180,8 +217,10 @@ public class GlobalHaltTests
         clock.Set(Morning.AddMinutes(1));
         (path, page) = await client.PostAsync(HaltPage, OnForm, token);
 
-        Assert.Equal(HaltPage, path);
-        Assert.Contains("The global halt is on, since 26 November 2026, 09:00 UTC.", page);
+        Assert.Equal(StatusPage, path);
+        Assert.Contains(OnEveryPage, page);
+        Assert.DoesNotMatch(SaidOn, page);
+        Assert.Contains("The global halt is on, since 26 November 2026, 09:00 UTC.", await client.PageAsync(HaltPage));
         Assert.Equal(
             [new StoredFlag(StoredFlag.GlobalHalt, Value: true, olive.Id, Morning)],
             StoredFlag.All(application.Database));
@@ -455,15 +494,16 @@ public class GlobalHaltTests
         var olive = await application.RegisterVerifiedAsync(Olive);
         await client.SignInAsync(Olive);
 
-        // The pages of an operator, as they open, and the page of the halt in both of its
-        // states, as a switch leaves it. The page of one account names that account, by the
-        // address that the operator typed to find it: AccountDisablingTests holds it to that.
+        // The pages of an operator, as they open, the page of the halt in both of its states,
+        // and the page that each switch leads to. The page of one account names that account,
+        // by the address that the operator typed to find it: AccountDisablingTests holds it to that.
         var seen = new List<string>
         {
             await client.PageAsync(WebUiModule.OperatorStatusPath),
             await client.PageAsync(WebUiModule.OperatorAccountsPath),
             await client.PageAsync(HaltPage),
             (await client.SubmitAsync(HaltPage, OnForm)).Page,
+            await client.PageAsync(HaltPage),
             (await client.SubmitAsync(HaltPage, OffForm)).Page,
         };
 
@@ -480,6 +520,10 @@ public class GlobalHaltTests
             Assert.DoesNotContain(olive.Id.ToString(), page);
         });
     }
+
+    /// <summary>The content of a page, without its frame.</summary>
+    private static string ContentOf(string page) =>
+        System.Text.RegularExpressions.Regex.Match(page, "<main\\b.*?</main>", System.Text.RegularExpressions.RegexOptions.Singleline).Value;
 
     /// <summary>The application with one operator in its configuration file, or with none.</summary>
     private static AccountsApplication Application(

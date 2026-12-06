@@ -145,7 +145,8 @@ internal static partial class PromptBrowser
     /// <summary>A stored template as the page shows it under a name.</summary>
     public static Shown AsShown(string name, StoredTemplate template) => new(name, $"Version {template.Version}", template.Text);
 
+    // A prompt is a block of its own: a head with what it is for and its version, and its text under it.
     [GeneratedRegex(
-        """<h3>(?<name>[^<]*)</h3>\s*<p class="field-hint">(?<version>[^<]*)</p>\s*<p class="prompt-text">(?<text>[^<]*)</p>""")]
+        """<h3[^>]*>(?<name>[^<]*)</h3>\s*<span[^>]*>(?<version>[^<]*)</span>\s*</div>\s*<pre>(?<text>[^<]*)</pre>""")]
     private static partial Regex Prompt();
 }

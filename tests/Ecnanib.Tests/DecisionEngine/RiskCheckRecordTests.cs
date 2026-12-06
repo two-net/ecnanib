@@ -140,6 +140,84 @@ public class RiskCheckRecordTests
     }
 
     [Fact]
+    public async Task The_price_that_a_check_computed_the_size_at_is_stored_with_it()
+    {
+        using var application = new AccountsApplication(clock: new TestClock(Close));
+        var ada = await application.RegisterVerifiedAsync(Ada);
+        var agent = await application.GiveAgentAsync(ada.Id, Close, market: Market.Futures);
+
+        // Six checks, an hour apart, of plans to open long on Futures, and of one to close:
+        // an entry at the market, which enters at the price that the symbol last traded at,
+        // an entry at a price of its own, a plan with no stop-loss, whose order comes to no
+        // quantity, a plan that names a price that is none, a plan that was checked while the
+        // exchange did not say the price, and a plan to close, which enters nothing.
+        (GuardCase Case, PlanAction Action)[] checkedPlans =
+        [
+            (GuardCases.OpenLongOnFutures, PlanAction.OpenLong),
+            (GuardCases.OpenLongOnFutures with { EntryPrice = 59900m }, PlanAction.OpenLong),
+            (GuardCases.OpenLongOnFutures with { StopLoss = null }, PlanAction.OpenLong),
+            (GuardCases.OpenLongOnFutures with { EntryPrice = -1m }, PlanAction.OpenLong),
+            (GuardCases.OpenLongOnFutures with { CurrentPrice = null }, PlanAction.OpenLong),
+            (GuardCases.Close, PlanAction.Close),
+        ];
+
+        for (var hour = 0; hour < checkedPlans.Length; hour++)
+        {
+            var cycle = Cycle(agent, ada.Id, Close.AddHours(hour));
+
+            await application.CycleRecords.StoreAsync(
+                cycle,
+                [],
+                [GuardedCycles.Check(cycle.Id, ada.Id, cycle.ClosedAt.AddSeconds(39), checkedPlans[hour].Case, checkedPlans[hour].Action)],
+                TestContext.Current.CancellationToken);
+        }
+
+        // The price is an exact number, beside the quantity that was computed at it: 2 percent
+        // of 1000 over the 1000 from 60000 to the stop-loss, and over the 900 from 59900. It is
+        // stored where the plan opens a position and the price is known, also where the order
+        // came to nothing.
+        Assert.Equal(
+            ["0.02|60000", "0.022|59900", "0|60000", "0|", "|", "|"],
+            application.Database.Column(
+                "SELECT coalesce(trim_scale(r.quantity)::text, '') || '|' || coalesce(trim_scale(r.entry_price)::text, '') " +
+                "FROM risk_checks r JOIN decision_cycles c ON c.id = r.cycle_id ORDER BY c.closed_at"));
+        Assert.Equal(
+            ["numeric|YES"],
+            application.Database.Column(
+                "SELECT data_type || '|' || is_nullable FROM information_schema.columns " +
+                "WHERE table_name = 'risk_checks' AND column_name = 'entry_price'"));
+
+        // A check that was stored before the price was kept has none.
+        var earlier = Cycle(agent, ada.Id, Close.AddHours(-1));
+
+        await application.CycleRecords.StoreAsync(
+            earlier,
+            [],
+            [
+                new RiskCheckRecord(
+                    new RiskCheck(
+                        Guid.CreateVersion7(), earlier.Id, ada.Id, 1, PlanAction.OpenLong, earlier.ClosedAt.AddSeconds(39), GuardVerdict.Accepted, 0.02m, 2),
+                    []),
+            ],
+            TestContext.Current.CancellationToken);
+
+        // Its user reads each as it was stored, latest first.
+        var history = await application.RiskCheckRecords.LatestAsync(ada.Id, agent, TestContext.Current.CancellationToken);
+
+        Assert.Equal(
+            [
+                (PlanAction.Close, null, null),
+                (PlanAction.OpenLong, null, null),
+                (PlanAction.OpenLong, 0m, null),
+                (PlanAction.OpenLong, 0m, 60000m),
+                (PlanAction.OpenLong, 0.022m, 59900m),
+                (PlanAction.OpenLong, 0.02m, 60000m),
+                (PlanAction.OpenLong, 0.02m, null),
+            ],
+            history.Checks.Select(check => (check.Action, check.Quantity, check.EntryPrice)));
+    }
+
+    [Fact]
     public async Task A_cycle_that_runs_stores_what_the_Risk_Guard_made_of_its_plan()
     {
         // The providers answer each role as its schema asks: a plan to open long, which the
@@ -189,13 +267,17 @@ public class RiskCheckRecordTests
 
         // The size that the check computed is stored with it, also of a plan that was
         // rejected: 1 percent of 1000 over the 1000 to the stop-loss, with no leverage on Spot.
-        Assert.Equal((0.01m, 1), (check.Quantity, check.Leverage));
+        // And so is the price that it was computed at: the plan enters at the market, at the
+        // price that the symbol last traded at when the facts were read.
+        Assert.Equal((0.01m, 1, StandInMarket.LastPrice), (check.Quantity, check.Leverage, check.EntryPrice));
 
         // And the user reads it.
         var read = Assert.Single(
             (await application.Application.RiskCheckRecords.LatestAsync(ada, agent, TestContext.Current.CancellationToken)).Checks);
 
-        Assert.Equal((Close, GuardVerdict.Rejected, 0.01m, 1), (read.ClosedAt, read.Verdict, read.Quantity, read.Leverage));
+        Assert.Equal(
+            (Close, GuardVerdict.Rejected, 0.01m, 1, StandInMarket.LastPrice),
+            (read.ClosedAt, read.Verdict, read.Quantity, read.Leverage, read.EntryPrice));
     }
 
     [Fact]

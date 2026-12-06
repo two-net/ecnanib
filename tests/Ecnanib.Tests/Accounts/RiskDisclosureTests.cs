@@ -47,10 +47,14 @@ public partial class RiskDisclosureTests
         using var client = application.CreateClient();
 
         // A page writes an apostrophe encoded: the text is read as a browser shows it.
-        var page = WebUtility.HtmlDecode(await client.PageAsync(LegalPages.RiskDisclosurePath));
+        var page = MainOf(WebUtility.HtmlDecode(await client.PageAsync(LegalPages.RiskDisclosurePath)));
 
-        Assert.Contains("<h1>Risk disclosure</h1>", page);
-        Assert.Contains($"<p>Version {Version}</p>", page);
+        // The version stands under the title, ahead of the text.
+        var head = Head().Match(page);
+
+        Assert.True(head.Success, "The page has no first heading with a line under it.");
+        Assert.Equal("Risk disclosure", head.Groups[1].Value);
+        Assert.Equal($"Version {Version}", head.Groups[2].Value);
 
         // The sections, by their headings and in their order, under the one first heading.
         Assert.Equal(
@@ -66,11 +70,11 @@ public partial class RiskDisclosureTests
             SecondHeading().Matches(page).Select(heading => heading.Groups[1].Value));
 
         // Every paragraph of the text, in the order of the text, after the version.
-        var paragraphs = Paragraph().Matches(MainOf(page)).Select(paragraph => paragraph.Groups[1].Value).ToList();
+        var text = page[(head.Index + head.Length)..];
+        var paragraphs = Paragraph().Matches(text).Select(paragraph => paragraph.Groups[1].Value).ToList();
 
         Assert.Equal(
             [
-                $"Version {Version}",
                 .. RiskDisclosurePages.Opening,
                 .. RiskDisclosurePages.Sections.SelectMany(section => section.Paragraphs),
             ],
@@ -170,6 +174,10 @@ public partial class RiskDisclosureTests
 
     [GeneratedRegex("<main[^>]*>")]
     private static partial Regex Content();
+
+    // The first heading of a page, and the line that stands under it.
+    [GeneratedRegex("<h1>([^<]*)</h1>\\s*<p[^>]*>([^<]*)</p>")]
+    private static partial Regex Head();
 
     [GeneratedRegex("<h2>([^<]*)</h2>")]
     private static partial Regex SecondHeading();

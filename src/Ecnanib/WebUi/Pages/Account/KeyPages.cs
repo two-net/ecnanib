@@ -9,13 +9,13 @@ using Ecnanib.WebUi.Pages.Usage;
 namespace Ecnanib.WebUi.Pages.Account;
 
 /// <summary>
-/// The texts of the pages of a user's keys, in one place (NFR-USA-4): the list of the keys, the
-/// pages that add, replace, and delete the key of an AI provider, and those that do so with the
-/// keys of Binance. And what those pages have in common: how a stored key is shown, which is
-/// never as the key (FR-KEY-8), what they say about a key that cannot be stored, and what they
-/// say about what its provider said of it (FR-KEY-3 to FR-KEY-5). They say the usage of each key
-/// for an AI provider as well: calls, tokens, and estimated cost (FR-KEY-11). See
-/// docs/credentials.md.
+/// The texts of the pages of a user's keys, in one place (NFR-USA-4): the keys among the
+/// preferences, the pages that add, replace, and delete the key of an AI provider, and those
+/// that do so with the keys of Binance. And what those pages have in common: how a stored key
+/// is shown, which is never as the key (FR-KEY-8), what they say about a key that cannot be
+/// stored, and what they say about what its provider said of it (FR-KEY-3 to FR-KEY-5). They
+/// say the usage of each key for an AI provider as well: calls, tokens, and estimated cost
+/// (FR-KEY-11). See docs/credentials.md.
 /// </summary>
 public static class KeyPages
 {
@@ -76,35 +76,74 @@ public static class KeyPages
     {
         ArgumentNullException.ThrowIfNull(key);
 
-        return $"••••{key.LastCharacters}";
+        return $"••••••••{key.LastCharacters}";
     }
 
-    /// <summary>When a key was stored, as a person reads it, in the time zone of the page.</summary>
-    public static string Saved(StoredKey key, PageTimes times)
+    /// <summary>When a key was stored, as its card says it, in the time zone of the page.</summary>
+    public static string SavedOn(StoredKey key, PageTimes times)
     {
         ArgumentNullException.ThrowIfNull(key);
         ArgumentNullException.ThrowIfNull(times);
 
-        return times.At(key.SavedAt);
+        return $"Saved {times.At(key.SavedAt)}.";
     }
 
-    /// <summary>What the last check of a stored key found, and when (FR-KEY-3).</summary>
-    /// <param name="key">The stored key.</param>
-    /// <param name="by">Who was asked about it, as users read it: the name of the provider, or "Binance".</param>
+    /// <summary>
+    /// What the last check of a key found, in a word or two, as the label on its card says it
+    /// (FR-KEY-3): that it is valid, that it failed, that it was not checked yet, or, where no
+    /// key is stored, that none was added.
+    /// </summary>
+    /// <param name="key">The stored key, or null where none is stored.</param>
+    public static string StatusOf(StoredKey? key) => key switch
+    {
+        null => "Not added",
+        { Status: KeyStatus.Valid } => "Valid",
+        { Status: KeyStatus.Invalid } => "Failed validation",
+        _ => "Not checked yet",
+    };
+
+    /// <summary>When the provider of a stored key last answered a check of it, beside that label (FR-KEY-3).</summary>
+    /// <param name="at">When it answered.</param>
     /// <param name="times">The times of the page.</param>
-    public static string Checked(StoredKey key, string by, PageTimes times)
+    public static string CheckedAt(DateTimeOffset at, PageTimes times)
     {
-        ArgumentNullException.ThrowIfNull(key);
         ArgumentNullException.ThrowIfNull(times);
 
-        return key switch
-        {
-            { Status: KeyStatus.Valid, ValidatedAt: { } at } => $"Valid: {by} took it on {times.At(at)}.",
-            { Status: KeyStatus.Invalid, ValidatedAt: { } at } =>
-                $"Not valid: {by} refused it on {times.At(at)}. Nothing can use it until {by} takes it again.",
-            _ => "Not checked yet. It is checked within the hour.",
-        };
+        return $"checked {times.At(at)}";
     }
+
+    /// <summary>What the card of a key that was not checked yet says in the place of that.</summary>
+    public static string CheckedSoon => "It is checked within the hour.";
+
+    /// <summary>What the card of a key that failed its last check says under its labels: what follows from it, and what to do.</summary>
+    /// <param name="by">Who refused it, as users read it: the name of the provider, or "Binance".</param>
+    public static string RefusedBy(string by) =>
+        $"{by} refused it. Nothing can use it until {by} takes it again: replace it with a working key.";
+
+    /// <summary>The exchange, as what the card of a credential that it refused names it.</summary>
+    public static string Exchange => "Binance";
+
+    /// <summary>The label on the card of every stored key: how it is kept.</summary>
+    public static string EncryptedAtRest => "Encrypted at rest";
+
+    /// <summary>
+    /// The label on the card of a stored Binance credential that Binance was asked about: it
+    /// cannot withdraw. A key that can is never stored, and is deleted when a check finds that
+    /// it can (FR-KEY-4).
+    /// </summary>
+    public static string WithdrawalsOff => "Withdrawals off";
+
+    /// <summary>The label that says whether such a credential works only from listed addresses, where Binance reports it (FR-KEY-4).</summary>
+    public static string IpRestriction(bool restricted) => restricted ? "IP restricted" : "No IP restriction";
+
+    /// <summary>How many agents of the user a key is used by, as its card says it.</summary>
+    /// <param name="agents">How many agents depend on the key.</param>
+    public static string UsedBy(int agents) => agents switch
+    {
+        0 => "Not in use",
+        1 => "Used by 1 agent",
+        _ => $"Used by {UsagePages.Whole(agents)} agents",
+    };
 
     /// <summary>Which markets a Binance credential may trade on, as Binance last said (FR-KEY-5).</summary>
     public static string Trades(ExchangePermissions permissions)
@@ -188,13 +227,14 @@ public static class KeyPages
         _ => null,
     };
 
-    /// <summary>What the list says after a stored key was checked again.</summary>
+    /// <summary>What the page of the keys says after a stored key was checked again.</summary>
     /// <param name="outcome">How the check ended.</param>
-    /// <param name="key">Which key, as users read it: "Claude key", or "Binance key for Demo".</param>
+    /// <param name="key">Which key, as users read it: "Claude key", or "Binance Demo key".</param>
     public static string Says(KeyCheckOutcome outcome, string key) => outcome switch
     {
-        KeyCheckOutcome.Valid => $"The {key} was checked again, and is valid.",
-        KeyCheckOutcome.Invalid => $"The {key} was checked again, and was refused. Nothing can use it until it is taken again.",
+        KeyCheckOutcome.Valid => $"The {key} is valid. It was checked with a read-only call.",
+        KeyCheckOutcome.Invalid =>
+            $"The {key} failed validation. Nothing can use it until it is taken again: replace it with a working key.",
         KeyCheckOutcome.Deleted =>
             $"Binance reports that the {key} can withdraw. Ecnanib never holds a key that can move funds out of your account, " +
             "so the key was deleted. Turn off withdrawals for it at Binance, or make a key without them, and add it again.",
@@ -255,68 +295,77 @@ public static class KeyPages
         return $"{since}: {UsagePages.Sentence(usage.Figures)}";
     }
 
-    /// <summary>The title of the list of the keys, in the browser, and its heading.</summary>
+    /// <summary>The title of the keys among the preferences, in the browser.</summary>
     public static string Title => "Your API keys";
 
-    /// <summary>Whose keys the agents work with, and how many there are.</summary>
+    /// <summary>Whose keys the agents work with, and how a key is kept, over the keys.</summary>
     public static string Explained =>
-        "Your agents work with your own keys: one for each AI provider, and one for Binance in each environment. Ecnanib " +
-        "has no key of its own for a decision or an order.";
-
-    /// <summary>How a key is checked and kept, and what a user can do with it.</summary>
-    public static string Kept =>
-        "A key is checked with its provider before it is stored, and again every day. It is stored encrypted and is never " +
-        "shown again. After saving, you see only its last four characters. You can replace or delete a key at any time.";
-
-    /// <summary>The heading of the keys of the AI providers in the list.</summary>
-    public static string AiProvidersHeading => "AI providers";
-
-    /// <summary>What stands before a stored key of an AI provider in the list, which is shown by its last four characters.</summary>
-    public static string Key => "Key";
+        "You bring your own keys. Each one is encrypted at rest, shown only by its last four characters, never sent to the " +
+        "browser again, never logged, and never placed in a prompt. A key is checked with its provider before it is stored, " +
+        "and again every day.";
 
     /// <summary>
-    /// The API key of Binance: what stands before a stored one in the list, which is shown by its
-    /// last four characters, and the label of the field that takes a key, on the page of either
-    /// kind of key.
+    /// The label of the field that takes a key, on the page of either kind of key: the key of
+    /// an AI provider, and the API key of Binance.
     /// </summary>
     public static string ApiKey => "API key";
 
-    /// <summary>When a stored key was saved, as the list says it after the key and a comma.</summary>
-    public static string WasSaved(StoredKey key, PageTimes times) => $"saved {Saved(key, times)}.";
+    /// <summary>What the card of a key says where none is stored, in the place of its last characters.</summary>
+    public static string NoKey => "No key stored";
 
-    /// <summary>What the last check of a stored Binance credential found, and when (FR-KEY-3).</summary>
-    public static string CheckedByBinance(StoredKey key, PageTimes times) => Checked(key, "Binance", times);
+    /// <summary>The button on the card of a stored key that asks its provider about it again.</summary>
+    public static string Validate => "Validate";
 
-    /// <summary>The text of the link to the page that replaces a stored key.</summary>
-    /// <param name="name">Which key, as users read it: the name of the provider, or of the environment of Binance.</param>
-    public static string ReplaceLink(string name) => $"Replace the {name} key";
+    /// <summary>What a screen reader says of that button: which key it asks about.</summary>
+    /// <param name="key">Which key, as its card names it: "Claude key", or "Binance Demo key".</param>
+    public static string ValidateKey(string key) => $"Validate the {key}";
 
-    /// <summary>The text of the link to the page that deletes a stored key.</summary>
-    /// <param name="name">Which key, as users read it: the name of the provider, or of the environment of Binance.</param>
-    public static string DeleteLink(string name) => $"Delete the {name} key";
+    /// <summary>The link on the card of a stored key to the page that replaces it.</summary>
+    public static string Replace => "Replace";
 
-    /// <summary>The button that asks the provider about a stored key again.</summary>
-    /// <param name="name">Which key, as users read it: the name of the provider, or of the environment of Binance.</param>
-    public static string CheckAgain(string name) => $"Check the {name} key again";
+    /// <summary>What a screen reader says of that link: which key it replaces.</summary>
+    /// <param name="key">Which key, as its card names it.</param>
+    public static string ReplaceKey(string key) => $"Replace the {key}";
 
-    /// <summary>What the list says where no key is stored.</summary>
-    public static string NoKey => "No key stored.";
+    /// <summary>The link on the card of a stored key to the page that deletes it.</summary>
+    public static string Delete => "Delete";
 
-    /// <summary>The text of the link to the page that adds a key where none is stored.</summary>
-    /// <param name="name">Which key, as users read it: the name of the provider, or of the environment of Binance.</param>
-    public static string AddLink(string name) => $"Add a {name} key";
+    /// <summary>What a screen reader says of that link: which key it deletes.</summary>
+    /// <param name="key">Which key, as its card names it.</param>
+    public static string DeleteKeyOf(string key) => $"Delete the {key}";
 
-    /// <summary>The heading of the keys of Binance in the list.</summary>
-    public static string BinanceHeading => "Binance";
+    /// <summary>The link on the card of a key that is not stored to the page that adds it.</summary>
+    public static string AddKey => "Add key";
 
-    /// <summary>What Ecnanib never does with the funds at Binance, over the keys of Binance in the list.</summary>
+    /// <summary>What a screen reader says of that link: whose key it adds. It begins with what the link shows.</summary>
+    /// <param name="owner">Whose key: the name of the provider, or Binance with its environment.</param>
+    public static string AddKeyFor(string owner) => $"Add key for {owner}";
+
+    /// <summary>What Ecnanib never does with the funds at Binance, under the keys.</summary>
     public static string NeverWithdraws => "Ecnanib never withdraws, deposits, or transfers funds, and takes no key that can withdraw.";
 
-    /// <summary>Which key of an AI provider was checked again, as what the list says then names it: "Claude key".</summary>
+    /// <summary>The key of an AI provider, as its card names it, and as what the page says of it names it: "Claude key".</summary>
     public static string AiKeyName(string providerName) => $"{providerName} key";
 
-    /// <summary>Which Binance credential was checked again, as what the list says then names it: "Binance key for Demo".</summary>
-    public static string ExchangeKeyName(TradingMode environment) => $"Binance key for {AgentPages.NameOf(environment)}";
+    /// <summary>Binance in one of its environments, which a credential is of: "Binance Demo".</summary>
+    public static string Binance(TradingMode environment) => $"Binance {AgentPages.NameOf(environment)}";
+
+    /// <summary>The Binance credential of an environment, as its card names it, and as what the page says of it names it: "Binance Demo key".</summary>
+    public static string ExchangeKeyName(TradingMode environment) => $"{Binance(environment)} key";
+
+    /// <summary>What pops up on the page of the keys after a key was stored: which one.</summary>
+    /// <param name="key">Which key, as its card names it.</param>
+    public static string Saved(string key) => $"{key} saved";
+
+    /// <summary>What that adds: how the key is kept, and how much of it is ever shown.</summary>
+    public static string SavedKept => "It is encrypted at rest. Only the last four characters are ever shown.";
+
+    /// <summary>What pops up on the page of the keys after a key was deleted: which one.</summary>
+    /// <param name="key">Which key, as its card names it.</param>
+    public static string Deleted(string key) => $"{key} deleted";
+
+    /// <summary>The text of the link of a dialog that leads back to the keys, and changes nothing.</summary>
+    public static string Cancel => "Cancel";
 
     /// <summary>
     /// The title of the page that takes the key of an AI provider, in the browser, and its
@@ -326,7 +375,7 @@ public static class KeyPages
     {
         ArgumentNullException.ThrowIfNull(slot);
 
-        return slot.Key is null ? $"Add your {slot.ProviderName} key" : $"Replace your {slot.ProviderName} key";
+        return slot.Key is null ? $"Add a {slot.ProviderName} key" : $"Replace the {slot.ProviderName} key";
     }
 
     /// <summary>What that page says of the stored key before it shows it, when one is stored.</summary>
@@ -352,28 +401,21 @@ public static class KeyPages
     /// <summary>The text of the link that leads from a page of one key back to the list.</summary>
     public static string BackToKeys => "Back to your keys";
 
-    /// <summary>The title of the page that deletes the key of an AI provider, in the browser, and its heading.</summary>
+    /// <summary>The title of the page that deletes the key of an AI provider, in the browser, and its heading: what it asks.</summary>
     /// <param name="providerName">The name of the provider, as users read it.</param>
-    public static string DeleteTitle(string providerName) => $"Delete your {providerName} key";
+    public static string DeleteTitle(string providerName) => $"Delete the {providerName} key?";
 
-    /// <summary>What that page deletes, before the stored key.</summary>
-    public static string DeletesAiKey => "This deletes the key";
+    /// <summary>What that page says it removes, before the stored key.</summary>
+    public static string TheKey => "The key";
 
-    /// <summary>That deleting it is for good, after the stored key and a comma.</summary>
-    /// <param name="providerName">The name of the provider, as users read it.</param>
-    public static string AiKeyGone(string providerName) =>
-        $"at once and for good. It cannot be undone: to use {providerName} again, you add a key anew.";
+    /// <summary>That it is removed for good, after the stored key.</summary>
+    public static string RemovedForGood => "is removed for good.";
 
-    /// <summary>What becomes of the agents that use the key of that provider.</summary>
-    /// <param name="providerName">The name of the provider, as users read it.</param>
-    public static string AiAgentsStop(string providerName) =>
-        $"An agent that works with {providerName} cannot run without this key. It stops and asks for your attention.";
+    /// <summary>What becomes of the agents that use the key of a provider.</summary>
+    public static string AgentsStop => "Agents that depend on it stop opening positions and ask for attention.";
 
-    /// <summary>The button that deletes the key of an AI provider.</summary>
-    public static string DeleteKey => "Delete the key";
-
-    /// <summary>The text of the link that leads back to the list, and deletes nothing.</summary>
-    public static string KeepKey => "Keep the key";
+    /// <summary>The button that deletes a key: that of an AI provider, and the two of Binance.</summary>
+    public static string DeleteKey => "Delete key";
 
     /// <summary>
     /// The title of the page that takes the keys of Binance for an environment, in the browser,
@@ -384,8 +426,8 @@ public static class KeyPages
         ArgumentNullException.ThrowIfNull(slot);
 
         return slot.Key is null
-            ? $"Add your Binance keys for {AgentPages.NameOf(slot.Environment)}"
-            : $"Replace your Binance keys for {AgentPages.NameOf(slot.Environment)}";
+            ? $"Add a {ExchangeKeyName(slot.Environment)}"
+            : $"Replace the {ExchangeKeyName(slot.Environment)}";
     }
 
     /// <summary>What that page says of the stored API key before it shows it, when one is stored.</summary>
@@ -426,25 +468,17 @@ public static class KeyPages
     /// <summary>The button that saves the keys of Binance.</summary>
     public static string SaveKeys => "Save the keys";
 
-    /// <summary>The title of the page that deletes the keys of Binance for an environment, in the browser, and its heading.</summary>
-    public static string DeleteTitle(TradingMode environment) => $"Delete your Binance keys for {AgentPages.NameOf(environment)}";
+    /// <summary>The title of the page that deletes the keys of Binance for an environment, in the browser, and its heading: what it asks.</summary>
+    public static string DeleteTitle(TradingMode environment) => $"Delete the {ExchangeKeyName(environment)}?";
 
-    /// <summary>What that page deletes, before the stored API key.</summary>
-    public static string DeletesExchangeKey => "This deletes the API key";
+    /// <summary>What that page says it removes, before the stored API key.</summary>
+    public static string TheApiKey => "The API key";
 
-    /// <summary>That deleting it is for good, after the stored API key.</summary>
-    public static string ExchangeKeysGone(TradingMode environment) =>
-        $"and its secret key, at once and for good. It cannot be undone: to trade in {AgentPages.NameOf(environment)} again, " +
-        "you add the keys anew.";
+    /// <summary>That it is removed for good with its secret key, after the stored API key.</summary>
+    public static string RemovedWithSecret => "and its secret key are removed for good.";
 
     /// <summary>What becomes of the agents that trade in that environment, and of their positions.</summary>
     public static string ExchangeAgentsStop(TradingMode environment) =>
-        $"An agent that trades in {AgentPages.NameOf(environment)} cannot run without these keys. It stops and asks for your " +
-        "attention. A position that is open on Binance stays as it is there, with its protective orders.";
-
-    /// <summary>The button that deletes the keys of Binance.</summary>
-    public static string DeleteKeys => "Delete the keys";
-
-    /// <summary>The text of the link that leads back to the list, and deletes nothing.</summary>
-    public static string KeepKeys => "Keep the keys";
+        $"Agents that trade in {AgentPages.NameOf(environment)} stop opening positions and ask for attention. A position that " +
+        "is open on Binance stays as it is there, with its protective orders.";
 }

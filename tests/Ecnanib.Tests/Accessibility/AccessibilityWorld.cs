@@ -17,6 +17,7 @@ using Ecnanib.WebUi;
 using Ecnanib.WebUi.Live;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
+using Ecnanib.Tests.Markets;
 
 namespace Ecnanib.Tests.Accessibility;
 
@@ -112,7 +113,22 @@ internal sealed class AccessibilityWorld : IDisposable
             Symbols = (of, _) => of == Market.Spot
                 ? StandInMarketData.Listed("BTCUSDT", "SOLUSDT", "ETHUSDT")
                 : StandInMarketData.Listed("BTCUSDT"),
+
+            // The candles of every symbol, which the screen of an agent draws.
+            Candles = (_, _, symbol, interval) => StandInMarketData.Rising(
+                Morning,
+                interval,
+                from: symbol switch
+                {
+                    "ETHUSDT" => 1_650m,
+                    "SOLUSDT" => 83.5m,
+                    _ => 99_000m,
+                }),
         };
+
+        // What the market streams say at that moment: the strip of every page, the list of
+        // the markets, and the screen of an agent show it.
+        var watch = StandInMarketWatch.Seeded(Morning);
 
         var application = AgentsApplication.With(
             market,
@@ -137,6 +153,7 @@ internal sealed class AccessibilityWorld : IDisposable
             host: host => host.ConfigureServices(services =>
             {
                 services.AddSingleton<IExchangePriceWatch>(prices);
+                services.AddSingleton<IExchangeMarketWatch>(watch);
                 services.AddSingleton<ICycleProgress>(progress);
             }),
             listens: listens);

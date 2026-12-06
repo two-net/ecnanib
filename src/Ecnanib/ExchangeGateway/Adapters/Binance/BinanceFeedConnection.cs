@@ -5,15 +5,18 @@ using System.Text.Json;
 namespace Ecnanib.ExchangeGateway.Adapters.Binance;
 
 /// <summary>
-/// One connection to an account event feed of Binance (FR-BIN-7): a WebSocket, on which
-/// <see cref="BinanceFeed"/> reads the events of one account. It is the one type of the gateway
-/// that opens a WebSocket. See "The account event feed" in docs/exchange.md.
+/// One connection to Binance that stays open: a WebSocket, on which <see cref="BinanceFeed"/>
+/// reads the events of one account (FR-BIN-7), and <see cref="BinanceMarketStreams"/> the
+/// market streams (FR-NTF-2). It is the one type of the gateway that opens a WebSocket. See "The
+/// account event feed" and "Market streams" in docs/exchange.md.
 /// </summary>
 /// <remarks>
 /// <para>
 /// It sends one thing at most: the request that subscribes to the events of an account, on the
 /// Spot market. After that it only receives. It has no way to send anything else, so the feed
-/// is no second way to an order beside the calls of the orders (NFR-SEC-6, FR-BIN-9).
+/// is no second way to an order beside the calls of the orders (NFR-SEC-6, FR-BIN-9). A
+/// connection of the market streams sends nothing at all: the streams that it reads are named
+/// in its address.
 /// </para>
 /// <para>
 /// What happens on the network leaves here as how the connection ended, and never as an error of

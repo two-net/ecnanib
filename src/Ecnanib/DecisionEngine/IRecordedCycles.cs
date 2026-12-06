@@ -48,6 +48,12 @@ public interface IRecordedCycles
     /// decide, and it placed no orders (FR-CYC-12): it is on the list of the cycles of its
     /// agent, and is no decision that anything followed from.
     /// </para>
+    /// <para>
+    /// <b>Each says why it ended as it did,</b> as far as its record says: what its plan does
+    /// and the rationale of its Strategist, a role that gave no valid result, and why it placed
+    /// no entry. See <see cref="CycleReason"/>. The calls of its roles are read for it once,
+    /// for all the cycles, by owner as the cycles are.
+    /// </para>
     /// </remarks>
     /// <param name="userId">The user who is signed in.</param>
     /// <param name="mode">The mode.</param>
@@ -76,16 +82,80 @@ public interface IRecordedCycles
     /// <param name="count">How many cycles at the most: see <see cref="CycleRecord.Detailed"/>.</param>
     /// <param name="cancellationToken">Cancels the read.</param>
     Task<IReadOnlyList<CycleRecord>> LatestRecordsAsync(Guid userId, Guid agentId, int count, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// The latest cycles of an agent of a user, latest close first, each as a complete record,
+    /// with its test cycles among them where whoever asks says so: the cycle that the screen of
+    /// the agent shows while its team is at rest is the last one that was recorded, whatever
+    /// started it, and a list of the decisions of an agent may show its test cycles as well.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>A test cycle is told apart by its kind</b> (FR-CYC-12): <see cref="CycleRecord.Kind"/>.
+    /// It has no orders, whatever its team decided. Cycles for one close stand in the order
+    /// that they started in, the one that started last first, as the cycles of an agent are
+    /// listed.
+    /// </para>
+    /// <para>
+    /// <b>Without its test cycles, it is the read above:</b> the same cycles, each as the same
+    /// record. Every record is asked for by owner, and says the mode that its agent was in then
+    /// (FR-BIN-11).
+    /// </para>
+    /// </remarks>
+    /// <param name="userId">The user who is signed in.</param>
+    /// <param name="agentId">The agent.</param>
+    /// <param name="count">
+    /// How many cycles at the most, 1 or more. Each is a complete record, with what every role
+    /// answered: a page asks for as many as it shows, which is <see cref="CycleRecord.Detailed"/>
+    /// on the screen of an agent, and some more for a list of its decisions.
+    /// </param>
+    /// <param name="includeTests">Whether the test cycles of the agent are among them.</param>
+    /// <param name="cancellationToken">Cancels the read.</param>
+    Task<IReadOnlyList<CycleRecord>> LatestRecordsAsync(
+        Guid userId, Guid agentId, int count, bool includeTests, CancellationToken cancellationToken);
 }
 
 /// <summary>A cycle of one of the agents of a user, as a list of the latest cycles of several agents names it.</summary>
 /// <param name="AgentId">The agent whose cycle it is.</param>
 /// <param name="Cycle">The cycle.</param>
-public sealed record RecentCycle(Guid AgentId, CycleListing Cycle)
+/// <param name="Reason">
+/// Why the cycle ended as it did, as far as its record says. Null where whatever lists the
+/// cycle read none.
+/// </param>
+public sealed record RecentCycle(Guid AgentId, CycleListing Cycle, CycleReason? Reason = null)
 {
     /// <summary>How many cycles of a mode the dashboard lists.</summary>
     public const int Shown = 10;
 }
+
+/// <summary>
+/// Why a cycle ended as it did, as one line of a list says it (FR-RPT-1): what the plan of its
+/// Strategist does, with the rationale that the Strategist gave, the role that gave no valid
+/// result, and why no entry was placed. It holds the values of the record and the model's own
+/// rationale, and no words of the service: what a page says of them is the page's.
+/// </summary>
+/// <remarks>
+/// <para>
+/// <b>It is read from the calls of the cycle,</b> which are kept for fewer days than the cycle
+/// is (NFR-DAT-5): a cycle whose calls are kept no longer says no plan, no rationale, and no
+/// role, and a line then says its outcome alone. See docs/retention.md.
+/// </para>
+/// <para>
+/// <b>The plan is the one that was validated then,</b> read from the record of its call, and
+/// validated no further.
+/// </para>
+/// </remarks>
+/// <param name="Action">What the plan of the Strategist does, or null: the Strategist gave no valid plan, or its call is kept no longer.</param>
+/// <param name="Rationale">Why, in the Strategist's words, or null where <paramref name="Action"/> is.</param>
+/// <param name="Failed">
+/// A role that was called and gave no valid result, also when it was called once more
+/// (FR-TEAM-9), or null when every role that was called gave one. It is the role whose cycle
+/// ended with it: the first of the Market Analyst, the Strategist, and the Risk Manager that
+/// gave none. A Sentiment Analyst that gave none is named when no other role is: its cycle went
+/// on, with sentiment marked unavailable.
+/// </param>
+/// <param name="NoEntry">Why no entry was placed for a plan to open a position that the Risk Guard accepted, or null.</param>
+public sealed record CycleReason(PlanAction? Action, string? Rationale, Role? Failed, NoEntryReason? NoEntry);
 
 /// <summary>The cycles of an agent that a page lists.</summary>
 /// <param name="Total">How many cycles are recorded for the agent.</param>
@@ -256,16 +326,83 @@ internal sealed class RecordedCycles(IDbContextFactory<EcnanibDbContext> context
             .OrderByDescending(cycle => cycle.ClosedAt)
             .ThenByDescending(cycle => cycle.StartedAt)
             .Take(RecentCycle.Shown)
-            .Select(cycle => new { cycle.AgentId, cycle.Id, cycle.ClosedAt, cycle.Mode, cycle.StartedAt, cycle.EndedAt, cycle.Outcome, cycle.Kind })
+            .Select(cycle => new
+            {
+                cycle.AgentId, cycle.Id, cycle.ClosedAt, cycle.Mode, cycle.StartedAt, cycle.EndedAt, cycle.Outcome, cycle.Kind, cycle.NoEntry,
+            })
             .ToListAsync(cancellationToken);
+
+        if (latest.Count == 0)
+        {
+            return [];
+        }
+
+        // The calls of those cycles, read once for all of them, and by owner as the cycles
+        // are: which role was called, what the validation made of each call, and of all that
+        // the models answered the valid plan of the Strategist alone, which says why.
+        var ids = latest.Select(cycle => cycle.Id).ToList();
+        var calls = (await context.Set<RoleOutput>()
+            .AsNoTracking()
+            .OwnedBy(userId)
+            .Where(output => ids.Contains(output.CycleId))
+            .Select(output => new CycleCall(
+                output.CycleId,
+                output.Role,
+                output.Attempt,
+                output.Validation,
+                output.Role == Role.Strategist && output.Validation == RoleValidation.Valid ? output.Result : null))
+            .ToListAsync(cancellationToken))
+            .ToLookup(call => call.CycleId);
 
         return
         [
             .. latest.Select(cycle => new RecentCycle(
                 cycle.AgentId,
-                new CycleListing(cycle.Id, cycle.ClosedAt, cycle.Mode, cycle.StartedAt, cycle.EndedAt, cycle.Outcome, cycle.Kind))),
+                new CycleListing(cycle.Id, cycle.ClosedAt, cycle.Mode, cycle.StartedAt, cycle.EndedAt, cycle.Outcome, cycle.Kind),
+                ReasonOf([.. calls[cycle.Id]], cycle.NoEntry))),
         ];
     }
+
+    /// <summary>
+    /// Why a cycle ended as it did, from its calls and from what its row says of its entry. A
+    /// cycle whose calls are kept no longer has none, and says what its row says alone.
+    /// </summary>
+    private static CycleReason ReasonOf(IReadOnlyList<CycleCall> calls, NoEntryReason? noEntry)
+    {
+        // The plan as it was validated then, which is read and validated no further.
+        var plan = RecordedResults.Plan(
+            calls.Where(call => call.Role == Role.Strategist && call.Plan is not null).OrderBy(call => call.Attempt).LastOrDefault()?.Plan);
+
+        // The roles that were called and gave no valid result, in the order of the roles. A
+        // role that the cycle never came to was not called, and has not failed.
+        Role[] failed =
+        [
+            .. calls
+                .GroupBy(call => call.Role)
+                .Where(ofRole => ofRole.All(call => call.Validation != RoleValidation.Valid))
+                .Select(ofRole => ofRole.Key)
+                .Order(),
+        ];
+
+        // A cycle ends with the first role other than the Sentiment Analyst that gives none
+        // (FR-TEAM-9), so that is the role that says why. Without its Sentiment Analyst a
+        // cycle goes on: that role is named when no other is.
+        Role? ended = failed.Where(role => role != Role.SentimentAnalyst).Select(role => (Role?)role).FirstOrDefault();
+
+        return new CycleReason(
+            plan?.Action,
+            plan?.Rationale,
+            ended ?? (failed.Length > 0 ? failed[0] : null),
+            noEntry);
+    }
+
+    /// <summary>What is read of a call of a role for the reason of its cycle.</summary>
+    /// <param name="CycleId">The cycle.</param>
+    /// <param name="Role">The role that was called.</param>
+    /// <param name="Attempt">Which call of the role in its cycle.</param>
+    /// <param name="Validation">What the validation made of its answer.</param>
+    /// <param name="Plan">The answer of a valid call of the Strategist, and null for every other call.</param>
+    private sealed record CycleCall(Guid CycleId, Role Role, int Attempt, RoleValidation Validation, string? Plan);
 
     public async Task<CycleRecord?> FindAsync(Guid userId, Guid agentId, Guid cycleId, CancellationToken cancellationToken)
     {
@@ -285,7 +422,11 @@ internal sealed class RecordedCycles(IDbContextFactory<EcnanibDbContext> context
         return cycle is null ? null : (await CycleRecordViews.OfAsync(context, userId, [cycle], models, called: [], cancellationToken))[0];
     }
 
-    public async Task<IReadOnlyList<CycleRecord>> LatestRecordsAsync(Guid userId, Guid agentId, int count, CancellationToken cancellationToken)
+    public Task<IReadOnlyList<CycleRecord>> LatestRecordsAsync(Guid userId, Guid agentId, int count, CancellationToken cancellationToken) =>
+        LatestRecordsAsync(userId, agentId, count, includeTests: false, cancellationToken);
+
+    public async Task<IReadOnlyList<CycleRecord>> LatestRecordsAsync(
+        Guid userId, Guid agentId, int count, bool includeTests, CancellationToken cancellationToken)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(count, 1);
 
@@ -295,11 +436,11 @@ internal sealed class RecordedCycles(IDbContextFactory<EcnanibDbContext> context
         await using var snapshot = await context.BeginSnapshotAsync(cancellationToken);
 
         // Asked for by owner: a cycle of another user's agent is not found. A test cycle is no
-        // decision that anything followed from, and is not among them.
+        // decision that anything followed from, and is among them only for whoever says so.
         var latest = await context.Set<DecisionCycle>()
             .AsNoTracking()
             .OwnedBy(userId)
-            .Where(cycle => cycle.AgentId == agentId && cycle.Kind == CycleKind.Scheduled)
+            .Where(cycle => cycle.AgentId == agentId && (includeTests || cycle.Kind == CycleKind.Scheduled))
             .OrderByDescending(cycle => cycle.ClosedAt)
             .ThenByDescending(cycle => cycle.StartedAt)
             .Take(count)
@@ -447,24 +588,10 @@ internal static class CycleRecordViews
                             output.Result)),
                 ],
                 [.. guarded[cycle.Id]],
-                [
-                    .. orders[cycle.Id].Select(order => new CycleOrderView(
-                        order.Purpose,
-                        order.Type,
-                        order.Side,
-                        order.Symbol,
-                        order.Price,
-                        order.StopLoss,
-                        order.TakeProfit,
-                        order.Quantity,
-                        order.Status,
-                        order.ExecutedQuantity,
-                        order.AveragePrice,
-                        order.ClientOrderId,
-                        order.ExchangeOrderId,
-                        order.CreatedAt,
-                        order.UpdatedAt)),
-                ],
+
+                // By the one rule of what is said of an order of a cycle, which what reads the
+                // orders of a cycle that still runs goes by as well: see IOrderRecords.
+                [.. orders[cycle.Id].Select(AgentOrderViews.OfCycle)],
                 cycle.NoEntry,
                 cycle.Kind)),
         ];

@@ -24,7 +24,12 @@ internal sealed record FoundText(string Component, string Where, string Text)
 /// <param name="Texts">The texts that components hold themselves, in order.</param>
 /// <param name="Attributes">The names of the attributes that a component gives a value which it holds itself.</param>
 /// <param name="Parameters">The same of the parameters of components, each as <c>Component.Parameter</c>.</param>
-internal sealed record ReadComponents(IReadOnlyList<FoundText> Texts, IReadOnlySet<string> Attributes, IReadOnlySet<string> Parameters);
+/// <param name="Arguments">
+/// The arguments of methods that are listed as no text and that a component hands a value which
+/// it holds itself, each as <c>Type.Method(parameter)</c>.
+/// </param>
+internal sealed record ReadComponents(
+    IReadOnlyList<FoundText> Texts, IReadOnlySet<string> Attributes, IReadOnlySet<string> Parameters, IReadOnlySet<string> Arguments);
 
 /// <summary>
 /// Where the words of the pages are, in one place: text is kept separate from code, so that
@@ -54,8 +59,16 @@ internal sealed record ReadComponents(IReadOnlyList<FoundText> Texts, IReadOnlyS
 /// is not listed in <see cref="ParametersThatAreNoText"/>. And a member of an enum that is
 /// written by its name, which is a word of the code. Anywhere else in a component: a literal
 /// that reads as words, which is one with a letter and white space, one capitalised word, or
-/// capitals and digits. What an exception or a log is told is no text of a page. Punctuation,
-/// digits, and signs such as "%" are no words, so a page may write them between two texts.
+/// capitals and digits. What an exception or a log is told is no text of a page, and neither is
+/// what a value is compared with. Punctuation, digits, and signs such as "%" are no words, so a
+/// page may write them between two texts.
+/// </para>
+/// <para>
+/// <b>A name that is handed on.</b> A component that writes the same part more than once has a
+/// method for it, and hands that method what each differs by: the words, which it asks a text
+/// class for, and an id or the names of classes, which it holds itself. The rule does not see
+/// what the method does with each, so a literal that is handed to a method is text, unless the
+/// argument that takes it is listed in <see cref="ArgumentsThatAreNoText"/>.
 /// </para>
 /// </remarks>
 internal static partial class TextRules
@@ -75,19 +88,39 @@ internal static partial class TextRules
         "aria-describedby", "aria-labelledby",
 
         // Where something leads, and how it is sent.
-        "href", "src", "action", "formaction", "method", "target", "rel",
+        "href", "src", "action", "formaction", "formtarget", "method", "target", "rel",
 
         // How the browser treats a field, and what a form sends for it: a value is the word of
         // the code that the form is read by, and the text of a button stands between its tags.
         "autocomplete", "autocapitalize", "inputmode", "spellcheck", "autofocus", "checked", "value",
 
+        // What a button opens and puts away by itself, without a script: the id of the part
+        // that pops up, and which of the two the button does, as a word of the browser's.
+        "popovertarget", "popovertargetaction",
+
         // What a state is, said to a script, a stylesheet, or a screen reader as a word of theirs.
-        "aria-atomic", "aria-current", "aria-hidden", "aria-invalid", "aria-live",
+        "aria-current", "aria-hidden", "aria-invalid", "aria-live", "aria-sort",
         "data-ask", "data-change", "data-enhance-nav", "data-live",
+
+        // What a script of the pages finds a part by, and what it reads there as a word of its
+        // own: which sentence of a choice shows, and in which case; what a button stamps; which
+        // chart is drawn, and whether a position is open in it; the address of the dialog that
+        // a control opens over the page; and what a form sends, as a field of the code, when
+        // it is sent for a field that changed.
+        "data-says", "data-case", "data-stamps", "data-chart", "data-open", "data-modal", "data-follows",
 
         // How a drawing and a document are read. What a document says of itself to the browser
         // in a "meta" is a word of the browser's, such as how wide the page is.
-        "charset", "content", "fill", "preserveAspectRatio", "xmlns",
+        "charset", "content", "fill", "xmlns",
+
+        // How a drawing is drawn: the path of a line, its colour as a word of the stylesheet,
+        // how its ends and its corners are, and that the keyboard does not stop at it. A
+        // drawing says nothing: what it stands beside says in words what it is.
+        "d", "stroke", "stroke-linecap", "stroke-linejoin", "focusable",
+
+        // How the filter of a drawing is put together: what a step takes, by the name that
+        // another step gave its result, and which channel of it moves the drawing.
+        "in", "in2", "result", "xChannelSelector", "yChannelSelector",
     };
 
     /// <summary>
@@ -101,22 +134,50 @@ internal static partial class TextRules
         ["ExperienceFilter.Action"] = "The address that the form of the filter is sent to.",
         ["RoleStrengthsTable.HeadingId"] = "The id of the heading that names the table.",
         ["RiskCheckRules.LabelledBy"] = "The id of the heading that names the rules of a check.",
+        ["LiveUpdates.Part"] = "The name that a part of the frame which follows what changes is told apart by, on every page.",
+    };
+
+    /// <summary>
+    /// The arguments of methods whose value is no text, each as <c>Type.Method(parameter)</c>,
+    /// or <c>Type(parameter)</c> for what makes a new one, with what it holds instead. A
+    /// literal that a component hands over as one of them is a name of the code, wherever the
+    /// component does so. An argument that is not listed takes text, as far as the rule knows.
+    /// </summary>
+    public static readonly IReadOnlyDictionary<string, string> ArgumentsThatAreNoText = new Dictionary<string, string>
+    {
+        ["TerminalMarket.Cell(id)"] = "The id of a figure of the pair, which the stylesheet and the scripts know it by.",
+        ["AgentSide.Limit(id)"] = "The id of the bar of a limit, which the stylesheet and the scripts know it by.",
+        ["MarketsBoard.Sorted(classes)"] = "The names that the stylesheet knows the heading of a column by.",
+        ["DeskStation(Code)"] = "The code of a station of the desk, which the stylesheet and the script of the desk know it by.",
+        ["Desks.Wire(from)"] = "The code of the station that a wire of the desk leaves.",
+        ["Desks.Wire(to)"] = "The code of the station that a wire of the desk reaches.",
     };
 
     /// <summary>The components of the application, as the rule reads them.</summary>
-    public static ReadComponents Application() =>
-        Read(typeof(Program).Assembly, "Ecnanib.WebUi", AttributesThatAreNoText, new HashSet<string>(ParametersThatAreNoText.Keys));
+    public static ReadComponents Application() => Read(
+        typeof(Program).Assembly,
+        "Ecnanib.WebUi",
+        AttributesThatAreNoText,
+        new HashSet<string>(ParametersThatAreNoText.Keys),
+        new HashSet<string>(ArgumentsThatAreNoText.Keys));
 
     /// <summary>The components of a namespace of an assembly, or nested in it, as the rule reads them.</summary>
     /// <param name="assembly">The assembly.</param>
     /// <param name="namespace">The namespace of the components.</param>
     /// <param name="noText">The attributes whose value is no text.</param>
     /// <param name="noTextParameters">The parameters of components whose value is no text, each as <c>Component.Parameter</c>.</param>
-    public static ReadComponents Read(Assembly assembly, string @namespace, IReadOnlySet<string> noText, IReadOnlySet<string> noTextParameters)
+    /// <param name="noTextArguments">The arguments of methods whose value is no text, each as <c>Type.Method(parameter)</c>.</param>
+    public static ReadComponents Read(
+        Assembly assembly,
+        string @namespace,
+        IReadOnlySet<string> noText,
+        IReadOnlySet<string> noTextParameters,
+        IReadOnlySet<string> noTextArguments)
     {
         ArgumentNullException.ThrowIfNull(assembly);
         ArgumentNullException.ThrowIfNull(noText);
         ArgumentNullException.ThrowIfNull(noTextParameters);
+        ArgumentNullException.ThrowIfNull(noTextArguments);
 
         var resolver = new DefaultAssemblyResolver();
 
@@ -133,6 +194,7 @@ internal static partial class TextRules
         var texts = new List<FoundText>();
         var attributes = new HashSet<string>(StringComparer.Ordinal);
         var parameters = new HashSet<string>(StringComparer.Ordinal);
+        var arguments = new HashSet<string>(StringComparer.Ordinal);
 
         // Which types are components is asked of the types themselves, and what they hold is
         // read from what was compiled of them.
@@ -158,11 +220,11 @@ internal static partial class TextRules
                     continue;
                 }
 
-                new Reading(name, noText, noTextParameters, texts, attributes, parameters).Read(method);
+                new Reading(name, noText, noTextParameters, noTextArguments, texts, attributes, parameters, arguments).Read(method);
             }
         }
 
-        return new ReadComponents(texts, attributes, parameters);
+        return new ReadComponents(texts, attributes, parameters, arguments);
     }
 
     private static IEnumerable<TypeDefinition> WithNested(TypeDefinition type) =>
@@ -173,9 +235,11 @@ internal static partial class TextRules
         string component,
         IReadOnlySet<string> noText,
         IReadOnlySet<string> noTextParameters,
+        IReadOnlySet<string> noTextArguments,
         List<FoundText> texts,
         HashSet<string> attributes,
-        HashSet<string> parameters)
+        HashSet<string> parameters,
+        HashSet<string> arguments)
     {
         public void Read(MethodDefinition method)
         {
@@ -207,7 +271,7 @@ internal static partial class TextRules
                         enums = [];
                     }
                     else if (instruction.OpCode == OpCodes.Ldstr && instruction.Operand is string loose && ReadsAsWords(loose)
-                        && !IsToldToCode(instructions, index, method))
+                        && !IsToldToCode(instructions, index, method) && !IsHandedOverAsAName(instructions, index, method))
                     {
                         texts.Add(new FoundText(component, where, Shown(loose)));
                     }
@@ -217,7 +281,11 @@ internal static partial class TextRules
 
                 if (instruction.OpCode == OpCodes.Ldstr && instruction.Operand is string literal)
                 {
-                    literals.Add(literal);
+                    // What a method is handed as a name of the code is none of what the builder is told.
+                    if (!IsHandedOverAsAName(instructions, index, method))
+                    {
+                        literals.Add(literal);
+                    }
 
                     continue;
                 }
@@ -289,6 +357,22 @@ internal static partial class TextRules
         }
 
         /// <summary>
+        /// True when the literal at an index is handed to a method as an argument that is
+        /// listed as no text. The argument is then known to be there.
+        /// </summary>
+        private bool IsHandedOverAsAName(IList<Instruction> instructions, int index, MethodDefinition method)
+        {
+            if (ArgumentOf(instructions, index, method) is not { } argument || !noTextArguments.Contains(argument))
+            {
+                return false;
+            }
+
+            arguments.Add(argument);
+
+            return true;
+        }
+
+        /// <summary>
         /// The text of a piece of markup that a component holds: what stands outside the tags, and
         /// the values of the attributes that are text.
         /// </summary>
@@ -346,14 +430,14 @@ internal static partial class TextRules
 
     /// <summary>
     /// True when a literal is told to the code and to no page: the message of an exception, or
-    /// of a log. What takes the literal is found by following the stack from where it is loaded,
-    /// through what joins it with other text.
+    /// of a log, or what a value is compared with. What takes the literal is found by following
+    /// the stack from where it is loaded, through what joins it with other text.
     /// </summary>
     private static bool IsToldToCode(IList<Instruction> instructions, int index, MethodDefinition method)
     {
         for (var steps = 0; steps < 8; steps++)
         {
-            if (ConsumerOf(instructions, index, method) is not { } at)
+            if (ConsumerOf(instructions, index, method) is not { At: var at })
             {
                 return false;
             }
@@ -368,6 +452,12 @@ internal static partial class TextRules
             var type = taken.DeclaringType;
 
             if (type.Name.EndsWith("Exception", StringComparison.Ordinal) || type.Namespace.StartsWith("Microsoft.Extensions.Logging", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            // What a value is compared with says yes or no to the code, and is written nowhere.
+            if (type.FullName == "System.String" && taken.Name is "op_Equality" or "op_Inequality" or "Equals")
             {
                 return true;
             }
@@ -409,10 +499,52 @@ internal static partial class TextRules
     }
 
     /// <summary>
-    /// Which instruction takes what the instruction at an index leaves on the stack, or null
-    /// when the method ends or leaves before one does.
+    /// The argument of a method that takes the literal at an index as it is, as
+    /// <c>Type.Method(parameter)</c>, or <c>Type(parameter)</c> for what makes a new one. Null
+    /// when no method takes it.
     /// </summary>
-    private static int? ConsumerOf(IList<Instruction> instructions, int index, MethodDefinition method)
+    private static string? ArgumentOf(IList<Instruction> instructions, int index, MethodDefinition method)
+    {
+        if (ConsumerOf(instructions, index, method) is not { } taking
+            || instructions[taking.At] is not { Operand: MethodReference taken } call
+            || !(call.OpCode == OpCodes.Call || call.OpCode == OpCodes.Callvirt || call.OpCode == OpCodes.Newobj))
+        {
+            return null;
+        }
+
+        // The last argument lies on top, and what the method is called on lies under the first.
+        var position = taken.Parameters.Count - taking.Depth;
+
+        if (position < 0)
+        {
+            return null;
+        }
+
+        var type = NameOf(taken.DeclaringType);
+        var parameter = NameOfParameter(taken, position);
+
+        return taken.Name == ".ctor" ? $"{type}({parameter})" : $"{type}.{taken.Name}({parameter})";
+    }
+
+    /// <summary>The name of a parameter of a method, which is asked of where the method is declared.</summary>
+    private static string NameOfParameter(MethodReference method, int position)
+    {
+        try
+        {
+            return method.Resolve() is { } declared ? declared.Parameters[position].Name : method.Parameters[position].Name;
+        }
+        catch (AssemblyResolutionException)
+        {
+            return method.Parameters[position].Name;
+        }
+    }
+
+    /// <summary>
+    /// Which instruction takes what the instruction at an index leaves on the stack, and how
+    /// far from the top of the stack that lies then: the last argument of a call is the first
+    /// from the top. Null when the method ends or leaves before one does.
+    /// </summary>
+    private static (int At, int Depth)? ConsumerOf(IList<Instruction> instructions, int index, MethodDefinition method)
     {
         // How many values lie on the stack from the one that is followed upwards.
         var depth = 1;
@@ -425,7 +557,7 @@ internal static partial class TextRules
 
             if (pops >= depth)
             {
-                return at;
+                return (at, depth);
             }
 
             depth += Pushes(instruction) - pops;

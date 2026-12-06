@@ -1,120 +1,120 @@
 @using Ecnanib.DecisionEngine
+@using Ecnanib.Shared
 @using Ecnanib.WebUi.Pages.Experience
 
 @*
-    The trade list of an agent, on its screen (FR-RPT-2): the positions that it closed, the
-    latest close first, a page of them at a time. Each says the mode that the agent was in when
-    it opened it, so a trade in Demo is listed as one in Demo for good (FR-BIN-11). It says it
-    as a word: the page has the one badge, which is that of its agent (FR-UI-3). It says how
-    much the position held, the prices that it was entered and closed at, how it was closed, and
-    its recorded result: what it made after fees and funding, with its sign, the same in R, its
-    fees, its funding, and how long it was held. A result is recorded some minutes after the
-    close: until then the trade says so. A price that no order of the agent says is not known,
-    and is said as that. The pages are links: the page has no field. The texts are in
-    AgentReportPages. See docs/agent-screen.md.
+    The closed trades of an agent on its screen (FR-RPT-2), newest first, a page at a time:
+    when each was closed, its side, its entry and its exit, its size, its net result after
+    fees and funding, that result in R, why it was closed, and how many candles of the agent's
+    timeframe it was held. A trade whose result is not recorded yet says so. They are of the
+    mode that each happened in, which the page says, and of its user alone (FR-BIN-11).
+
+    A profit and a loss carry their sign as well as their colour, and a side its arrow
+    (FR-THM-5). Its texts are in AgentReportPages and TerminalPages.
 *@
 
-<section class="agent-trades">
-    <h2 id="@AgentReportPages.TradesHeadingId">@AgentReportPages.TradesHeading</h2>
+@if (Trades.Total == 0)
+{
+    <div class="empty">@TerminalPages.NoClosedTrades</div>
+}
+else
+{
+    <div class="tblw" role="region" aria-labelledby="trades-caption" tabindex="0">
+        <table class="tbl">
+            <caption class="visually-hidden" id="trades-caption">@AgentReportPages.TradesCaption</caption>
+            <thead>
+                <tr>
+                    <th scope="col">@AgentReportPages.ClosedHeading</th>
+                    <th scope="col">@AgentReportPages.SideHeading</th>
+                    <th scope="col" class="r">@AgentReportPages.EntryPriceHeading</th>
+                    <th scope="col" class="r">@AgentReportPages.ExitPriceHeading</th>
+                    <th scope="col" class="r">@AgentReportPages.QuantityHeading</th>
+                    <th scope="col" class="r">@TerminalPages.NetResult</th>
+                    <th scope="col" class="r">@AgentReportPages.InRHeading</th>
+                    <th scope="col">@AgentReportPages.ExitReasonHeading</th>
+                    <th scope="col" class="r">@TerminalPages.CandlesHeld</th>
+                    <th scope="col">@AgentReportPages.ModeHeading</th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach (var trade in Trades.Trades)
+                {
+                    var result = trade.Result;
 
-    @if (Trades.Total == 0)
-    {
-        <p>@AgentReportPages.NoTrades</p>
-    }
-    else
-    {
-        <p>@AgentReportPages.Listed(Trades)</p>
+                    <tr data-key="@trade.PositionId">
+                        @* A trade is closed at any moment, and not as a candle closes: its day and its time, whatever the timeframe. *@
+                        <th scope="row">@Times.ShortDay(trade.ClosedAt) @Times.Clock(trade.ClosedAt)</th>
+                        <td>@(trade.Side == PositionSide.Long ? TerminalPages.Long : TerminalPages.Short)@(trade.Leverage is { } leverage ? $" {Amounts.Times(leverage)}" : string.Empty)</td>
+                        <td class="r">@AgentReportPages.Number(trade.EntryPrice)</td>
+                        <td class="r">@AgentReportPages.Number(trade.ExitPrice)</td>
+                        <td class="r">@AgentReportPages.Number(trade.Quantity)</td>
 
-        @* The table is wider than a narrow screen, so it scrolls by itself, also by keyboard. *@
-        <div class="agents agent-trade-list" role="region" aria-labelledby="@AgentReportPages.TradesHeadingId" tabindex="0">
-            <table>
-                <caption>@AgentReportPages.TradesCaption</caption>
-                <thead>
-                    <tr>
-                        <th scope="col">@AgentReportPages.ClosedHeading</th>
-                        <th scope="col">@AgentReportPages.ModeHeading</th>
-                        <th scope="col">@AgentReportPages.SymbolHeading</th>
-                        <th scope="col">@AgentReportPages.MarketHeading</th>
-                        <th scope="col">@AgentReportPages.SideHeading</th>
-                        <th scope="col">@AgentReportPages.QuantityHeading</th>
-                        <th scope="col">@AgentReportPages.EntryPriceHeading</th>
-                        <th scope="col">@AgentReportPages.ExitPriceHeading</th>
-                        <th scope="col">@AgentReportPages.ExitReasonHeading</th>
-                        <th scope="col">@AgentReportPages.NetResult</th>
-                        <th scope="col">@AgentReportPages.InRHeading</th>
-                        <th scope="col">@AgentReportPages.Fees</th>
-                        <th scope="col">@AgentReportPages.Funding</th>
-                        <th scope="col">@AgentReportPages.OpenedHeading</th>
-                        <th scope="col">@AgentReportPages.HeldHeading</th>
+                        @if (result is not null)
+                        {
+                            <td class="r @Amounts.ClassOf(result.NetResult)">@Amounts.SignedMoney(result.NetResult, trade.Asset)</td>
+                            <td class="r @Amounts.ClassOf(result.ResultInR ?? 0m)">@(result.ResultInR is { } inR ? Amounts.InR(inR) : TerminalPages.NotApplicable)</td>
+                        }
+                        else
+                        {
+                            <td class="r mut">@AgentReportPages.NotRecorded</td>
+                            <td class="r mut">@AgentReportPages.NotRecorded</td>
+                        }
+
+                        <td>@AgentReportPages.Describe(trade.ExitReason)</td>
+                        <td class="r">@(result is null ? TerminalPages.NotApplicable : Amounts.Count((long)Math.Ceiling(result.Held.Ticks / (double)trade.Timeframe.Length().Ticks)))</td>
+                        <td><ModeBadge Mode="@trade.Mode" /></td>
                     </tr>
-                </thead>
-                <tbody>
-                    @foreach (var trade in Trades.Trades)
-                    {
-                        <tr data-key="@trade.PositionId">
-                            <th scope="row">@Times.At(trade.ClosedAt)</th>
-                            <td>@AgentReportPages.ModeOf(trade.Mode)</td>
-                            <td><code>@trade.Symbol</code></td>
-                            <td>@AgentPages.NameOf(trade.Market)</td>
-                            <td>@AgentReportPages.Side(trade)</td>
-                            <td>@AgentReportPages.Number(trade.Quantity)</td>
-                            <td>@AgentReportPages.Number(trade.EntryPrice)</td>
-                            <td>@AgentReportPages.Number(trade.ExitPrice)</td>
-                            <td>@AgentReportPages.Describe(trade.ExitReason)</td>
-                            <td>@AgentReportPages.Result(trade)</td>
-                            <td>@AgentReportPages.InR(trade)</td>
-                            <td>@AgentReportPages.FeesOf(trade)</td>
-                            <td>@AgentReportPages.FundingOf(trade)</td>
-                            <td>@Times.At(trade.OpenedAt)</td>
-                            <td>@AgentReportPages.HeldOf(trade)</td>
-                        </tr>
-                    }
-                </tbody>
-            </table>
-        </div>
+                }
+            </tbody>
+        </table>
+    </div>
+
+    <p class="fine pf">
+        @AgentReportPages.Listed(Trades)
 
         @if (Trades.Trades.Any(trade => trade.Result is null))
         {
-            <p>@AgentReportPages.RecordedLater</p>
+            @AgentReportPages.RecordedLater
         }
 
         @if (Trades.Trades.Any(trade => trade.Estimate))
         {
-            <p>@ExperiencePages.EstimatesExplained</p>
+            @ExperiencePages.EstimatesExplained
         }
+    </p>
 
-        @if (Trades.Pages > 1)
-        {
-            @* Another page of the list is asked for as a page of its own, so it opens with the focus at its heading (NFR-USA-1). *@
-            <nav class="lesson-pages" aria-label="@AgentReportPages.TradesPagesLabel" data-enhance-nav="false">
-                @if (Trades.Page > 1)
-                {
-                    <a href="@LivePages.Kept(HttpContext?.Request, WebUiModule.AgentStatePath(AgentId, Trades.Page - 1))">@AgentReportPages.NewerTrades</a>
-                }
+    @if (Trades.Pages > 1)
+    {
+        @* Another page of the list is asked for as a page of its own, so it opens with the focus at its heading (NFR-USA-1). *@
+        <nav class="row pf" aria-label="@AgentReportPages.TradesPagesLabel" data-enhance-nav="false">
+            @if (Trades.Page > 1)
+            {
+                <a class="btn btn-sm" href="@PageOf(Trades.Page - 1)">@AgentReportPages.NewerTrades</a>
+            }
 
-                @if (Trades.Page < Trades.Pages)
-                {
-                    <a href="@LivePages.Kept(HttpContext?.Request, WebUiModule.AgentStatePath(AgentId, Trades.Page + 1))">@AgentReportPages.OlderTrades</a>
-                }
-            </nav>
-        }
+            @if (Trades.Page < Trades.Pages)
+            {
+                <a class="btn btn-sm" href="@PageOf(Trades.Page + 1)">@AgentReportPages.OlderTrades</a>
+            }
+        </nav>
     }
-</section>
+}
 
 @code {
     /// <summary>The times of the page: every time is written in its time zone (NFR-USA-3). See docs/times.md.</summary>
     [CascadingParameter]
     private PageTimes Times { get; set; } = PageTimes.Utc;
 
-    /// <summary>The agent whose trades they are, which the links to the other pages name.</summary>
+    /// <summary>The agent.</summary>
     [Parameter, EditorRequired]
     public Guid AgentId { get; set; }
 
-    /// <summary>One page of the closed trades of the agent.</summary>
+    /// <summary>A page of its closed trades.</summary>
     [Parameter, EditorRequired]
     public AgentTrades Trades { get; set; } = null!;
 
-    // The request that the page is written for: a page that its user paused stays paused on the other pages of the list.
-    [CascadingParameter]
-    private HttpContext? HttpContext { get; set; }
+    private string PageOf(int page) =>
+        page > 1
+            ? $"{TerminalPages.PathOf(AgentId, AgentTab.Trades)}&{WebUiModule.AgentTradesPageKey}={page.ToString(System.Globalization.CultureInfo.InvariantCulture)}"
+            : TerminalPages.PathOf(AgentId, AgentTab.Trades);
 }

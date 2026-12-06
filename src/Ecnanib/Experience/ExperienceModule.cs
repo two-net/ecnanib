@@ -12,10 +12,11 @@ public static class ExperienceModule
     /// Registers the component: what works out the track record of each provider and of each
     /// model from the closed trades of a user (FR-EXP-2), with Demo and Live apart (FR-EXP-9),
     /// the platform-wide board that shows the same record across users, with who left it
-    /// (FR-EXP-10), what works out the measure and the strength score of each model in each role (FR-EXP-3,
-    /// FR-EXP-4), the job that scores the calls of the analysts and follows the shadow trades of
-    /// the vetoed plans (FR-EXP-5), and the lessons of closed positions, as they are recalled
-    /// into prompts and as their user manages them (FR-EXP-7, FR-EXP-8).
+    /// (FR-EXP-10), what works out the measure and the strength score of each model in each role
+    /// (FR-EXP-3, FR-EXP-4), for a user and across users for the board, the job that scores the
+    /// calls of the analysts and follows the shadow trades of the vetoed plans (FR-EXP-5), and
+    /// the lessons of closed positions, as they are recalled into prompts and as their user
+    /// manages them (FR-EXP-7, FR-EXP-8).
     /// </summary>
     public static IServiceCollection AddExperience(this IServiceCollection services)
     {
@@ -35,6 +36,11 @@ public static class ExperienceModule
         // analysts and the shadow trades, which the Decision Engine writes with each cycle. The
         // job gives each its outcome, and the strength scores are worked out from them.
         services.AddSingleton<IRoleStrengths, RoleStrengths>();
+
+        // The same scores across users, for the board (FR-EXP-10): from the calls, the executed
+        // plans, and the vetoed plans of everyone who has not left it, where enough users and
+        // samples contribute. Nothing of it is stored, and nothing of one user is answered.
+        services.AddSingleton<IBoardStrengths, BoardStrengths>();
         services.AddSingleton<ExperienceScoring>();
         services.AddBackgroundJob<ExperienceScoringJob>();
 

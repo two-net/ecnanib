@@ -133,6 +133,7 @@ public sealed record RoleRejection(RejectionRule Rule, string Field);
 | **A field that is there twice is rejected.** | A parser keeps the last of the two, and a prompt would hold both. |
 | **A rejection is the service's own words.** | `RoleRejection` is a rule and a field of the fixed schema, such as `keyLevels[1].price`, or `answer` for the answer as a whole. It is stored and logged as `confidence: OutOfRange`. A field that the schema does not define is never named, and no value is repeated: what a model wrote is in no log event. |
 | **Only the validation makes a result.** | `MarketReport`, `SentimentRead`, `TradePlan`, and `RiskReview` have no public constructor. `TeamRulesTests` finds every type of the application that makes one, and fails for one that is not `RoleResults`. So whatever holds a plan holds an answer that was validated. |
+| **A result that is read back from the record of a call is made there too.** | A page that shows a recorded cycle reads the results of its valid calls through `RecordedResults`, which makes none itself: `RoleResults` holds what the call recorded again to its schema and its ranges, and a review to its plan. A plan that is read back has no agent with it, so it is not held again to what a plan may do for its agent, which was asked when it was validated. Such a result is shown, and goes on to nothing: a cycle decides on what it validated as it ran. See "The progress of a cycle" in [cycles.md](cycles.md). |
 | **A rejected answer is rejected whole.** | Nothing of it is taken out, repaired, or clamped. The role is called once more. |
 | **A link to a source can reject a report.** | An address of a page may hold an identifier. The instructions of the Sentiment Analyst ask for sources in words, with no link, no address, and no identifier. |
 | **The review of the Risk Manager is not asked what it holds.** | No prompt reads it. A review that holds an address is valid, and is not kept. |
@@ -432,9 +433,15 @@ public interface IRecordedCycles
 
     Task<CycleRecord?> FindAsync(Guid userId, Guid agentId, Guid cycleId, CancellationToken cancellationToken);
     Task<IReadOnlyList<RecentCycle>> LatestOfUserAsync(Guid userId, TradingMode mode, CancellationToken cancellationToken);
+
+    Task<IReadOnlyList<CycleRecord>> LatestRecordsAsync(Guid userId, Guid agentId, int count, CancellationToken cancellationToken);
+    Task<IReadOnlyList<CycleRecord>> LatestRecordsAsync(
+        Guid userId, Guid agentId, int count, bool includeTests, CancellationToken cancellationToken);
 }
 
-public sealed record RecentCycle(Guid AgentId, CycleListing Cycle);
+public sealed record RecentCycle(Guid AgentId, CycleListing Cycle, CycleReason? Reason = null);
+
+public sealed record CycleReason(PlanAction? Action, string? Rationale, Role? Failed, NoEntryReason? NoEntry);
 
 public sealed record CycleRecord(
     Guid Id, DateTimeOffset ClosedAt, TradingMode Mode, DateTimeOffset StartedAt, DateTimeOffset EndedAt, CycleOutcome Outcome,
@@ -444,8 +451,8 @@ public sealed record CycleRecord(
 
 | Page | What it is |
 |---|---|
-| `/agents/<id>/cycles` | The cycles of the agent, latest close first: for each the close of its candle, what started it, the mode that the agent was in, its outcome in words with what that means, how long it ran, and the way to its timeline. |
-| `/agents/<id>/cycles/<cycle>` | One cycle as a timeline: its entries one under another, in the order they happened, each with its time to the second and how long after the close of the candle that was. |
+| `/agents/<id>/cycles` | The cycles of the agent, latest close first, each as one row that is a link to its timeline: the close of its candle, as a short day and a time of day, its outcome as a label, a label "Test" for a cycle that its user ran, what the outcome means, the badge of the mode that the agent was in, and how long the cycle ran. |
+| `/agents/<id>/cycles/<cycle>` | One cycle as a timeline. First how it ended, as a label and in plain language, with the close of its candle and the badge of its mode. Then its entries one under another, each a panel, in the order they happened, each with its time to the second and how long after the close of the candle that was. |
 
 **The entries of a timeline:**
 
@@ -471,26 +478,33 @@ public sealed record CycleRecord(
 | **A call says the versions of its templates, and not their texts.** | By kind, subject, and number: a version is never changed (FR-PRM-6). The page of the prompts shows the texts that an agent uses now. |
 | **An order is shown as it is now.** | Its row changes after its cycle ended: a stop-loss that rested is executed later. An order that was placed for the position by what settles the orders names no cycle, and is on no timeline. |
 | **The latest 50 cycles are listed.** | `RecordedCycles.Shown`. The page says so when there are more. |
-| **A cycle says the mode it ran in,** as a badge (FR-BIN-11). | The badge of the mode that the agent is in now is under the heading, as on every page of an agent (FR-UI-3). |
+| **A cycle says the mode it ran in,** as a badge (FR-BIN-11). | The badge of the mode that the agent is in now is beside the heading, as on every page of an agent (FR-UI-3). Above the heading both pages say where they are: the agents, the agent, and on the timeline the cycles, each a link. |
+| **The list writes short times, and the timeline writes them out.** | A row of the list says the day without its year and the time of day, in the time zone of the page, as every dense list does: see "Short times" in [times.md](times.md). An entry of the timeline says its moment to the second, with how far the time zone is from UTC. |
 | **The cycles of an agent of another user are not found.** | The pages ask `IStoredAgents` for the agent of the user who is signed in, and answer "not found" as for an agent that does not exist. `IRecordedCycles` asks for every part of a record by owner as well, and a cycle of another agent of the same user is not found under this one. |
 | The Decision Engine may not use Accounts. | So a page hands `IRecordedCycles` the user who is signed in, by id. |
 | **The parts of a record are read as they were at one moment.** | They are rows of four tables, and an order of the cycle may be written to meanwhile: `FindAsync` reads in a snapshot. See "Reads that agree" in [persistence.md](persistence.md). |
-| **A test cycle is told apart on every page that shows it** (FR-CYC-12). | The list says of each cycle what started it, as a word: `Scheduled` or `Test`. The timeline of a test cycle says under its heading that its user ran it as a test, and that it placed no orders. Where its orders would stand, it says that a test cycle places none, and whether the Risk Guard accepted the plan, which is what a cycle that a candle close starts would have done with it. Its entries say how long after its start they happened, and not how long after the close of its candle, which may be hours before. A check of it says on the page of the risk checks that it is of a test cycle: see "The page" in [risk-guard.md](risk-guard.md). |
+| **A test cycle is told apart on every page that shows it** (FR-CYC-12). | The list marks a cycle that its user ran with a label, "Test", beside its outcome, and says under the rows that a test cycle is listed so and places no orders. A cycle that the close of a candle started has no such label. The timeline of a test cycle has the label as well, and says first, in a note, that its user ran it as a test, and that it placed no orders. Where its orders would stand, it says that a test cycle places none, and whether the Risk Guard accepted the plan, which is what a cycle that a candle close starts would have done with it. Its entries say how long after its start they happened, and not how long after the close of its candle, which may be hours before. A check of it says on the page of the risk checks that it is of a test cycle: see "The page" in [risk-guard.md](risk-guard.md). |
 | **The cycles of one close are listed with the one that started last first.** | A test cycle is for a close that a cycle of the job may be for as well. |
 | **The pages follow what changes** (FR-NTF-2). | The list says the steps of a cycle that runs, above the cycles that are recorded, and has a cycle on it once it is recorded, with no manual refresh. The timeline follows what its agent holds, because an order is shown as it is now. See [live-updates.md](live-updates.md). |
-| **The pages have no form.** | A user reads the record of a cycle, and changes none. A test cycle is run on a page of its own, which the list leads to: see "A test cycle" in [cycles.md](cycles.md). |
+| **The pages have no form.** | A user reads the record of a cycle, and changes none. The list leads to where a test cycle is run, and to the risk checks of the agent, beside its heading: see "A test cycle" in [cycles.md](cycles.md). |
 
 The page of the state of an agent leads to the list, and so does the page of its risk checks, which leads from each check to the timeline of its cycle.
 
-**The dashboard lists the recent decisions of each mode** (FR-RPT-1), and leads from each to its timeline. `LatestOfUserAsync` reads them: the latest 10 cycles of the agents of a user that a candle close started in one mode, latest close first, each with its agent and how it ended.
+**The dashboard lists the recent decisions of the mode that it is of** (FR-RPT-1), and leads from each to its timeline. `LatestOfUserAsync` reads them: the latest 10 cycles of the agents of a user that a candle close started in one mode, latest close first, each with its agent, how it ended, and why, as a `CycleReason`.
 
 | Rule | Detail |
 |---|---|
 | **A cycle is of the mode that its row says.** | The mode that its agent was in then, and not the one that the agent is in now: what was decided in Demo is never listed under Live (FR-BIN-11). |
 | **A test cycle is not among them.** | It placed no orders, whatever its team decided (FR-CYC-12): it is on the list of the cycles of its agent, told apart there. |
 | **It is asked for by owner, across the agents of the user.** | With the index `(user_id, mode, closed_at)` of `decision_cycles`, which the migration `AddDashboard` adds: the other index of the cycles starts with the agent, and would read every cycle of an agent that never ran in the mode that is asked for. |
+| **Each says why it ended as it did, as values and with no words of the service.** | `Action` is what the plan of its Strategist does, and `Rationale` what the Strategist wrote of it: the plan of the call that was valid, read back by `RecordedResults`, which has the validation hold it again to its schema and its ranges: see "The progress of a cycle" in [cycles.md](cycles.md). `NoEntry` is what the row of the cycle says. What a page makes a line of is the page's own (NFR-USA-2), and a rationale is untrusted content there, as everywhere (FR-PRM-8). |
+| **`Failed` is a role that was called and gave no valid result,** also when it was called once more (FR-TEAM-9). | The role that the cycle ended with: the first of the Market Analyst, the Strategist, and the Risk Manager that gave none. A Sentiment Analyst that gave none is named when no other role is: its cycle went on. A role that the cycle never came to was not called, and has not failed. |
+| **The calls are read once, for all the cycles, by owner.** | One more query after the cycles are read, over the index of the calls of a cycle. Of all that the models answered it reads the valid plan of the Strategist alone. |
+| **A cycle whose calls are kept no longer says no plan and no role.** | The calls are deleted after `Retention:TranscriptDays`, before the cycle is (NFR-DAT-5): the reason of such a cycle has what its row says, and a line says its outcome alone. See [retention.md](retention.md). |
 
 `CycleRecordTests` holds it to these, and `DashboardPageTests` of `tests/Ecnanib.Tests/Dashboard` holds the page to what it says. See [dashboard.md](dashboard.md).
+
+**The latest cycles of an agent are read as complete records** by `LatestRecordsAsync`, latest close first, each as `FindAsync` answers for its cycle, in one snapshot (FR-RPT-2). It leaves the test cycles of the agent out, as the recent decisions of the dashboard do, unless whoever asks says `includeTests`: the cycle that is shown while the team of an agent is at rest is the last one that was recorded, whatever started it. It reads as many as it is asked for, 1 or more. `CycleFindings.Of` makes of each record what its cycle said while it ran: see "The progress of a cycle" in [cycles.md](cycles.md).
 
 ## AI usage
 
@@ -588,6 +602,7 @@ An event names a field of a schema and a rule, an action, and an outcome, and a 
 
 - **An order is held to through what a call was made with,** and not through waiting for something not to happen: the prompt of the Strategist holds what both analysts answered, and the prompt of the Risk Manager the plan.
 - `TeamRecordTests` runs cycles of agents of the database through the gateway itself, with the stored keys of their users, and with a stand-in for the providers: `CyclesApplication` with `providers`.
+- `CycleFindingsTests` runs cycles of agents of the database behind `StandInModels`, and has the application itself record them: it takes `StandInCycleRecords` away again, with `further`. See "Testing" in [cycles.md](cycles.md).
 - `TeamAnswers` has a valid answer of each role, and `StoredCycleRows.GiveCycleAsync` gives an agent the record of a cycle without one that runs: with the summary of a data package, which `CycleSummaries.Of` makes, a call of each role, a check, and its orders, unless the test says that it placed none.
 - `StandInPlanOrders.NoEntry` is what placing the orders of a plan answers, for a cycle whose entry is skipped.
 - **A plan is read for an agent.** `PlanAgents.On` is an agent on a market, with the position that it holds or with none, and `PlanAgents.For` is one that may have the plan of an answer, whatever its action. A cycle whose agent holds a position is given `PlanAgents.Holding`, which is a `StandInHoldings`: see "Testing" in [cycles.md](cycles.md).
@@ -603,7 +618,7 @@ An event names a field of a schema and a rule, an action, and an outcome, and a 
 - Moving an agent to Attention required when a call reports that its model does not exist (FR-CAT-8). The call is recorded as `ModelNotFound`, and the cycle ends as its role says. The catalog marks a model that its provider no longer lists, which moves the agents that run with it: see "When a model goes" in [agents.md](agents.md).
 - Recording a cycle that never started: one that was skipped, or whose agent no longer ran. It is no run of a team, and leaves its events in the log: see "Not built yet" in [cycles.md](cycles.md).
 - The cycles before the latest 50. A cycle is shown once it is recorded, on a page of its own, and the latest five that a candle close started are on the screen of their agent as well, each with every role's output and the Risk Guard result (FR-RPT-2): see "Decision timeline" in [agent-screen.md](agent-screen.md).
-- What a role answered, while its cycle runs. A cycle that runs says the steps that it has come to on the pages of its agent, and its timeline shows what each role answered once the cycle is recorded: see "The progress of a cycle" in [cycles.md](cycles.md).
+- An answer that was rejected, while its cycle runs. A cycle that runs says what each role gave as a valid result, from the moment that the role is over, and of every other call that it was made and how it ended: see "The progress of a cycle" in [cycles.md](cycles.md). Its timeline shows every answer once the cycle is recorded.
 - Why a plan that closes a position or adjusts its protection placed no order, in the record of its cycle. The record says why no entry was placed, and the log says the rest.
 - The calls that write lessons in the AI usage. They are charged to the user's key, and are recorded nowhere: see "Not built yet" in [experience.md](experience.md).
 - Keeping the usage of an agent that is deleted. Nothing of the usage is stored, so it goes with the calls.

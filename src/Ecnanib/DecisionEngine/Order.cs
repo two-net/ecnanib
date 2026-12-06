@@ -74,6 +74,13 @@ namespace Ecnanib.DecisionEngine;
 /// candles of its agent, which is when the next cycle of the agent starts (FR-BIN-S2). Null for
 /// every other order.
 /// </param>
+/// <param name="leverage">
+/// The leverage that the service set for the symbol before an entry of the Futures market was
+/// sent, which the Risk Guard computed with the quantity (FR-BIN-F2, FR-RSK-5). It is kept with
+/// the entry, as the stop-loss is, so that the position says it also when the entry is found to
+/// be executed later, by what settles it. Null for an entry of the Spot market, which has none,
+/// and for every other order.
+/// </param>
 public sealed class Order(
     Guid id,
     Guid agentId,
@@ -102,7 +109,8 @@ public sealed class Order(
     DateTimeOffset updatedAt,
     DateTimeOffset? checkedAt,
     Guid? pairId,
-    DateTimeOffset? cancelAfter) : IUserOwned
+    DateTimeOffset? cancelAfter,
+    int? leverage = null) : IUserOwned
 {
     public Guid Id { get; } = id;
 
@@ -159,6 +167,8 @@ public sealed class Order(
     public Guid? PairId { get; } = pairId;
 
     public DateTimeOffset? CancelAfter { get; } = cancelAfter;
+
+    public int? Leverage { get; } = leverage;
 
     /// <summary>The identifier that the order of a row carries: the id of the row, as 32 hexadecimal digits.</summary>
     public static string ClientOrderIdOf(Guid id) => id.ToString("N");
@@ -303,6 +313,7 @@ internal sealed class OrderConfiguration : IEntityTypeConfiguration<Order>
         builder.Property(order => order.CheckedAt);
         builder.Property(order => order.PairId);
         builder.Property(order => order.CancelAfter);
+        builder.Property(order => order.Leverage);
 
         // Every order carries an identifier that no other order has (FR-BIN-6).
         builder.HasIndex(order => order.ClientOrderId).IsUnique();

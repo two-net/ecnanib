@@ -1,0 +1,107 @@
+@using Ecnanib.ExchangeGateway
+@using Ecnanib.Shared
+@using Ecnanib.WebUi.Pages.Markets
+@implements IDisposable
+@inject IExchangeMarketWatch Watch
+@inject TimeProvider Clock
+
+@*
+    What the strip of every page says of the prices beside it, and the prices themselves: each
+    pair that an agent can trade, with what it last traded at and how far that is from where it
+    stood 24 hours before (FR-BIN-3). They are of the public market data of Binance for its Spot
+    market, in its Live environment, whatever mode an agent is in: the screen of an agent shows
+    the prices of the environment that the agent trades in.
+
+    Written with a page, it says what the market watch of the Exchange Gateway holds then, and
+    asks the watch to go on: the watch stays open for a while after the last that followed it
+    has gone, so the next page finds prices. Over the connection of a page, it follows the
+    watch, which tells it no oftener than twice a second, and writes the prices again. On pages
+    that their user paused it has no connection, and says since when it is as it is (NFR-USA-1).
+
+    It holds nothing of a user, and asks Binance for nothing by itself: the watch shares one
+    reading among every page that is open (FR-BIN-3). Its texts are in Screens, and how a figure
+    is written in MarketFigures. The time that it says is in the time zone of the page, with how
+    far that is from UTC: the short times of the page are in the same time zone (NFR-USA-3).
+*@
+
+<p class="simnote">@Says()</p>
+
+<div class="tick" id="@StripPrices.TickerId" role="group" aria-label="@Screens.Ticker">
+    @foreach (var ticker in _board.Tickers)
+    {
+        <a href="@WebUiModule.MarketsPath" @key="ticker.Symbol"><span>@ticker.Symbol</span><b><FigureText Of="@MarketFigures.PriceFigure(ticker.LastPrice, MarketFigures.Places(ticker))" /></b><i class="@Amounts.ClassOf(ticker.ChangePercent)">@MarketFigures.Moved(ticker.ChangePercent)</i></a>
+    }
+</div>
+
+@code {
+    /// <summary>The market that the strip shows the prices of.</summary>
+    public const Market Shown = Market.Spot;
+
+    /// <summary>The environment that they are of.</summary>
+    public const TradingMode Of = TradingMode.Live;
+
+    private MarketBoard _board = new(MarketFeedState.Starting, []);
+    private PageTimes _times = PageTimes.Utc;
+    private IDisposable? _followed;
+    private bool _gone;
+
+    /// <summary>The name of the time zone of the page.</summary>
+    [Parameter]
+    public string? TimeZone { get; set; }
+
+    /// <summary>Whether the pages of this device are paused.</summary>
+    [Parameter]
+    public bool Paused { get; set; }
+
+    protected override void OnInitialized()
+    {
+        if (RendererInfo.IsInteractive)
+        {
+            // Over the connection of a page: told when the watch has heard something.
+            _followed = Watch.FollowMarket(Shown, Of, Heard);
+        }
+        else
+        {
+            // With a page: nothing is followed for it, and the watch is asked to go on, which
+            // it does for a while after this one has gone.
+            Watch.FollowMarket(Shown, Of, static () => { }).Dispose();
+        }
+
+        _board = Watch.Board(Shown, Of);
+    }
+
+    protected override void OnParametersSet() => _times = PageTimes.In(TimeZone);
+
+    private void Heard() =>
+        _ = InvokeAsync(() =>
+        {
+            if (!_gone)
+            {
+                _board = Watch.Board(Shown, Of);
+                StateHasChanged();
+            }
+        });
+
+    private string Says()
+    {
+        if (Paused)
+        {
+            return Screens.LivePausedAt(_times.TimeOfDaySecond(Clock.GetUtcNow()));
+        }
+
+        if (_board.Tickers.Count == 0)
+        {
+            return Screens.PricesNotKnown;
+        }
+
+        var readAt = _times.TimeOfDaySecond(_board.Tickers.Max(ticker => ticker.At));
+
+        return _board.State == MarketFeedState.Stale ? Screens.PricesLastKnownAt(readAt) : Screens.PricesAsOf(readAt);
+    }
+
+    public void Dispose()
+    {
+        _gone = true;
+        _followed?.Dispose();
+    }
+}

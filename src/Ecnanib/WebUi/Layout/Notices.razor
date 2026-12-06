@@ -1,0 +1,50 @@
+@*
+    Where the notices of a page pop up, at its foot: what a form left for this page, said once,
+    and what the service tells its user while the page is open (FR-NTF-1). A notice goes by
+    itself after a moment, and at most three stand at a time. A screen reader reads each out as
+    it shows, when it is done with what it was reading (NFR-USA-1).
+
+    The notices are shown by the script of what opens over a page, which takes them from where
+    a page wrote them and nobody sees them: here what a form left, and in the bar what was
+    raised. The part that they show in is kept as it is by a page that asks for itself again, so
+    a notice stays for its moment. Nothing shows on a page whose scripts have not run, and such
+    a page says what a form did where it always said it. See overlays.js and Flash.
+*@
+
+<div class="toasts" id="@ShownId" role="status" aria-live="polite" data-permanent></div>
+
+<div hidden data-toasts>
+    @if (_said is { } said)
+    {
+        <div class="toast @Tones.ToastClassOf(said.Tone)" data-toast="@_key">
+            <i class="ti"><Icon Of="@Tones.IconOf(said.Tone)" /></i>
+            <b>@said.Title</b>
+            @if (said.Body is not null)
+            {
+                <span>@said.Body</span>
+            }
+        </div>
+    }
+</div>
+
+@code {
+    /// <summary>The id of the part that the notices show in, which the stylesheet and the script know it by.</summary>
+    public const string ShownId = "toasts";
+
+    private FlashNotice? _said;
+
+    // What tells this notice apart from every other, so that it is shown once.
+    private string _key = string.Empty;
+
+    [CascadingParameter]
+    private HttpContext? HttpContext { get; set; }
+
+    protected override void OnInitialized()
+    {
+        if (HttpContext is { } request)
+        {
+            _said = Flash.Take(request);
+            _key = request.TraceIdentifier;
+        }
+    }
+}

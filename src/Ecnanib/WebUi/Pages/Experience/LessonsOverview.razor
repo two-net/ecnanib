@@ -2,10 +2,13 @@
 @attribute [Authorize]
 @using Ecnanib.Accounts
 @using Ecnanib.Agents
+@using Ecnanib.Catalog
 @using Ecnanib.Experience
 @using Ecnanib.Platform.Settings
+@using Ecnanib.WebUi.Pages.Catalog
 @inject ILessons Stored
 @inject IStoredAgents Agents
+@inject ICatalogModels Models
 @inject ExperienceSettings Settings
 @inject NavigationManager Navigation
 
@@ -21,7 +24,19 @@
     every experience screen states (FR-EXP-11). A lesson says its mode as a word: the page shows
     lessons of both modes, and has no badge (FR-BIN-11). What a model wrote is written as text,
     like everything else on a page (NFR-SEC-4). An address that names a choice which there is not
-    is answered with "not found". The times are UTC. Its texts are in LessonPages.
+    is answered with "not found".
+
+    The lessons stand in one panel, each as a row of the reference design: its heading, with
+    its two controls beside it, what it says, and under that the mark of the model that wrote
+    it, whose agent's it is, in which mode, when its position was closed, and what it is about.
+    What it says is as wide as the row, so that it reads on a narrow screen too. The switch says
+    whether the lesson is recalled, and is the form that disables or enables it: the script of
+    the frame sends the form when the switch changes, and a browser whose scripts have not run
+    has a button for it. What deletes it leads to the page that asks once more, which opens over
+    this one where scripts run. Each control is named after its lesson, so that it says what it
+    is for by itself (NFR-USA-1), and a lesson that is disabled says so in words as well as by
+    its look (FR-THM-5). The agent is chosen by a form that is sent by an address. Its texts are
+    in LessonPages.
 *@
 
 @if (_list is not null)
@@ -30,44 +45,93 @@
 
     <PageTitle>@title</PageTitle>
 
-    <h1 id="lessons-heading">@title</h1>
+    <PageHead Sub="@LessonPages.Explained">
+        <Crumb>
+            <a href="@WebUiModule.ExperiencePath">@ExperiencePages.Title</a>
+            @if (_agent is not null)
+            {
+                <text> / </text><a href="@WebUiModule.LessonsPath">@LessonPages.OfEveryAgentLink</a>
+            }
+        </Crumb>
+        <Heading>
+            <h1 id="lessons-heading">@title</h1>
+        </Heading>
+        <ChildContent>
+            @if (_agent is not null)
+            {
+                <a class="btn" href="@WebUiModule.AgentStatePath(_agent.Id)">@LessonPages.StateLink</a>
+                <a class="btn" href="@WebUiModule.ResetAgentLessonsPath(_agent.Id)" data-modal>@LessonPages.ResetOf(_agent.Name)</a>
+            }
+        </ChildContent>
+    </PageHead>
 
-    <p>@LessonPages.Explained</p>
+    @* The page is not interactive: the form is sent by an address, when the choice changes or with its button. *@
+    <form class="xh" method="get" action="@WebUiModule.LessonsPath" data-auto aria-label="@LessonPages.FilterLabel">
+        <label class="visually-hidden" for="lessons-agent">@LessonPages.AgentLabel</label>
+        <select class="in w-auto" id="lessons-agent" name="@WebUiModule.LessonsAgentKey">
+            <option value="">@LessonPages.AllAgents</option>
+            @foreach (var agent in _agents)
+            {
+                <option value="@agent.Id" selected="@(_agent?.Id == agent.Id)">@agent.Name</option>
+            }
+        </select>
 
-    <p>@LessonPages.RecallExplained(Settings.LessonsPerPrompt)</p>
+        <noscript><button class="btn" type="submit">@LessonPages.Show</button></noscript>
 
-    <p>@LessonPages.ManageExplained</p>
-
-    <ExperienceNotes />
+        @if (_list.Lessons.Count > 0)
+        {
+            <span class="fine">@LessonPages.Listed(_list.Written) @LessonPages.PageOf(_list).</span>
+        }
+    </form>
 
     @if (LessonPages.Waiting(_list.Waiting) is { } waiting)
     {
-        <p role="note">@waiting</p>
+        <div class="note mt-14" role="note"><Icon Of="IconName.Info" /><span>@waiting</span></div>
     }
 
     @if (LessonPages.Unwritten(_list.Unwritten) is { } unwritten)
     {
-        <p role="note">@unwritten</p>
+        <div class="note mt-14" role="note"><Icon Of="IconName.Info" /><span>@unwritten</span></div>
     }
 
-    @if (_list.Lessons.Count == 0)
-    {
-        <p>@(_agent is null ? LessonPages.None : LessonPages.NoneOfAgent)</p>
-    }
-    else
-    {
-        <p>@LessonPages.Listed(_list.Written) @LessonPages.PageOf(_list).</p>
+    <section class="panel mt-14">
+        @if (_list.Lessons.Count == 0)
+        {
+            <div class="empty">@(_agent is null ? LessonPages.None : LessonPages.NoneOfAgent)</div>
+        }
 
-        <section class="lessons" aria-labelledby="lessons-heading">
-            @foreach (var lesson in _list.Lessons)
-            {
-                <article class="lesson" aria-labelledby="@LessonPages.HeadingId(lesson.Id)">
-                    <h2 id="@LessonPages.HeadingId(lesson.Id)">@LessonPages.HeadingOf(lesson)</h2>
+        @foreach (var lesson in _list.Lessons)
+        {
+            <article class="@LessonPages.ClassOf(lesson.Enabled)" aria-labelledby="@LessonPages.HeadingId(lesson.Id)">
+                <h2 class="fs-15 fw-6" id="@LessonPages.HeadingId(lesson.Id)">@LessonPages.HeadingOf(lesson)</h2>
 
-                    @* The agent by the name that its user gave it, and the mode of the trade as a word. *@
-                    <p>@LessonPages.AgentLabel <a href="@WebUiModule.LessonsOfAgentPath(lesson.AgentId)">@NameOf(lesson.AgentId)</a>, @LessonPages.TradedIn(lesson) @LessonPages.ClosedAt(Times.At(lesson.ClosedAt))</p>
+                @* Its controls, beside its heading. Each is named after the lesson, so that it says what it is for by itself. *@
+                <div class="row nw">
+                    @if (lesson.Enabled)
+                    {
+                        <form class="row nw" method="post" @formname="@LessonPages.DisableForm(lesson.Id)" @onsubmit="() => SetEnabledAsync(lesson, enabled: false)" data-auto>
+                            <AntiforgeryToken />
 
-                    <dl>
+                            <input type="checkbox" class="sw" checked aria-label="@LessonPages.UseLesson(lesson, Times)" />
+                            <noscript><button class="btn btn-sm" type="submit" aria-label="@LessonPages.DisableLesson(lesson, Times)">@LessonPages.Disable</button></noscript>
+                        </form>
+                    }
+                    else
+                    {
+                        <form class="row nw" method="post" @formname="@LessonPages.EnableForm(lesson.Id)" @onsubmit="() => SetEnabledAsync(lesson, enabled: true)" data-auto>
+                            <AntiforgeryToken />
+
+                            <input type="checkbox" class="sw" aria-label="@LessonPages.UseLesson(lesson, Times)" />
+                            <noscript><button class="btn btn-sm" type="submit" aria-label="@LessonPages.EnableLesson(lesson, Times)">@LessonPages.Enable</button></noscript>
+                        </form>
+                    }
+
+                    <a class="btn btn-sm btn-ghost" href="@WebUiModule.DeleteAgentLessonPath(lesson.AgentId, lesson.Id)" data-modal aria-label="@LessonPages.DeleteLesson(lesson, Times)">@LessonPages.DeleteLink</a>
+                </div>
+
+                @* What it says, and under that what it is of: as wide as the row. *@
+                <div class="span-all">
+                    <dl class="parts">
                         <dt>@LessonPages.SetupLabel</dt>
                         <dd>@lesson.Setup</dd>
                         <dt>@LessonPages.ExpectedLabel</dt>
@@ -76,69 +140,55 @@
                         <dd>@lesson.Happened</dd>
                         <dt>@LessonPages.TakeawayLabel</dt>
                         <dd>@lesson.Takeaway</dd>
-                        @if (lesson.Tags.Count > 0)
-                        {
-                            <dt>@LessonPages.TagsLabel</dt>
-                            <dd>@LessonPages.Tags(lesson)</dd>
-                        }
                     </dl>
 
-                    <p>@(lesson.Enabled ? LessonPages.EnabledExplained : LessonPages.DisabledExplained)</p>
-
-                    @* Named after the lesson, so that each control says what it is for by itself. *@
-                    <div class="lesson-actions">
-                        @if (lesson.Enabled)
+                    <div class="row fine mt-6">
+                        @if (ModelOf(lesson) is { } model)
                         {
-                            <form method="post" @formname="@LessonPages.DisableForm(lesson.Id)" @onsubmit="() => SetEnabledAsync(lesson, enabled: false)">
-                                <AntiforgeryToken />
-
-                                <button type="submit">@LessonPages.DisableLesson(lesson, Times)</button>
-                            </form>
-                        }
-                        else
-                        {
-                            <form method="post" @formname="@LessonPages.EnableForm(lesson.Id)" @onsubmit="() => SetEnabledAsync(lesson, enabled: true)">
-                                <AntiforgeryToken />
-
-                                <button type="submit">@LessonPages.EnableLesson(lesson, Times)</button>
-                            </form>
+                            @* The model that wrote the lesson: that of the Risk Manager of its agent, as the position was closed. *@
+                            <ProviderChip Provider="@model.Provider" Model="@CatalogPages.NameOf(model)" Small="true" />
                         }
 
-                        <a href="@WebUiModule.DeleteAgentLessonPath(lesson.AgentId, lesson.Id)">@LessonPages.DeleteLesson(lesson, Times)</a>
+                        @* The agent by the name that its user gave it, and the mode of the trade as a word. *@
+                        <span>@LessonPages.AgentLabel <a href="@WebUiModule.LessonsOfAgentPath(lesson.AgentId)">@NameOf(lesson.AgentId)</a>, @LessonPages.TradedIn(lesson) @LessonPages.ClosedAt(Times.At(lesson.ClosedAt))</span>
+
+                        @if (lesson.Tags.Count > 0)
+                        {
+                            @* What the lesson is about, as small labels: a screen reader is told what they are. *@
+                            <span class="visually-hidden">@LessonPages.TagsLabel</span>
+
+                            @foreach (var tag in lesson.Tags)
+                            {
+                                <span class="chip">@LessonPages.Describe(tag)</span>
+                            }
+                        }
+
+                        <span>@(lesson.Enabled ? LessonPages.EnabledExplained : LessonPages.DisabledExplained)</span>
                     </div>
-                </article>
-            }
-        </section>
+                </div>
+            </article>
+        }
 
         @if (_list.Pages > 1)
         {
             @* Another page of the list is asked for as a page of its own, so it opens with the focus at its heading (NFR-USA-1). *@
-            <nav class="lesson-pages" aria-label="@LessonPages.PagesLabel" data-enhance-nav="false">
+            <nav class="row jc-e pf" aria-label="@LessonPages.PagesLabel" data-enhance-nav="false">
                 @if (_list.Page > 1)
                 {
-                    <a href="@WebUiModule.LessonsOfAgentPath(_agent?.Id, _list.Page - 1)">@LessonPages.NewerLessons</a>
+                    <a class="btn btn-sm" href="@WebUiModule.LessonsOfAgentPath(_agent?.Id, _list.Page - 1)">@LessonPages.NewerLessons</a>
                 }
 
                 @if (_list.Page < _list.Pages)
                 {
-                    <a href="@WebUiModule.LessonsOfAgentPath(_agent?.Id, _list.Page + 1)">@LessonPages.OlderLessons</a>
+                    <a class="btn btn-sm" href="@WebUiModule.LessonsOfAgentPath(_agent?.Id, _list.Page + 1)">@LessonPages.OlderLessons</a>
                 }
             </nav>
         }
-    }
 
-    @if (_agent is not null)
-    {
-        <p><a href="@WebUiModule.ResetAgentLessonsPath(_agent.Id)">@LessonPages.ResetOf(_agent.Name)</a></p>
+        <p class="fine pf">@LessonPages.RecallExplained(Settings.LessonsPerPrompt) @LessonPages.ManageExplained</p>
 
-        <p><a href="@WebUiModule.AgentStatePath(_agent.Id)">@LessonPages.StateLink</a></p>
-
-        <p><a href="@WebUiModule.LessonsPath">@LessonPages.OfEveryAgentLink</a></p>
-    }
-
-    <p><a href="@WebUiModule.ExperiencePath">@ExperiencePages.Title</a></p>
-
-    <p><a href="@WebUiModule.AgentsPath">@LessonPages.AgentsLink</a></p>
+        <ExperienceNotes />
+    </section>
 }
 
 @code {
@@ -148,7 +198,9 @@
 
     private LessonList? _list;
     private AgentView? _agent;
+    private IReadOnlyList<AgentView> _agents = [];
     private IReadOnlyDictionary<Guid, string> _names = new Dictionary<Guid, string>();
+    private readonly Dictionary<Guid, CatalogModel> _models = [];
     private int _page = 1;
 
     [CascadingParameter]
@@ -194,7 +246,18 @@
             return;
         }
 
+        // The models that wrote the lessons of the page, each read once. The catalog is the same
+        // for everyone, and a model is never deleted, so the mark of a lesson names it for good.
+        foreach (var modelId in list.Lessons.Select(lesson => lesson.ModelId).OfType<Guid>().Distinct())
+        {
+            if (await Models.FindAsync(modelId, request.RequestAborted) is { } model)
+            {
+                _models[modelId] = model;
+            }
+        }
+
         _agent = agents.SingleOrDefault(agent => agent.Id == agentId);
+        _agents = agents;
         _names = agents.ToDictionary(agent => agent.Id, agent => agent.Name);
         _page = page;
         _list = list;
@@ -202,6 +265,10 @@
 
     // The lessons of an agent go with it, so every lesson has an agent that is listed.
     private string NameOf(Guid agentId) => _names.TryGetValue(agentId, out var name) ? name : LessonPages.UnnamedAgent;
+
+    // The model that wrote a lesson, or null where the lesson names none.
+    private CatalogModel? ModelOf(LessonView lesson) =>
+        lesson.ModelId is { } modelId && _models.TryGetValue(modelId, out var model) ? model : null;
 
     private async Task SetEnabledAsync(LessonView lesson, bool enabled)
     {

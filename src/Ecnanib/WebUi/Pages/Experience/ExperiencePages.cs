@@ -1,4 +1,6 @@
 using System.Globalization;
+using Ecnanib.Agents;
+using Ecnanib.Catalog;
 using Ecnanib.Experience;
 using Ecnanib.Shared;
 using Ecnanib.WebUi.Pages.Agents;
@@ -6,12 +8,37 @@ using Microsoft.Extensions.Primitives;
 
 namespace Ecnanib.WebUi.Pages.Experience;
 
+/// <summary>What the experience screen shows, as its address says it.</summary>
+/// <param name="Role">The role whose strength it shows, and whose track records.</param>
+/// <param name="Scope">Whose samples it shows: the user's own, or those of the platform.</param>
+/// <param name="Mode">The mode. A screen is of one, and never of both (FR-EXP-9, FR-BIN-11).</param>
+/// <param name="Market">The market, or null for every market together.</param>
+/// <param name="Timeframe">The timeframe, or null for every timeframe together.</param>
+/// <param name="Period">How far back a trade counts for the track records under the strength.</param>
+/// <param name="Agent">The agent whose recommended team it shows, or null while none is chosen.</param>
+public sealed record ExperienceView(
+    Role Role, StrengthScope Scope, TradingMode Mode, Market? Market, Timeframe? Timeframe, TrackPeriod Period, Guid? Agent)
+{
+    /// <summary>
+    /// What the screen shows when its address says nothing: the Strategist, by the user's own
+    /// samples, in Demo, on every market and every timeframe, of all time, with no agent chosen.
+    /// </summary>
+    public static ExperienceView Usual { get; } =
+        new(Role.Strategist, StrengthScope.Own, TradingMode.Demo, Market: null, Timeframe: null, TrackPeriod.AllTime, Agent: null);
+
+    /// <summary>Which trades the track records of the view count, and which slices its strength scores are of.</summary>
+    public TrackRecordFilter Filter => new(Role, Market, Timeframe, Mode, Period);
+}
+
 /// <summary>
 /// The texts of the experience screens, in one place (NFR-USA-4): the statements that every one
 /// of them makes (FR-EXP-11), how a track record is written (FR-EXP-2), how its filter is named
 /// in an address and read from one, which mode a screen shows and why (FR-EXP-9), and how a
-/// strength score is worked out and written, with its formula (FR-EXP-3, FR-EXP-4). The board
-/// and the page of a model write their tables with these texts too. See docs/experience.md.
+/// strength score is worked out and written, with its formula (FR-EXP-3, FR-EXP-4). They hold
+/// what the address of the experience screen says, <see cref="ExperienceView"/>, and what that
+/// screen says of the recommended team of an agent and of applying it (FR-TEAM-4). The page of a
+/// model writes its tables with these texts too, and what the screen says of the platform alone
+/// is in <see cref="BoardPages"/>. See docs/experience.md.
 /// </summary>
 public static class ExperiencePages
 {
@@ -25,20 +52,18 @@ public static class ExperiencePages
     /// </summary>
     public static string TitleOf(string modelName) => $"Experience of {modelName}";
 
-    /// <summary>What stands before the badge of the mode that a screen shows, on every experience screen and on the board.</summary>
-    public static string BadgeLabel => "Mode:";
+    /// <summary>What the experience screen is for, in a sentence under its heading.</summary>
+    public static string Sub =>
+        "How each model has performed in each role. Strength is the role’s measure, damped toward zero when the sample is small.";
 
     /// <summary>What a track record is measured in, which every screen of track records says.</summary>
     public static string InRExplained =>
         "Every figure is in R: the amount that was risked on a trade, which is the distance from its entry to its stop-loss, times its quantity. "
         + "A trade that made twice what it risked is +2 R, and one that was stopped out lost about 1 R.";
 
-    /// <summary>What the experience screen says first: what a track record is, and what it is measured in.</summary>
+    /// <summary>What the experience screen says under its track records: what a track record is, and what it is measured in.</summary>
     public static string Explained =>
         "This is how your agents' trades came out for each AI provider and each model. " + InRExplained;
-
-    /// <summary>The heading of the statements that every experience screen makes (FR-EXP-11).</summary>
-    public static string StatementsHeading => "What these figures cannot tell";
 
     /// <summary>That past results do not predict future results (FR-EXP-11).</summary>
     public static string PastResults => "Past results do not predict future results.";
@@ -66,7 +91,7 @@ public static class ExperiencePages
     public static string FollowsPositions =>
         "A track record is worked out from the positions that are stored. When you delete an agent, its positions are deleted with it, and its trades leave the record.";
 
-    /// <summary>The heading of the filter of a track record.</summary>
+    /// <summary>The name of the form of the filter of a track record, as a screen reader says it.</summary>
     public static string FilterHeading => "Which trades are counted";
 
     /// <summary>The name of the choice of a role, in the filter.</summary>
@@ -99,7 +124,10 @@ public static class ExperiencePages
     /// <summary>The name of the choice of a period, in the filter.</summary>
     public static string PeriodLabel => "Period";
 
-    /// <summary>The button that sends the filter: the page then shows what was chosen.</summary>
+    /// <summary>
+    /// The button that sends the filter, for a browser whose scripts have not run: the page
+    /// then shows what was chosen. With scripts, a choice that changes sends it.
+    /// </summary>
     public static string Show => "Show";
 
     /// <summary>The name of the choice of a filter in an address: the role.</summary>
@@ -109,13 +137,19 @@ public static class ExperiencePages
     public const string MarketKey = "market";
 
     /// <summary>The name of the choice of a filter in an address: the timeframe.</summary>
-    public const string TimeframeKey = "timeframe";
+    public const string TimeframeKey = "tf";
 
     /// <summary>The name of the choice of a filter in an address: the mode.</summary>
     public const string ModeKey = "mode";
 
     /// <summary>The name of the choice of a filter in an address: the period.</summary>
     public const string PeriodKey = "period";
+
+    /// <summary>The name of the choice of a scope in the address of the experience screen: whose samples it shows.</summary>
+    public const string ScopeKey = "scope";
+
+    /// <summary>The name of the choice of an agent in the address of the experience screen: the one whose recommended team it shows.</summary>
+    public const string AgentKey = "agent";
 
     /// <summary>That small samples are unreliable, with the sample size that a record is marked below (FR-EXP-11).</summary>
     public static string SmallSamples(int minSamples) =>
@@ -146,6 +180,17 @@ public static class ExperiencePages
         TradingMode.Live => "live",
         _ => throw new ArgumentOutOfRangeException(nameof(mode), mode, "The mode has no name in an address."),
     };
+
+    /// <summary>A scope as an address names it: <c>you</c> or <c>platform</c>.</summary>
+    public static string Token(StrengthScope scope) => scope switch
+    {
+        StrengthScope.Own => "you",
+        StrengthScope.Platform => "platform",
+        _ => throw new ArgumentOutOfRangeException(nameof(scope), scope, "The scope has no name in an address."),
+    };
+
+    /// <summary>An agent as an address names it: by its id, as every page writes one.</summary>
+    public static string Token(Guid agentId) => agentId.ToString("D", CultureInfo.InvariantCulture);
 
     /// <summary>A period as an address names it: its days, and nothing for the one that has no start.</summary>
     public static string Token(TrackPeriod period) =>
@@ -182,12 +227,124 @@ public static class ExperiencePages
                 : null;
     }
 
-    /// <summary>The path of the experience screen with a filter, which a link there keeps.</summary>
+    /// <summary>
+    /// What the address of the experience screen asks for, or null for an address that names
+    /// what there is not: a choice that is none of the choices there are, as they are written, an
+    /// agent that is no id as a page writes one, or a choice that is made twice. A choice that
+    /// is absent or empty is not made, and the screen shows the usual in its place: see
+    /// <see cref="ExperienceView.Usual"/>. What the address names besides is not gone by. Whether
+    /// the agent is one of the user's is for the page to ask.
+    /// </summary>
+    /// <param name="query">What the address says after its path.</param>
+    public static ExperienceView? Of(IQueryCollection query)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+
+        // Each choice is matched as it is written: `live`, and neither `Live` nor `1`.
+        if (!(Chosen(query[RoleKey], Enum.GetValues<Role>(), Token, out var role)
+            && Chosen(query[ScopeKey], Enum.GetValues<StrengthScope>(), Token, out var scope)
+            && Chosen(query[ModeKey], Enum.GetValues<TradingMode>(), Token, out var mode)
+            && Chosen(query[MarketKey], Enum.GetValues<Market>(), Token, out var market)
+            && Chosen(query[TimeframeKey], Timeframes.All, Timeframes.Code, out var timeframe)
+            && Chosen(query[PeriodKey], TrackPeriods.All.Where(period => period != TrackPeriod.AllTime), Token, out var period)))
+        {
+            return null;
+        }
+
+        var agent = query[AgentKey];
+        Guid? agentId = null;
+
+        // A choice that is made twice is none that there is.
+        if (agent.Count > 1)
+        {
+            return null;
+        }
+
+        // A choice that is absent or empty is not made.
+        if (agent is [{ Length: > 0 } named])
+        {
+            // As the page itself writes an id, and in no other form of one.
+            if (!Guid.TryParseExact(named, "D", out var id) || Token(id) != named)
+            {
+                return null;
+            }
+
+            agentId = id;
+        }
+
+        var usual = ExperienceView.Usual;
+
+        return new ExperienceView(
+            role ?? usual.Role, scope ?? usual.Scope, mode ?? usual.Mode, market, timeframe, period ?? usual.Period, agentId);
+    }
+
+    /// <summary>
+    /// The address of a view of the experience screen, which says only what is not the usual, in
+    /// the order of role, scope, mode, market, timeframe, agent, and period.
+    /// </summary>
+    public static string PathOf(ExperienceView view)
+    {
+        ArgumentNullException.ThrowIfNull(view);
+
+        var made = ChoicesOf(view).Select(choice => $"{choice.Key}={Uri.EscapeDataString(choice.Value)}").ToList();
+
+        return made.Count == 0 ? WebUiModule.ExperiencePath : $"{WebUiModule.ExperiencePath}?{string.Join('&', made)}";
+    }
+
+    /// <summary>
+    /// The choices of a view that are not the usual, each by its name in the address and as the
+    /// address writes it, without those that are named here. It is what <see cref="PathOf"/>
+    /// says, and what a form of the screen carries along beside its own choices, so that a choice
+    /// that is made in the form leaves the others as they are.
+    /// </summary>
+    /// <param name="view">The view.</param>
+    /// <param name="without">The names of the choices that are left out: those of the form that asks.</param>
+    public static IReadOnlyList<KeyValuePair<string, string>> ChoicesOf(ExperienceView view, params string[] without)
+    {
+        ArgumentNullException.ThrowIfNull(view);
+        ArgumentNullException.ThrowIfNull(without);
+
+        var usual = ExperienceView.Usual;
+
+        var choices = new (string Key, string? Value)[]
+        {
+            (RoleKey, view.Role == usual.Role ? null : Token(view.Role)),
+            (ScopeKey, view.Scope == usual.Scope ? null : Token(view.Scope)),
+            (ModeKey, view.Mode == usual.Mode ? null : Token(view.Mode)),
+            (MarketKey, view.Market is { } market ? Token(market) : null),
+            (TimeframeKey, view.Timeframe?.Code()),
+            (AgentKey, view.Agent is { } agent ? Token(agent) : null),
+            (PeriodKey, view.Period == usual.Period ? null : Token(view.Period)),
+        };
+
+        return
+        [
+            .. choices
+                .Where(choice => choice.Value is not null && !without.Contains(choice.Key, StringComparer.Ordinal))
+                .Select(choice => KeyValuePair.Create(choice.Key, choice.Value!)),
+        ];
+    }
+
+    /// <summary>
+    /// The path of the experience screen with a filter, which a link from another page keeps: the
+    /// user's own scores, by the choices of the filter. A filter that names no role leads to the
+    /// role that the screen starts from, and one that names no mode to Demo, which the screen
+    /// shows unless it is asked for Live.
+    /// </summary>
     public static string Path(TrackRecordFilter filter)
     {
         ArgumentNullException.ThrowIfNull(filter);
 
-        return WebUiModule.ExperiencePath + QueryOf(filter, withRole: true);
+        var usual = ExperienceView.Usual;
+
+        return PathOf(usual with
+        {
+            Role = filter.Role ?? usual.Role,
+            Mode = filter.Mode ?? usual.Mode,
+            Market = filter.Market,
+            Timeframe = filter.Timeframe,
+            Period = filter.Period,
+        });
     }
 
     /// <summary>
@@ -198,7 +355,7 @@ public static class ExperiencePages
     {
         ArgumentNullException.ThrowIfNull(filter);
 
-        return WebUiModule.ModelExperiencePath(modelId) + QueryOf(filter, withRole: false);
+        return WebUiModule.ModelExperiencePath(modelId) + QueryOf(filter);
     }
 
     /// <summary>
@@ -267,19 +424,16 @@ public static class ExperiencePages
     /// <summary>What the page of a model says of whether its provider still offers it, with that status as the catalog writes it.</summary>
     public static string StatusInCatalog(string status) => $"Status in the catalog: {status}";
 
-    /// <summary>The text of the link that leads from the page of a model to the experience screen.</summary>
-    public static string OfEveryModelLink => "Experience of every provider and model";
-
     /// <summary>The text of the link that leads from the page of a model back to the catalog.</summary>
     public static string BackToCatalogLink => "Back to the model catalog";
 
     /// <summary>The text of the link that leads from the experience screen to the agents.</summary>
     public static string AgentsLink => "Your agents";
 
-    /// <summary>The heading of the track records of the providers, on the experience screen and on the board.</summary>
+    /// <summary>The heading of the track records of the providers, on the experience screen, in either scope.</summary>
     public static string ByProviderHeading => "By provider";
 
-    /// <summary>The heading of the track records of the models, on the experience screen and on the board.</summary>
+    /// <summary>The heading of the track records of the models, on the experience screen, in either scope.</summary>
     public static string ByModelHeading => "By model";
 
     /// <summary>The heading of the track records of a model, on its page: one for each role that it held.</summary>
@@ -390,6 +544,20 @@ public static class ExperiencePages
     /// </summary>
     public static string InR(decimal? result) =>
         result is { } known ? $"{Rounded(known, 2).ToString("+0.##;-0.##;0", CultureInfo.InvariantCulture)} R" : NotAvailable;
+
+    /// <summary>
+    /// The names that the stylesheet knows the cell of a figure by, which stands at the right
+    /// of its column: <c>r up</c> for one that is written with a plus sign, <c>r dn</c> for
+    /// one that is written with a minus sign, and <c>r</c> for any other. The figure says its
+    /// sign itself, so the colour adds nothing that the words lack (FR-THM-5).
+    /// </summary>
+    /// <param name="figure">The figure as the page writes it: <c>+1.25 R</c>.</param>
+    public static string FigureClassOf(string figure)
+    {
+        ArgumentNullException.ThrowIfNull(figure);
+
+        return figure.StartsWith('+') ? "r up" : figure.StartsWith('-') ? "r dn" : "r";
+    }
 
     /// <summary>The profit factor of a record with two decimal places at most, or why it has none.</summary>
     public static string ProfitFactor(TrackRecord record)
@@ -566,9 +734,7 @@ public static class ExperiencePages
     {
         ArgumentNullException.ThrowIfNull(slice);
 
-        return slice.Measure.Reviewed is { } reviewed
-            ? $"{Count(slice.Measure.Samples)} ({Count(reviewed.Approved)} approved, {Count(reviewed.Vetoed)} vetoed)"
-            : Count(slice.Measure.Samples);
+        return Samples(slice.Measure);
     }
 
     /// <summary>The calls of analysts that a screen leaves out because they are not scored yet, or null when there are none.</summary>
@@ -626,6 +792,367 @@ public static class ExperiencePages
         };
     }
 
+    /// <summary>The name of the choice of a scope on the experience screen, as a screen reader says it.</summary>
+    public static string ScopeLabel => "Scope";
+
+    /// <summary>A scope as its choice names it: the samples of the platform, or the user's own.</summary>
+    public static string NameOf(StrengthScope scope) => scope switch
+    {
+        StrengthScope.Own => "You",
+        StrengthScope.Platform => "Platform",
+        _ => throw new ArgumentOutOfRangeException(nameof(scope), scope, "The scope has no name."),
+    };
+
+    /// <summary>The name of the form of the market and the timeframe on the experience screen, as a screen reader says it.</summary>
+    public static string MarketAndTimeframe => "Market and timeframe";
+
+    /// <summary>The choice of the experience screen that names no market: every market together.</summary>
+    public static string AllMarkets => "All markets";
+
+    /// <summary>The choice of the experience screen that names no timeframe: every timeframe together.</summary>
+    public static string AllTimeframes => "All timeframes";
+
+    /// <summary>The heading of the strength of every model in one role, on the experience screen.</summary>
+    public static string StrengthAs(Role role) => $"Strength as {NameOf(role)}";
+
+    /// <summary>
+    /// The formula of the strength score as the experience screen shows it beside that heading,
+    /// with the damping of the configuration file (FR-EXP-4).
+    /// </summary>
+    public static string Formula(int damping) => $"strength = measure × n ÷ (n + {Count(damping)})";
+
+    /// <summary>The name of the table of the strength of every model in one role, which says the role and the mode that it is of.</summary>
+    public static string StrengthCaption(Role role, TradingMode mode) =>
+        $"The strength of each model as {NameOf(role)} in {AgentPages.NameOf(mode)}";
+
+    /// <summary>The heading of the measure of a role, in the table of its strength (FR-EXP-3).</summary>
+    public static string MeasureHeadingOf(Role role) => role switch
+    {
+        Role.MarketAnalyst or Role.SentimentAnalyst => "Direction hit rate",
+        Role.Strategist => "Average result of plans",
+        Role.RiskManager => "Value of its vetoes",
+        _ => throw new ArgumentOutOfRangeException(nameof(role), role, "The role has no measure."),
+    };
+
+    /// <summary>The heading of the strength of a model in that table: its bar, and the figure beside it.</summary>
+    public static string StrengthColumn => "Strength";
+
+    /// <summary>The heading of how many closed trades the teams with a model made, in the table of strength.</summary>
+    public static string TeamTradesHeading => "Trades on its teams";
+
+    /// <summary>The heading of the average result of those trades, in R.</summary>
+    public static string AverageResultHeading => "Average result";
+
+    /// <summary>What a cell of the table of strength says in place of a figure that there is not: a share of no trades.</summary>
+    public static string NoFigure => "n/a";
+
+    /// <summary>
+    /// The name of a model in the table of strength: as the catalog names it, and that it is
+    /// unavailable where its provider no longer offers it. Its record stays (FR-CAT-5).
+    /// </summary>
+    public static string NameInTable(CatalogModel model)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+
+        var name = model.DisplayName ?? model.Identifier;
+
+        return model.Status == AiModelStatus.Unavailable ? $"{name} (unavailable)" : name;
+    }
+
+    /// <summary>The sample size of a row of the table of strength, and for a Risk Manager what it is made of: <c>6 (4 approved, 2 vetoed)</c>.</summary>
+    public static string Samples(ModelStrength row)
+    {
+        ArgumentNullException.ThrowIfNull(row);
+
+        return Samples(row.Measure);
+    }
+
+    /// <summary>
+    /// The measure of a row of the table of strength, as the reference design writes it: for an
+    /// analyst the share of its calls that matched, which is its measure and a half, for the
+    /// Strategist the average result of its plans, and for the Risk Manager the average result of
+    /// what it approved less that of what it vetoed (FR-EXP-3).
+    /// </summary>
+    public static string MeasureOf(ModelStrength row)
+    {
+        ArgumentNullException.ThrowIfNull(row);
+
+        return row.Measure.Value is not { } value
+            ? NotAvailable
+            : row.Role switch
+            {
+                Role.MarketAnalyst or Role.SentimentAnalyst => $"{Amounts.Share(Rounded((RoleMeasures.Chance + value) * 100m, 1))} hit rate",
+                Role.Strategist => $"{Amounts.InR(Rounded(value, 2))} average",
+                _ => $"{Amounts.InR(Rounded(value, 2))} veto value",
+            };
+    }
+
+    /// <summary>
+    /// The strength of a row as the figure beside its bar, with its sign: in R for the Strategist
+    /// and the Risk Manager, and in percentage points for an analyst. The screen says the unit
+    /// under the table, and the bar says it to whoever asks it.
+    /// </summary>
+    public static string StrengthOf(Role role, decimal score) =>
+        IsAnalyst(role) ? Amounts.Signed(Rounded(score * 100m, 1), 1) : Amounts.Signed(Rounded(score, 2), 2);
+
+    /// <summary>
+    /// What the bar of a strength says to a pointer that rests on it and to a screen reader: the
+    /// strength in its unit, and the sample that it is from.
+    /// </summary>
+    public static string StrengthFrom(Role role, decimal score, int samples) =>
+        $"Strength {InUnitOf(role, score)} from {SampleCount(samples)}";
+
+    /// <summary>
+    /// How wide the bar of a strength is, in percent of its side of the table: the model that is
+    /// furthest from zero fills a side, and the others stand to it as their strength does.
+    /// </summary>
+    /// <param name="score">The strength of the row.</param>
+    /// <param name="furthest">How far from zero the strength of any row of the table is, at the most.</param>
+    public static string BarWidth(decimal score, decimal furthest) =>
+        furthest == 0m ? "0" : Amounts.Plain(Rounded(Math.Abs(score) / furthest * 100m, 1));
+
+    /// <summary>The wins among the trades of the teams of a model, as the table of strength writes them: <c>37%</c>.</summary>
+    public static string WinRateOfTeams(TrackRecord record)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+
+        return record.WinRate is { } rate ? Amounts.Share(Rounded(rate * 100m, 0), 0) : NoFigure;
+    }
+
+    /// <summary>
+    /// The average result of the trades of the teams of a model, as the table of strength writes
+    /// it, with its sign, so that a profit is told from a loss without a colour (FR-THM-5): <c>+0.08R</c>.
+    /// </summary>
+    public static string AverageOfTeams(TrackRecord record)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+
+        return record.AverageR is { } average ? Amounts.InR(Rounded(average, 2)) : NoFigure;
+    }
+
+    /// <summary>
+    /// The names that the stylesheet knows the cell of that average by: at the right of its
+    /// column, and in the colour of a profit or of a loss beside its sign.
+    /// </summary>
+    public static string AverageClassOf(TrackRecord record)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+
+        return record.AverageR is { } average && Amounts.ClassOf(Rounded(average, 2)) is { } told ? $"r {told}" : "r";
+    }
+
+    /// <summary>
+    /// Whose samples the experience screen shows in the scope of the user, and from how many
+    /// samples on a row has a strength (FR-EXP-4).
+    /// </summary>
+    public static string OwnScope(int minSamples) =>
+        $"Only your own agents’ results. Rows show “{NotEnoughData}” until {Count(minSamples)} samples build up.";
+
+    /// <summary>
+    /// What a row of the table of strength adds up, which says where it goes beyond the strength
+    /// score of the specification (FR-EXP-4): a score is of one market and one timeframe, and a
+    /// row with either left open is of all of them together.
+    /// </summary>
+    public static string Pooled(Market? market, Timeframe? timeframe)
+    {
+        const string beyond =
+            "A strength score is of one market and one timeframe, so such a row goes beyond one: nothing is recommended from it, "
+            + "and the scores themselves are under “By market and timeframe” below.";
+
+        return (market, timeframe) switch
+        {
+            ({ } traded, { } length) =>
+                $"Each row is the strength score of its model on {AgentPages.NameOf(traded)} on {length.Code()}, from every sample, however old.",
+            ({ } traded, null) =>
+                $"Each row adds up every timeframe on {AgentPages.NameOf(traded)}, and every sample, however old. {beyond}",
+            (null, { } length) =>
+                $"Each row adds up every market on {length.Code()}, and every sample, however old. {beyond}",
+            _ => $"Each row adds up every market and every timeframe, and every sample, however old. {beyond}",
+        };
+    }
+
+    /// <summary>The unit of the strength of a role, which the figure beside a bar leaves unsaid.</summary>
+    public static string StrengthUnit(Role role) => IsAnalyst(role)
+        ? "The strength of an analyst is in percentage points: how far its hit rate is above or below 50%, damped."
+        : "The strength is in R, as its measure is.";
+
+    /// <summary>What the last three columns of the table of strength count, which says why they are no measure of the role.</summary>
+    public static string TeamsExplained =>
+        "The last three columns are of the closed trades of every team that the model was on, in any role, of all time: "
+        + "they say how the teams with a model did, and not what the model did alone.";
+
+    /// <summary>The heading of the recommended team of an agent, on the experience screen (FR-TEAM-4).</summary>
+    public static string RecommendedHeading => "Recommended team";
+
+    /// <summary>The name of the choice of the agent whose recommended team the screen shows.</summary>
+    public static string AgentLabel => "Agent";
+
+    /// <summary>What that choice says while no agent is chosen.</summary>
+    public static string ChooseAgent => "Choose an agent";
+
+    /// <summary>What the screen says in the place of the recommended team while no agent is chosen.</summary>
+    public static string ChooseAgentFirst => "Choose an agent to see its recommended team.";
+
+    /// <summary>The link of what the screen says in that place to a user who has no agent: it leads to the form of a new one.</summary>
+    public static string CreateAgent => "Create an agent";
+
+    /// <summary>What follows that link.</summary>
+    public static string ToSeeATeam => "to see a recommended team.";
+
+    /// <summary>The button that gives each role of the chosen agent the model that it is recommended, in one action (FR-TEAM-4).</summary>
+    public static string Apply => "Apply to this agent";
+
+    /// <summary>What stands in the place of that button while no role is recommended another model than it has.</summary>
+    public static string AlreadyMatches => "Team already matches";
+
+    /// <summary>The box that a user ticks to apply the recommended team to an agent in Live: every action that affects Live trading asks once more (FR-UI-3).</summary>
+    public static string ConfirmLive => "I understand this changes the team of an agent that trades in Live";
+
+    /// <summary>What a role of the recommended team says in place of a model while it has none.</summary>
+    public static string NoModel => "No model";
+
+    /// <summary>
+    /// The strength score that a model is gone by in a role, with its sample and which data it
+    /// is of: a recommendation uses Live data where there is enough, otherwise Demo data, and
+    /// says which was used (FR-EXP-9).
+    /// </summary>
+    public static string StrengthFrom(ScoredModel model)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+
+        return $"Strength {Score(model.Slice)} from {SampleCount(model.Slice.Measure.Samples)}, {AgentPages.NameOf(model.Basis)} data";
+    }
+
+    /// <summary>What a role says for which no model can be recommended: no model that its user can give it has enough samples (FR-EXP-4).</summary>
+    public static string NotEnoughToRecommend => "Not enough data to recommend";
+
+    /// <summary>What a role says of the model that it has, when another is recommended: its name, and its strength score or that it has none.</summary>
+    /// <param name="modelName">The name of the model that the role has, or null when it has none.</param>
+    /// <param name="current">That model with its score, or null when it has none.</param>
+    public static string Now(string? modelName, ScoredModel? current) =>
+        $"Now: {modelName ?? "none"}, {(current is null ? "not enough data" : Score(current.Slice))}";
+
+    /// <summary>What a role says whose model stays: it has the strongest that it can be given, or nothing can be recommended for it.</summary>
+    public static string AlreadyInPlace => "Already in place";
+
+    /// <summary>What a role says whose model stays although another has a score: that one does not score above it, and a model with no score counts as 0.</summary>
+    public static string NothingScoresAbove => "Kept: no model that you can select scores above it";
+
+    /// <summary>What a role that has no model says when a model has a score and is not recommended: a role with no model counts as 0.</summary>
+    public static string NothingAboveZero => "No model that you can select scores above 0";
+
+    /// <summary>What a role that has no model says when none is recommended for it: its user chooses one.</summary>
+    public static string GiveItAModel => "Give it a model in the settings of the agent";
+
+    /// <summary>
+    /// What the recommended team is of, under it: the market and the timeframe of the agent, the
+    /// rule of the recommendation, and whose samples it goes by (FR-TEAM-4, FR-EXP-4, FR-EXP-9).
+    /// </summary>
+    public static string RecommendedFor(Market market, Timeframe timeframe, int minSamples, StrengthScope scope)
+    {
+        var by = scope == StrengthScope.Platform ? "the platform-wide results" : "your own agents’ results";
+
+        return $"For {AgentPages.NameOf(market)} on {timeframe.Code()}, by {by}. Each role goes to the strongest model with at least "
+            + $"{Count(minSamples)} samples, among the models that your own keys can use, when it scores above the model that the role has. "
+            + "A score is of Live data where there is enough, and otherwise of Demo data.";
+    }
+
+    /// <summary>The name of the form that applies the recommended team.</summary>
+    public const string ApplyForm = "apply-team";
+
+    /// <summary>The name of the field that carries the team that the page recommended: the button stores that, and nothing that its user did not see.</summary>
+    public const string ShownField = "shown";
+
+    /// <summary>The name of the box that confirms the change for an agent in Live.</summary>
+    public const string ConfirmedField = "confirmed-for-live";
+
+    /// <summary>What a form sends for that box when it is ticked.</summary>
+    public const string Ticked = "true";
+
+    /// <summary>
+    /// The recommended team of a page as its form carries it: each role that is recommended a
+    /// model, with the id of that model, as <c>strategist=…</c>, in the order of the roles.
+    /// </summary>
+    public static string ShownAs(IReadOnlyDictionary<Role, ScoredModel> team)
+    {
+        ArgumentNullException.ThrowIfNull(team);
+
+        return string.Join(',', AgentRoleRules.All.Where(team.ContainsKey).Select(role => $"{Token(role)}={Token(team[role].ModelId)}"));
+    }
+
+    /// <summary>
+    /// The team that a form says its page recommended. It is empty for a form that says none,
+    /// and for one that says something which no page wrote: such a form is held to a team of no
+    /// role, so it stores nothing where a role is recommended a model.
+    /// </summary>
+    public static IReadOnlyDictionary<Role, Guid> ShownOf(string? carried)
+    {
+        var shown = new Dictionary<Role, Guid>();
+
+        foreach (var part in (carried ?? string.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var said = part.Split('=');
+
+            if (said.Length != 2
+                || !Chosen(said[0], AgentRoleRules.All, Token, out var role)
+                || role is not { } named
+                || !Guid.TryParseExact(said[1], "D", out var model)
+                || !shown.TryAdd(named, model))
+            {
+                return new Dictionary<Role, Guid>();
+            }
+        }
+
+        return shown;
+    }
+
+    /// <summary>The notice of a team that was applied, in a few words, with the name that its user gave the agent.</summary>
+    public static string TeamUpdated(string agentName) => $"Team updated for {agentName}";
+
+    /// <summary>What that notice adds: how many roles were given another model, and from when the new team works (FR-AGT-8).</summary>
+    public static string RolesReassigned(int count) =>
+        $"{(count == 1 ? "1 role" : $"{Count(count)} roles")} reassigned by strength. The new team works from the next cycle.";
+
+    /// <summary>The notice of an agent that is gone by the time its team is applied: it was deleted meanwhile.</summary>
+    public static string AgentGone => "That agent is no longer there";
+
+    /// <summary>What that notice adds.</summary>
+    public static string NothingWasChanged => "Nothing was changed.";
+
+    /// <summary>What the screen says when the button was pressed and no role is recommended another model than it has.</summary>
+    public static string NothingToChange => "Nothing was changed: no role of this agent is recommended another model than it has.";
+
+    /// <summary>What the screen says when the team of an agent in Live was to be changed and the box was not ticked (FR-UI-3).</summary>
+    public static string NotConfirmed(string agentName) =>
+        $"Nothing was changed. {agentName} trades in Live: tick the box to confirm the change of its team, and apply again.";
+
+    /// <summary>
+    /// What the screen says when the button was pressed and the recommended team is not the one
+    /// that the page showed: nothing is stored, and the screen is back with what is recommended now.
+    /// </summary>
+    public static string RecommendationChanged =>
+        "Nothing was changed. The recommended team is not the one that this page showed: the strength scores, the models of the roles, "
+        + "or the market or the timeframe of the agent have changed since. Below is what is recommended now.";
+
+    /// <summary>
+    /// What the screen says when a role cannot be given the model that it is recommended: a team
+    /// is applied whole or not at all, and each role that stands in the way says why.
+    /// </summary>
+    /// <param name="problems">What is wrong with the recommended model of a role, by role.</param>
+    public static string NotApplied(IReadOnlyDictionary<Role, RoleProblem> problems)
+    {
+        ArgumentNullException.ThrowIfNull(problems);
+
+        var reasons = AgentRoleRules.All
+            .Where(problems.ContainsKey)
+            .Select(role => $"The {NameOf(role)} cannot be given the model that it is recommended: {WhyNot(problems[role])}.");
+
+        return $"Nothing was changed: a team is applied whole, or not at all. {string.Join(' ', reasons)}";
+    }
+
+    /// <summary>The heading of the strength scores of the experience screen, each of one market and one timeframe (FR-EXP-4).</summary>
+    public static string SlicesHeading => "By market and timeframe";
+
     /// <summary>
     /// Whether a choice of an address is one that can be made: it is absent or empty, and so
     /// not made, or it names one of the choices as that one is written. A choice that is made
@@ -652,14 +1179,14 @@ public static class ExperiencePages
     }
 
     /// <summary>
-    /// The choices of a filter as an address says them after its path, or nothing for a filter
-    /// that chooses nothing. The board names its filter in the same way: see <see cref="BoardPages"/>.
+    /// The choices of a filter as the address of the page of a model says them after its path,
+    /// or nothing for a filter that chooses nothing. The page says every role, so the role of
+    /// the filter is not among them.
     /// </summary>
-    internal static string QueryOf(TrackRecordFilter filter, bool withRole)
+    private static string QueryOf(TrackRecordFilter filter)
     {
         var choices = new (string Key, string? Value)[]
         {
-            (RoleKey, withRole && filter.Role is { } role ? Token(role) : null),
             (MarketKey, filter.Market is { } market ? Token(market) : null),
             (TimeframeKey, filter.Timeframe?.Code()),
             (ModeKey, filter.Mode is { } mode ? Token(mode) : null),
@@ -672,8 +1199,29 @@ public static class ExperiencePages
     }
 
     /// <summary>A measure or a score in the unit of its role.</summary>
-    private static string InUnitOf(Role role, decimal? value) =>
-        role is Role.MarketAnalyst or Role.SentimentAnalyst ? InPoints(value) : InR(value);
+    private static string InUnitOf(Role role, decimal? value) => IsAnalyst(role) ? InPoints(value) : InR(value);
+
+    /// <summary>Whether a role is measured by its calls, in a share, and not by plans, in R.</summary>
+    private static bool IsAnalyst(Role role) => role is Role.MarketAnalyst or Role.SentimentAnalyst;
+
+    /// <summary>The sample size of a measure, and for a Risk Manager what it is made of.</summary>
+    private static string Samples(RoleMeasure measure) => measure.Reviewed is { } reviewed
+        ? $"{Count(measure.Samples)} ({Count(reviewed.Approved)} approved, {Count(reviewed.Vetoed)} vetoed)"
+        : Count(measure.Samples);
+
+    /// <summary>A number of samples, in words: <c>1 sample</c>, <c>356 samples</c>.</summary>
+    private static string SampleCount(int samples) => samples == 1 ? "1 sample" : $"{Count(samples)} samples";
+
+    /// <summary>Why a role cannot be given the model that it is recommended, as the end of a sentence.</summary>
+    private static string WhyNot(RoleProblem problem) => problem switch
+    {
+        RoleProblem.NoKey => "you have no key for the provider of that model",
+        RoleProblem.KeyNotValid => "your key for the provider of that model is not valid",
+        RoleProblem.NotKnown => "it is not known yet which models your key for the provider of that model can use",
+        RoleProblem.NotListed => "your key for the provider of that model cannot use it",
+        RoleProblem.NotSelectable => "that model can no longer be selected, because its provider no longer offers it or it is not allowed for agents",
+        _ => "that model cannot be given to the role",
+    };
 
     private static decimal Rounded(decimal number, int places) => Math.Round(number, places, MidpointRounding.AwayFromZero);
 

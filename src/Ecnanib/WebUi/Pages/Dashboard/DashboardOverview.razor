@@ -15,288 +15,246 @@
 @inject INotifications Notifications
 @inject IStoredKeys Keys
 @inject ISetupMarks Setup
+@inject IGlobalHaltSwitch Halt
 @inject ILiveSignals Live
 @inject NavigationManager Navigation
 
 @*
-    Rendered on the server for each request. The dashboard: every agent of the user who is
-    signed in, at a glance, per mode (FR-RPT-1, FR-UI-2). It has a section for Live and one for
-    Demo, each under the badge of its mode, and each with its own total equity, profit and loss
-    for the day, open positions, a card for each agent, recent decisions, and alerts. Nothing of
-    one mode is added to anything of the other, and nothing of one asset to anything of another
-    (FR-BIN-11). The alerts are what the service told its user and they have not read, by the
-    mode that each says: those that are about no mode, such as a key of an AI provider, are
-    listed above both. Each has a form that marks it as read. Everything is asked for by owner:
-    Agents and Notifications take the request, and the Decision Engine, which may not use
-    Accounts, is handed the user who is signed in. An open position is valued at the price that
-    the watch has, and the page never waits for the exchange: a figure that is not known says
-    so, and is never written as a number. A profit and a loss are told apart by their sign
-    (FR-THM-5). The page follows what changes (FR-NTF-2): when an agent, what one holds, a cycle,
-    or a notification of its user changes, it asks for itself again. And it has the prices of
-    what its user holds followed while it is open, so that the watch has them: it asks for
-    itself again when one of them is first read. A page that answers a form asks for itself
-    again on nothing. Above it all, a first-time user is shown the setup checklist, until they
-    have marked its last two steps (FR-UI-4): where they stand on it is worked out from the keys,
-    the agents, and the decisions of the user, with what they said. Its texts are in
-    DashboardPages. See docs/dashboard.md and docs/live-updates.md.
+    The dashboard (FR-RPT-1, FR-UI-2): every agent of a user at a glance, for one mode at a
+    time. The page is of Demo, and of Live when its address says so: nothing of one mode is on
+    the page of the other, and nothing of the two is ever added up (FR-BIN-11). It shows the
+    equity of the agents of the mode together, what they made in the UTC day, how many hold a
+    position, how many run, a card for each agent, the recent decisions of their teams, and the
+    alerts: the critical events that the service told its user of.
+
+    Rendered on the server for each request. The Decision Engine, which may not use Accounts,
+    is handed the user who is signed in, and answers with what is of that user alone
+    (NFR-SEC-3). The equity is the capital of an agent plus what it made, with its open position
+    at the price that the watch has: the page never waits for the exchange, and a figure that is
+    not known says so and is never written as a number. Amounts in different assets are not
+    added: each asset has its own figure. A profit and a loss carry their sign and an arrow, as
+    well as their colour (FR-THM-5).
+
+    The page follows what changes (FR-NTF-2): when an agent, what one holds, its equity, a
+    recorded cycle, or what its user is told changes, and as the prices of what the agents hold
+    are read, the page asks for itself again. A first-time user is shown the setup checklist
+    above the figures (FR-UI-4). See docs/dashboard.md. Its texts are in DashboardPages.
 *@
 
-@if (_agents is not null && _equities is not null && _totals is not null && _unread is not null)
+<PageTitle>@DashboardPages.Title</PageTitle>
+
+<PageHead Title="@DashboardPages.Title" Sub="@DashboardPages.Sub">
+    <nav class="seg" id="d-mode" aria-label="@DashboardPages.ModeChoice">
+        @foreach (var mode in Choices)
+        {
+            <a href="@DashboardPages.PathOf(mode)" aria-current="@(mode == _mode ? "page" : null)">@AgentPages.NameOf(mode)</a>
+        }
+    </nav>
+</PageHead>
+
+@if (_setup is not null)
 {
-    <PageTitle>@DashboardPages.Title</PageTitle>
+    <SetupChecklist Progress="@_setup" />
+}
 
-    <h1>@DashboardPages.Title</h1>
+@if (_agents is not null)
+{
+    <section class="panel stats">
+        <div class="stat">
+            <div class="stat-l">@DashboardPages.EquityStat</div>
+            <div class="stat-v" id="d-eq"><FigureText Of="@(_totals is [{ Equity: { } all } one] ? Amounts.MoneyFigure(all, one.Asset) : null)" Otherwise="@Each(total => total.Equity is { } equity ? Amounts.Money(equity, total.Asset) : DashboardPages.NotKnown)" /></div>
+            <div class="stat-d">@DashboardPages.AgentsOf(_agents.Count, _mode)</div>
+        </div>
 
-    <p>@DashboardPages.Explained @DashboardPages.Apart</p>
+        <div class="stat">
+            <div class="stat-l">@DashboardPages.TodayStat</div>
+            <div class="stat-v @Amounts.ClassOf(MadeToday)" id="d-day"><FigureText Of="@(_totals is [{ MadeToday: { } day } only] ? Amounts.MoneyFigure(day, only.Asset, signed: true) : null)" Otherwise="@Each(total => total.MadeToday is { } made ? Amounts.SignedMoney(made, total.Asset) : DashboardPages.NotKnown)" /></div>
+            <div class="stat-d">@(DayShare is { } share ? DashboardPages.SinceDayBegan(share) : string.Empty)</div>
+        </div>
 
-    <p>@DashboardPages.FiguresExplained</p>
+        <div class="stat">
+            <div class="stat-l">@DashboardPages.PositionsStat</div>
+            <div class="stat-v" id="d-pos">@Amounts.Count(Held.Count)</div>
+            <div class="stat-d">@(Held.Count == 0 ? DashboardPages.NoneOpen : DashboardPages.PositionValue(Exposure()))</div>
+        </div>
 
-    @* That the page follows what changes, with what pauses it: see LivePause (NFR-USA-1). *@
-    <LivePause Prices="true" />
+        <div class="stat">
+            <div class="stat-l">@DashboardPages.RunningStat</div>
+            <div class="stat-v" id="d-run">@DashboardPages.RunningOf(Running, _agents.Count)</div>
+            <div class="stat-d">@RunningSays()</div>
+        </div>
+    </section>
 
-    @if (_setup is not null)
-    {
-        @* For a first-time user alone: whoever marked its last two steps is shown it no more. *@
-        <SetupChecklist Progress="@_setup" />
-    }
-
-    @if (_unread.OfNoMode.Total > 0)
-    {
-        <section class="dashboard-account" aria-labelledby="dashboard-account-alerts">
-            <h2 id="dashboard-account-alerts">@DashboardPages.AccountAlertsHeading</h2>
-
-            <p>@DashboardPages.AccountAlertsExplained @DashboardPages.Listed(_unread.OfNoMode)</p>
-
-            <ul class="agent-notifications" aria-labelledby="dashboard-account-alerts">
-                @foreach (var notification in _unread.OfNoMode.Latest)
+    <div class="grid-cards d-cards mt-16" id="d-cards">
+        @if (_agents.Count == 0)
+        {
+            <div class="panel empty">
+                @if (_mode == TradingMode.Demo)
                 {
-                    @Alert(notification)
-                }
-            </ul>
-
-            <p><a href="@WebUiModule.NotificationsPath">@NotificationPages.AllLink</a></p>
-        </section>
-    }
-
-    @foreach (var mode in DashboardPages.Modes)
-    {
-        var agents = _agents.Where(agent => agent.Mode == mode).ToList();
-        var equities = _equities.Values.Where(equity => equity.Mode == mode).ToList();
-        var held = agents.Where(agent => _equities.GetValueOrDefault(agent.Id) is { Mode: var of, Position: not null } && of == mode).ToList();
-        var cycles = _cycles.GetValueOrDefault(mode) ?? [];
-        var unread = _unread.Of(mode);
-
-        <section class="dashboard-mode" aria-labelledby="@DashboardPages.Id(mode, "heading")">
-            <h2 id="@DashboardPages.Id(mode, "heading")">@DashboardPages.Heading(mode)</h2>
-
-            <p>@DashboardPages.BadgeLabel <ModeBadge Mode="@mode" /> @DashboardPages.ModeExplained(mode)</p>
-
-            @if (agents.Count == 0)
-            {
-                <p>@DashboardPages.NoAgents(mode)</p>
-            }
-            else
-            {
-                @* One total for each asset that an agent of the mode is in: a user has one, as a rule. *@
-                @foreach (var total in _totals.Where(total => total.Mode == mode))
-                {
-                    @* What moves is told what a part is of by its key, here the asset: see docs/motion.md. *@
-                    <dl class="dashboard-figures" data-key="@total.Asset">
-                        <div>
-                            <dt>@DashboardPages.TotalEquity</dt>
-                            <dd><FigureText Of="@DashboardPages.AmountFigureOrNot(total.Equity, total.Asset)" Otherwise="@DashboardPages.NotKnown" /></dd>
-                        </div>
-                        <div>
-                            <dt>@DashboardPages.MadeToday</dt>
-                            <dd><FigureText Of="@DashboardPages.SignedFigureOrNot(total.MadeToday, total.Asset)" Otherwise="@DashboardPages.NotKnown" /></dd>
-                        </div>
-                    </dl>
-
-                    <p>@DashboardPages.Counted(total) @DashboardPages.Valued(total, equities.Where(equity => equity.Asset == total.Asset), Times)</p>
-                }
-
-                <h3 id="@DashboardPages.Id(mode, "positions")">@DashboardPages.PositionsHeading</h3>
-
-                @if (held.Count == 0)
-                {
-                    <p>@DashboardPages.NoPositions(mode)</p>
+                    <text>@DashboardPages.NoAgentsYet(_mode) <a href="@WebUiModule.NewAgentPath">@DashboardPages.CreateOne</a>@DashboardPages.Stop</text>
                 }
                 else
                 {
-                    @*
-                        The table is wider than a narrow screen, so it scrolls by itself, also by
-                        keyboard. The part is named by the heading of its mode and its own, so
-                        the one of Demo and the one of Live are told apart (NFR-USA-1).
-                    *@
-                    <div class="agents dashboard-positions" role="region" aria-labelledby="@DashboardPages.Id(mode, "heading") @DashboardPages.Id(mode, "positions")" tabindex="0">
-                        <table>
-                            <caption>@DashboardPages.PositionsCaption(mode)</caption>
-                            <thead>
-                                <tr>
-                                    <th scope="col">@DashboardPages.AgentHeading</th>
-                                    <th scope="col">@DashboardPages.SymbolHeading</th>
-                                    <th scope="col">@DashboardPages.MarketHeading</th>
-                                    <th scope="col">@DashboardPages.SideHeading</th>
-                                    <th scope="col">@DashboardPages.QuantityHeading</th>
-                                    <th scope="col">@DashboardPages.EntryPriceHeading</th>
-                                    <th scope="col">@DashboardPages.StopLossHeading</th>
-                                    <th scope="col">@DashboardPages.TakeProfitHeading</th>
-                                    <th scope="col">@DashboardPages.PriceHeading</th>
-                                    <th scope="col">@DashboardPages.WouldMakeHeading</th>
-                                    <th scope="col">@DashboardPages.OpenSinceHeading</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                @foreach (var agent in held)
-                                {
-                                    var equity = _equities[agent.Id];
-                                    var position = equity.Position!;
+                    <text>@DashboardPages.NoAgentsYet(_mode) @DashboardPages.LiveStartsInDemo</text>
+                }
+            </div>
+        }
 
-                                    <tr data-key="@agent.Id">
-                                        <th scope="row"><a href="@WebUiModule.AgentStatePath(agent.Id)">@agent.Name</a></th>
-                                        <td><code>@position.Symbol</code></td>
-                                        <td>@AgentPages.NameOf(position.Market)</td>
-                                        <td>@DashboardPages.Side(position)</td>
-                                        <td>@AgentPages.Number(position.Quantity)</td>
-                                        <td>@AgentPages.Number(position.EntryPrice)</td>
-                                        <td>@DashboardPages.Rests(position.StopLoss)</td>
-                                        <td>@DashboardPages.Rests(position.TakeProfit)</td>
-                                        <td><FigureText Of="@DashboardPages.PriceFigure(equity, Times)" Otherwise="@DashboardPages.NotKnown" /></td>
-                                        <td><FigureText Of="@DashboardPages.WouldMakeFigure(equity)" Otherwise="@DashboardPages.NotKnown" /></td>
-                                        <td>@Times.At(position.OpenedAt)</td>
-                                    </tr>
-                                }
-                            </tbody>
-                        </table>
-                    </div>
+        @foreach (var agent in _agents)
+        {
+            var summary = _summaries.GetValueOrDefault(agent.Id);
+            var equity = summary?.Equity;
+            var worth = equity?.Equity;
+            var made = worth - agent.AllocatedCapital;
 
-                    <p>@DashboardPages.PricesExplained</p>
+            @* Its key, for what moves: a card that enters. See docs/motion.md. *@
+            <a class="panel acard" href="@WebUiModule.AgentStatePath(agent.Id)" data-key="@agent.Id">
+                <div class="acard-h">
+                    <div class="acard-n">@agent.Name</div>
+                    <StatePill State="@agent.State" />
+                </div>
+
+                <div class="acard-m">
+                    <span>@agent.Symbol</span>
+                    <span>@AgentPages.NameOf(agent.Market)</span>
+                    <span>@agent.Timeframe.Code()</span>
+                    <ModeBadge Mode="@agent.Mode" />
+                </div>
+
+                <div class="acard-f">
+                    @if (worth is { } known)
+                    {
+                        <div class="acard-eq" data-change="@Amounts.Plain(known)" data-flash><FigureText Of="@Amounts.MoneyFigure(known, agent.QuoteAsset)" /></div>
+                    }
+                    else
+                    {
+                        <div class="acard-eq mut">@DashboardPages.NotKnown</div>
+                    }
+
+                    @if (summary is not null)
+                    {
+                        <Sparkline Values="@TrendOf(summary)" Label="@DashboardPages.TrendOf(agent.Name)" />
+                    }
+                </div>
+
+                @if (made is { } since && agent.AllocatedCapital > 0m)
+                {
+                    <div class="stat-d @Amounts.ClassOf(since)">@DashboardPages.SinceStart(since, since / agent.AllocatedCapital * 100m, agent.QuoteAsset)</div>
+                }
+                else
+                {
+                    <div class="stat-d">@DashboardPages.NotKnown</div>
                 }
 
-                <h3 id="@DashboardPages.Id(mode, "agents")">@DashboardPages.AgentsHeading</h3>
+                <div class="acard-pos">
+                    <span>
+                        @if (equity?.Position is { } position)
+                        {
+                            @DashboardPages.Holding(position, equity.Unrealized)
+                        }
+                        else if (agent.State == AgentState.Running)
+                        {
+                            @DashboardPages.NoOpenPosition
+                        }
+                        else
+                        {
+                            @AgentPages.Describe(agent.State)
+                        }
+                    </span>
 
-                <ul class="agent-cards" aria-labelledby="@DashboardPages.Id(mode, "agents")">
-                    @foreach (var agent in agents)
-                    {
-                        // The figures of the agent in this mode. An agent that was created or
-                        // switched between the reads of the page has none here yet.
-                        var equity = _equities.GetValueOrDefault(agent.Id) is { } read && read.Mode == mode ? read : null;
-
-                        <li class="agent-card" data-key="@agent.Id">
-                            <h4><a href="@WebUiModule.AgentStatePath(agent.Id)">@agent.Name</a></h4>
-
-                            <p><code>@agent.Symbol</code> @DashboardPages.Trades(agent.Market, agent.Timeframe)</p>
-
-                            <dl>
-                                <div>
-                                    <dt>@DashboardPages.StateLabel</dt>
-                                    <dd data-change="@agent.State">@DashboardPages.StateOf(agent.State, agent.StateChangedAt, Times)</dd>
-                                </div>
-                                <div>
-                                    <dt>@DashboardPages.EquityLabel</dt>
-                                    <dd><FigureText Of="@DashboardPages.AmountFigureOrNot(equity?.Equity, agent.QuoteAsset)" Otherwise="@DashboardPages.NotKnown" /></dd>
-                                </div>
-                                <div>
-                                    <dt>@DashboardPages.TodayLabel</dt>
-                                    <dd><FigureText Of="@DashboardPages.SignedFigureOrNot(equity?.MadeToday, agent.QuoteAsset)" Otherwise="@DashboardPages.NotKnown" /></dd>
-                                </div>
-                                <div>
-                                    <dt>@DashboardPages.PositionLabel</dt>
-                                    <dd>@(equity?.Position is { } holds ? DashboardPages.Holds(holds) : DashboardPages.HoldsNothing)</dd>
-                                </div>
-                            </dl>
-
-                            @if (DashboardPages.SaysWhy(agent.State))
-                            {
-                                <p>@AgentPages.Says(agent.StateCause)</p>
-
-                                @if (AgentStates.HaltEnds(agent.State, agent.StateCause, agent.StateChangedAt) is { } ends)
-                                {
-                                    @* A daily loss limit halts until the next UTC day (FR-RSK-8): the card says when that is. *@
-                                    <p>@AgentPages.HaltEnds(ends, Times)</p>
-                                }
-                            }
-                        </li>
-                    }
-                </ul>
-            }
-
-            <h3 id="@DashboardPages.Id(mode, "decisions")">@DashboardPages.DecisionsHeading</h3>
-
-            @if (cycles.Count == 0)
-            {
-                <p>@DashboardPages.NoDecisions(mode)</p>
-            }
-            else
-            {
-                <p>@DashboardPages.DecisionsExplained(mode)</p>
-
-                @* Named by the heading of its mode and its own, as the part of the positions is. *@
-                <div class="agents dashboard-decisions" role="region" aria-labelledby="@DashboardPages.Id(mode, "heading") @DashboardPages.Id(mode, "decisions")" tabindex="0">
-                    <table>
-                        <caption>@DashboardPages.DecisionsCaption(mode)</caption>
-                        <thead>
-                            <tr>
-                                <th scope="col">@DashboardPages.CandleCloseHeading</th>
-                                <th scope="col">@DashboardPages.AgentHeading</th>
-                                <th scope="col">@DashboardPages.OutcomeHeading</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            @foreach (var cycle in cycles)
-                            {
-                                <tr data-key="@cycle.Cycle.Id">
-                                    @* The time leads to the timeline of the cycle, which says what each role answered. *@
-                                    <th scope="row"><a href="@WebUiModule.AgentCyclePath(cycle.AgentId, cycle.Cycle.Id)">@Times.At(cycle.Cycle.ClosedAt)</a></th>
-                                    <td>@NameOf(cycle.AgentId)</td>
-                                    <td>@CyclePages.Describe(cycle.Cycle.Outcome)</td>
-                                </tr>
-                            }
-                        </tbody>
-                    </table>
+                    <span class="acard-team">
+                        @foreach (var role in agent.Roles.OrderBy(given => given.Role))
+                        {
+                            <ProviderChip Provider="@role.Provider" Model="@AgentPages.NameOf(role.Identifier, role.DisplayName)" Small="true" />
+                        }
+                    </span>
                 </div>
-            }
+            </a>
+        }
+    </div>
 
-            <h3 id="@DashboardPages.Id(mode, "alerts")">@DashboardPages.AlertsHeading</h3>
-
-            @if (unread.Total == 0)
-            {
-                <p>@DashboardPages.NoAlerts(mode)</p>
-            }
-            else
-            {
-                <p>@DashboardPages.AlertsExplained(mode, unread)</p>
-
-                <ul class="agent-notifications" aria-labelledby="@DashboardPages.Id(mode, "alerts")">
-                    @foreach (var notification in unread.Latest)
-                    {
-                        @Alert(notification)
-                    }
-                </ul>
-
-                <p><a href="@WebUiModule.NotificationsPath">@NotificationPages.AllLink</a></p>
-            }
-        </section>
-    }
-
-    @* What each state of the cards means, under them: a state is explained where it appears (NFR-USA-2). *@
     @if (_agents.Count > 0)
     {
-        <h2>@AgentPages.StatesHeading</h2>
+        @* What the states of the cards mean, where they appear (NFR-USA-2): open to whoever asks. *@
+        <details class="states mt-10" id="d-states">
+            <summary>@AgentPages.StatesHeading</summary>
 
-        <AgentStateMeanings States="@StatesOf(_agents)" />
+            <AgentStateMeanings States="@_agents.Select(agent => agent.State).Distinct().Order().ToList()" />
+        </details>
     }
 
-    <p><a href="@WebUiModule.AgentsPath">@DashboardPages.AgentsLink</a></p>
+    <div class="grid-2 mt-16">
+        <section class="panel">
+            <div class="panel-h">
+                <h2>@DashboardPages.DecisionsHeading</h2>
+            </div>
 
-    @* The trades and the decisions of every agent, to keep (FR-RPT-4). Marked as downloads, so that the browser asks for each file once. *@
-    <p>@ExportFiles.Explained</p>
+            <div id="d-act">
+                @if (_cycles.Count == 0)
+                {
+                    <div class="empty">@DashboardPages.NoDecisionsYet</div>
+                }
 
-    <p><a href="@WebUiModule.TradesExportPath" download>@ExportFiles.TradesLink</a></p>
+                @foreach (var recent in _cycles)
+                {
+                    // By the mode that the cycle ran in, which the read is of: an agent that was
+                    // switched since still has what it decided there (FR-BIN-11).
+                    var of = _all.FirstOrDefault(agent => agent.Id == recent.AgentId);
 
-    <p><a href="@WebUiModule.DecisionsExportPath" download>@ExportFiles.DecisionsLink</a></p>
+                    @if (of is not null)
+                    {
+                        <a class="act plain" href="@WebUiModule.AgentCyclePath(of.Id, recent.Cycle.Id)" data-key="@recent.Cycle.Id">
+                            <span class="t">@Times.Short(recent.Cycle.ClosedAt, of.Timeframe)</span>
+                            <span class="ax">
+                                <b>@of.Name</b> <span class="@DashboardPages.ChipClassOf(recent.Cycle.Outcome)">@CyclePages.Describe(recent.Cycle.Outcome)</span>
 
-    @* What the page follows, and that the prices of what its user holds are followed for it. *@
+                                @if (DashboardPages.Why(recent.Reason) is { } why)
+                                {
+                                    @* What the Strategist said, as a model answered it: text, and nothing that the page acts on. *@
+                                    <span class="mut">@why</span>
+                                }
+                            </span>
+                            <span class="chip">@of.Timeframe.Code()</span>
+                        </a>
+                    }
+                }
+            </div>
+        </section>
+
+        <section class="panel">
+            <div class="panel-h">
+                <h2>@DashboardPages.AlertsHeading</h2>
+            </div>
+
+            <div id="d-alerts">
+                @if (_alerts.Count == 0)
+                {
+                    <div class="empty">@DashboardPages.NoAlertsYet</div>
+                }
+
+                @foreach (var alert in _alerts)
+                {
+                    var tone = Tones.Of(alert.Type);
+                    var about = _all.FirstOrDefault(agent => agent.Id == alert.AgentId);
+
+                    <div class="act" data-key="@alert.Id">
+                        <span class="chip @Tones.ChipClassOf(tone)"><Icon Of="@Tones.IconOf(tone)" /></span>
+                        <span><b class="fw-5">@NotificationPages.Heading(alert.Type, about?.Name)</b><span class="fine blk">@alert.Content</span></span>
+
+                        @if (about is not null)
+                        {
+                            <a href="@WebUiModule.AgentStatePath(about.Id)" aria-label="@DashboardPages.OpenAgent(about.Name)">@DashboardPages.Open</a>
+                        }
+                        else
+                        {
+                            <span></span>
+                        }
+                    </div>
+                }
+            </div>
+        </section>
+    </div>
+
     <LiveUpdates Follows="@Followed" Values="true" Since="@_since" />
 }
 
@@ -305,22 +263,24 @@
     [CascadingParameter]
     private PageTimes Times { get; set; } = PageTimes.Utc;
 
-    // What the page asks for itself again on: an agent, what one holds, a cycle that is
-    // recorded, and what its user is told, which is also the count in the bar.
+    // The two modes in the order that the page offers them: Demo, which a new agent is in, first.
+    private static readonly TradingMode[] Choices = [TradingMode.Demo, TradingMode.Live];
+
+    // What the page asks for itself again on: an agent, what one holds, what one is worth, a
+    // cycle that is recorded, and what its user is told.
     private static readonly LiveSubject[] Followed =
-        [LiveSubject.Agent, LiveSubject.Holdings, LiveSubject.Cycle, LiveSubject.Notification];
+        [LiveSubject.Agent, LiveSubject.Holdings, LiveSubject.Equity, LiveSubject.Cycle, LiveSubject.Notification];
 
-    private readonly Dictionary<TradingMode, IReadOnlyList<RecentCycle>> _cycles = [];
+    private TradingMode _mode = TradingMode.Demo;
 
+    // Every agent of the user, and those of the mode of the page.
+    private IReadOnlyList<AgentView> _all = [];
     private IReadOnlyList<AgentView>? _agents;
-
-    // The states that the cards show, in the order that the states have: what each of them
-    // means is said once, under the cards of both modes.
-    private static IReadOnlyList<AgentState> StatesOf(IReadOnlyList<AgentView> agents) =>
-        [.. Enum.GetValues<AgentState>().Where(state => agents.Any(agent => agent.State == state))];
-    private Dictionary<Guid, AgentEquity>? _equities;
-    private IReadOnlyList<EquityTotal>? _totals;
-    private UnreadByMode? _unread;
+    private IReadOnlyDictionary<Guid, AgentSummary> _summaries = new Dictionary<Guid, AgentSummary>();
+    private IReadOnlyList<EquityTotal> _totals = [];
+    private IReadOnlyList<RecentCycle> _cycles = [];
+    private IReadOnlyList<NotificationView> _alerts = [];
+    private bool _halted;
 
     // Where a first-time user stands on the setup checklist, or nothing for a user who has
     // marked its last two steps.
@@ -330,6 +290,20 @@
     [CascadingParameter]
     private HttpContext? HttpContext { get; set; }
 
+    // The agents of the mode that hold a position, each with what it holds.
+    private IReadOnlyList<OpenPosition> Held =>
+        [.. _summaries.Values.Select(summary => summary.Equity.Position).OfType<OpenPosition>()];
+
+    private int Running => _agents?.Count(agent => agent.State == AgentState.Running) ?? 0;
+
+    // What the agents made today, when they are all in one asset: amounts in different assets
+    // are never added, so with several the figure has no one colour.
+    private decimal MadeToday => _totals.Count == 1 ? _totals[0].MadeToday ?? 0m : 0m;
+
+    // What they made today as a share of what they were worth as the UTC day began.
+    private decimal? DayShare =>
+        _totals is [{ Equity: { } equity, MadeToday: { } made }] && equity - made != 0m ? made / (equity - made) * 100m : null;
+
     protected override async Task OnInitializedAsync()
     {
         if (HttpContext is not { } request)
@@ -337,14 +311,15 @@
             return;
         }
 
-        // An address that makes a choice of following which there is not has no page, as one
-        // with a page number that is none has not: see LivePause.
-        if (LivePages.PausedOf(request.Request.Query) is null)
+        // An address that makes a choice of a mode which there is not has no page.
+        if (DashboardPages.ModeOf(request.Request.Query) is not { } mode)
         {
             Navigation.NotFound();
 
             return;
         }
+
+        _mode = mode;
 
         // Before the page reads: what changes from here on is what the page may not show.
         _since = Live.Mark();
@@ -353,72 +328,70 @@
         var userId = SignedInUser.RequiredIdOf(request);
         var cancellationToken = request.RequestAborted;
 
-        _agents = (await Agents.ListAsync(request)).Agents;
+        _all = (await Agents.ListAsync(request)).Agents;
+        _agents = [.. _all.Where(agent => agent.Mode == mode)];
 
-        var equities = await Equities.OfUserAsync(userId, cancellationToken);
+        // Of the mode of the page, and of nothing else (FR-BIN-11).
+        var summaries = (await Equities.SummariesOfUserAsync(userId, cancellationToken))
+            .Where(summary => summary.Equity.Mode == mode)
+            .ToList();
 
-        _equities = equities.ToDictionary(equity => equity.AgentId);
+        _summaries = _agents
+            .Select(agent => summaries.FirstOrDefault(summary => summary.Equity.AgentId == agent.Id))
+            .OfType<AgentSummary>()
+            .ToDictionary(summary => summary.Equity.AgentId);
 
-        // Each mode and each asset on its own: nothing of one is added to anything of another
-        // (FR-BIN-11).
-        _totals = EquityTotals.Of(equities);
+        // Each asset on its own: nothing of one is added to anything of another.
+        _totals = [.. EquityTotals.Of([.. _summaries.Values.Select(summary => summary.Equity)]).Where(total => total.Mode == mode)];
 
-        foreach (var mode in DashboardPages.Modes)
-        {
-            _cycles[mode] = await Cycles.LatestOfUserAsync(userId, mode, cancellationToken);
-        }
+        _cycles = await Cycles.LatestOfUserAsync(userId, mode, cancellationToken);
+        _alerts = await Notifications.AlertsAsync(request, mode);
+        _halted = (await Halt.StateAsync(cancellationToken)).On;
 
         // The setup checklist of a first-time user (FR-UI-4). What its user said is read first:
-        // for whoever marked its last two steps, nothing else is read for it. Otherwise the
-        // keys, with the agents and the decisions that the page has read above.
+        // for whoever marked its last two steps, nothing else is read for it.
         var marks = await Setup.ReadAsync(request);
 
         if (!marks.Both)
         {
             _setup = SetupProgress.Of(
-                await Keys.StateAsync(request), _agents, _cycles[TradingMode.Demo], _cycles[TradingMode.Live], marks);
+                await Keys.StateAsync(request),
+                _all,
+                mode == TradingMode.Demo ? _cycles : await Cycles.LatestOfUserAsync(userId, TradingMode.Demo, cancellationToken),
+                mode == TradingMode.Live ? _cycles : await Cycles.LatestOfUserAsync(userId, TradingMode.Live, cancellationToken),
+                marks);
         }
-
-        _unread = await Notifications.UnreadByModeAsync(request);
     }
-
-    private async Task MarkReadAsync(Guid notificationId)
-    {
-        if (HttpContext is not { } request)
-        {
-            return;
-        }
-
-        // Asked for by owner again: the notification that the form names, among those of the
-        // user of the session.
-        await Notifications.MarkReadAsync(request, notificationId);
-
-        // The page as it is now, by a request that changes nothing: a reload of it sends no
-        // form again.
-        Navigation.NavigateTo(LivePages.Kept(request.Request, WebUiModule.DashboardPath));
-    }
-
-    /// <summary>The name of an agent of the user, or that it was deleted, for one that was deleted since its cycle was read.</summary>
-    private string NameOf(Guid agentId) => _agents?.FirstOrDefault(agent => agent.Id == agentId)?.Name ?? DashboardPages.DeletedAgent;
 
     /// <summary>
-    /// One alert: what a notification says, with a link to the agent that it is about, and the
-    /// form that marks it as read. A notification is on the page once, so its form is.
+    /// A figure of the mode, said for each asset on its own: one figure where the agents are all
+    /// in one asset, and otherwise one for each asset, which then says which asset it is in.
     /// </summary>
-    private RenderFragment Alert(NotificationView notification) =>
-        @<li data-key="@notification.Id">
-            <span id="@NotificationPages.TextId(notification.Id)"><strong>@NotificationTypes.Describe(notification.Type)</strong>, @Times.At(notification.CreatedAt). @notification.Content</span>
+    private string Each(Func<EquityTotal, string> says) => _totals.Count switch
+    {
+        0 => Amounts.Money(0m, DashboardPages.AssetOfNothing),
+        1 => says(_totals[0]),
+        _ => string.Join(DashboardPages.Between, _totals.Select(total => DashboardPages.InAsset(says(total), total.Asset))),
+    };
 
-            @if (_agents?.FirstOrDefault(agent => agent.Id == notification.AgentId) is { } about)
-            {
-                <a href="@WebUiModule.AgentStatePath(about.Id)">@DashboardPages.StateLink(about.Name)</a>
-            }
+    /// <summary>What the open positions were entered for, for each asset on its own.</summary>
+    private string Exposure() =>
+        Held.GroupBy(position => position.QuoteAsset).OrderBy(group => group.Key, StringComparer.Ordinal).ToList() switch
+        {
+            [var one] => Amounts.Money(one.Sum(position => position.Quantity * position.EntryPrice), one.Key, 0),
+            var several => string.Join(
+                DashboardPages.Between,
+                several.Select(group => DashboardPages.InAsset(
+                    Amounts.Money(group.Sum(position => position.Quantity * position.EntryPrice), group.Key, 0), group.Key))),
+        };
 
-            <form method="post" @formname="@NotificationPages.MarkReadForm(notification.Id)" @onsubmit="() => MarkReadAsync(notification.Id)">
-                <AntiforgeryToken />
+    private string RunningSays() =>
+        _halted ? DashboardPages.HaltOn
+        : _agents is null or { Count: 0 } ? string.Empty
+        : Running == _agents.Count ? DashboardPages.AllRunning
+        : DashboardPages.SomeNotRunning;
 
-                @* Every such button says the same: it is described by what its notification says. *@
-                <button type="submit" aria-describedby="@NotificationPages.TextId(notification.Id)">@NotificationPages.MarkRead</button>
-            </form>
-        </li>;
+    /// <summary>The equity of an agent as its card draws it: where it was recorded, and what it is now, when that is known.</summary>
+    private static IReadOnlyList<decimal> TrendOf(AgentSummary summary) =>
+        [.. summary.Trend.Select(point => point.Equity), .. summary.Equity.Equity is { } now ? new[] { now } : []];
 }

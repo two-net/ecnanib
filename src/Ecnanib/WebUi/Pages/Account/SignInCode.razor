@@ -11,35 +11,38 @@
 
 <PageTitle>@SignInPages.CodeTitle</PageTitle>
 
-<h1>@SignInPages.CodeTitle</h1>
+<PageHead Title="@SignInPages.CodeTitle" />
 
-@if (_outcome is SignInCodeOutcome.CodesRefused)
-{
-    <p class="form-error" role="alert">@SignInPages.CodesRefused((int)TwoFactorRules.RefusedFor.TotalMinutes)</p>
-}
+<section class="panel narrow">
+    <form class="panel-b stack" method="post" @formname="sign-in-code" @onsubmit="CompleteAsync">
+        <AntiforgeryToken />
 
-<form method="post" @formname="sign-in-code" @onsubmit="CompleteAsync">
-    <AntiforgeryToken />
-
-    <div class="field">
-        <label for="code">@AccountPages.CodeLabel</label>
-        @* One field for both kinds of code, so it is not limited to digits. A code is never written back into the page. *@
-        <input id="code" name="Code" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" required
-               aria-invalid="@PageFields.Invalid(CodeRefused)"
-               aria-describedby="@PageFields.DescribedBy(PageFields.ErrorOf("code", CodeRefused), "code-hint")"
-               autofocus="@CodeRefused" />
-        <p id="code-hint" class="field-hint">@AccountPages.CodeHint</p>
-        @if (CodeRefused)
+        @if (_outcome is SignInCodeOutcome.CodesRefused)
         {
-            @* Under the field, as on the other pages that take a code, and read out with it: the field has the focus again. *@
-            <p id="code-error" class="field-error">@AccountPages.CodeNotRight</p>
+            <p class="form-error" role="alert">@SignInPages.CodesRefused((int)TwoFactorRules.RefusedFor.TotalMinutes)</p>
         }
-    </div>
 
-    <button type="submit">@SignInPages.SignIn</button>
-</form>
+        <div class="fld">
+            <label for="code">@AccountPages.CodeLabel</label>
+            @* One field for both kinds of code, so it is not limited to digits. A code is never written back into the page. *@
+            <input class="in" id="code" name="Code" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" required
+                   aria-invalid="@PageFields.Invalid(CodeRefused)"
+                   aria-describedby="@PageFields.DescribedBy(PageFields.ErrorOf("code", CodeRefused), "code-hint")"
+                   autofocus="@CodeRefused" />
+            <span class="hint" id="code-hint">@AccountPages.CodeHint</span>
+            @if (CodeRefused)
+            {
+                @* Under the field, as on the other pages that take a code, and read out with it: the field has the focus again. *@
+                <p id="code-error" class="field-error">@AccountPages.CodeNotRight</p>
+            }
+        </div>
 
-<p><a href="@SignInPage">@SignInPages.StartAgainLink</a></p>
+        <div class="row jc-sb">
+            <a href="@SignInPage">@SignInPages.StartAgainLink</a>
+            <button class="btn btn-primary" type="submit">@SignInPages.SignIn</button>
+        </div>
+    </form>
+</section>
 
 @code {
     private SignInCodeOutcome? _outcome;

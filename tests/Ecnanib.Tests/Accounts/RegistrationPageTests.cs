@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Ecnanib.Accounts;
 using Ecnanib.WebUi.Pages.Legal;
 
@@ -48,8 +49,11 @@ public class RegistrationPageTests
         var (path, sent) = await client.SubmitAsync(
             "/register", "register", [("Email", Ada), ("Password", AccountsApplication.Password), .. EveryDocumentAccepted]);
 
+        // The page says how long the link works, and leads to registering again for a new one.
         Assert.Equal("/register/sent", path);
         Assert.Contains("<h1>Check your email</h1>", sent);
+        Assert.Contains("The link works for 24 hours.", sent);
+        Assert.Contains("href=\"/register\"", ContentOf(sent));
         Assert.Null(StoredUser.Of(application.Database, Ada)!.EmailVerifiedAt);
         Assert.Equal(3, StoredAcceptance.All(application.Database).Count);
 
@@ -150,7 +154,7 @@ public class RegistrationPageTests
         var (_, confirmed) = await client.SubmitAsync(
             link.PathAndQuery, "verify-email", ("Password", "the password of the owner"));
         Assert.Contains("Your email address is confirmed.", confirmed);
-        Assert.Contains($"href=\"{SessionAuthentication.SignInPath}\"", confirmed);
+        Assert.Contains($"href=\"{SessionAuthentication.SignInPath}\"", ContentOf(confirmed));
 
         // The password chosen with the link is the account's, and neither of those typed on the form.
         Assert.Equal(SessionAuthentication.SignInPath, (await client.SignInAsync(Ada, "the password chosen first")).Path);
@@ -194,9 +198,11 @@ public class RegistrationPageTests
         using var application = new AccountsApplication();
         using var client = application.CreateClient();
 
-        var page = await client.PageAsync(path);
+        var page = ContentOf(await client.PageAsync(path));
 
+        // In place of the button that confirms, the page says so, and leads to registering again.
         Assert.Contains("This link does not work any more.", page);
+        Assert.Contains("href=\"/register\"", page);
         Assert.DoesNotContain("<form", page);
     }
 
@@ -207,7 +213,8 @@ public class RegistrationPageTests
         using var client = application.CreateClient();
         await application.RegisterAsync(Ada);
 
-        var (_, page) = await client.SubmitAsync("/verify-email?token=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "verify-email");
+        var (_, answer) = await client.SubmitAsync("/verify-email?token=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "verify-email");
+        var page = ContentOf(answer);
 
         Assert.Contains("This link does not work any more.", page);
         Assert.Contains("href=\"/register\"", page);
@@ -225,9 +232,19 @@ public class RegistrationPageTests
 
         Assert.Equal(path, LegalPages.PathOf(document));
 
-        var page = await client.PageAsync(path);
+        var page = ContentOf(await client.PageAsync(path));
 
-        Assert.Contains($"<h1>{title}</h1>", page);
-        Assert.Contains($"Version {LegalDocuments.CurrentVersionOf(document)}", page);
+        // The version stands under the title, ahead of the text.
+        Assert.Matches(
+            $"<h1>{title}</h1>\\s*<p[^>]*>Version {Regex.Escape(LegalDocuments.CurrentVersionOf(document))}</p>", page);
+    }
+
+    /// <summary>What a page holds between the tags of its content. The bar around it has links and forms of its own.</summary>
+    private static string ContentOf(string page)
+    {
+        var content = Regex.Match(page, "<main[^>]*>(.*?)</main>", RegexOptions.Singleline);
+        Assert.True(content.Success, "The page has no main element.");
+
+        return content.Groups[1].Value;
     }
 }

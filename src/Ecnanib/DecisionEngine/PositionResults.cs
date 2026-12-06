@@ -320,9 +320,7 @@ internal sealed class PositionResults(
         // R: what was risked when the position was opened, which its entry keeps. The stop-loss
         // of the position is moved, and what it holds grows less as it is closed in parts.
         var entry = rows.FirstOrDefault(order => order.Purpose == OrderPurpose.Entry);
-        var risk = entry is { AveragePrice: { } enteredAt, StopLoss: { } stopLoss, ExecutedQuantity: > 0m }
-            ? Worked(() => AgentResults.Rounded(Math.Abs(enteredAt - stopLoss) * entry.ExecutedQuantity))
-            : null;
+        var risk = entry is null ? null : RiskOf(entry.AveragePrice, entry.StopLoss, entry.ExecutedQuantity);
 
         var net = made - fees + funding;
         var inR = risk is > 0m ? Worked(() => AgentResults.Rounded(net / risk.Value)) : null;
@@ -355,6 +353,22 @@ internal sealed class PositionResults(
             complete,
             clock.GetUtcNow()));
     }
+
+    /// <summary>
+    /// R, the amount that was risked on a position as it was opened: the distance from the
+    /// average price of its entry to the stop-loss that the Risk Guard accepted with it, times
+    /// what was executed of the entry, all of which the row of the entry keeps. It is the one
+    /// rule for it: the result of a closed position is said in it, and so is what an open one
+    /// would make at a price.
+    /// </summary>
+    /// <param name="enteredAt">The average price that the entry was executed at, or null when nothing of it is.</param>
+    /// <param name="stopLoss">The stop-loss that the entry keeps.</param>
+    /// <param name="executed">What was executed of the entry.</param>
+    /// <returns>R, or null where the entry does not say all three, and where it is beyond what can be worked out with.</returns>
+    public static decimal? RiskOf(decimal? enteredAt, decimal? stopLoss, decimal executed) =>
+        enteredAt is { } price && stopLoss is { } stop && executed > 0m
+            ? Worked(() => AgentResults.Rounded(Math.Abs(price - stop) * executed))
+            : null;
 
     /// <summary>Whether a position has its result, asked with a context of its own after a write was refused.</summary>
     private async Task<bool> IsRecordedAsync(Guid positionId)

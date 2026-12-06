@@ -173,6 +173,34 @@ public class OrderSizeTests
     }
 
     [Fact]
+    public void A_check_says_the_price_that_it_computed_the_size_at()
+    {
+        // An entry at the market enters at the price that the symbol last traded at, and an
+        // entry at a price of its own at that price: the size follows from it, and from the
+        // distance from it to the stop-loss. 10 over the 1000 from 60000, and over the 900
+        // from 59900.
+        var atTheMarket = GuardCheck.Of(GuardCases.OpenLong);
+        var atAPrice = GuardCheck.Of(GuardCases.OpenLong with { EntryPrice = 59900m });
+
+        Assert.Equal((60000m, new OrderSize(0.01m, 1)), (atTheMarket.EntryPrice, atTheMarket.Size));
+        Assert.Equal((59900m, new OrderSize(0.011m, 1)), (atAPrice.EntryPrice, atAPrice.Size));
+
+        // Every plan that opens a position says it where the price is known, also one whose
+        // order comes to nothing, and one that reverses.
+        Assert.All(GuardCases.ThatOpen, opens => Assert.Equal(60000m, GuardCheck.Of(opens).EntryPrice));
+        Assert.Equal(60000m, GuardCheck.Of(GuardCases.OpenLong with { StopLoss = null }).EntryPrice);
+
+        // Where the price is not known, it says none: the exchange did not say the price of
+        // an entry at the market, or the plan names a price that is none.
+        Assert.Null(GuardCheck.Of(GuardCases.OpenLong with { CurrentPrice = null }).EntryPrice);
+        Assert.Null(GuardCheck.Of(GuardCases.OpenLong with { CurrentPrice = 0m }).EntryPrice);
+        Assert.Null(GuardCheck.Of(GuardCases.OpenLong with { EntryPrice = 0m }).EntryPrice);
+
+        // A plan that only closes a position or adjusts protection enters nothing.
+        Assert.All(GuardCases.ThatReduceRisk, reduces => Assert.Null(GuardCheck.Of(reduces).EntryPrice));
+    }
+
+    [Fact]
     public void A_quantity_is_never_raised_to_a_minimum_of_the_exchange()
     {
         // 0.01 is less than the least quantity, and worth less than the least value: the size

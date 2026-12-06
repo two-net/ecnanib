@@ -32,6 +32,7 @@ A role transcript is a row of `role_outputs`: one call of a role, with what the 
 | The timeline of a cycle, and the row of the cycle in the decisions file | The cycle with its data package, its checks of the Risk Guard, its orders, and its outcome, and no call. The file leaves the cells of the roles empty. |
 | The AI usage of a user (FR-RPT-3) | Nothing less with the tracked file: the longest time that it adds up is today and the 89 days before, and a call is kept for 90. **A file that keeps the calls for fewer days shortens what the usage can add up,** and the page does not say so. See "AI usage" in [team.md](team.md). |
 | What writes the lesson of a position, which reads the plan and the review of the cycle that opened it | A lesson without them, for a position that was open for longer than the calls are kept. See "Writing a lesson" in [experience.md](experience.md). |
+| What a recorded cycle found, `CycleFindings.Of`, and why one of the recent decisions of a user ended as it did, `CycleReason` | The checks of the Risk Guard, without the stop-loss of the plan, and why no entry was placed: no result of a role, no plan, no rationale, and no role that failed. See "The progress of a cycle" in [cycles.md](cycles.md) and "The timeline" in [team.md](team.md). |
 
 ### The record of a cycle
 

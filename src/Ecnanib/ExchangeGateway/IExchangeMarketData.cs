@@ -3,8 +3,9 @@ using Ecnanib.Shared;
 namespace Ecnanib.ExchangeGateway;
 
 /// <summary>
-/// The market data of the exchange: candles, prices, and the rules of the symbols, and on the
-/// Futures market also the mark price, the funding rate, and the open interest. It is read once
+/// The market data of the exchange: candles, prices, the statistics of a day, and the rules of
+/// the symbols, and on the Futures market also the mark price, the funding rate, and the open
+/// interest. It is read once
 /// and shared by everyone who needs it (FR-BIN-3): the exchange counts its limit on requests
 /// against the service as a whole, so a read for each agent would spend the budget of all users.
 /// See docs/exchange.md.
@@ -63,6 +64,19 @@ public interface IExchangeMarketData
     Task<ExchangePrice> GetPriceAsync(Market market, TradingMode mode, string symbol, CancellationToken cancellationToken);
 
     /// <summary>
+    /// The statistics of a symbol over the last 24 hours: the price that it last traded at, how
+    /// far that is from the price of 24 hours before, the highest and the lowest price, and how
+    /// much was traded. A page of the markets shows them, and is told them by a stream where the
+    /// exchange has one: this read is what begins without a stream, and what goes on when a
+    /// stream ends. See <see cref="IExchangeMarketWatch"/>.
+    /// </summary>
+    /// <param name="market">The market.</param>
+    /// <param name="mode">The environment.</param>
+    /// <param name="symbol">The symbol, which is one of the configuration file.</param>
+    /// <param name="cancellationToken">Ends the wait of this asker.</param>
+    Task<ExchangeTicker> GetTickerAsync(Market market, TradingMode mode, string symbol, CancellationToken cancellationToken);
+
+    /// <summary>
     /// The symbols of the configuration file that a market has, each with the rules that an
     /// order in it must keep (FR-AGT-6, FR-RSK-4).
     /// </summary>
@@ -73,7 +87,7 @@ public interface IExchangeMarketData
 
     /// <summary>
     /// The mark price of a symbol on the Futures market, with its funding rate and the time of
-    /// the next funding (FR-BIN-F4).
+    /// the next funding (FR-BIN-F4), and with the index price that it is held to.
     /// </summary>
     /// <param name="mode">The environment.</param>
     /// <param name="symbol">The symbol, which is one of the configuration file.</param>

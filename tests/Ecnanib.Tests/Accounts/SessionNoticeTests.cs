@@ -74,9 +74,9 @@ public partial class SessionNoticeTests
 
         // A dialog that takes an answer, named by what it says first, and described by the rest.
         Assert.Contains(
-            "<dialog id=\"session-warning\" role=\"alertdialog\" data-nosnippet aria-labelledby=\"session-warning-title\" aria-describedby=\"session-warning-text\">",
+            "<dialog id=\"session-warning\" role=\"alertdialog\" data-nosnippet aria-labelledby=\"session-warning-title\" aria-describedby=\"session-warning-text\" class=\"modal\">",
             dialog);
-        Assert.Contains($"<p id=\"session-warning-title\" class=\"session-title\">{SessionPages.Title}</p>", dialog);
+        Assert.Contains($"<p id=\"session-warning-title\" class=\"modal-h\">{SessionPages.Title}</p>", dialog);
         Assert.Contains($"<p id=\"session-warning-text\">{SessionPages.Soon}</p>", dialog);
 
         // What it says when the server gave no answer is there, and not shown.
@@ -84,9 +84,9 @@ public partial class SessionNoticeTests
 
         // Two buttons, which send the form of the bar: the first to where staying is said.
         Assert.Contains(
-            $"<button type=\"submit\" form=\"{Screens.SignOutFormId}\" formaction=\"{WebUiModule.StaySignedInPath}\">{SessionPages.Stay}</button>",
+            $"<button type=\"submit\" form=\"{Screens.SignOutFormId}\" formaction=\"{WebUiModule.StaySignedInPath}\" class=\"btn btn-primary\">{SessionPages.Stay}</button>",
             dialog);
-        Assert.Contains($"<button type=\"submit\" form=\"{Screens.SignOutFormId}\">{SessionPages.SignOutNow}</button>", dialog);
+        Assert.Contains($"<button type=\"submit\" form=\"{Screens.SignOutFormId}\" class=\"btn\">{SessionPages.SignOutNow}</button>", dialog);
         Assert.Equal(2, Regex.Count(dialog, "<button\\b"));
         Assert.Contains($"<form id=\"{Screens.SignOutFormId}\" method=\"post\" action=\"{WebUiModule.SignOutPath}\"", page);
 

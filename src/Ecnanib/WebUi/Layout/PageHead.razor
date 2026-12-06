@@ -1,0 +1,63 @@
+@*
+    The head of a page, as every page of the terminal has it: where the page is among the others
+    when it is a part of a screen, its heading, what the page is for in a sentence, and beside
+    them what its user does with the page as a whole. The heading is the one first heading of
+    the page, which takes the focus when the page opens (NFR-USA-1): see Screens.FocusOnLoad.
+
+    A page whose heading stands in a row with something else, as the name of an agent stands
+    with its badge and its state, writes that row itself, as Heading.
+*@
+
+<div class="@PageHeads.ClassOf(Tight)">
+    <div>
+        @if (Crumb is not null)
+        {
+            <div class="crumb">@Crumb</div>
+        }
+
+        @if (Heading is not null)
+        {
+            @Heading
+        }
+        else
+        {
+            <h1>@Title</h1>
+        }
+
+        @if (Sub is not null)
+        {
+            <p class="sub">@Sub</p>
+        }
+    </div>
+
+    @if (ChildContent is not null)
+    {
+        <div class="acts">@ChildContent</div>
+    }
+</div>
+
+@code {
+    /// <summary>The heading of the page.</summary>
+    [Parameter]
+    public string? Title { get; set; }
+
+    /// <summary>What the page is for, in a sentence under its heading, or null for a page that says none.</summary>
+    [Parameter]
+    public string? Sub { get; set; }
+
+    /// <summary>Where the page is among the others: the links that lead back from it.</summary>
+    [Parameter]
+    public RenderFragment? Crumb { get; set; }
+
+    /// <summary>The heading of a page that writes it in a row of its own, in place of <see cref="Title"/>.</summary>
+    [Parameter]
+    public RenderFragment? Heading { get; set; }
+
+    /// <summary>Whether the head is the tighter one of the screen of an agent.</summary>
+    [Parameter]
+    public bool Tight { get; set; }
+
+    /// <summary>What the user does with the page as a whole, beside its heading.</summary>
+    [Parameter]
+    public RenderFragment? ChildContent { get; set; }
+}

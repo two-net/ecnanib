@@ -70,6 +70,13 @@ namespace Ecnanib.DecisionEngine;
 /// at the same time, so everything of a cycle is local to its run.
 /// </para>
 /// <para>
+/// <b>What a cycle finds is said while it runs,</b> to the open pages of its user (FR-NTF-2,
+/// FR-ANI-1): each step that it comes to, each call of a role as it is over, each valid result
+/// as its role gives it, what the team decided, what the Risk Guard made of what goes on, and
+/// how the cycle ended. It is said beside what the cycle does, from what the cycle holds, and
+/// nothing of it is read back to decide anything. See <see cref="ICycleProgress"/>.
+/// </para>
+/// <para>
 /// <b>A test cycle, which its user runs, places no order</b> (FR-CYC-12). It builds its data
 /// package, runs its team, and has the Risk Guard check what goes on, as any cycle does, and is
 /// recorded as one, with its kind. What the Risk Guard accepted is handed to nothing. It settles
@@ -103,14 +110,18 @@ internal sealed class TeamCycle(
         ArgumentNullException.ThrowIfNull(cycle);
 
         var startedAt = clock.GetUtcNow();
-        var kept = new CycleCalls();
         var outcome = CycleOutcome.Failed;
         var decided = false;
 
-        // The cycle runs from here until it is recorded, and says each step that it comes to
-        // and what each role of its team does, for the open pages of its user (FR-NTF-2,
-        // FR-ANI-1). What it says is kept in memory alone, and for a moment after it has ended.
+        // The cycle runs from here until it is recorded, and says each step that it comes to,
+        // what each role of its team does, and what it has found so far, for the open pages of
+        // its user (FR-NTF-2, FR-ANI-1). What it says is kept in memory alone, and for a moment
+        // after it has ended.
         using var running = progress.Begin(cycle, startedAt);
+
+        // Each call of a role is said as it is kept for the record: also the one that timed
+        // out, or whose answer was rejected, after which the role is called once more.
+        var kept = new CycleCalls(running.Tried);
 
         try
         {
@@ -146,7 +157,16 @@ internal sealed class TeamCycle(
 
             running.At(CycleStep.Recording);
 
-            await RecordAsync(cycle, kept, startedAt, outcome);
+            try
+            {
+                await RecordAsync(cycle, kept, startedAt, outcome);
+            }
+            finally
+            {
+                // It has ended once its record is stored, or could not be, and says how: what
+                // the record says, with why it placed no entry (FR-CYC-10).
+                running.Ended(outcome, kept.NoEntry);
+            }
         }
     }
 
@@ -293,6 +313,9 @@ internal sealed class TeamCycle(
             }
         }
 
+        // The team has decided, and says so: what became of the plan, and what goes on of it.
+        running.Decided(decision);
+
         logger.LogInformation(
             "The team of agent {AgentId} decided for the close at {ClosedAt}: {CycleOutcome}, for a plan to {PlanAction}",
             cycle.Agent.Id,
@@ -310,11 +333,20 @@ internal sealed class TeamCycle(
 
         running.At(CycleStep.RiskGuard);
 
-        return (decision.Outcome, await checks.CheckAsync(cycle, goesOn, kept, cancellationToken));
+        try
+        {
+            return (decision.Outcome, await checks.CheckAsync(cycle, goesOn, kept, cancellationToken));
+        }
+        finally
+        {
+            // What the Risk Guard made of it is said as it is kept for the record: every check
+            // that was made, also when an error ended the cycle after it.
+            running.Checked(kept.Guarded);
+        }
     }
 
     /// <summary>
-    /// Says what a role gave as its run ends, to the open pages of the user of the cycle: a
+    /// Says what a role gave as its run ends, to the open pages of the user of the cycle: its
     /// valid result, or none, also when it was called once more (FR-ANI-1, FR-TEAM-9). A run
     /// that ends with an error says nothing here: the cycle ends with it, and says then that
     /// the role has failed.
@@ -324,7 +356,7 @@ internal sealed class TeamCycle(
     {
         var gave = await run;
 
-        running.Over(role, valid: gave.Result is not null);
+        running.Reported(role, gave);
 
         return gave;
     }

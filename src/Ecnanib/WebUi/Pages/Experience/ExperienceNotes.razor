@@ -7,14 +7,9 @@
     for nothing of the page that shows it, so that a page states all three whatever it has to
     show, also when it has no trade to show. The sample size that a record is marked below is
     the one of the configuration file.
+
+    It is the fine print at the foot of a panel, under the figures that it is about, as the
+    reference design has it.
 *@
 
-<section class="experience-statements" aria-labelledby="experience-statements-heading">
-    <h2 id="experience-statements-heading">@ExperiencePages.StatementsHeading</h2>
-
-    <ul>
-        <li>@ExperiencePages.PastResults</li>
-        <li>@ExperiencePages.SmallSamples(Settings.MinSamples)</li>
-        <li>@ExperiencePages.DemoDiffers</li>
-    </ul>
-</section>
+<p class="fine pf">@ExperiencePages.PastResults @ExperiencePages.SmallSamples(Settings.MinSamples) @ExperiencePages.DemoDiffers</p>

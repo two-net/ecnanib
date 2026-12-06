@@ -58,7 +58,9 @@ public static class GuardCheck
             ? results.All(result => result.Outcome is RuleOutcome.Passed or RuleOutcome.NotApplied)
             : results.All(result => result.Outcome != RuleOutcome.Failed);
 
-        return new GuardResult(accepted ? GuardVerdict.Accepted : GuardVerdict.Rejected, results, @case, facts.Size);
+        // The price that the size was computed at is said with it: of a plan that opens a position alone.
+        return new GuardResult(
+            accepted ? GuardVerdict.Accepted : GuardVerdict.Rejected, results, @case, facts.Size, facts.Opens ? facts.Entry : null);
     }
 
     private static RuleResult Asked(GuardRule rule, Facts facts)
@@ -530,12 +532,13 @@ public static class GuardCheck
 /// </summary>
 public sealed class GuardResult
 {
-    internal GuardResult(GuardVerdict verdict, IReadOnlyList<RuleResult> rules, GuardCase @case, OrderSize? size)
+    internal GuardResult(GuardVerdict verdict, IReadOnlyList<RuleResult> rules, GuardCase @case, OrderSize? size, decimal? entryPrice)
     {
         Verdict = verdict;
         Rules = rules;
         Case = @case;
         Size = size;
+        EntryPrice = entryPrice;
     }
 
     /// <summary>Whether the plan goes on to the orders.</summary>
@@ -555,6 +558,15 @@ public sealed class GuardResult
     /// was not there.
     /// </summary>
     public OrderSize? Size { get; }
+
+    /// <summary>
+    /// The price that the check took the plan to enter at, which <see cref="Size"/> was computed
+    /// at and the rules of an entry were asked of: the limit price of the plan, or for an entry
+    /// at the market the price that the symbol last traded at. Null for a plan that opens
+    /// nothing, and when that price is not known: the exchange did not say one, or the plan
+    /// names a limit price that is no price.
+    /// </summary>
+    public decimal? EntryPrice { get; }
 
     /// <summary>Whether the plan was accepted.</summary>
     public bool IsAccepted => Verdict == GuardVerdict.Accepted;

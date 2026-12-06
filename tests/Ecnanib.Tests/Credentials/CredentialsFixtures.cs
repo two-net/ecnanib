@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
+using System.Text.RegularExpressions;
 using Ecnanib.AiProviderGateway;
 using Ecnanib.Credentials;
 using Ecnanib.ExchangeGateway;
@@ -207,7 +208,60 @@ internal static class KeyBrowser
     public static string Read(string page) => WebUtility.HtmlDecode(page);
 
     /// <summary>A stored key as the pages show it: dots, and its last four characters.</summary>
-    public static string Masked(string key) => $"••••{key[^4..]}";
+    public static string Masked(string key) => $"••••••••{key[^4..]}";
+
+    /// <summary>
+    /// The cards of the keys on the page of the keys, in its order: each with the name that it
+    /// says, and its markup as a person reads it.
+    /// </summary>
+    public static IReadOnlyList<(string Name, string Markup)> Cards(string page)
+    {
+        var read = Read(page);
+        var start = read.IndexOf("<section class=\"panel\" id=\"p-keys\">", StringComparison.Ordinal);
+
+        if (start < 0)
+        {
+            return [];
+        }
+
+        var end = read.IndexOf("</section>", start, StringComparison.Ordinal);
+
+        return
+        [
+            .. read[start..end]
+                .Split("<div class=\"kcard\">")
+                .Skip(1)
+                .Select(card => (Regex.Match(card, "<div class=\"fw-5\">([^<]+)</div>").Groups[1].Value, card)),
+        ];
+    }
+
+    /// <summary>The card of one key on the page of the keys, by the name that it says, such as "Claude key".</summary>
+    public static string CardOf(string page, string name)
+    {
+        var cards = Cards(page);
+
+        Assert.True(cards.Any(card => card.Name == name), $"The page has no card of the {name}:{Environment.NewLine}{page}");
+
+        return cards.Single(card => card.Name == name).Markup;
+    }
+
+    /// <summary>
+    /// The labels on a card, in its order: what the last check of its key found, how the key is
+    /// kept, and, for Binance, what Binance said of it.
+    /// </summary>
+    public static IReadOnlyList<string> LabelsOn(string card) =>
+        [.. Regex.Matches(card, "<span class=\"chip[^\"]*\">(?:\\s*<svg.*?</svg>)?\\s*([^<]+?)\\s*</span>", RegexOptions.Singleline).Select(label => label.Groups[1].Value)];
+
+    /// <summary>
+    /// A link of a card, as a pattern: where it leads, what a screen reader says of it, which
+    /// names the key, and the word that it shows.
+    /// </summary>
+    public static string Link(string path, string label, string text) =>
+        $"<a [^>]*href=\"{Regex.Escape(path)}\" aria-label=\"{Regex.Escape(label)}\"[^>]*>{Regex.Escape(text)}</a>";
+
+    /// <summary>The button of a card that has its key checked again, as a pattern: what a screen reader says of it names the key.</summary>
+    public static string ValidateButton(string key) =>
+        $"<button class=\"btn btn-sm\" type=\"submit\" aria-label=\"Validate the {Regex.Escape(key)}\">Validate</button>";
 }
 
 /// <summary>Rows of keys that a test needs a user to have, without the pages that store them.</summary>

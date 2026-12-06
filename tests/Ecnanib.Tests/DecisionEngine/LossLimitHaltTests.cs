@@ -6,8 +6,11 @@ using Ecnanib.Shared;
 using Ecnanib.Tests.Accounts;
 using Ecnanib.Tests.Agents;
 using Ecnanib.Tests.Credentials;
+using Ecnanib.Tests.LiveUpdates;
 using Ecnanib.Tests.RiskGuard;
+using Ecnanib.WebUi.Live;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Ecnanib.Tests.DecisionEngine;
 
@@ -17,7 +20,8 @@ namespace Ecnanib.Tests.DecisionEngine;
 /// drawdown limit, the system closes its position and halts it until the user resumes it. Both
 /// limits include unrealized profit and loss and are evaluated at every cycle and every
 /// reconciliation (FR-RSK-8). The agent enters the Halted state, with the cause and time recorded
-/// and shown to the user. See "Halting an agent" in docs/risk-guard.md.
+/// and shown to the user. What a page says that an agent has used of its limits is counted as
+/// the halt counts it. See "Halting an agent" in docs/risk-guard.md.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -123,6 +127,95 @@ public class LossLimitHaltTests
         Assert.Equal(halted ? AgentState.Halted : AgentState.Running, (await application.AgentAsync(agent.Id)).State);
         Assert.Equal(halted, Assert.Single(await application.PositionsOfAsync(agent.Id)).ClosedAt is not null);
         Assert.Equal(halted ? 1 : 0, (await application.NotificationsOfAsync(agent.UserId)).Count);
+    }
+
+    [Theory]
+    [InlineData(57560, "0.5", false)]
+    [InlineData(55061, "0.9998", false)]
+    [InlineData(55060, "1", true)]
+    [InlineData(54000, "1", true)]
+    public async Task What_a_page_says_that_an_agent_has_used_of_its_daily_loss_limit_is_all_of_it_exactly_when_the_next_evaluation_halts_the_agent(
+        decimal price, string used, bool halted)
+    {
+        // The page values the position at the price that the watch has, which is the price
+        // that the evaluation reads from Binance: the two are of one moment here.
+        var watch = new StandInPrices();
+        using var application = new OrdersApplication(further: services => services.AddSingleton<IExchangePriceWatch>(watch));
+        var agent = await WatchedAsync(application);
+        await application.PlaceAsync(agent, GuardCases.OpenLong);
+        application.Clock.Set(application.Clock.GetUtcNow().AddMinutes(4));
+
+        application.Binance.Price = price;
+        watch.Say(
+            new LivePrice(Market.Spot, TradingMode.Demo, "BTCUSDT", ExchangePriceKind.LastTraded),
+            new WatchedPrice(price, application.Clock.GetUtcNow()));
+
+        // What the page says before anything is evaluated: the loss of the day, with the fee
+        // of 0.6, in percent of the 1000 that the agent had as the day began, beside its limit
+        // of 5 percent. At 57560 that is 25 of the 50 that the limit allows.
+        var limits = Assert.Single(await application.Application.AgentEquities.OfUserAsync(agent.UserId, TestContext.Current.CancellationToken)).Limits;
+
+        Assert.NotNull(limits);
+        Assert.Equal((1000m, 1000m, 5m, 20m), (limits.DayStartEquity, limits.PeakEquity, limits.DailyLimitPercent, limits.DrawdownLimitPercent));
+        Assert.Equal(decimal.Parse(used, System.Globalization.CultureInfo.InvariantCulture), limits.DailyUsed);
+
+        // Its drawdown is the same fall, counted from the same 1000, beside a limit of 20 percent.
+        Assert.Equal(limits.DailyLossPercent, limits.DrawdownPercent);
+        Assert.InRange(limits.DrawdownUsed, 0m, 0.5m);
+
+        // The evaluation counts as the page did: a limit that the page says is used up halts
+        // the agent, and one that it says is not leaves it running.
+        await application.ReconcileAllAsync();
+
+        Assert.Equal(halted, limits.DailyUsed == 1m);
+        Assert.Equal(halted ? AgentState.Halted : AgentState.Running, (await application.AgentAsync(agent.Id)).State);
+        Assert.Equal(
+            halted ? AgentStateCause.DailyLossLimitReached : AgentStateCause.UserStarted,
+            (await application.AgentAsync(agent.Id)).StateCause);
+    }
+
+    [Fact]
+    public async Task What_a_page_says_of_the_drawdown_limit_is_used_up_when_the_evaluation_halts_for_it_and_starts_anew_with_the_peak()
+    {
+        var watch = new StandInPrices();
+        using var application = new OrdersApplication(further: services => services.AddSingleton<IExchangePriceWatch>(watch));
+        var agent = await WatchedAsync(application, Market.Futures);
+        await application.PlaceAsync(agent, GuardCases.OpenLongOnFutures);
+        await application.SettleAsync(agent.Id);
+        application.Clock.Set(application.Clock.GetUtcNow().AddMinutes(4));
+
+        // The 0.02 that it bought at 60000 is worth 220 less at 49000: with the fee of 1.2 its
+        // equity is 778.8, which is 22.12 percent below its peak of 1000, and its limit is 20.
+        application.Binance.Price = 49000m;
+        watch.Say(
+            new LivePrice(Market.Futures, TradingMode.Demo, "BTCUSDT", ExchangePriceKind.Mark),
+            new WatchedPrice(49000m, application.Clock.GetUtcNow()));
+
+        var before = Assert.Single(await application.Application.AgentEquities.OfUserAsync(agent.UserId, TestContext.Current.CancellationToken));
+
+        Assert.Equal(778.8m, before.Equity);
+        Assert.Equal((1000m, 22.12m, 20m, 1m), (before.Limits!.PeakEquity, before.Limits.DrawdownPercent, before.Limits.DrawdownLimitPercent, before.Limits.DrawdownUsed));
+
+        // Both limits are used up, and the evaluation halts for the one that halts for longer.
+        Assert.Equal(1m, before.Limits.DailyUsed);
+
+        await application.ReconcileAllAsync();
+
+        var halted = await application.AgentAsync(agent.Id);
+
+        Assert.Equal((AgentState.Halted, AgentStateCause.DrawdownLimitReached), (halted.State, halted.StateCause));
+
+        // The peak starts anew at the equity that reached the limit, so the page counts the
+        // drawdown from there, as the evaluation will once its user resumes the agent: little
+        // of that limit is used, which the fee of the close alone has cost. The loss of the
+        // day is still what it is, and is still beyond its limit.
+        await application.SettleAsync(agent.Id);
+
+        var after = Assert.Single(await application.Application.AgentEquities.OfUserAsync(agent.UserId, TestContext.Current.CancellationToken));
+
+        Assert.Null(after.Position);
+        Assert.Equal((778.8m, 1000m, 1m), (after.Limits!.PeakEquity, after.Limits.DayStartEquity, after.Limits.DailyUsed));
+        Assert.InRange(after.Limits.DrawdownUsed, 0m, 0.05m);
     }
 
     [Fact]

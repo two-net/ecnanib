@@ -12,61 +12,86 @@
     post. The page is shown to a user who has just proved again who they are, and to nobody else.
     The form is on the page whenever one is posted, whatever was proved by then: a form that is
     not there cannot be answered. Whether the key is stored is for StoreAiKeyAsync to say, which
-    asks again, and asks the provider about the key before it stores it (FR-KEY-3). Its texts are
-    in KeyPages.
+    asks again, and asks the provider about the key before it stores it (FR-KEY-3). It is
+    written as a dialog, which opens over the keys where the scripts have run: see DialogPage.
+    Its texts are in KeyPages.
 *@
 
 @if (_slot is not null)
 {
     <PageTitle>@Title</PageTitle>
 
-    <h1>@Title</h1>
+    <DialogPage Title="@Title">
+        @if (_showForm)
+        {
+            <form method="post" @formname="@KeyPages.StoreForm" @onsubmit="StoreAsync">
+                <AntiforgeryToken />
 
-    @if (_addressNotVerified)
-    {
-        <p role="status">@KeyPages.VerifyFirst</p>
-    }
+                <div class="modal-b">
+                    @if (_addressNotVerified)
+                    {
+                        <p class="note warn" role="status">
+                            <Icon Of="IconName.Warning" />
+                            <span>@KeyPages.VerifyFirst</span>
+                        </p>
+                    }
 
-    @if (_notStored is not null)
-    {
-        @* What the provider said. It never repeats what was entered. *@
-        <p class="form-error" role="alert">@_notStored</p>
-    }
+                    @if (_notStored is not null)
+                    {
+                        @* What the provider said. It never repeats what was entered. *@
+                        <p class="form-error" role="alert">@_notStored</p>
+                    }
 
-    @if (_slot.Key is { } stored)
-    {
-        <p>@KeyPages.AiKeyStoredNow <code>@KeyPages.Masked(stored)</code>. @KeyPages.AiKeyReplaced</p>
-    }
+                    @if (_slot.Key is { } stored)
+                    {
+                        <p>@KeyPages.AiKeyStoredNow <code>@KeyPages.Masked(stored)</code>. @KeyPages.AiKeyReplaced</p>
+                    }
 
-    @if (_showForm)
-    {
-        <p>@KeyPages.AiKeyExplained(_slot.ProviderName)</p>
+                    <div class="note">
+                        <Icon Of="IconName.Info" />
+                        <span>@KeyPages.AiKeyExplained(_slot.ProviderName)</span>
+                    </div>
 
-        @* Said before the key is saved: what the provider is sent with it, and under whose terms (NFR-SEC-8). *@
-        <p>@KeyPages.SentTo(_slot.ProviderName)</p>
+                    @* Said before the key is saved: what the provider is sent with it, and under whose terms (NFR-SEC-8). *@
+                    <p class="fine">@KeyPages.SentTo(_slot.ProviderName)</p>
 
-        <form method="post" @formname="@KeyPages.StoreForm" @onsubmit="StoreAsync">
-            <AntiforgeryToken />
+                    <div class="fld">
+                        <label for="api-key">@KeyPages.ApiKey</label>
+                        @* The key is never written back into the page, and the browser is asked not to keep it. *@
+                        <input class="in" id="api-key" name="ApiKey" type="password" autocomplete="off" spellcheck="false" required
+                               aria-invalid="@PageFields.Invalid(_problem is not null)"
+                               aria-describedby="@PageFields.DescribedBy(PageFields.ErrorOf("api-key", _problem is not null), "api-key-hint")"
+                               autofocus="@(_problem is not null && _notStored is null)" />
+                        <span class="hint" id="api-key-hint">@KeyPages.PasteAsGiven(_slot.ProviderName)</span>
+                        @if (_problem is { } problem)
+                        {
+                            <p id="api-key-error" class="field-error">@KeyPages.Says(problem)</p>
+                        }
+                    </div>
+                </div>
 
-            <div class="field">
-                <label for="api-key">@KeyPages.ApiKey</label>
-                @* The key is never written back into the page, and the browser is asked not to keep it. *@
-                <input id="api-key" name="ApiKey" type="password" autocomplete="off" spellcheck="false" required
-                       aria-invalid="@PageFields.Invalid(_problem is not null)"
-                       aria-describedby="@PageFields.DescribedBy(PageFields.ErrorOf("api-key", _problem is not null), "api-key-hint")"
-                       autofocus="@(_problem is not null && _notStored is null)" />
-                <p id="api-key-hint" class="field-hint">@KeyPages.PasteAsGiven(_slot.ProviderName)</p>
-                @if (_problem is { } problem)
-                {
-                    <p id="api-key-error" class="field-error">@KeyPages.Says(problem)</p>
-                }
+                <div class="modal-f">
+                    @* Left to the script of the dialog, and to the browser where no script runs: the navigation of the framework would take the link first, and leave the dialog open. *@
+                    <a class="btn" href="@WebUiModule.KeysPath" data-enhance-nav="false" data-close>@KeyPages.Cancel</a>
+                    <button class="btn btn-primary" type="submit">@KeyPages.SaveKey</button>
+                </div>
+            </form>
+        }
+        else
+        {
+            @* No key is stored for an account whose address is not verified, so there is no form to show. *@
+            <div class="modal-b">
+                <p class="note warn" role="status">
+                    <Icon Of="IconName.Warning" />
+                    <span>@KeyPages.VerifyFirst</span>
+                </p>
             </div>
 
-            <button type="submit">@KeyPages.SaveKey</button>
-        </form>
-    }
-
-    <p><a href="@WebUiModule.KeysPath">@KeyPages.BackToKeys</a></p>
+            <div class="modal-f">
+                <a class="btn" href="@WebUiModule.KeysPath" data-enhance-nav="false" data-close>@KeyPages.BackToKeys</a>
+            </div>
+        }
+    </DialogPage>
 }
 
 @code {
@@ -149,7 +174,9 @@
         switch (result.Outcome)
         {
             case StoreKeyOutcome.Stored:
-                // The page that says what is stored now. A reload of it stores nothing again.
+                // The page that says what is stored now, which says once that the key was saved.
+                // A reload of it stores nothing again.
+                Flash.Say(request, Tone.Good, KeyPages.Saved(KeyPages.AiKeyName(_slot.ProviderName)), KeyPages.SavedKept);
                 Navigation.NavigateTo(WebUiModule.KeysPath);
                 break;
 

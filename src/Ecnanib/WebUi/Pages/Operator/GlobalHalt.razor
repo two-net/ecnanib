@@ -12,62 +12,81 @@
     sign in, and a user who is not an operator is refused, for a form that is posted as for the
     page.
 
-    It says what the global halt does and whom it acts on, whether it is on and since when, and
-    has one button, which switches it the other way (FR-OPS-3). It is the page that asks before
-    the halt is switched: nothing else on it can be done. The switch is recorded in the audit
-    trail by what makes it (FR-OPS-5). The page shows nothing of any user: not who switched the
-    halt, and no agent, position, or key.
+    It is the page that asks before the halt is switched (FR-OPS-3), written as a dialog: see
+    DialogPage. It asks whether the halt is to be turned on while it is off, and whether it is
+    to be turned off while it is on, and says each time whether the halt is on and since when,
+    what switching it does, and whom it acts on. It has one button, which switches the halt the
+    other way, and a link that leaves it with nothing switched. The switch is recorded in the
+    audit trail by what makes it (FR-OPS-5). The page shows nothing of any user: not who
+    switched the halt, and no agent, position, or key.
 
     One form at a time, named for what it does. Both are on the page while a form is answered,
     whatever the halt is by then: a form that is not there cannot be answered, and one that is
-    sent twice, or after another operator was first, switches nothing and leads back here. Its
-    texts are in OperatorPages.
+    sent twice, or after another operator was first, switches nothing. A form that was answered
+    leads to the operator status screen, which every page of an operator leads back to, by a
+    request that changes nothing: the frame of that page says that the halt is on while it is,
+    and the page says once, in a notice, what was switched. Its texts are in OperatorPages.
 *@
 
 @if (_state is not null)
 {
-    <PageTitle>@OperatorPages.HaltTitle</PageTitle>
+    var title = _state.On ? OperatorPages.HaltOffTitle : OperatorPages.HaltOnTitle;
 
-    <h1>@OperatorPages.HaltTitle</h1>
+    <PageTitle>@title</PageTitle>
 
-    <p>@OperatorPages.HaltExplained</p>
+    <DialogPage Title="@title">
+        @if (_answers || _state.On)
+        {
+            <form method="post" @formname="@OperatorPages.HaltOffForm" @onsubmit="() => SwitchAsync(on: false)">
+                <AntiforgeryToken />
 
-    <p>@OperatorPages.HaltActsOnEveryone</p>
+                <div class="modal-b">
+                    @if (_state is { On: true, Since: { } since })
+                    {
+                        <p role="status">@OperatorPages.HaltIsOn(since, Times)</p>
+                    }
 
-    @if (_state is { On: true, Since: { } since })
-    {
-        <p role="status">@OperatorPages.HaltIsOn(since, Times)</p>
-    }
-    else
-    {
-        <p role="status">@OperatorPages.HaltIsOff</p>
-    }
+                    <p>@OperatorPages.HaltExplained @OperatorPages.HaltOffMeans</p>
 
-    @if (_answers || _state.On)
-    {
-        <p>@OperatorPages.HaltOffMeans</p>
+                    <p>@OperatorPages.HaltActsOnEveryone</p>
 
-        <form method="post" @formname="@OperatorPages.HaltOffForm" @onsubmit="() => SwitchAsync(on: false)">
-            <AntiforgeryToken />
+                    <p class="fine">@OperatorPages.HaltRecorded</p>
+                </div>
 
-            <button type="submit">@OperatorPages.HaltOff</button>
-        </form>
-    }
+                <div class="modal-f">
+                    <a class="btn" href="@WebUiModule.OperatorStatusPath" data-close>@OperatorPages.Cancel</a>
+                    <button class="btn btn-primary" type="submit">@OperatorPages.HaltOff</button>
+                </div>
+            </form>
+        }
 
-    @if (_answers || !_state.On)
-    {
-        <p>@OperatorPages.HaltOnMeans</p>
+        @if (_answers || !_state.On)
+        {
+            <form method="post" @formname="@OperatorPages.HaltOnForm" @onsubmit="() => SwitchAsync(on: true)">
+                <AntiforgeryToken />
 
-        <form method="post" @formname="@OperatorPages.HaltOnForm" @onsubmit="() => SwitchAsync(on: true)">
-            <AntiforgeryToken />
+                <div class="modal-b">
+                    @if (!_state.On)
+                    {
+                        <p role="status">@OperatorPages.HaltIsOff</p>
+                    }
 
-            <button type="submit">@OperatorPages.HaltOn</button>
-        </form>
-    }
+                    <p>@OperatorPages.HaltOnAsked</p>
 
-    <p>@OperatorPages.HaltRecorded</p>
+                    <p>@OperatorPages.HaltOnMeans</p>
 
-    <p><a href="@WebUiModule.OperatorStatusPath">@OperatorPages.BackToStatus</a></p>
+                    <p>@OperatorPages.HaltActsOnEveryone</p>
+
+                    <p class="fine">@OperatorPages.HaltRecorded</p>
+                </div>
+
+                <div class="modal-f">
+                    <a class="btn" href="@WebUiModule.OperatorStatusPath" data-close>@OperatorPages.Cancel</a>
+                    <button class="btn btn-danger" type="submit">@OperatorPages.HaltOn</button>
+                </div>
+            </form>
+        }
+    </DialogPage>
 }
 
 @code {
@@ -104,11 +123,20 @@
         }
 
         // What switches the halt asks again whether the user of the request is an operator, and
-        // records the switch. A halt that is as asked for already stays as it is.
-        await Halt.SwitchAsync(request, on);
+        // records the switch. A halt that is as asked for already stays as it is, and nothing
+        // is said of it then.
+        if (await Halt.SwitchAsync(request, on))
+        {
+            Flash.Say(
+                request,
+                on ? Tone.Bad : Tone.Good,
+                on ? OperatorPages.HaltSwitchedOn : OperatorPages.HaltSwitchedOff,
+                on ? OperatorPages.HaltSwitchedOnMeans : OperatorPages.HaltSwitchedOffMeans);
+        }
 
-        // The page as it is now, by a request that changes nothing: a reload of it sends no
-        // form again.
-        Navigation.NavigateTo(WebUiModule.GlobalHaltPath);
+        // The screen of an operator, by a request that changes nothing: a reload of it sends no
+        // form again. Its frame says whether the halt is on. A page that asks is not led back
+        // to: it would ask at once whether to switch the halt the other way.
+        Navigation.NavigateTo(WebUiModule.OperatorStatusPath);
     }
 }

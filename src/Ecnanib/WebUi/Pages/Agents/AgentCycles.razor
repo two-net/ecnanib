@@ -12,92 +12,89 @@
 
 @*
     Rendered on the server for each request. The page lists the cycles
-    that were recorded for an agent of the user, latest close first: for each the close of the
-    candle that it was for, the mode that the agent was in then, how it ended, in words, and how
-    long it took (FR-CYC-10). A cycle that made no decision, or placed no order, is among them.
-    Each says what started it: a test cycle, which its user ran, is told apart from the cycles
-    that a candle close started (FR-CYC-12). Each leads to its timeline. The page has no form: a
-    test cycle is run on a page of its own, which this one leads to. The badge of the mode is
-    under the heading, and each cycle says the mode it ran in (FR-UI-3, FR-BIN-11). The page
-    follows what changes (FR-NTF-2): a cycle that runs says its steps here as it comes to them,
-    over the connection of the page, and when a cycle is recorded the page asks for itself
-    again, so the cycle is on the list without a manual refresh. See docs/live-updates.md. Its
-    texts are in CyclePages.
+    that were recorded for an agent of the user, latest first: for each the close of the
+    candle that it was for, how it ended, in words, what that means, the mode that the agent was
+    in then, and how long it took (FR-CYC-10). A cycle that made no decision, or placed no order,
+    is among them. A test cycle, which its user ran, is told apart from the cycles that a candle
+    close started (FR-CYC-12). Each row leads to the timeline of its cycle. The page has no form:
+    a test cycle is run on a page of its own, which this one leads to. The badge of the mode
+    stands beside the heading, and each cycle says the mode it ran in (FR-UI-3, FR-BIN-11). The
+    times of the rows are short, as those of every dense list are: the strip of the page says
+    their time zone, and the timeline of a cycle says its times in full. The page follows what
+    changes (FR-NTF-2): a cycle that runs says its steps here as it comes to them, over the
+    connection of the page, and when a cycle is recorded the page asks for itself again, so the
+    cycle is on the list without a manual refresh. What pauses that is in the frame of every
+    page. See docs/live-updates.md. Its texts are in CyclePages.
 *@
 
 @if (_agent is not null && _history is not null)
 {
     <PageTitle>@CyclePages.TitleOf(_agent.Name)</PageTitle>
 
-    <h1 id="cycles-heading">@CyclePages.TitleOf(_agent.Name)</h1>
+    <PageHead Sub="@CyclePages.Explained">
+        <Crumb>
+            <a href="@WebUiModule.AgentsPath">@Screens.Agents.Name</a> / <a href="@WebUiModule.AgentStatePath(_agent.Id)">@_agent.Name</a>
+        </Crumb>
+        <Heading>
+            <div class="row">
+                <h1 id="cycles-heading">@CyclePages.TitleOf(_agent.Name)</h1>
+                <ModeBadge Mode="@_agent.Mode" />
+            </div>
+        </Heading>
+        <ChildContent>
+            <a class="btn" href="@WebUiModule.AgentTestCyclePath(_agent.Id)">@CyclePages.TestLink</a>
+            <a class="btn" href="@WebUiModule.AgentRiskChecksPath(_agent.Id)">@RiskCheckPages.Link</a>
+        </ChildContent>
+    </PageHead>
 
-    <p>@CyclePages.ModeLabel <ModeBadge Mode="@_agent.Mode" /> @AgentPages.TradesIn(_agent.Mode)</p>
+    <div class="stack">
+        @* The cycles that run now, which are on no list until they are recorded. *@
+        <LiveUpdates AgentId="@_agent.Id" Follows="@Followed" Shows="@LiveShows.Cycle" Since="@_since" />
 
-    @* That the page follows what changes, with what pauses it: see LivePause (NFR-USA-1). *@
-    <LivePause />
+        <section class="panel" aria-labelledby="cycles-list-heading">
+            <div class="panel-h">
+                <h2 id="cycles-list-heading">@CyclePages.ListHeading</h2>
 
-    <p>@CyclePages.Explained</p>
+                @if (_history.Cycles.Count > 0)
+                {
+                    <span class="fine">@(_history.Total > _history.Cycles.Count ? CyclePages.LatestListed(_history.Cycles.Count, _history.Total) : CyclePages.EveryListed)</span>
+                }
+            </div>
 
-    <p>@CyclePages.TestsListed <a href="@WebUiModule.AgentTestCyclePath(_agent.Id)">@CyclePages.TestLink</a></p>
-
-    @* The cycles that run now, which are on no list until they are recorded. *@
-    <LiveUpdates AgentId="@_agent.Id" Follows="@Followed" Shows="@LiveShows.Cycle" Since="@_since" />
-
-    @if (_history.Cycles.Count == 0)
-    {
-        <p>@CyclePages.NoneYet</p>
-    }
-    else
-    {
-        @if (_history.Total > _history.Cycles.Count)
-        {
-            <p>@CyclePages.LatestListed(_history.Cycles.Count, _history.Total)</p>
-        }
-        else
-        {
-            <p>@CyclePages.EveryListed</p>
-        }
-
-        @* The table scrolls by itself on a narrow screen, also by keyboard, as the list of agents does. *@
-        <div class="agents agent-cycles" role="region" aria-labelledby="cycles-heading" tabindex="0">
-            <table>
-                <caption>@CyclePages.ListCaption</caption>
-                <thead>
-                    <tr>
-                        <th scope="col">@CyclePages.CandleCloseHeading</th>
-                        <th scope="col">@CyclePages.KindHeading</th>
-                        <th scope="col">@CyclePages.ModeHeading</th>
-                        <th scope="col">@CyclePages.OutcomeHeading</th>
-                        <th scope="col">@CyclePages.MeaningHeading</th>
-                        <th scope="col">@CyclePages.TookHeading</th>
-                        <th scope="col">@CyclePages.RecordHeading</th>
-                    </tr>
-                </thead>
-                <tbody>
+            @if (_history.Cycles.Count == 0)
+            {
+                <div class="empty">@CyclePages.NoneYet</div>
+            }
+            else
+            {
+                @* Each row is one link, to the timeline of its cycle. *@
+                <ol class="recs">
                     @foreach (var cycle in _history.Cycles)
                     {
-                        <tr data-key="@cycle.Id">
-                            <th scope="row">@Times.At(cycle.ClosedAt)</th>
-                            <td><span class="cycle-kind cycle-kind-@(cycle.Kind.ToString().ToLowerInvariant())">@CyclePages.Describe(cycle.Kind)</span></td>
-                            <td><ModeBadge Mode="@cycle.Mode" /></td>
-                            <td><span class="cycle-outcome cycle-@(cycle.Outcome.ToString().ToLowerInvariant())">@CyclePages.Describe(cycle.Outcome)</span></td>
-                            <td>@CyclePages.Explain(cycle.Outcome, cycle.Kind)</td>
-                            <td>@CyclePages.Seconds(cycle.EndedAt - cycle.StartedAt)</td>
-                            <td><a href="@WebUiModule.AgentCyclePath(_agent.Id, cycle.Id)">@CyclePages.TimelineLink</a></td>
-                        </tr>
+                        <li class="dec" data-key="@cycle.Id">
+                            <a href="@WebUiModule.AgentCyclePath(_agent.Id, cycle.Id)">
+                                <span class="t">@Times.ShortDay(cycle.ClosedAt) @Times.Clock(cycle.ClosedAt)</span>
+                                <span class="row g-6">
+                                    <span class="@CyclePages.ChipClassOf(cycle.Outcome)">@CyclePages.Describe(cycle.Outcome)</span>
+                                    @if (cycle.Kind == CycleKind.Test)
+                                    {
+                                        <span class="chip">@CyclePages.Describe(cycle.Kind)</span>
+                                    }
+                                </span>
+                                <span class="d">@CyclePages.Explain(cycle.Outcome, cycle.Kind)</span>
+                                <span class="row g-6 nw">
+                                    <ModeBadge Mode="@cycle.Mode" />
+                                    <span class="fine nowrap">@CyclePages.Seconds(cycle.EndedAt - cycle.StartedAt)</span>
+                                </span>
+                            </a>
+                        </li>
                     }
-                </tbody>
-            </table>
-        </div>
-    }
+                </ol>
+            }
 
-    <p><a href="@WebUiModule.AgentStatePath(_agent.Id)">@CyclePages.StateLink</a></p>
-
-    <p><a href="@WebUiModule.AgentRiskChecksPath(_agent.Id)">@RiskCheckPages.Link</a></p>
-
-    <p><a href="@WebUiModule.AgentPath(_agent.Id)">@CyclePages.SettingsLink</a></p>
-
-    <p><a href="@WebUiModule.AgentsPath">@CyclePages.BackToAgents</a></p>
+            <p class="fine pf">@CyclePages.TestsListed</p>
+        </section>
+    </div>
 }
 
 @code {
@@ -123,15 +120,6 @@
     {
         if (HttpContext is not { } request)
         {
-            return;
-        }
-
-        // An address that makes a choice of following which there is not has no page, as one
-        // with a page number that is none has not: see LivePause.
-        if (LivePages.PausedOf(request.Request.Query) is null)
-        {
-            Navigation.NotFound();
-
             return;
         }
 

@@ -1,0 +1,201 @@
+@using Ecnanib.DecisionEngine
+@using Ecnanib.ExchangeGateway
+@using Ecnanib.Shared
+@using Ecnanib.WebUi.Live
+
+@*
+    What stands beside the records of an agent on its screen (FR-RPT-2): its open position
+    with what it would make now and the protection that rests on the exchange for it, its
+    figures, and how much of its two loss limits is used. The position is the one that the
+    connection of the page reads, and it is valued at the price that the page follows for it:
+    the mark price on the Futures market and the last traded price on the Spot market, as the
+    equity of the agent is worked out. So what it would make, the equity, and the limits are
+    those of now, without the page being written again (FR-NTF-2): the equity is what the page
+    worked out, with the position valued again at the price of now.
+
+    A figure that is not known says so. A gain and a loss carry their sign and an arrow as
+    well as their colour (FR-THM-5). Its texts are in TerminalPages.
+*@
+
+<section class="panel" aria-labelledby="side-position">
+    <div class="panel-h">
+        <h2 id="side-position">@TerminalPages.Position</h2>
+
+        @if (Position is not null)
+        {
+            <span class="chip @(Position.Side == PositionSide.Long ? "good" : "bad")">@(Position.Side == PositionSide.Long ? TerminalPages.Long : TerminalPages.Short)</span>
+        }
+    </div>
+
+    <div class="panel-b">
+        @if (Position is { } position)
+        {
+            var detail = position.Detail;
+            var futures = position.Market == Market.Futures;
+
+            @if (Price is { } price)
+            {
+                var made = detail?.NetUnrealizedAt(position, price.Price) ?? position.UnrealizedAt(price.Price);
+
+                <div class="stat-v @Amounts.ClassOf(made)" id="a-ur" data-change="@Amounts.Plain(made)" data-flash><FigureText Of="@Amounts.MoneyFigure(made, position.QuoteAsset, signed: true)" /></div>
+                <div class="stat-d" id="a-urd">@TerminalPages.Unrealized(detail?.InRAt(position, price.Price), futures)</div>
+            }
+            else
+            {
+                <div class="stat-v mut" id="a-ur">@TerminalPages.NotKnown</div>
+                <div class="stat-d" id="a-urd">@TerminalPages.PriceNotKnown</div>
+            }
+
+            <dl class="kv mt-12">
+                <dt>@TerminalPages.Size</dt>
+                <dd>@Amounts.Natural(position.Quantity) @Side.BaseAsset</dd>
+                <dt>@TerminalPages.Entry</dt>
+                <dd>@Amounts.Natural(position.EntryPrice)</dd>
+                <dt>@TerminalPages.StopLoss</dt>
+                <dd>@(position.StopLoss is { } stop ? detail is { StopMoved: true } ? TerminalPages.Moved(Amounts.Natural(stop)) : Amounts.Natural(stop) : TerminalPages.NoneRests)</dd>
+                <dt>@TerminalPages.TakeProfit</dt>
+                <dd>@(position.TakeProfit is { } target ? Amounts.Natural(target) : TerminalPages.NoneRests)</dd>
+
+                @if (futures)
+                {
+                    <dt>@TerminalPages.Leverage</dt>
+                    <dd>@(detail?.Leverage is { } leverage ? TerminalPages.Isolated(Amounts.Times(leverage)) : TerminalPages.NotKnown)</dd>
+                    <dt>@TerminalPages.Margin</dt>
+                    <dd>@(detail?.Margin is { } margin ? Amounts.Money(margin, position.QuoteAsset) : TerminalPages.NotKnown)</dd>
+                    <dt>@TerminalPages.Liquidation</dt>
+                    <dd>@(detail?.LiquidationPrice is { } liquidation ? Amounts.Natural(liquidation) : TerminalPages.NotKnown)</dd>
+                }
+                else
+                {
+                    <dt>@TerminalPages.Value</dt>
+                    <dd>@Amounts.Money(detail?.Value ?? position.Quantity * position.EntryPrice, position.QuoteAsset)</dd>
+                }
+            </dl>
+
+            <p class="fine mt-10">@TerminalPages.Protection(position.Market)</p>
+        }
+        else
+        {
+            <p class="mut">@TerminalPages.NoPosition</p>
+        }
+    </div>
+</section>
+
+<section class="panel" aria-labelledby="side-figures">
+    <div class="panel-h">
+        <h2 id="side-figures">@TerminalPages.Figures</h2>
+    </div>
+
+    <div class="panel-b">
+        <dl class="kv">
+            <dt>@TerminalPages.Equity</dt>
+
+            @if (EquityNow() is { } equity)
+            {
+                var since = Side.Capital > 0m ? (equity - Side.Capital) / Side.Capital * 100m : 0m;
+
+                <dd id="a-eq" data-change="@Amounts.Plain(equity)" data-flash><FigureText Of="@Amounts.MoneyFigure(equity, Side.Asset)" /></dd>
+                <dt>@TerminalPages.SinceStart</dt>
+                <dd class="@Amounts.ClassOf(since)">@Amounts.Percent(since, 1)</dd>
+            }
+            else
+            {
+                <dd id="a-eq" class="mut">@TerminalPages.NotKnown</dd>
+                <dt>@TerminalPages.SinceStart</dt>
+                <dd class="mut">@TerminalPages.NotKnown</dd>
+            }
+
+            @foreach (var figure in Side.Figures)
+            {
+                <dt>@figure.Name</dt>
+
+                @if (figure.Leads is { } leads)
+                {
+                    <dd><a href="@leads">@figure.Value</a></dd>
+                }
+                else
+                {
+                    <dd>@figure.Value</dd>
+                }
+            }
+        </dl>
+    </div>
+</section>
+
+<section class="panel" aria-labelledby="side-limits">
+    <div class="panel-h">
+        <h2 id="side-limits">@TerminalPages.Limits</h2>
+    </div>
+
+    <div class="panel-b stack g-12">
+        @{
+            var limits = LimitsNow();
+        }
+
+        @Limit(TerminalPages.DailyLoss, "a-ld", limits?.DailyLossPercent, limits?.DailyLimitPercent)
+        @Limit(TerminalPages.Drawdown, "a-ldd", limits?.DrawdownPercent, limits?.DrawdownLimitPercent)
+
+        <p class="fine">@Side.LimitsNote</p>
+    </div>
+</section>
+
+@code {
+    /// <summary>What the page read of the agent: its equity, its limits, and its figures.</summary>
+    [Parameter, EditorRequired]
+    public LiveSide Side { get; set; } = default!;
+
+    /// <summary>The open position, as the connection of the page reads it, or null when the agent holds none.</summary>
+    [Parameter]
+    public OpenPosition? Position { get; set; }
+
+    /// <summary>The price that the position is valued at, as it was last read, or null while none was.</summary>
+    [Parameter]
+    public WatchedPrice? Price { get; set; }
+
+    /// <summary>The times of the page.</summary>
+    [Parameter]
+    public PageTimes Times { get; set; } = PageTimes.Utc;
+
+    /// <summary>
+    /// The equity of now: what the page worked out, with the open position valued at the price
+    /// of now in place of the price that the page had. Without both prices it is what the page
+    /// worked out.
+    /// </summary>
+    private decimal? EquityNow() =>
+        Side.Equity is { } equity && Side.PricedAt is { } then && Position is { } position && Price is { } now
+            ? equity + position.UnrealizedAt(now.Price) - position.UnrealizedAt(then)
+            : Side.Equity;
+
+    /// <summary>How much of the limits is used at the equity of now, measured as the Risk Guard measures it.</summary>
+    private LossLimitUse? LimitsNow()
+    {
+        if (Side.Limits is not { } read || EquityNow() is not { } equity)
+        {
+            return Side.Limits;
+        }
+
+        var peak = Math.Max(read.PeakEquity, equity);
+
+        return read with
+        {
+            PeakEquity = peak,
+            DailyLossPercent = read.DayStartEquity > 0m ? Math.Max(0m, (read.DayStartEquity - equity) / read.DayStartEquity * 100m) : 0m,
+            DrawdownPercent = peak > 0m ? Math.Max(0m, (peak - equity) / peak * 100m) : 0m,
+        };
+    }
+
+    /// <summary>One limit: its name, how much of it is used in words, and a bar that says the same.</summary>
+    private static RenderFragment Limit(string name, string id, decimal? used, decimal? limit) => __builder =>
+    {
+        var share = used is { } part && limit is > 0m ? Math.Clamp(part / limit.Value, 0m, 1m) : 0m;
+
+        <div>
+            <div class="row jc-sb">
+                <span>@name</span>
+                <span class="fine num" id="@($"{id}-t")">@(used is { } some && limit is { } most ? TerminalPages.Used(some, most) : TerminalPages.NotKnown)</span>
+            </div>
+
+            <div class="@(share > 0.85m ? "meter bad mt-6" : share > 0.6m ? "meter warn mt-6" : "meter mt-6")" id="@id"><i data-w="@Amounts.Number(share * 100m, 1)"></i></div>
+        </div>
+    };
+}

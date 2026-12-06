@@ -10,25 +10,30 @@ using Ecnanib.Tests.BackgroundWork;
 namespace Ecnanib.Tests.Experience;
 
 /// <summary>
-/// The page of the platform-wide board shows the same track record aggregated across all users,
-/// and a slice only when enough users and trades contribute. It exposes no user identity,
-/// balance, or individual trade, and a user opts out of contributing there (FR-EXP-10). See "The
-/// platform-wide board" in docs/experience.md.
+/// The platform-wide board shows the same track record aggregated across all users, and a slice
+/// only when enough users and trades contribute. It exposes no user identity, balance, or
+/// individual trade, and a user opts out of contributing there (FR-EXP-10). It is the scope
+/// "Platform" of the experience screen, which shows the strength of each model across users as
+/// well, held to the same rule. See "The platform-wide board" and "The scope of the platform" in
+/// docs/experience.md.
 /// </summary>
 /// <remarks>
-/// The file of these tests takes 3 users and 6 trades as what must contribute, and 3 trades as
-/// the minimum sample. The clock stands at the morning of the tests, and the trades were closed
-/// before it.
+/// The file of these tests takes 3 users and 6 trades as what must contribute, 3 trades as the
+/// minimum sample, and damps by 25. The clock stands at the morning of the tests, and the trades
+/// were closed before it.
 /// </remarks>
 public class BoardPageTests
 {
     private const string Ada = "ada@example.com";
 
-    private const string Board = "/experience/board";
+    private const string Board = ExperienceBrowser.Platform;
+    private const string Former = "/experience/board";
     private const string Gemini = "gemini-test-model";
 
     private const string ByProvider = "The track record of each provider across all users in Demo";
     private const string ByModel = "The track record of each model across all users in Demo";
+    private const string Strengths = "The strength of each model as Strategist across all users in Demo";
+    private const string Slices = "The strength score of each model in each role across all users in Demo";
 
     private const string LeaveForm = "leave-board";
     private const string ReturnForm = "return-to-board";
@@ -39,7 +44,7 @@ public class BoardPageTests
     private static CancellationToken Cancellation => TestContext.Current.CancellationToken;
 
     [Fact]
-    public async Task The_page_shows_the_track_record_of_each_provider_and_of_each_model_across_all_users()
+    public async Task The_scope_shows_the_track_record_and_the_strength_of_each_model_across_all_users()
     {
         using var application = Application();
         using var client = application.CreateClient();
@@ -57,13 +62,16 @@ public class BoardPageTests
 
         var page = await client.PageAsync(Board);
         var read = AgentBrowser.Read(page);
+        var screen = ExperienceBrowser.Open(page);
 
-        Assert.Contains("<title>Platform-wide board</title>", page);
-        Assert.Contains("<h1>Platform-wide board</h1>", page);
+        // It is the experience screen, in the scope of the platform.
+        Assert.Contains("<title>Experience</title>", page);
+        Assert.Equal("Experience", ExperienceBrowser.Said(Assert.Single(screen.QuerySelectorAll("h1"))));
+        Assert.Equal([("Platform", Board, true), ("You", "/experience", false)], ExperienceBrowser.SegmentOf(screen, "x-scope"));
         Assert.Contains("This is how the trades of the agents of all users came out for each AI provider and each model, added up across users.", read);
         Assert.Contains("Every figure is in R: the amount that was risked on a trade", read);
 
-        // The same measures as on the experience screen, of the 6 trades of all three: 4 won,
+        // The same measures as in the scope of the user, of the 6 trades of all three: 4 won,
         // the total is 5 R, and it ran 2, 4, 3, 2, 3.5, 5, so it fell by 2 R at the most.
         Assert.Equal(["Provider", .. ExperienceBrowser.Measures], ExperienceBrowser.ColumnsOf(page, ByProvider));
         Assert.Equal(
@@ -75,24 +83,36 @@ public class BoardPageTests
             [["Claude Test", "Claude", "6", "66.7 percent", "+0.83 R", "+5 R", "3.5", "2 R", "1 hour", "None"]],
             ExperienceBrowser.RowsOf(page, ByModel));
 
-        // It says what it never shows, and when a record is shown, with the numbers of the file.
+        // And the strength of the model across the three, as the Strategist: 6 plans that made
+        // 0.83 R on average, of which 6 of 31 leave 0.16.
+        Assert.True(ExperienceBrowser.HasTable(page, Strengths));
+        Assert.Equal([["Claude Test", "6", "+0.83R average", string.Empty, "+0.16", "6", "67%", "+0.83R"]], ExperienceBrowser.StrengthsOn(screen));
+        Assert.Equal([("0", "100", "Strength +0.16 R from 6 samples")], ExperienceBrowser.BarsOn(screen));
+        Assert.Equal(
+            [["Claude Test", "Claude", "Strategist", "Spot", "1H", "6", "+0.83 R", "+0.16 R"]],
+            ExperienceBrowser.RowsOf(page, Slices));
+
+        // It says whose samples these are, what it never shows, and when a row and a record are
+        // shown, with the numbers of the file.
+        Assert.Contains("Platform-wide sample numbers, with your own agents’ results among them.", read);
+        Assert.Contains("A model has a row here only when at least 3 users and 6 samples contribute to it", read);
         Assert.Contains("The board shows no user, no balance, and no single trade.", read);
         Assert.Contains("A provider or a model has a record here only when at least 3 users and 6 closed trades contribute to it", read);
 
         // And for whom a trade counts, which trades it counts, and what it follows.
-        Assert.Contains("A trade counts once for every model of the team that decided it, and once for every provider of that team.", read);
+        Assert.Contains("A trade counts for the model that held the role of Strategist when its position was opened, and for the provider of that model.", read);
         Assert.Contains("Counted are the trades of all time.", read);
         Assert.Contains("When an agent or an account is deleted, its trades leave the board, and so do the trades of a user who leaves it.", read);
+        Assert.Contains("When an agent or an account is deleted, its calls, its trades, and its shadow trades leave the scores, and so do those of a user who leaves the board.", read);
 
-        // A model leads nowhere: the page of a model is of the reader's own trades. The board
-        // leads to those, and to the catalog.
+        // A model leads nowhere: the page of a model is of the reader's own trades. The scope
+        // leads to those with its segment, and to the catalog.
         Assert.DoesNotContain("/experience/models/", page);
-        Assert.Contains("<a href=\"/experience\">Your own experience records</a>", page);
-        Assert.Contains("<a href=\"/catalog\">Model catalog</a>", page);
+        Assert.Contains(screen.QuerySelectorAll("main a[href='/catalog']"), link => ExperienceBrowser.Said(link) == "Model catalog");
     }
 
     [Fact]
-    public async Task A_record_that_too_few_contribute_to_is_not_on_the_page_at_all()
+    public async Task A_record_and_a_strength_that_too_few_contribute_to_are_not_on_the_page_at_all()
     {
         using var application = Application();
         using var client = application.CreateClient();
@@ -110,28 +130,64 @@ public class BoardPageTests
 
         Assert.Equal(["Claude"], ExperienceBrowser.RowsOf(page, ByProvider).Select(row => row[0]));
         Assert.Equal([StoredAgentRows.TeamModel], ExperienceBrowser.RowsOf(page, ByModel).Select(row => row[0]));
+        Assert.Equal([StoredAgentRows.TeamModel], ExperienceBrowser.StrengthsOn(ExperienceBrowser.Open(page)).Select(row => row[0]));
+        Assert.Equal([StoredAgentRows.TeamModel], ExperienceBrowser.RowsOf(page, Slices).Select(row => row[0]));
 
         // Nothing says that Gemini has trades here: not its name, not its model, and no number
         // of what is left out. It is the content of the page that says none of it: the foot of
         // every page names the four providers, to say that the service is none of theirs
         // (NFR-LEG-4), and says nothing of anyone's trades.
-        var content = Regex.Match(page, "<main[^>]*>(.*?)</main>", RegexOptions.Singleline).Groups[1].Value;
+        var content = DialogMarkup.ContentOf(page);
 
         Assert.Contains(ByProvider, content);
         Assert.DoesNotContain("Gemini", content, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("not counted", page, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Not enough data</span>", page);
 
         // With a choice that leaves too few for anything, the page says so, and has no table.
-        var futures = AgentBrowser.Read(await client.PageAsync($"{Board}?market=futures"));
+        var onFutures = await client.PageAsync($"{Board}&market=futures");
+        var futures = AgentBrowser.Read(onFutures);
 
         Assert.Contains("No provider has a record here in Demo: to none of them do at least 3 users and 6 closed trades contribute.", futures);
         Assert.Contains("No model has a record here in Demo: to none of them do at least 3 users and 6 closed trades contribute.", futures);
-        Assert.False(ExperienceBrowser.HasTable(futures, ByProvider));
-        Assert.False(ExperienceBrowser.HasTable(futures, ByModel));
+        Assert.Equal(2, Regex.Count(futures, "No model has a strength here in Demo: to none of them do at least 3 users and 6 samples contribute\\."));
+        Assert.DoesNotContain("<table", onFutures);
     }
 
     [Fact]
-    public async Task The_page_names_no_user_no_agent_and_no_trade()
+    public async Task A_model_whose_calls_enough_contribute_to_and_whose_trades_too_few_has_a_strength_and_no_number_of_trades()
+    {
+        using var application = Application();
+        using var client = application.CreateClient();
+        await application.RegisterVerifiedAsync(Ada);
+        await client.SignInAsync(Ada);
+
+        var model = await application.GiveModelAsync("claude", StoredAgentRows.TeamModel, Morning);
+
+        // Three users, each with two calls of the model as the Market Analyst, all right. Only
+        // one of them has closed a trade with it.
+        var contributors = await application.GiveContributorsAsync(users: 3, tradesEach: 0, Morning.AddHours(-3), BoardContributors.TeamOf(model));
+
+        foreach (var (user, agent) in contributors)
+        {
+            await application.GiveCallsAsync(user.Id, agent, Role.MarketAnalyst, model, Morning.AddHours(-5), matched: 2);
+        }
+
+        await application.GiveTradesAsync(contributors[0].User.Id, contributors[0].AgentId, count: 2, Morning.AddHours(-2), BoardContributors.TeamOf(model));
+
+        var page = await client.PageAsync($"{Board}&role=market-analyst");
+
+        // The six calls are a row: 50 points above a half, of which 6 of 31 leave 9.7. The two
+        // trades of one user are no record, so the row says neither them nor how many they are.
+        Assert.Equal(
+            [[StoredAgentRows.TeamModel, "6", "100.0% hit rate", string.Empty, "+9.7", "Not shown"]],
+            ExperienceBrowser.StrengthsOn(ExperienceBrowser.Open(page)));
+        Assert.Contains("No provider has a record here in Demo", AgentBrowser.Read(page));
+        Assert.DoesNotContain("2 closed trades", AgentBrowser.Read(page));
+    }
+
+    [Fact]
+    public async Task The_scope_names_no_user_no_agent_and_no_trade()
     {
         using var application = Application();
         using var client = application.CreateClient();
@@ -144,7 +200,7 @@ public class BoardPageTests
 
         Assert.Equal(6, trades.Count);
 
-        foreach (var query in new[] { string.Empty, "?mode=demo", "?mode=live", "?role=strategist&market=spot&timeframe=1H&period=7" })
+        foreach (var query in new[] { string.Empty, "&mode=demo", "&mode=live", "&role=risk-manager&market=spot&tf=1H&period=7" })
         {
             var page = await client.PageAsync(Board + query);
 
@@ -166,7 +222,7 @@ public class BoardPageTests
     }
 
     [Fact]
-    public async Task The_page_shows_one_mode_says_why_and_leads_to_the_other_with_no_number_of_trades()
+    public async Task The_scope_shows_one_mode_and_leads_to_the_other_with_no_number_of_trades()
     {
         using var application = Application();
         using var client = application.CreateClient();
@@ -185,35 +241,38 @@ public class BoardPageTests
         var page = await client.PageAsync(Board);
         var read = AgentBrowser.Read(page);
 
-        // Told no mode, it shows Demo, as a badge, says why, and leads to Live.
-        Assert.Contains("Mode: <span class=\"mode-badge mode-demo\">Demo</span>", page);
-        Assert.Contains("These are the results of all users in Demo: Live has no record that enough users and trades contribute to.", read);
+        // Told no mode, it shows Demo, which its segment says, and leads to Live.
+        Assert.Equal(
+            [("Demo", Board, true), ("Live", $"{Board}&mode=live", false)],
+            ExperienceBrowser.SegmentOf(ExperienceBrowser.Open(page), "x-mode"));
         Assert.Contains("Results in Demo and results in Live are never added up.", read);
-        Assert.Contains("<a href=\"/experience/board?mode=live\">Show the results of all users in Live</a>", page);
         Assert.Equal(["6"], ExperienceBrowser.RowsOf(page, ByProvider).Select(row => row[1]));
 
         // Asked for Live, it shows Live, which has nothing to show, and does not say that two
-        // trades are there: the only numbers of trades on the page are what must contribute.
-        var live = await client.PageAsync($"{Board}?mode=live");
+        // trades are there: the only numbers of trades on the page are what must contribute,
+        // and what a small sample is.
+        var live = await client.PageAsync($"{Board}&mode=live");
         var readLive = AgentBrowser.Read(live);
 
-        Assert.Contains("Mode: <span class=\"mode-badge mode-live\">Live</span>", live);
-        Assert.Contains("These are the results of all users in Live, which you chose.", readLive);
-        Assert.Contains("<a href=\"/experience/board?mode=demo\">Show the results of all users in Demo</a>", live);
+        Assert.Equal(
+            [("Demo", Board, false), ("Live", $"{Board}&mode=live", true)],
+            ExperienceBrowser.SegmentOf(ExperienceBrowser.Open(live), "x-mode"));
         Assert.Contains("No provider has a record here in Live", readLive);
+        Assert.Contains("No model has a strength here in Live", readLive);
         Assert.DoesNotContain("2 closed trades", readLive);
         Assert.DoesNotContain("1 closed trade", readLive);
+        Assert.DoesNotContain("<table", live);
 
-        // The filter is in the address, as on the experience screen, and a link keeps it.
-        var chosen = await client.PageAsync($"{Board}?role=risk-manager&market=spot&timeframe=1H&mode=demo&period=30");
+        // The choices are in the address, as in the scope of the user, and a link keeps them.
+        var address = "/experience?role=risk-manager&scope=platform&market=spot&tf=1H&period=30";
+        var chosen = await client.PageAsync(address);
 
-        Assert.Equal("risk-manager", ExperienceBrowser.ChosenIn(chosen, "role"));
         Assert.Equal("spot", ExperienceBrowser.ChosenIn(chosen, "market"));
-        Assert.Equal("1H", ExperienceBrowser.ChosenIn(chosen, "timeframe"));
-        Assert.Equal("demo", ExperienceBrowser.ChosenIn(chosen, "mode"));
+        Assert.Equal("1H", ExperienceBrowser.ChosenIn(chosen, "tf"));
         Assert.Equal("30", ExperienceBrowser.ChosenIn(chosen, "period"));
-        Assert.Contains("<form method=\"get\" action=\"/experience/board\"", chosen);
-        Assert.Contains("href=\"/experience/board?role=risk-manager&amp;market=spot&amp;timeframe=1H&amp;mode=live&amp;period=30\"", chosen);
+        Assert.Equal(
+            [("Demo", address, true), ("Live", "/experience?role=risk-manager&scope=platform&mode=live&market=spot&tf=1H&period=30", false)],
+            ExperienceBrowser.SegmentOf(ExperienceBrowser.Open(chosen), "x-mode"));
         Assert.Contains("A trade counts for the model that held the role of Risk Manager when its position was opened", AgentBrowser.Read(chosen));
         Assert.Equal(["6"], ExperienceBrowser.RowsOf(chosen, ByProvider).Select(row => row[1]));
     }
@@ -231,14 +290,15 @@ public class BoardPageTests
         await client.SignInAsync(user.Email);
 
         // The third of the three reads the board, which their trades are counted on.
-        const string address = "/experience/board?market=spot";
+        const string address = "/experience?scope=platform&market=spot";
 
         var page = await client.PageAsync(address);
         var read = AgentBrowser.Read(page);
 
-        Assert.Contains("<h2 id=\"board-contribution\">Your trades on the board</h2>", page);
+        Assert.Equal("Your trades on the board", ExperienceBrowser.Said(ExperienceBrowser.Open(page).QuerySelector("main h2#board-contribution")));
         Assert.Contains("The closed trades of your agents are counted on the board: in records like the ones here, and never under your name.", read);
         Assert.Contains("Leaving the board changes nothing of your own experience records, and you still see the board.", read);
+        Assert.Contains("Platform-wide sample numbers, with your own agents’ results among them.", read);
         Assert.Equal(["Leave the board"], ButtonsOn(page));
         Assert.Equal(["6"], ExperienceBrowser.RowsOf(page, ByProvider).Select(row => row[1]));
 
@@ -258,8 +318,10 @@ public class BoardPageTests
         // which is not shown.
         Assert.False(await application.BoardContribution.OfUserAsync(user.Id, Cancellation));
         Assert.Contains("You have left the board: none of your trades is counted in it.", read);
+        Assert.Contains("Platform-wide sample numbers. Your own agents’ results are not among them: you have left the board.", read);
         Assert.Equal(["Count my trades on the board again"], ButtonsOn(page));
         Assert.False(ExperienceBrowser.HasTable(page, ByProvider));
+        Assert.False(ExperienceBrowser.HasTable(page, Strengths));
         Assert.Contains("No provider has a record here in Demo", read);
 
         // Their own records are as they were.
@@ -287,6 +349,9 @@ public class BoardPageTests
         Assert.True(await application.BoardContribution.OfUserAsync(user.Id, Cancellation));
         Assert.Equal(["Leave the board"], ButtonsOn(page));
         Assert.Equal(["6"], ExperienceBrowser.RowsOf(page, ByProvider).Select(row => row[1]));
+
+        // The scope of the user has no such form: the choice is made where the board is.
+        Assert.Empty(ButtonsOn(await client.PageAsync(ExperienceBrowser.Screen)));
     }
 
     [Fact]
@@ -329,32 +394,75 @@ public class BoardPageTests
         Assert.Equal(["optedOutAt"], left.EnumerateObject().Select(member => member.Name));
         Assert.Equal(Morning.AddMinutes(10), left.GetProperty("optedOutAt").GetDateTimeOffset());
 
-        // The account page says where the choice is made, and that it is in the download.
+        // The account page says where the choice is made, and that it is in the download: its
+        // link leads to the scope of the platform.
         var account = await client.PageAsync("/account");
+        var link = Assert.Single(ExperienceBrowser.Open(account).QuerySelectorAll("main a"), found => ExperienceBrowser.Said(found) == "platform-wide board");
 
-        Assert.Contains("<a href=\"/experience/board\">platform-wide board</a>", account);
+        Assert.Equal(Board, (await client.OpenAsync(link.GetAttribute("href")!)).Address);
         Assert.Contains("Whether you left it is stored with your account, and is in a download.", AgentBrowser.Read(account));
     }
 
     [Fact]
-    public async Task The_experience_screen_leads_to_the_board_with_its_filter()
+    public async Task The_segment_of_the_scope_leads_from_each_scope_to_the_other_with_the_same_choices()
     {
         using var application = Application();
         using var client = application.CreateClient();
         await application.RegisterVerifiedAsync(Ada);
         await client.SignInAsync(Ada);
 
-        Assert.Contains(
-            "<a href=\"/experience/board\">Platform-wide board: how the trades of all users came out</a>",
-            await client.PageAsync(ExperienceBrowser.Screen));
-        Assert.Contains(
-            "<a href=\"/experience/board?market=futures&amp;period=30\">Platform-wide board: how the trades of all users came out</a>",
-            await client.PageAsync($"{ExperienceBrowser.Screen}?market=futures&period=30"));
+        Assert.Equal(
+            [("Platform", Board, false), ("You", "/experience", true)],
+            ExperienceBrowser.SegmentOf(ExperienceBrowser.Open(await client.PageAsync(ExperienceBrowser.Screen)), "x-scope"));
+        Assert.Equal(
+            [("Platform", "/experience?scope=platform&market=futures&period=30", false), ("You", "/experience?market=futures&period=30", true)],
+            ExperienceBrowser.SegmentOf(ExperienceBrowser.Open(await client.PageAsync($"{ExperienceBrowser.Screen}?market=futures&period=30")), "x-scope"));
 
-        // And the board leads back, with the same choices.
-        Assert.Contains(
-            "<a href=\"/experience?market=futures&amp;period=30\">Your own experience records</a>",
-            await client.PageAsync($"{Board}?market=futures&period=30"));
+        // And the scope of the platform leads back, with the same choices.
+        Assert.Equal(
+            [("Platform", "/experience?scope=platform&market=futures&period=30", true), ("You", "/experience?market=futures&period=30", false)],
+            ExperienceBrowser.SegmentOf(ExperienceBrowser.Open(await client.PageAsync($"{Board}&market=futures&period=30")), "x-scope"));
+    }
+
+    [Fact]
+    public async Task The_address_that_the_board_had_leads_to_the_scope_for_good_with_the_choices_that_it_made()
+    {
+        using var application = Application();
+        using var client = application.CreateClientThatStays();
+        await application.RegisterVerifiedAsync(Ada);
+        await client.SignInAsync(Ada);
+
+        // The board was a page of its own. A link to it that was kept is answered that it has
+        // moved for good, to the scope of the platform.
+        foreach (var (was, now) in new[]
+                 {
+                     (Former, Board),
+                     ($"{Former}?mode=live&period=30", $"{Board}&mode=live&period=30"),
+
+                     // The timeframe had another name in its address.
+                     ($"{Former}?role=risk-manager&market=spot&timeframe=1H&mode=demo&period=30", $"{Board}&role=risk-manager&mode=demo&market=spot&tf=1H&period=30"),
+                 })
+        {
+            using var answer = await client.GetAsync(was, Cancellation);
+
+            Assert.Equal(HttpStatusCode.MovedPermanently, answer.StatusCode);
+            Assert.Equal(now, answer.Headers.Location!.OriginalString);
+
+            // And the scope is there, with those choices.
+            using var there = await client.GetAsync(now, Cancellation);
+
+            Assert.Equal(HttpStatusCode.OK, there.StatusCode);
+            Assert.Equal(
+                ("Platform", true),
+                ExperienceBrowser.SegmentOf(ExperienceBrowser.Open(await there.Content.ReadAsStringAsync(Cancellation)), "x-scope").Select(scope => (scope.Says, scope.Shown)).First());
+        }
+
+        // An address of it that named what there is not leads to no page.
+        using var moved = await client.GetAsync($"{Former}?mode=both", Cancellation);
+        using var nowhere = await client.GetAsync(moved.Headers.Location!.OriginalString, Cancellation);
+
+        Assert.Equal(HttpStatusCode.MovedPermanently, moved.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, nowhere.StatusCode);
     }
 
     [Theory]
@@ -363,6 +471,7 @@ public class BoardPageTests
     [InlineData("market=1")]
     [InlineData("period=31")]
     [InlineData("role=strategist&role=risk-manager")]
+    [InlineData("scope=platform")]
     public async Task An_address_that_names_a_choice_which_there_is_not_is_not_found(string query)
     {
         using var application = Application();
@@ -370,7 +479,8 @@ public class BoardPageTests
         await application.RegisterVerifiedAsync(Ada);
         await client.SignInAsync(Ada);
 
-        using var answer = await client.GetAsync($"{Board}?{query}", Cancellation);
+        // The last of these names the scope twice.
+        using var answer = await client.GetAsync($"{Board}&{query}", Cancellation);
 
         // Nothing else is shown in its place: neither Demo for a mode that there is not, nor
         // every trade for a period that there is not.
@@ -380,6 +490,7 @@ public class BoardPageTests
     [Theory]
     [InlineData("/experience/board")]
     [InlineData("/experience/board?mode=live&period=30")]
+    [InlineData("/experience?scope=platform")]
     public async Task A_visitor_who_opens_the_board_is_sent_to_sign_in(string page)
     {
         using var application = Application();
@@ -390,7 +501,7 @@ public class BoardPageTests
 
         Assert.Equal($"{SessionAuthentication.SignInPath}?returnUrl={Uri.EscapeDataString(page)}", address);
         Assert.Contains("<h1>Sign in</h1>", shown);
-        Assert.DoesNotContain("Platform-wide board", shown);
+        Assert.DoesNotContain("Platform-wide", shown);
     }
 
     /// <summary>The application, with numbers that a test reaches with a few users and trades.</summary>
@@ -404,18 +515,14 @@ public class BoardPageTests
                 .With("Experience:Board:MinTrades", 6));
 
     /// <summary>
-    /// What the buttons of the forms that change something say, in the order of the page. The
-    /// filter is a form that asks for a page, and the bar at the top has a form of its own.
+    /// What the buttons of the forms that change something say, in the order of the page: those
+    /// of the content of the page. The choices of the screen are forms that ask for a page, and
+    /// the frame has forms of its own.
     /// </summary>
-    private static IReadOnlyList<string> ButtonsOn(string page)
-    {
-        var section = page[page.IndexOf("<h2 id=\"board-contribution\">", StringComparison.Ordinal)..];
-
-        return
-        [
-            .. System.Text.RegularExpressions.Regex
-                .Matches(section, "<form method=\"post\".*?<button type=\"submit\">(.*?)</button>", System.Text.RegularExpressions.RegexOptions.Singleline)
-                .Select(button => WebUtility.HtmlDecode(button.Groups[1].Value)),
-        ];
-    }
+    private static IReadOnlyList<string> ButtonsOn(string page) =>
+    [
+        .. ExperienceBrowser.Open(page)
+            .QuerySelectorAll("main form[method='post'] button[type='submit']")
+            .Select(ExperienceBrowser.Said),
+    ];
 }

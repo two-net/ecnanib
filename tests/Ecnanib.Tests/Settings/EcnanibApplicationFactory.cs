@@ -1,7 +1,11 @@
 using System.Net;
+using Ecnanib.ExchangeGateway;
 using Ecnanib.Platform.BackgroundWork;
+using Ecnanib.Shared;
+using Ecnanib.Tests.Markets;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
@@ -296,6 +300,11 @@ public sealed class EcnanibApplicationFactory : WebApplicationFactory<Program>
         }
     }
 
+    /// <summary>Whether a configuration names an address of the market streams of Binance, for any market in any environment.</summary>
+    private static bool NamesAStream(IConfiguration configuration) =>
+        Enum.GetValues<Market>().Any(market => Enum.GetValues<TradingMode>().Any(mode =>
+            !string.IsNullOrWhiteSpace(configuration[$"Binance:{market}:{mode}:StreamUrl"])));
+
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.UseContentRoot(_contentRoot);
@@ -306,6 +315,20 @@ public sealed class EcnanibApplicationFactory : WebApplicationFactory<Program>
             // gets no answer, as from a host that is down. A test that needs an answer puts a
             // handler of its own behind the client by its name, which comes after this.
             services.ConfigureHttpClientDefaults(http => http.ConfigurePrimaryHttpMessageHandler(() => new NoNetwork()));
+
+            // The strip of every page follows the market streams of Binance, which are no client
+            // of the host's factory: they open a connection of their own. So the application of
+            // a test has a market watch that hears nothing, as from streams that are not there,
+            // unless the test is about the streams: its file then names an address of them, or
+            // the test asks for them by RealMarketStreams. A test that shows prices on a page
+            // puts a watch of its own in, which comes after this.
+            var streams = services.Single(service => service.ServiceType == typeof(IExchangeMarketWatch));
+
+            services.Remove(streams);
+            services.AddSingleton(provider =>
+                provider.GetService<RealMarketStreams>() is not null || NamesAStream(provider.GetRequiredService<IConfiguration>())
+                    ? (IExchangeMarketWatch)ActivatorUtilities.CreateInstance(provider, streams.ImplementationType!)
+                    : new QuietMarketWatch());
 
             // The job that reads Binance's clocks is due as the background work starts, and calls
             // Binance without being asked. In a test of something else that is a call to a host

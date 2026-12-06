@@ -2,236 +2,333 @@
 @attribute [Authorize]
 @using Ecnanib.Accounts
 @using Ecnanib.Agents
+@using Ecnanib.Catalog
 @using Ecnanib.DecisionEngine
 @using Ecnanib.Platform.LiveUpdates
 @using Ecnanib.Shared
 @inject IStoredAgents Agents
 @inject IRecordedCycles Cycles
+@inject ICatalogModels Models
 @inject ILiveSignals Live
 @inject NavigationManager Navigation
 
 @*
     Rendered on the server for each request. The page shows one cycle of an
-    agent of the user as a timeline (FR-CYC-10): the close of its candle, its start, the summary of
-    its data package, every call of a role with what it answered, what the Risk Guard made of the
-    plan with the outcome of every rule, the orders that the cycle placed, or why it placed none,
-    and how it ended. Each entry says when it happened, to the second, and everything is explained
-    in plain language (NFR-USA-2). An outcome is said as words, and does not rely on a colour. The
-    page has no form: a user reads the record of a cycle, and changes none. The badge of the mode
-    of the agent is under the heading, and the cycle says the mode it ran in (FR-UI-3, FR-BIN-11).
-    A test cycle, which its user ran, says so under the heading, and that it placed no orders
-    (FR-CYC-12). It is run at any time after the close of its candle, so its entries say how long
-    after its start they happened. An order is shown as it is now, so the page follows what the
-    agent holds (FR-NTF-2): when an order of the agent changes, the page asks for itself again.
-    Nothing is written to it over its connection. See docs/live-updates.md. Its texts are in
-    CyclePages.
+    agent of the user as a timeline (FR-CYC-10): how it ended, the close of its candle, its
+    start, the summary of its data package, every call of a role with what it answered, what the
+    Risk Guard made of the plan with the outcome of every rule, the orders that the cycle placed,
+    or why it placed none, and its end. Each part says when it happened, to the second, and
+    everything is explained in plain language (NFR-USA-2). An outcome is said as words, and does
+    not rely on a colour. The page has no form: a user reads the record of a cycle, and changes
+    none. The badge of the mode of the agent stands beside the heading, and the cycle says the
+    mode it ran in (FR-UI-3, FR-BIN-11). A test cycle, which its user ran, says so first, and
+    that it placed no orders (FR-CYC-12). It is run at any time after the close of its candle, so
+    its parts say how long after its start they happened. An order is shown as it is now, so the
+    page follows what the agent holds (FR-NTF-2): when an order of the agent changes, the page
+    asks for itself again. Nothing is written to it over its connection, and what pauses that
+    is in the frame of every page. See docs/live-updates.md. Its texts are in CyclePages.
 *@
 
 @if (_agent is not null && _cycle is not null)
 {
     <PageTitle>@CyclePages.TimelineTitleOf(_agent.Name)</PageTitle>
 
-    <h1>@CyclePages.TimelineTitleOf(_agent.Name)</h1>
+    <PageHead Sub="@CyclePages.TimelineExplained">
+        <Crumb>
+            <a href="@WebUiModule.AgentsPath">@Screens.Agents.Name</a> / <a href="@WebUiModule.AgentStatePath(_agent.Id)">@_agent.Name</a> / <a href="@WebUiModule.AgentCyclesPath(_agent.Id)">@CyclePages.Crumb</a>
+        </Crumb>
+        <Heading>
+            <div class="row">
+                <h1>@CyclePages.TimelineTitleOf(_agent.Name)</h1>
+                <ModeBadge Mode="@_agent.Mode" />
+            </div>
+        </Heading>
+        <ChildContent>
+            <a class="btn" href="@WebUiModule.AgentRiskChecksPath(_agent.Id)">@RiskCheckPages.Link</a>
+        </ChildContent>
+    </PageHead>
 
-    <p>@CyclePages.ModeLabel <ModeBadge Mode="@_agent.Mode" /> @AgentPages.TradesIn(_agent.Mode)</p>
+    <div class="stack">
+        @* How the cycle ended, in a word beside the heading and in plain language under it. *@
+        <section class="panel">
+            <div class="panel-h">
+                <h2>@CyclePages.OutcomeHeading</h2>
 
-    @* That the page follows what changes, with what pauses it: see LivePause (NFR-USA-1). *@
-    <LivePause />
+                <div class="row g-6">
+                    @if (IsTest)
+                    {
+                        <span class="chip">@CyclePages.Describe(_cycle.Kind)</span>
+                    }
 
-    @if (IsTest)
-    {
-        <p class="cycle-kind cycle-kind-test"><strong>@CyclePages.TestLabel</strong> @CyclePages.TestCycleRan</p>
-    }
+                    <span class="@CyclePages.ChipClassOf(_cycle.Outcome)">@CyclePages.Describe(_cycle.Outcome)</span>
+                </div>
+            </div>
 
-    <p>
-        @CyclePages.TimelineOf(Times.At(_cycle.ClosedAt)) <ModeBadge Mode="@_cycle.Mode" />. @CyclePages.OutcomeLabel
-        <strong class="cycle-outcome cycle-@(_cycle.Outcome.ToString().ToLowerInvariant())">@CyclePages.Describe(_cycle.Outcome)</strong>.
-        @CyclePages.Explain(_cycle.Outcome, _cycle.Kind)
-    </p>
-
-    <p>@CyclePages.TimelineExplained</p>
-
-    @* It is a list also where its look hides the numbers: a screen reader says how many entries it has. *@
-    <ol class="timeline" role="list">
-        @foreach (var entry in _entries)
-        {
-            <li class="timeline-entry timeline-@entry.Kind">
-                @if (entry.Timed)
+            <div class="panel-b stack g-10">
+                @if (IsTest)
                 {
-                    <p class="timeline-time">@Times.AtSecond(entry.At), @After(entry)</p>
+                    <div class="note">
+                        <Icon Of="IconName.Info" />
+                        <span><strong>@CyclePages.TestLabel</strong> @CyclePages.TestCycleRan</span>
+                    </div>
                 }
 
-                @switch (entry.What)
-                {
-                    case Closed:
-                        <h2>@CyclePages.CandleClosedHeading</h2>
+                <p>@CyclePages.TimelineOf(Times.At(_cycle.ClosedAt)) <ModeBadge Mode="@_cycle.Mode" />. @CyclePages.Explain(_cycle.Outcome, _cycle.Kind)</p>
+            </div>
+        </section>
 
-                        <p>
-                            @(_cycle.DataPackage is { } closed
-                                ? CyclePages.CandleClosed(closed)
-                                : CyclePages.CandleOfCycleClosed)
-                            @(IsTest
-                                ? CyclePages.TestDecidesOnClosedCandles
-                                : CyclePages.DecidesOnClosedCandles)
-                        </p>
+        @* What happened, in the order it happened. The calls that follow one another stand together, and so do the orders. *@
+        @foreach (var part in _parts)
+        {
+            var entry = part[0];
 
-                        break;
-
-                    case Started:
-                        @if (IsTest)
-                        {
-                            <h2>@CyclePages.TestStartedHeading</h2>
-
-                            <p>@CyclePages.TestStarted</p>
-                        }
-                        else
-                        {
-                            <h2>@CyclePages.StartedHeading</h2>
-
-                            <p>@CyclePages.Started</p>
-                        }
-
-                        break;
-
-                    case DataPackageSummary package:
-                        <h2 id="package-heading">@CyclePages.PackageHeading</h2>
-
-                        <p>@CyclePages.PackageExplained</p>
-
-                        <p class="package-agent">@CyclePages.Says(package)</p>
-
-                        <p class="package-limits">@CyclePages.Limits(package)</p>
-
-                        @* The table scrolls by itself on a narrow screen, also by keyboard, as the list of agents does. *@
-                        <div class="agents package-series" role="region" aria-labelledby="package-heading" tabindex="0">
-                            <table>
-                                <caption>@CyclePages.PackageCaption</caption>
-                                <thead>
-                                    <tr>
-                                        <th scope="col">@CyclePages.LatestCloseHeading</th>
-                                        @foreach (var series in package.Series)
-                                        {
-                                            <th scope="col">@CyclePages.CandlesOf(series.Timeframe)</th>
-                                        }
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    @foreach (var (name, value) in Measures)
-                                    {
-                                        <tr>
-                                            <th scope="row">@name</th>
-                                            @foreach (var series in package.Series)
-                                            {
-                                                <td>@value(series, Times)</td>
-                                            }
-                                        </tr>
-                                    }
-                                </tbody>
-                            </table>
+            @switch (entry.What)
+            {
+                case Closed:
+                    <section class="panel">
+                        <div class="panel-h">
+                            <h2>@CyclePages.CandleClosedHeading</h2>
+                            <span class="fine">@Times.AtSecond(entry.At), @After(entry)</span>
                         </div>
 
-                        @if (package.Orders.Count == 0)
-                        {
-                            <p class="package-orders">@CyclePages.NoOpenOrders</p>
-                        }
-                        else
-                        {
-                            <p class="package-orders">@CyclePages.OpenOrdersLabel</p>
+                        <div class="panel-b">
+                            <p>
+                                @(_cycle.DataPackage is { } closed
+                                    ? CyclePages.CandleClosed(closed)
+                                    : CyclePages.CandleOfCycleClosed)
+                                @(IsTest
+                                    ? CyclePages.TestDecidesOnClosedCandles
+                                    : CyclePages.DecidesOnClosedCandles)
+                            </p>
+                        </div>
+                    </section>
 
-                            <ul>
-                                @foreach (var resting in package.Orders)
+                    break;
+
+                case Started:
+                    <section class="panel">
+                        <div class="panel-h">
+                            <h2>@(IsTest ? CyclePages.TestStartedHeading : CyclePages.StartedHeading)</h2>
+                            <span class="fine">@Times.AtSecond(entry.At), @After(entry)</span>
+                        </div>
+
+                        <div class="panel-b">
+                            <p>@(IsTest ? CyclePages.TestStarted : CyclePages.Started)</p>
+                        </div>
+                    </section>
+
+                    break;
+
+                case DataPackageSummary package:
+                    <section class="panel">
+                        <div class="panel-h">
+                            <h2 id="package-heading">@CyclePages.PackageHeading</h2>
+                            <span class="fine">@Times.AtSecond(entry.At), @After(entry)</span>
+                        </div>
+
+                        <div class="panel-b stack g-10">
+                            <p class="mut">@CyclePages.PackageExplained</p>
+
+                            <p>@CyclePages.Says(package)</p>
+
+                            <p>@CyclePages.Limits(package)</p>
+
+                            @if (package.Orders.Count == 0)
+                            {
+                                <p>@CyclePages.NoOpenOrders</p>
+                            }
+                            else
+                            {
+                                <div>
+                                    <p class="mb-6">@CyclePages.OpenOrdersLabel</p>
+
+                                    <ul class="gl one">
+                                        @foreach (var resting in package.Orders)
+                                        {
+                                            <li><RuleMark Holds="null" /><div>@CyclePages.Says(resting)</div></li>
+                                        }
+                                    </ul>
+                                </div>
+                            }
+
+                            @if (package.Futures is { } futures)
+                            {
+                                <p>@CyclePages.Says(futures, Times)</p>
+                            }
+                        </div>
+
+                        @* The candles and the indicators, folded away under what the package says in sentences. *@
+                        <details class="tv">
+                            <summary>@CyclePages.ShowPackageTable</summary>
+
+                            @* The table scrolls by itself on a narrow screen, also by keyboard. *@
+                            <div class="tblw" role="region" aria-labelledby="package-heading" tabindex="0">
+                                <table class="tbl">
+                                    <caption class="visually-hidden">@CyclePages.PackageCaption</caption>
+                                    <thead>
+                                        <tr>
+                                            <th scope="col">@CyclePages.LatestCloseHeading</th>
+                                            @foreach (var series in package.Series)
+                                            {
+                                                <th scope="col" class="r">@CyclePages.CandlesOf(series.Timeframe)</th>
+                                            }
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        @foreach (var (name, value) in Measures)
+                                        {
+                                            <tr>
+                                                <th scope="row">@name</th>
+                                                @foreach (var series in package.Series)
+                                                {
+                                                    <td class="r mono">@value(series, Times)</td>
+                                                }
+                                            </tr>
+                                        }
+                                    </tbody>
+                                </table>
+                            </div>
+                        </details>
+                    </section>
+
+                    break;
+
+                case NoPackage:
+                    <section class="panel">
+                        <div class="panel-h">
+                            <h2>@CyclePages.PackageHeading</h2>
+                        </div>
+
+                        <div class="panel-b">
+                            <p>@CyclePages.NoPackage(_cycle.Outcome)</p>
+                        </div>
+                    </section>
+
+                    break;
+
+                case RoleCallView:
+                    <section class="panel">
+                        <div class="panel-h">
+                            <h2>@CyclePages.TeamHeading</h2>
+                        </div>
+
+                        <div class="panel-b">
+                            <div class="rcards">
+                                @foreach (var called in part)
                                 {
-                                    <li>@CyclePages.Says(resting)</li>
+                                    var call = (RoleCallView)called.What;
+
+                                    <div class="rcard">
+                                        <h3>
+                                            @if (_providers.TryGetValue(call.ProviderName, out var provider))
+                                            {
+                                                <ProviderChip Provider="@provider" Model="@AgentPages.NameOf(call.ModelIdentifier, call.ModelName)" Small="true" />
+                                            }
+
+                                            @CyclePages.Title(call)
+                                        </h3>
+
+                                        <p class="fine">@Times.AtSecond(called.At), @After(called)</p>
+
+                                        <p class="fine">@AgentPages.Describe(call.Role).Job @CyclePages.CalledWith(call) @CyclePages.Usage(call)</p>
+
+                                        @* How it ended and what it answered, as the screen of the agent shows it too. *@
+                                        <RoleCallAnswer Call="@call" />
+
+                                        @if (call.Templates.Count > 0)
+                                        {
+                                            <p class="fine">@CyclePages.ComposedFrom(call.Templates)</p>
+                                        }
+                                    </div>
+                                }
+                            </div>
+                        </div>
+                    </section>
+
+                    break;
+
+                case RiskCheckView check:
+                    var heading = $"check-{entry.Number}-heading";
+
+                    <section class="panel">
+                        <div class="panel-h">
+                            <h2 id="@heading">@CyclePages.CheckHeading(check.Action)</h2>
+
+                            <div class="row g-6-12">
+                                <span class="fine">@Times.AtSecond(entry.At), @After(entry)</span>
+                                <span class="@RiskCheckPages.ChipClassOf(check.Verdict)">@RiskCheckPages.Describe(check.Verdict)</span>
+                            </div>
+                        </div>
+
+                        <div class="panel-b stack g-10">
+                            <p>@RiskCheckPages.Explain(check)</p>
+
+                            <RiskCheckRules Check="@check" LabelledBy="@heading" />
+                        </div>
+                    </section>
+
+                    break;
+
+                case CycleOrderView:
+                    <section class="panel">
+                        <div class="panel-h">
+                            <h2>@CyclePages.OrdersHeading</h2>
+                        </div>
+
+                        <div class="panel-b">
+                            <ul class="gl one g-10">
+                                @foreach (var placed in part)
+                                {
+                                    var order = (CycleOrderView)placed.What;
+
+                                    <li>
+                                        @* The line says in words what has become of the order: the mark adds nothing to them. *@
+                                        <RuleMark Holds="@CyclePages.MarkOf(order.Status)" />
+
+                                        <div>
+                                            @CyclePages.Describe(order.Purpose)
+                                            <span class="blk">@CyclePages.Says(order)</span>
+                                            <span class="blk"><strong>@CyclePages.Describe(order.Status)</strong>, @CyclePages.AsItIsNow. @CyclePages.Became(order)</span>
+                                            <span class="blk">@CyclePages.Identifiers(order)</span>
+                                            <span class="blk">@Times.AtSecond(placed.At), @After(placed)</span>
+                                        </div>
+                                    </li>
                                 }
                             </ul>
-                        }
+                        </div>
+                    </section>
 
-                        @if (package.Futures is { } futures)
-                        {
-                            <p class="package-futures">@CyclePages.Says(futures, Times)</p>
-                        }
+                    break;
 
-                        break;
+                case NoOrder:
+                    <section class="panel">
+                        <div class="panel-h">
+                            <h2>@CyclePages.NoOrderHeading</h2>
+                        </div>
 
-                    case NoPackage:
-                        <h2>@CyclePages.PackageHeading</h2>
+                        <div class="panel-b">
+                            <p>@CyclePages.NoOrder(_cycle)</p>
+                        </div>
+                    </section>
 
-                        <p>@CyclePages.NoPackage(_cycle.Outcome)</p>
+                    break;
 
-                        break;
+                case Ended:
+                    <section class="panel">
+                        <div class="panel-h">
+                            <h2>@CyclePages.EndedHeading(_cycle.Kind, _cycle.Outcome)</h2>
+                            <span class="fine">@Times.AtSecond(entry.At), @After(entry)</span>
+                        </div>
 
-                    case RoleCallView call:
-                        <h2>@CyclePages.Title(call)</h2>
+                        <div class="panel-b">
+                            <p>@CyclePages.Explain(_cycle.Outcome, _cycle.Kind) @CyclePages.RanFor(_cycle.EndedAt - _cycle.StartedAt)</p>
+                        </div>
+                    </section>
 
-                        <p>@AgentPages.Describe(call.Role).Job @CyclePages.CalledWith(call)</p>
-
-                        @* How it ended and what it answered, as the screen of the agent shows it too. *@
-                        <RoleCallAnswer Call="@call" />
-
-                        <p class="call-usage">@CyclePages.Usage(call)</p>
-
-                        @if (call.Templates.Count > 0)
-                        {
-                            <p class="call-templates">@CyclePages.ComposedFrom(call.Templates)</p>
-                        }
-
-                        break;
-
-                    case RiskCheckView check:
-                        var heading = $"check-{entry.Number}-heading";
-
-                        <h2 id="@heading">@CyclePages.CheckHeading(check.Action)</h2>
-
-                        <p>
-                            <strong class="guard-verdict">@RiskCheckPages.Describe(check.Verdict)</strong>.
-                            @RiskCheckPages.Explain(check)
-                        </p>
-
-                        <RiskCheckRules Check="@check" LabelledBy="@heading" />
-
-                        break;
-
-                    case CycleOrderView order:
-                        <h2>@CyclePages.Describe(order.Purpose)</h2>
-
-                        <p>@CyclePages.Says(order)</p>
-
-                        <p>
-                            <strong class="order-status">@CyclePages.Describe(order.Status)</strong>, @CyclePages.AsItIsNow.
-                            @CyclePages.Became(order)
-                        </p>
-
-                        <p class="order-ids">@CyclePages.Identifiers(order)</p>
-
-                        break;
-
-                    case NoOrder:
-                        <h2>@CyclePages.NoOrderHeading</h2>
-
-                        <p class="no-order">@CyclePages.NoOrder(_cycle)</p>
-
-                        break;
-
-                    case Ended:
-                        <h2>@CyclePages.EndedHeading(_cycle.Kind, _cycle.Outcome)</h2>
-
-                        <p>@CyclePages.Explain(_cycle.Outcome, _cycle.Kind) @CyclePages.RanFor(_cycle.EndedAt - _cycle.StartedAt)</p>
-
-                        break;
-                }
-            </li>
+                    break;
+            }
         }
-    </ol>
-
-    <p><a href="@WebUiModule.AgentCyclesPath(_agent.Id)">@CyclePages.Link</a></p>
-
-    <p><a href="@WebUiModule.AgentStatePath(_agent.Id)">@CyclePages.StateLink</a></p>
-
-    <p><a href="@WebUiModule.AgentRiskChecksPath(_agent.Id)">@RiskCheckPages.Link</a></p>
-
-    <p><a href="@WebUiModule.AgentPath(_agent.Id)">@CyclePages.SettingsLink</a></p>
-
-    <p><a href="@WebUiModule.AgentsPath">@CyclePages.BackToAgents</a></p>
+    </div>
 
     <LiveUpdates AgentId="@_agent.Id" Follows="@Followed" Since="@_since" />
 }
@@ -269,8 +366,12 @@
 
     private AgentView? _agent;
     private CycleRecord? _cycle;
-    private IReadOnlyList<Entry> _entries = [];
+    private IReadOnlyList<IReadOnlyList<Entry>> _parts = [];
     private long _since;
+
+    // The providers by their names. The record of a call names its provider as users read it,
+    // and the mark of its model is drawn by the code of the provider.
+    private IReadOnlyDictionary<string, AiProviderCode> _providers = new Dictionary<string, AiProviderCode>();
 
     // Whether its user ran the cycle as a test, which places no order (FR-CYC-12).
     private bool IsTest => _cycle is { Kind: CycleKind.Test };
@@ -288,15 +389,6 @@
     {
         if (HttpContext is not { } request)
         {
-            return;
-        }
-
-        // An address that makes a choice of following which there is not has no page, as one
-        // with a page number that is none has not: see LivePause.
-        if (LivePages.PausedOf(request.Request.Query) is null)
-        {
-            Navigation.NotFound();
-
             return;
         }
 
@@ -326,7 +418,11 @@
             return;
         }
 
-        _entries = EntriesOf(_cycle);
+        _parts = PartsOf(EntriesOf(_cycle));
+
+        _providers = (await Models.ProviderNamesAsync(request.RequestAborted))
+            .GroupBy(provider => provider.Value, StringComparer.Ordinal)
+            .ToDictionary(named => named.Key, named => named.First().Key, StringComparer.Ordinal);
     }
 
     /// <summary>
@@ -373,10 +469,34 @@
         return [.. entries.OrderBy(entry => entry.At).ThenBy(entry => entry.Rank)];
     }
 
+    /// <summary>
+    /// The parts of the page, in the order of the timeline: the calls of the roles that follow
+    /// one another stand together in one part, as cards side by side, and so do the orders.
+    /// Every other entry is a part of its own.
+    /// </summary>
+    private static IReadOnlyList<IReadOnlyList<Entry>> PartsOf(IReadOnlyList<Entry> entries)
+    {
+        var parts = new List<List<Entry>>();
+
+        foreach (var entry in entries)
+        {
+            if (entry.What is RoleCallView or CycleOrderView && parts.Count > 0 && parts[^1][0].Kind == entry.Kind)
+            {
+                parts[^1].Add(entry);
+            }
+            else
+            {
+                parts.Add([entry]);
+            }
+        }
+
+        return parts;
+    }
+
     /// <summary>One entry of the timeline.</summary>
     /// <param name="At">When it happened, or where it stands.</param>
     /// <param name="Rank">Where it stands among what happened at the same moment.</param>
-    /// <param name="Kind">What kind of entry it is, as the look of the page names it.</param>
+    /// <param name="Kind">What kind of entry it is: entries of one kind that follow one another may stand together.</param>
     /// <param name="Timed">Whether it happened at a moment of its own, which the entry says.</param>
     /// <param name="What">What happened.</param>
     /// <param name="Number">Which of its kind it is, where the page names it by a number.</param>

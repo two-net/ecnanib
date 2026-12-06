@@ -69,10 +69,15 @@ public class SettingsValidationTests
         Assert.Equal(new Uri("https://futures-live.example"), settings.Binance.BaseUrl(Market.Futures, TradingMode.Live));
         Assert.Equal(new Uri("https://futures-demo.example"), settings.Binance.BaseUrl(Market.Futures, TradingMode.Demo));
 
-        // The file of the tests names no address of an account event feed: there is none then.
+        // The file of the tests names no address of an account event feed, and none of the
+        // market streams: there is none then.
         Assert.All(
             new[] { (Market.Spot, TradingMode.Live), (Market.Spot, TradingMode.Demo), (Market.Futures, TradingMode.Live), (Market.Futures, TradingMode.Demo) },
-            account => Assert.Null(settings.Binance.FeedUrl(account.Item1, account.Item2)));
+            account =>
+            {
+                Assert.Null(settings.Binance.FeedUrl(account.Item1, account.Item2));
+                Assert.Null(settings.Binance.StreamUrl(account.Item1, account.Item2));
+            });
         Assert.Equal(["BTCUSDT", "SOLUSDT"], settings.Binance.Symbols);
         Assert.Equal(["BNBUSDT"], settings.Binance.FeeSymbols);
         Assert.Equal([IPAddress.Parse("203.0.113.7")], settings.Binance.OutboundIps);
@@ -331,6 +336,14 @@ public class SettingsValidationTests
         // What is sent to a feed may hold a credential: it is reached over TLS, but for one on this machine.
         { "Binance:Spot:Live:FeedUrl", "\"ws://feed.example/ws-api/v3\"", "Binance:Spot:Live:FeedUrl" },
         { "Binance:Futures:Demo:FeedUrl", "7", "Binance:Futures:Demo:FeedUrl" },
+
+        // The address of the market streams is that of a WebSocket as well, reached over TLS
+        // but for one on this machine (FR-NTF-2).
+        { "Binance:Spot:Live:StreamUrl", "\"https://stream.example\"", "Binance:Spot:Live:StreamUrl" },
+        { "Binance:Spot:Demo:StreamUrl", "\"stream.example:9443\"", "Binance:Spot:Demo:StreamUrl" },
+        { "Binance:Futures:Live:StreamUrl", "\"ws://stream.example\"", "Binance:Futures:Live:StreamUrl" },
+        { "Binance:Futures:Demo:StreamUrl", "7", "Binance:Futures:Demo:StreamUrl" },
+        { "Binance:Futures:Demo:StreamsUrl", "\"wss://stream.example\"", "Binance:Futures:Demo:StreamsUrl" },
         { "Binance:Symbols", "[]", "Binance:Symbols" },
         { "Binance:Symbols", "[\"btcusdt\"]", "Binance:Symbols:0" },
 
@@ -496,6 +509,27 @@ public class SettingsValidationTests
         Assert.Equal(new Uri("wss://spot-demo-feed.example:443/ws-api/v3"), settings.Binance.FeedUrl(Market.Spot, TradingMode.Demo));
         Assert.Equal(new Uri("ws://127.0.0.1:8123/private"), settings.Binance.FeedUrl(Market.Futures, TradingMode.Demo));
         Assert.Null(settings.Binance.FeedUrl(Market.Futures, TradingMode.Live));
+        Assert.Null(settings.Binance.FeedUrl(Market.Spot, TradingMode.Live));
+    }
+
+    [Fact]
+    public void The_address_of_the_market_streams_is_read_where_the_file_names_one()
+    {
+        // Each market has one in each environment, or none: where the file names none, or leaves
+        // it empty, the prices of a page are read with calls there, and the order book and the
+        // trades of a symbol are not available (FR-NTF-2). It is an address of its own beside
+        // that of the account event feed.
+        var settings = Load(SettingsJson.Valid()
+            .With("Binance:Spot:Live:StreamUrl", "wss://spot-live-stream.example:9443")
+            .With("Binance:Futures:Demo:StreamUrl", "ws://127.0.0.1:8123")
+            .With("Binance:Futures:Demo:FeedUrl", "ws://127.0.0.1:8123/private")
+            .With("Binance:Futures:Live:StreamUrl", ""));
+
+        Assert.Equal(new Uri("wss://spot-live-stream.example:9443"), settings.Binance.StreamUrl(Market.Spot, TradingMode.Live));
+        Assert.Equal(new Uri("ws://127.0.0.1:8123"), settings.Binance.StreamUrl(Market.Futures, TradingMode.Demo));
+        Assert.Equal(new Uri("ws://127.0.0.1:8123/private"), settings.Binance.FeedUrl(Market.Futures, TradingMode.Demo));
+        Assert.Null(settings.Binance.StreamUrl(Market.Futures, TradingMode.Live));
+        Assert.Null(settings.Binance.StreamUrl(Market.Spot, TradingMode.Demo));
         Assert.Null(settings.Binance.FeedUrl(Market.Spot, TradingMode.Live));
     }
 

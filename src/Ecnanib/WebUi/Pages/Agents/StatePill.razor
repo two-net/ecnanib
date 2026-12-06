@@ -1,0 +1,17 @@
+@using Ecnanib.Agents
+
+@*
+    The state of an agent as a label: a mark and the name of the state, in the words of every
+    screen (FR-AGT-10). The mark of an agent that runs moves for as long as it runs, which is a
+    state that is live (FR-ANI-5), and the shape of the mark differs between the states, so no
+    state is told by its colour alone (FR-THM-5). The label says the state by its name too, for
+    what moves on a change of it: see docs/motion.md.
+*@
+
+<span class="@AgentPages.PillClassOf(State)" data-change="@State"><i></i>@AgentPages.Describe(State)</span>
+
+@code {
+    /// <summary>The state that the label says.</summary>
+    [Parameter, EditorRequired]
+    public AgentState State { get; set; }
+}

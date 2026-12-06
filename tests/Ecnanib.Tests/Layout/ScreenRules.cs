@@ -21,7 +21,11 @@ internal enum ScreenFor
 /// <param name="Route">The route of its page, as the page says it.</param>
 /// <param name="For">Who it opens for.</param>
 /// <param name="From">A page that leads to it, which whoever it opens for can open.</param>
-/// <param name="Link">What the link there says.</param>
+/// <param name="Link">
+/// What the link there is called: its text, or the name that it says to a screen reader where
+/// its text is short, as "Edit" is in a row of a list. A link of the bar may say a count after
+/// its name, and the name of the service says where it leads.
+/// </param>
 internal sealed record ScreenRule(string Screen, string Route, ScreenFor For, string From, string Link);
 
 /// <summary>
@@ -48,6 +52,7 @@ internal static class ScreenRules
         "landing",
         "registration and sign-in",
         "dashboard",
+        "markets",
         "agent list",
         "agent editor",
         "agent detail",
@@ -71,26 +76,27 @@ internal static class ScreenRules
 
         // The bar at the top of every page.
         new("dashboard", WebUiModule.DashboardPath, ScreenFor.User, WebUiModule.HomePath, "Dashboard"),
+        new("markets", WebUiModule.MarketsPath, ScreenFor.User, WebUiModule.HomePath, "Markets"),
         new("agent list", WebUiModule.AgentsPath, ScreenFor.User, WebUiModule.HomePath, "Agents"),
         new("experience", WebUiModule.ExperiencePath, ScreenFor.User, WebUiModule.HomePath, "Experience"),
         new("model catalog", WebUiModule.CatalogPath, ScreenFor.User, WebUiModule.HomePath, "Model catalog"),
 
         // The list of the agents leads to the editor, for a new agent and for each that there
         // is, and to the screen of each agent, which is the page of its state.
-        new("agent editor", WebUiModule.NewAgentPath, ScreenFor.User, WebUiModule.AgentsPath, "Create an agent"),
-        new("agent editor", $"/agents/{AgentInRoute}", ScreenFor.User, WebUiModule.AgentsPath, AgentName),
-        new("agent detail", $"/agents/{AgentInRoute}/state", ScreenFor.User, WebUiModule.AgentsPath, $"State of {AgentName}"),
+        new("agent editor", WebUiModule.NewAgentPath, ScreenFor.User, WebUiModule.AgentsPath, "New agent"),
+        new("agent editor", $"/agents/{AgentInRoute}", ScreenFor.User, WebUiModule.AgentsPath, $"Edit {AgentName}"),
+        new("agent detail", $"/agents/{AgentInRoute}/state", ScreenFor.User, WebUiModule.AgentsPath, AgentName),
 
-        // The bar leads to the settings, at the profile, and each page of the settings leads to
-        // the others.
-        new("settings: profile", WebUiModule.AccountPath, ScreenFor.User, WebUiModule.HomePath, "Settings"),
-        new("settings: profile", WebUiModule.AccountPath, ScreenFor.User, WebUiModule.KeysPath, "Profile"),
-        new("settings: security", WebUiModule.TwoFactorPath, ScreenFor.User, WebUiModule.AccountPath, "Security"),
-        new("settings: API keys", WebUiModule.KeysPath, ScreenFor.User, WebUiModule.AccountPath, "API keys"),
-        new("settings: appearance", WebUiModule.AppearancePath, ScreenFor.User, WebUiModule.AccountPath, "Appearance"),
-        new("settings: notifications", WebUiModule.NotificationEmailPath, ScreenFor.User, WebUiModule.AccountPath, "Email notifications"),
+        // The bar leads to the preferences, which are the settings, at the appearance, and each
+        // section of them leads to the others.
+        new("settings: appearance", WebUiModule.AppearancePath, ScreenFor.User, WebUiModule.HomePath, "Preferences"),
+        new("settings: appearance", WebUiModule.AppearancePath, ScreenFor.User, WebUiModule.KeysPath, "Appearance"),
+        new("settings: API keys", WebUiModule.KeysPath, ScreenFor.User, WebUiModule.AppearancePath, "API keys"),
+        new("settings: notifications", WebUiModule.NotificationEmailPath, ScreenFor.User, WebUiModule.AppearancePath, "Notifications"),
+        new("settings: profile", WebUiModule.AccountPath, ScreenFor.User, WebUiModule.AppearancePath, "Profile"),
+        new("settings: security", WebUiModule.TwoFactorPath, ScreenFor.User, WebUiModule.AppearancePath, "Security"),
 
         // The bar of an operator, and of nobody else.
-        new("operator status", WebUiModule.OperatorStatusPath, ScreenFor.Operator, WebUiModule.HomePath, "Operator status"),
+        new("operator status", WebUiModule.OperatorStatusPath, ScreenFor.Operator, WebUiModule.HomePath, "Operator"),
     ];
 }

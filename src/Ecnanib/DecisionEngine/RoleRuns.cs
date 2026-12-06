@@ -299,7 +299,13 @@ internal sealed record RoleRun<T>(RoleCall Call, AiCallResult? Answer, RoleResul
 /// and the checks of keys that the cycle started. Two roles are called at the same time, so it
 /// is written to under a lock.
 /// </summary>
-internal sealed class CycleCalls
+/// <param name="over">
+/// What is told each call as it is kept, when something is: the progress of the cycle, which
+/// says to the open pages of its user that a call is over and how it ended, also a call after
+/// which its role is called once more (FR-NTF-2, FR-TEAM-9). It is told what the record keeps,
+/// so the two cannot differ.
+/// </param>
+internal sealed class CycleCalls(Action<RoleOutput>? over = null)
 {
     private readonly Lock _gate = new();
     private readonly List<RoleOutput> _outputs = [];
@@ -382,13 +388,16 @@ internal sealed class CycleCalls
         }
     }
 
-    /// <summary>Keeps a call.</summary>
+    /// <summary>Keeps a call, and tells what follows the cycle that it is over.</summary>
     public void Add(RoleOutput output)
     {
         lock (_gate)
         {
             _outputs.Add(output);
         }
+
+        // Once it is kept, and outside the lock: what is told asks for nothing of this.
+        over?.Invoke(output);
     }
 
     /// <summary>Keeps a check of the Risk Guard.</summary>

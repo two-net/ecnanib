@@ -382,6 +382,10 @@ internal sealed class StoredOrders(IDbContextFactory<EcnanibDbContext> contexts,
     /// <param name="takeProfit">The take-profit of that position, or null when the plan named none.</param>
     /// <param name="limitPrice">The price of an entry at a price, or null for an entry at the market.</param>
     /// <param name="cancelAfter">When an entry at a price that still rests is taken off the exchange. Null for an entry at the market.</param>
+    /// <param name="leverage">
+    /// The leverage that was set for the symbol before this entry, on the Futures market, which
+    /// the position that it opens says from then on. Null on the Spot market, which has none.
+    /// </param>
     /// <param name="cancellationToken">Cancels the write.</param>
     /// <returns>The order, or why none was begun.</returns>
     public async Task<(Order? Order, EntryRefusal? Refusal)> BeginEntryAsync(
@@ -393,6 +397,7 @@ internal sealed class StoredOrders(IDbContextFactory<EcnanibDbContext> contexts,
         decimal? takeProfit,
         decimal? limitPrice,
         DateTimeOffset? cancelAfter,
+        int? leverage,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(agent);
@@ -436,7 +441,10 @@ internal sealed class StoredOrders(IDbContextFactory<EcnanibDbContext> contexts,
             now,
             checkedAt: null,
             pairId: null,
-            limitPrice is null ? null : cancelAfter);
+            limitPrice is null ? null : cancelAfter,
+
+            // Only the Futures market has a leverage (FR-BIN-F2).
+            agent.Market == Market.Futures ? leverage : null);
 
         context.Add(order);
         await context.SaveChangesAsync(cancellationToken);
@@ -845,7 +853,11 @@ internal sealed class StoredOrders(IDbContextFactory<EcnanibDbContext> contexts,
 
             // A position of the Futures market receives and pays funding, which is read for the
             // first time soon after it is opened (FR-BIN-F4). One of the Spot market has none.
-            fundingDueAt: entry.Market == Market.Futures ? now : null);
+            fundingDueAt: entry.Market == Market.Futures ? now : null,
+
+            // The leverage that was set for the symbol before the entry, which the entry kept:
+            // whoever opens the position, at once or when the entry is settled, it says it.
+            leverage: entry.Leverage);
 
         // The position first: the entry then names it, and so do the models of its roles.
         context.Add(position);
@@ -1114,6 +1126,29 @@ internal sealed class StoredOrders(IDbContextFactory<EcnanibDbContext> contexts,
                 row => row
                     .SetProperty(position => position.StopLoss, stopLoss)
                     .SetProperty(position => position.TakeProfit, takeProfit),
+                cancellationToken);
+    }
+
+    /// <summary>
+    /// Writes what the exchange said as the margin of an open position was read: the price
+    /// that it liquidates the position at, or that it named none, and when it was read
+    /// (FR-BIN-F5). The page of the agent says it from here, and asks the exchange nothing.
+    /// </summary>
+    /// <param name="positionId">The position.</param>
+    /// <param name="liquidationPrice">The price that the exchange liquidates it at, or null where the exchange named none.</param>
+    /// <param name="cancellationToken">Cancels the write.</param>
+    public async Task MarginReadAsync(Guid positionId, decimal? liquidationPrice, CancellationToken cancellationToken)
+    {
+        var now = clock.GetUtcNow();
+
+        await using var context = await contexts.CreateDbContextAsync(cancellationToken);
+
+        await context.Set<Position>()
+            .Where(position => position.Id == positionId && position.ClosedAt == null)
+            .ExecuteUpdateAsync(
+                row => row
+                    .SetProperty(position => position.LiquidationPrice, liquidationPrice)
+                    .SetProperty(position => position.MarginReadAt, (DateTimeOffset?)now),
                 cancellationToken);
     }
 

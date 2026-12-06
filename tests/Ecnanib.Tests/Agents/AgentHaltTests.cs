@@ -33,7 +33,8 @@ public class AgentHaltTests
     private const string RunsAgainTemplate =
         "Agent {AgentId} of user {UserId} runs again: the UTC day in which its daily loss limit halted it is over";
 
-    private const string ResumeButton = "<button type=\"submit\">Resume the agent</button>";
+    // The control of the head of the screen of an agent in Demo that resumes it with one press.
+    private static readonly Control ResumeButton = new("Resume", ControlKind.Form, AgentBrowser.ResumeForm);
 
     private static readonly DateTimeOffset Morning = new(2026, 11, 12, 9, 0, 0, TimeSpan.Zero);
     private static readonly DateTimeOffset NextDay = new(2026, 11, 13, 0, 0, 0, TimeSpan.Zero);
@@ -146,28 +147,32 @@ public class AgentHaltTests
         var drawdown = await application.GiveAgentAsync(
             user.Id, Morning, name: "Drawdown", state: AgentState.Halted, symbol: "SOLUSDT", cause: AgentStateCause.DrawdownLimitReached);
 
-        var page = AgentBrowser.Read(await client.PageAsync(AgentBrowser.AgentStatePage(daily)));
+        var page = TerminalMarkup.Open(await client.PageAsync(TerminalMarkup.Tab(daily, "changes")));
 
-        // The state, since when, what it means, and why (FR-AGT-10), and for a daily loss
-        // limit until when: the next UTC day.
+        // The state beside the name of the agent, and under it why (FR-AGT-10), and for a
+        // daily loss limit until when: the next UTC day.
+        Assert.Equal("Halted", TerminalMarkup.StateOn(page));
+        Assert.Contains(AgentPages.Says(AgentStateCause.DailyLossLimitReached), TerminalMarkup.WhyOn(page));
         Assert.Contains(
-            $"<p data-change=\"Halted\">State: <strong>Halted</strong>, since 12 November 2026, 09:00 UTC. {AgentPages.Explain(AgentState.Halted)}</p>", page);
-        Assert.Contains($"<p>{AgentPages.Says(AgentStateCause.DailyLossLimitReached)}</p>", page);
-        Assert.Contains(
-            "<p>The agent is halted until 13 November 2026, 00:00 UTC, and cannot be resumed before. From then on the service resumes " +
-            "it with the first candle that closes, when your Binance key and its team allow it, and you can resume it yourself.</p>",
-            page);
+            "The agent is halted until 13 November 2026, 00:00 UTC, and cannot be resumed before. From then on the service resumes " +
+            "it with the first candle that closes, when your Binance key and its team allow it, and you can resume it yourself.",
+            TerminalMarkup.WhyOn(page));
 
-        // The change is in the history of the agent, with its time and its cause in words.
-        Assert.Contains($"<th scope=\"row\">12 November 2026, 09:00 UTC</th>", page);
-        Assert.Contains($"<td>{AgentPages.Says(AgentStateCause.DailyLossLimitReached)}</td>", page);
+        // The change is in the history of the agent, with its time and its cause in words,
+        // and under the history what being halted means.
+        Assert.Equal(
+            [new Change("12 November 2026, 09:00 UTC", "DEMO", "Halted", AgentPages.Says(AgentStateCause.DailyLossLimitReached))],
+            TerminalMarkup.ChangesOn(page));
+        Assert.Contains(
+            (AgentPages.Describe(AgentState.Halted), AgentPages.Explain(AgentState.Halted)),
+            TerminalMarkup.FiguresOf(page.QuerySelector("#state-meanings dl")));
 
         // An agent that its drawdown limit halted says that, and no time: its user resumes it.
-        page = AgentBrowser.Read(await client.PageAsync(AgentBrowser.AgentStatePage(drawdown)));
+        page = TerminalMarkup.Open(await client.PageAsync(AgentBrowser.AgentStatePage(drawdown)));
 
-        Assert.Contains($"<p>{AgentPages.Says(AgentStateCause.DrawdownLimitReached)}</p>", page);
-        Assert.DoesNotContain("The agent is halted until", page);
-        Assert.Contains(ResumeButton, page);
+        Assert.Contains(AgentPages.Says(AgentStateCause.DrawdownLimitReached), TerminalMarkup.WhyOn(page));
+        Assert.DoesNotContain("The agent is halted until", page.QuerySelector("main")!.TextContent);
+        Assert.Contains(ResumeButton, TerminalMarkup.ControlsOn(page));
     }
 
     [Fact]
@@ -184,8 +189,8 @@ public class AgentHaltTests
             user.Id, Morning, state: AgentState.Halted, market: Market.Futures, cause: AgentStateCause.DailyLossLimitReached);
         var stored = application.RowsOf(user.Id);
         var refusal =
-            "<p class=\"form-error\" role=\"alert\">The agent was not resumed: it reached its daily loss limit, and is halted until " +
-            "13 November 2026, 00:00 UTC. The service resumes it then.</p>";
+            "The agent was not resumed: it reached its daily loss limit, and is halted until " +
+            "13 November 2026, 00:00 UTC. The service resumes it then.";
 
         // On the day of the halt, and up to its last second: the resume changes nothing, and
         // the page says why and until when. Neither AI output nor a user action bypasses the
@@ -199,7 +204,7 @@ public class AgentHaltTests
             var (path, answer) = await client.ResumeAgentAsync(agent);
 
             Assert.Equal(AgentBrowser.AgentStatePage(agent), path);
-            Assert.Contains(refusal, AgentBrowser.Read(answer));
+            Assert.Equal([refusal], TerminalMarkup.RefusalOn(TerminalMarkup.Open(answer)));
         }
 
         Assert.Equal(stored["agents"], application.RowsOf(user.Id)["agents"]);
@@ -244,10 +249,12 @@ public class AgentHaltTests
         var (path, answer) = await client.StartAgentAsync(agent);
 
         Assert.Equal(AgentBrowser.AgentStatePage(agent), path);
-        Assert.Contains(
-            "<p class=\"form-error\" role=\"alert\">The agent was not started: it reached its daily loss limit in this UTC day, and does " +
-            "not run before 13 November 2026, 00:00 UTC. Start it from then on.</p>",
-            AgentBrowser.Read(answer));
+        Assert.Equal(
+            [
+                "The agent was not started: it reached its daily loss limit in this UTC day, and does " +
+                "not run before 13 November 2026, 00:00 UTC. Start it from then on.",
+            ],
+            TerminalMarkup.RefusalOn(TerminalMarkup.Open(answer)));
         Assert.Equal(("Stopped", "UserStopped", Morning.AddHours(1)), AgentControlTests.StateOf(application, agent));
         Assert.DoesNotContain(StoredAuditEvent.All(application.Database), recorded => recorded.Action == "AgentStarted");
 

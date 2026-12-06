@@ -1,0 +1,127 @@
+@using Ecnanib.DecisionEngine
+@using Ecnanib.Shared
+
+@*
+    The orders of an agent on its screen (FR-RPT-2): those that rest on the exchange now, with
+    how far each is from what the symbol last traded at, or every order that the agent sent
+    and that is over, a page at a time, newest first. Each says its client order id, by which
+    the exchange knows it (FR-BIN-9). They are of the mode that the agent is in, and of its
+    user alone (FR-BIN-11, NFR-SEC-3): see IOrderRecords.
+
+    A buy and a sell are told apart by an arrow as well as a colour (FR-THM-5). Its texts are
+    in TerminalPages and CyclePages.
+*@
+
+@{
+    var rows = Open ? Orders.Open : Orders.History;
+}
+
+@if (rows.Count == 0)
+{
+    <div class="empty">@(Open ? TerminalPages.NoOpenOrders : TerminalPages.NoOrderHistory)</div>
+}
+else
+{
+    <div class="tblw" role="region" aria-labelledby="orders-caption" tabindex="0">
+        <table class="tbl">
+            <caption class="visually-hidden" id="orders-caption">@(Open ? TerminalPages.OpenOrdersCaption : TerminalPages.OrderHistoryCaption)</caption>
+            <thead>
+                <tr>
+                    <th scope="col">@TerminalPages.Placed</th>
+                    <th scope="col">@TerminalPages.OrderId</th>
+                    <th scope="col">@TerminalPages.Type</th>
+                    <th scope="col">@TerminalPages.Side</th>
+                    <th scope="col" class="r">@(Open ? TerminalPages.TriggerPrice : TerminalPages.Price)</th>
+                    <th scope="col" class="r">@TerminalPages.Amount</th>
+                    <th scope="col">@TerminalPages.ReduceOnly</th>
+                    <th scope="col" class="@(Open ? "r" : null)">@(Open ? TerminalPages.Distance : TerminalPages.Status)</th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach (var order in rows)
+                {
+                    var price = order.Price ?? order.AveragePrice;
+
+                    <tr data-key="@order.Id">
+                        @* An order is placed at any moment, and not as a candle closes: its day and its time, whatever the timeframe. *@
+                        <th scope="row">@Times.ShortDay(order.PlacedAt) @Times.ClockSecond(order.PlacedAt)</th>
+                        <td class="mono">@order.ClientOrderId</td>
+                        <td>@CyclePages.Describe(order.Purpose)</td>
+                        <td class="@(order.Side == OrderSide.Buy ? "up" : "dn")">@(order.Side == OrderSide.Buy ? TerminalPages.Buy : TerminalPages.Sell)</td>
+                        <td class="r mono">@(price is { } at ? AgentPages.Number(at) : TerminalPages.AtMarket)</td>
+                        <td class="r mono">@AgentPages.Number(order.Quantity) @Base</td>
+                        @* No order of the Spot market reduces only: there is nothing to say of it, which is not the same as not knowing. *@
+                        <td>@(order.ReduceOnly switch { true => TerminalPages.Yes, false => TerminalPages.No, _ => TerminalPages.NotApplicable })</td>
+
+                        @if (Open)
+                        {
+                            <td class="r mono">@(price is { } trigger && LastPrice is > 0m ? TerminalPages.FromLast((trigger - LastPrice.Value) / LastPrice.Value * 100m) : TerminalPages.NotKnown)</td>
+                        }
+                        else
+                        {
+                            <td><span class="@(order.Status == OrderStatus.Filled ? "chip good" : "chip")">@CyclePages.Describe(order.Status)</span></td>
+                        }
+                    </tr>
+                }
+            </tbody>
+        </table>
+    </div>
+
+    @if (Open)
+    {
+        <p class="fine pf">@TerminalPages.OpenOrdersNote(Market)</p>
+    }
+    else if (Orders.Pages > 1)
+    {
+        @* Another page of the list is asked for as a page of its own, so it opens with the focus at its heading (NFR-USA-1). *@
+        <nav class="row pf" aria-label="@TerminalPages.OrderPages" data-enhance-nav="false">
+            @if (Orders.Page > 1)
+            {
+                <a class="btn btn-sm" href="@PageOf(Orders.Page - 1)">@TerminalPages.NewerOrders</a>
+            }
+
+            @if (Orders.Page < Orders.Pages)
+            {
+                <a class="btn btn-sm" href="@PageOf(Orders.Page + 1)">@TerminalPages.OlderOrders</a>
+            }
+        </nav>
+    }
+}
+
+@code {
+    /// <summary>The name of the choice of a page of the order history in the address of the screen.</summary>
+    public const string PageKey = "orders";
+
+    /// <summary>The times of the page: every time is written in its time zone (NFR-USA-3). See docs/times.md.</summary>
+    [CascadingParameter]
+    private PageTimes Times { get; set; } = PageTimes.Utc;
+
+    /// <summary>The agent.</summary>
+    [Parameter, EditorRequired]
+    public Guid AgentId { get; set; }
+
+    /// <summary>Its orders.</summary>
+    [Parameter, EditorRequired]
+    public AgentOrderList Orders { get; set; } = default!;
+
+    /// <summary>Whether the orders that rest are shown, or those that are over.</summary>
+    [Parameter]
+    public bool Open { get; set; }
+
+    /// <summary>The market of the agent.</summary>
+    [Parameter]
+    public Market Market { get; set; }
+
+    /// <summary>The asset that it buys and sells.</summary>
+    [Parameter]
+    public string Base { get; set; } = string.Empty;
+
+    /// <summary>What its symbol last traded at, when that is known, for how far an order is from it.</summary>
+    [Parameter]
+    public decimal? LastPrice { get; set; }
+
+    private string PageOf(int page) =>
+        page > 1
+            ? $"{TerminalPages.PathOf(AgentId, AgentTab.OrderHistory)}&{PageKey}={page.ToString(System.Globalization.CultureInfo.InvariantCulture)}"
+            : TerminalPages.PathOf(AgentId, AgentTab.OrderHistory);
+}

@@ -1,4 +1,5 @@
 using System.Globalization;
+using Ecnanib.Shared;
 using Ecnanib.WebUi.TimeZones;
 
 namespace Ecnanib.WebUi.Pages;
@@ -79,6 +80,38 @@ public sealed class PageTimes
     /// A moment late in the evening of one time zone is a moment of the next day in another.
     /// </summary>
     public string Day(DateTimeOffset time) => Written(time, "d MMMM yyyy");
+
+    /// <summary>
+    /// A time of day to the second, with how far the time zone of the page is from UTC then:
+    /// <c>10:20:07 UTC+1</c>. The strip of every page says with it when its prices were read,
+    /// and so says the time zone that the short times of the page are in.
+    /// </summary>
+    public string TimeOfDaySecond(DateTimeOffset time) => Written(time, "HH:mm:ss") + " " + OffsetAt(time);
+
+    /// <summary>
+    /// A time of day alone, in the time zone of the page: <c>10:20</c>. It is for the dense
+    /// lists and the charts of the terminal, where a column holds one time for each row and
+    /// the strip of the page says the time zone of all of them (NFR-USA-3).
+    /// </summary>
+    public string Clock(DateTimeOffset time) => Written(time, "HH:mm");
+
+    /// <summary>A time of day to the second, alone: <c>10:20:07</c>. The trades of a market are told apart by it.</summary>
+    public string ClockSecond(DateTimeOffset time) => Written(time, "HH:mm:ss");
+
+    /// <summary>A day without its year, with the name of its month cut short: <c>15 Nov</c>.</summary>
+    public string ShortDay(DateTimeOffset time) => Written(time, "d MMM");
+
+    /// <summary>
+    /// The time of a candle, as short as its timeframe lets it be told apart from the candles
+    /// beside it: the time of day for 15m and 1H, the day with the time of day for 4H, and the
+    /// day alone for 1D.
+    /// </summary>
+    public string Short(DateTimeOffset time, Timeframe timeframe) => timeframe switch
+    {
+        Timeframe.OneDay => ShortDay(time),
+        Timeframe.FourHours => Written(time, "d MMM HH:mm"),
+        _ => Clock(time),
+    };
 
     /// <summary>
     /// How far the time zone is from UTC at a moment, as every time says it: <c>UTC</c>,

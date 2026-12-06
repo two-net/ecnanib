@@ -15,7 +15,9 @@ namespace Ecnanib.Tests.Catalog;
 /// not say is unknown (FR-CAT-4). A model that the list lacks for long enough is marked
 /// unavailable, is never deleted, and is active again when it reappears (FR-CAT-5). A sync that
 /// fails for one provider leaves that provider's catalog as it was and the others alone, and
-/// every sync records its time, its result, and its counts (FR-CAT-7).
+/// every sync records its time, its result, and its counts (FR-CAT-7). The providers that are
+/// synced together are a batch, which the history of the syncs reads them by, and a sync that
+/// is under way says where each provider stands (FR-CAT-2).
 /// </summary>
 /// <remarks>
 /// The file of the tests syncs every 12 hours and lets a model miss 3 syncs. With the service's
@@ -27,6 +29,10 @@ public class CatalogSyncTests
 {
     private const string ClaudeKey = SettingsJson.CatalogKey;
     private const string GeminiKey = "gemini-catalog-key";
+
+    private const string StoppedTemplate =
+        "The sync of the model catalog that was started on demand, batch {BatchId}, was stopped with the application. " +
+        "The catalog of a provider that it had not synced by then stays as it is";
 
     // Between two hours, so that the job that checks the stored keys is not due at the start.
     private static readonly DateTimeOffset Start = new(2026, 11, 13, 9, 20, 0, TimeSpan.Zero);
@@ -534,9 +540,402 @@ public class CatalogSyncTests
         Assert.Empty(providers.Asked);
     }
 
+    [Fact]
+    public async Task The_catalog_says_of_each_model_when_it_was_first_seen_and_how_many_syncs_it_has_missed()
+    {
+        var clock = new TestClock(Start);
+        var providers = new StandInModelLists { Answer = (_, _) => StandInModelLists.Listed(Opus, Haiku) };
+        using var application = await WithAKeyForClaude(clock, providers).StartedAsync();
+
+        // An hour on, the provider lists one of the two, and one that is new.
+        providers.Answer = (_, _) => StandInModelLists.Listed(Opus, StandInModelLists.Model("claude-next"));
+        clock.Set(Start.AddHours(1));
+        await application.Catalog.SyncAsync(TestContext.Current.CancellationToken);
+
+        // The catalog as a screen lists it says both of each model, as its row holds them
+        // (FR-CAT-4, FR-CAT-5): the one that the list lacks has missed a sync, and is active
+        // still, because it may miss 3.
+        var claude = (await application.Models.ListAsync(TestContext.Current.CancellationToken)).Single(catalog => catalog.Provider == Claude);
+
+        Assert.Equal(
+            [
+                ("claude-haiku-4-5", AiModelStatus.Active, Start, Start, 1),
+                ("claude-next", AiModelStatus.Active, Start.AddHours(1), Start.AddHours(1), 0),
+                ("claude-opus-5-5", AiModelStatus.Active, Start, Start.AddHours(1), 0),
+            ],
+            claude.Models.Select(model => (model.Identifier, model.Status, model.FirstSeenAt, model.LastSeenAt, model.MissedSyncs)));
+
+        // A model that is asked for by its id says the same.
+        foreach (var model in claude.Models)
+        {
+            Assert.Equal(model, await application.Models.FindAsync(model.Id, TestContext.Current.CancellationToken));
+        }
+    }
+
+    [Fact]
+    public async Task The_providers_that_are_synced_together_are_one_batch_and_a_sync_with_the_key_of_a_user_is_a_batch_of_its_own()
+    {
+        var clock = new TestClock(Start);
+        var providers = new StandInModelLists();
+        using var application = await WithKeysForClaudeAndGemini(clock, providers).StartedAsync();
+
+        // The sync of the start, on the schedule: both providers, under one id.
+        var scheduled = StoredCatalogSync.Batches(application.Database);
+
+        Assert.Equal([("claude", "Scheduled"), ("gemini", "Scheduled")], scheduled.Select(sync => (sync.Provider, sync.Cause)));
+        Assert.NotNull(scheduled[0].BatchId);
+        Assert.Equal(scheduled[0].BatchId, scheduled[1].BatchId);
+
+        // A sync on demand is another batch. One of its providers fails, and the row of the
+        // sync that failed carries the batch as the other does. What the sync answers with
+        // says it too.
+        providers.Answer = (provider, _) => provider == "claude"
+            ? StandInModelLists.Ended(AiModelListOutcome.Failed)
+            : StandInModelLists.Listed(StandInModelLists.Model("gemini-test-model"));
+        clock.Set(Start.AddMinutes(10));
+
+        var runs = await application.Catalog.SyncAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(
+            [("claude", CatalogSyncResult.Failed), ("gemini", CatalogSyncResult.Succeeded)],
+            runs.OrderBy(run => run.Provider.Value).Select(run => (run.Provider.Value, run.Result)));
+
+        var onDemand = Assert.Single(runs.Select(run => run.BatchId).Distinct());
+
+        Assert.NotNull(onDemand);
+        Assert.NotEqual(scheduled[0].BatchId, onDemand);
+        Assert.Equal(
+            [("claude", "OnDemand", onDemand), ("gemini", "OnDemand", onDemand)], StoredCatalogSync.Batches(application.Database).Skip(2));
+
+        // A provider that the file holds no key for is synced when it takes the key of a user.
+        // Each such sync is of that provider alone, and is a batch of its own.
+        var gpt = new AiProviderCode("gpt");
+        providers.Answer = (provider, _) => StandInModelLists.Listed(StandInModelLists.Model($"{provider}-test-model"));
+
+        clock.Set(Start.AddMinutes(20));
+        await application.Catalog.KeyValidatedAsync(gpt, "the-key-of-a-user", TestContext.Current.CancellationToken);
+        clock.Set(Start.AddMinutes(30));
+        await application.Catalog.KeyValidatedAsync(gpt, "the-key-of-another-user", TestContext.Current.CancellationToken);
+
+        var all = StoredCatalogSync.Batches(application.Database);
+
+        Assert.Equal([("gpt", "KeyValidated"), ("gpt", "KeyValidated")], all.Skip(4).Select(sync => (sync.Provider, sync.Cause)));
+        Assert.All(all, sync => Assert.NotNull(sync.BatchId));
+        Assert.Equal(4, all.Select(sync => sync.BatchId).Distinct().Count());
+    }
+
+    [Fact]
+    public async Task The_history_says_the_newest_batches_first_each_with_the_sync_of_every_provider_that_it_synced()
+    {
+        var clock = new TestClock(Start);
+        var providers = new StandInModelLists();
+        using var application = await WithKeysForClaudeAndGemini(clock, providers).StartedAsync();
+
+        // Two syncs from before the syncs said their batch, a day ago and a minute apart: rows
+        // that say none.
+        var day = Start.AddDays(-1);
+        var oldClaude = Guid.CreateVersion7();
+        var oldGemini = Guid.CreateVersion7();
+        Record(application, oldClaude, "claude", "Scheduled", day, batchId: null);
+        Record(application, oldGemini, "gemini", "Scheduled", day.AddMinutes(1), batchId: null);
+
+        // Ten minutes after the start a sync on demand, in which one provider fails. And after
+        // twenty a sync with the key of a user, of a provider that the file holds no key for.
+        providers.Answer = (provider, _) => provider == "claude"
+            ? StandInModelLists.Ended(AiModelListOutcome.TimedOut)
+            : StandInModelLists.Listed(StandInModelLists.Model($"{provider}-test-model"));
+        clock.Set(Start.AddMinutes(10));
+        await application.Catalog.SyncAsync(TestContext.Current.CancellationToken);
+        clock.Set(Start.AddMinutes(20));
+        await application.Catalog.KeyValidatedAsync(new AiProviderCode("gpt"), "the-key-of-a-user", TestContext.Current.CancellationToken);
+
+        var asked = providers.Asked.Count;
+
+        var history = await application.Catalog.HistoryAsync(10, TestContext.Current.CancellationToken);
+
+        // The batch that started last is first, and each has the sync of every provider that it
+        // synced, by the provider's code. A sync that says no batch is a batch of its own.
+        Assert.Equal(
+            [
+                "KeyValidated: gpt Succeeded",
+                "OnDemand: claude Failed TimedOut, gemini Succeeded",
+                "Scheduled: claude Succeeded, gemini Succeeded",
+                "Scheduled: gemini Succeeded",
+                "Scheduled: claude Succeeded",
+            ],
+            history.Select(Said));
+        Assert.Equal(
+            [Start.AddMinutes(20), Start.AddMinutes(10), Start, day.AddMinutes(1), day], history.Select(batch => batch.StartedAt));
+
+        // A batch is named by the id that its syncs carry, and a sync from before by its own.
+        var stored = StoredCatalogSync.Batches(application.Database);
+
+        Assert.Equal(stored[^1].BatchId, history[0].Id);
+        Assert.Equal(stored[^2].BatchId, history[1].Id);
+        Assert.All(history[1].Runs, run => Assert.Equal(history[1].Id, run.BatchId));
+        Assert.Equal((oldGemini, oldClaude), (history[3].Id, history[4].Id));
+        Assert.Null(Assert.Single(history[4].Runs).BatchId);
+
+        // The newest alone, as many as are asked for, each still with all of its syncs.
+        var newest = await application.Catalog.HistoryAsync(2, TestContext.Current.CancellationToken);
+
+        Assert.Equal(history.Take(2).Select(batch => batch.Id), newest.Select(batch => batch.Id));
+        Assert.Equal(history.Take(2).Select(Said), newest.Select(Said));
+
+        // It read the syncs that are recorded, and asked no provider.
+        Assert.Equal(asked, providers.Asked.Count);
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => application.Catalog.HistoryAsync(0, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task A_batch_of_the_history_has_all_of_its_syncs_also_where_another_batch_ran_at_the_same_time()
+    {
+        // No key of the service, so the application records no sync of its own.
+        using var application = await new CatalogApplication(new TestClock(Start)).StartedAsync();
+
+        // Two batches that ran at once, as a sync on demand runs beside the one of the schedule:
+        // the one that started first asked its second provider last.
+        var first = Guid.CreateVersion7();
+        var second = Guid.CreateVersion7();
+        Record(application, Guid.CreateVersion7(), "claude", "Scheduled", Start, first);
+        Record(application, Guid.CreateVersion7(), "claude", "OnDemand", Start.AddSeconds(1), second);
+        Record(application, Guid.CreateVersion7(), "gemini", "Scheduled", Start.AddSeconds(2), first);
+
+        // The newest batch is the one whose sync started last. Its other sync is not the newest
+        // of its provider, and is with it all the same.
+        var newest = Assert.Single(await application.Catalog.HistoryAsync(1, TestContext.Current.CancellationToken));
+
+        Assert.Equal((first, CatalogSyncCause.Scheduled, Start), (newest.Id, newest.Cause, newest.StartedAt));
+        Assert.Equal("Scheduled: claude Succeeded, gemini Succeeded", Said(newest));
+
+        Assert.Equal(
+            ["Scheduled: claude Succeeded, gemini Succeeded", "OnDemand: claude Succeeded"],
+            (await application.Catalog.HistoryAsync(5, TestContext.Current.CancellationToken)).Select(Said));
+    }
+
+    [Fact]
+    public async Task A_sync_that_is_started_says_where_each_provider_stands_as_it_starts_and_as_it_ends()
+    {
+        var clock = new TestClock(Start);
+        var providers = new StandInModelLists();
+        using var application = await WithKeysForClaudeAndGemini(clock, providers).StartedAsync();
+
+        // Nothing is under way once the sync of the start is over.
+        Assert.Null(application.Catalog.UnderWay());
+
+        // From now on each provider answers when the test lets it.
+        var claude = new TaskCompletionSource<AiModelList>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gemini = new TaskCompletionSource<AiModelList>(TaskCreationOptions.RunContinuationsAsynchronously);
+        providers.AnswerInTime = (provider, _, givenUp) => (provider == "claude" ? claude : gemini).Task.WaitAsync(givenUp);
+        var asked = providers.Asked.Count;
+        clock.Set(Start.AddMinutes(10));
+
+        // Starting answers at once, with the batch, while no provider has answered.
+        var batch = await application.Catalog.StartAsync(TestContext.Current.CancellationToken);
+
+        Assert.NotNull(batch);
+
+        // Every provider of the application is in what is under way, by its code. The ones that
+        // the file holds a key for wait for their sync or are in it, and the others are not
+        // synced with this batch.
+        var began = application.Catalog.UnderWay();
+
+        Assert.NotNull(began);
+        Assert.Equal((batch, Start.AddMinutes(10)), (began.BatchId, began.StartedAt));
+        Assert.Equal(["claude", "gemini", "gpt", "grok"], began.Providers.Select(provider => provider.Provider.Value));
+        Assert.All(
+            began.Providers.Take(2), provider => Assert.Contains(provider.State, new[] { ProviderSyncState.Waiting, ProviderSyncState.Syncing }));
+        Assert.All(began.Providers.Skip(2), provider => Assert.Equal(ProviderSyncState.NotSynced, provider.State));
+
+        // Both are asked at the same time, and each is in its sync while it is.
+        await Wait.UntilAsync(() => providers.Asked.Count == asked + 2, "both providers being asked for their models");
+
+        var asking = application.Catalog.UnderWay();
+
+        Assert.Equal("claude Syncing, gemini Syncing, gpt NotSynced, grok NotSynced", Stands(asking));
+
+        // One provider lists its models. Its sync is over, and the other's is not.
+        claude.SetResult(StandInModelLists.Listed(Opus));
+        await Wait.UntilAsync(
+            () => Stands(application.Catalog.UnderWay()) == "claude Succeeded, gemini Syncing, gpt NotSynced, grok NotSynced",
+            "the sync of the first provider ending");
+
+        // What was read before is as it was read: a copy, which no later change reaches.
+        Assert.Equal("claude Syncing, gemini Syncing, gpt NotSynced, grok NotSynced", Stands(asking));
+
+        // The history has the batch already, with the sync that is over.
+        var underWay = Assert.Single(await application.Catalog.HistoryAsync(1, TestContext.Current.CancellationToken));
+
+        Assert.Equal((batch.Value, "OnDemand: claude Succeeded"), (underWay.Id, Said(underWay)));
+
+        // The other gives no list. Its sync failed, and with it the batch is over: nothing is
+        // under way, and the history says how each ended.
+        gemini.SetResult(StandInModelLists.Ended(AiModelListOutcome.Failed));
+        await Wait.UntilAsync(() => application.Catalog.UnderWay() is null, "the batch ending");
+
+        var over = Assert.Single(await application.Catalog.HistoryAsync(1, TestContext.Current.CancellationToken));
+
+        Assert.Equal((batch.Value, "OnDemand: claude Succeeded, gemini Failed NoList"), (over.Id, Said(over)));
+        Assert.Equal(Start.AddMinutes(10), over.StartedAt);
+    }
+
+    [Fact]
+    public async Task One_sync_is_started_at_a_time_and_none_beside_a_sync_that_something_waits_for()
+    {
+        var clock = new TestClock(Start);
+        var providers = new StandInModelLists();
+        using var application = await WithAKeyForClaude(clock, providers).StartedAsync();
+
+        var answer = new TaskCompletionSource<AiModelList>(TaskCreationOptions.RunContinuationsAsynchronously);
+        providers.AnswerInTime = (_, _, givenUp) => answer.Task.WaitAsync(givenUp);
+
+        // A sync is started. While it is under way, nothing more is started: whoever asks is
+        // answered with nothing, and no provider is asked a second time.
+        var first = await application.Catalog.StartAsync(TestContext.Current.CancellationToken);
+
+        Assert.NotNull(first);
+        await Wait.UntilAsync(() => providers.Asked.Count == 2, "the provider being asked for its models");
+
+        Assert.Null(await application.Catalog.StartAsync(TestContext.Current.CancellationToken));
+        Assert.Null(await application.Catalog.StartAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(first, application.Catalog.UnderWay()?.BatchId);
+        Assert.Equal(2, providers.Asked.Count);
+
+        // Once it is over, another can be started, which is another batch.
+        answer.SetResult(StandInModelLists.Listed(Opus));
+        await Wait.UntilAsync(() => application.Catalog.UnderWay() is null, "the first sync ending");
+
+        answer = new TaskCompletionSource<AiModelList>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var second = await application.Catalog.StartAsync(TestContext.Current.CancellationToken);
+
+        Assert.NotNull(second);
+        Assert.NotEqual(first, second);
+
+        answer.SetResult(StandInModelLists.Listed(Opus));
+        await Wait.UntilAsync(() => application.Catalog.UnderWay() is null, "the second sync ending");
+
+        // A sync that something waits for, as the job waits for the one of the schedule, is
+        // under way as well while it runs, and nothing is started beside it.
+        answer = new TaskCompletionSource<AiModelList>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var waitedFor = application.Catalog.SyncAsync(TestContext.Current.CancellationToken);
+        await Wait.UntilAsync(() => providers.Asked.Count == 4, "the provider being asked for its models once more");
+
+        Assert.Equal("claude Syncing, gemini NotSynced, gpt NotSynced, grok NotSynced", Stands(application.Catalog.UnderWay()));
+        Assert.Null(await application.Catalog.StartAsync(TestContext.Current.CancellationToken));
+
+        answer.SetResult(StandInModelLists.Listed(Opus));
+        var run = Assert.Single(await waitedFor);
+
+        Assert.Equal(CatalogSyncResult.Succeeded, run.Result);
+        Assert.Null(application.Catalog.UnderWay());
+
+        // Three batches on demand, after the one of the start, and each sync is in its own.
+        Assert.Equal(
+            [null, first, second, run.BatchId],
+            StoredCatalogSync.Batches(application.Database).Select(sync => sync.Cause == "OnDemand" ? sync.BatchId : null));
+    }
+
+    [Fact]
+    public async Task A_sync_that_was_started_ends_with_the_application_and_the_log_says_so()
+    {
+        var clock = new TestClock(Start);
+        var providers = new StandInModelLists();
+        using var application = await WithAKeyForClaude(clock, providers).StartedAsync();
+        var before = StoredAiModel.All(application.Database);
+
+        // The provider does not answer, until whoever asks gives up.
+        var givenUp = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        providers.AnswerInTime = async (_, _, cancelled) =>
+        {
+            try
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancelled);
+            }
+            catch (OperationCanceledException)
+            {
+                givenUp.TrySetResult();
+
+                throw;
+            }
+
+            return StandInModelLists.Listed(Opus);
+        };
+
+        // Nothing waits for the sync: it was started, and is under way. What syncs is asked of
+        // the application once, here: an application that has stopped hands out nothing more.
+        var catalog = application.Catalog;
+        var batch = await catalog.StartAsync(TestContext.Current.CancellationToken);
+
+        Assert.NotNull(batch);
+        await Wait.UntilAsync(() => providers.Asked.Count == 2, "the provider being asked for its models");
+
+        // The application begins to stop. The sync is given up with it, and is under way no more.
+        application.BeginStopping();
+
+        await givenUp.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+        await Wait.UntilAsync(() => catalog.UnderWay() is null, "the sync ending with the application");
+        await Wait.UntilAsync(
+            () => application.CatalogEvents().Any(written => written.Template == StoppedTemplate), "the log saying that the sync was stopped");
+
+        // What awaited it says so, once, and as no failure: the batch, and nothing of a key.
+        var said = Assert.Single(application.CatalogEvents(), written => written.Template == StoppedTemplate);
+
+        Assert.Equal(("Information", batch.ToString()), (said.Level, said.Text("BatchId")));
+        Assert.DoesNotContain(application.CatalogEvents(), written => written.Level is "Warning" or "Error");
+        Assert.DoesNotContain(ClaudeKey, application.LogText());
+
+        // The catalog is as it was, and no sync is recorded for a provider that was not synced.
+        Assert.Equal(before, StoredAiModel.All(application.Database));
+        Assert.Single(StoredCatalogSync.All(application.Database));
+    }
+
+    [Fact]
+    public async Task Without_a_key_of_the_service_nothing_is_started_and_nothing_is_under_way()
+    {
+        using var application = await new CatalogApplication(new TestClock(Start)).StartedAsync();
+
+        // There is nothing to sync on demand: nothing is started, and nobody is asked.
+        Assert.Null(await application.Catalog.StartAsync(TestContext.Current.CancellationToken));
+        Assert.Null(application.Catalog.UnderWay());
+        Assert.Empty(await application.Catalog.HistoryAsync(5, TestContext.Current.CancellationToken));
+        Assert.Empty(application.Providers.Asked);
+    }
+
     /// <summary>The application with a key of the service for the models of Claude, and of no other provider.</summary>
     private static CatalogApplication WithAKeyForClaude(TimeProvider clock, StandInModelLists providers) =>
         new(clock, providers: providers, settings: file => file.WithCatalogKey());
+
+    /// <summary>The application with a key of the service for the models of Claude and of Gemini, and of no other provider.</summary>
+    private static CatalogApplication WithKeysForClaudeAndGemini(TimeProvider clock, StandInModelLists providers) =>
+        new(clock, providers: providers, settings: file => file.WithCatalogKey().With("AiProviders:Gemini:CatalogKey", GeminiKey));
+
+    /// <summary>
+    /// Writes the row of a sync that succeeded, as a sync that was recorded at another time
+    /// left it: with a batch, or with none, as a sync from before the syncs said their batch.
+    /// </summary>
+    private static void Record(
+        CatalogApplication application, Guid id, string provider, string cause, DateTimeOffset startedAt, Guid? batchId) =>
+        application.Database.Execute(
+            $"""
+            INSERT INTO catalog_sync_runs
+                (id, provider, cause, started_at, finished_at, result, failure, added, changed, unavailable, batch_id)
+            VALUES
+                ('{id}', '{provider}', '{cause}', '{startedAt:O}', '{startedAt:O}', 'Succeeded', NULL, 0, 0, 0,
+                 {(batchId is { } batch ? $"'{batch}'" : "NULL")})
+            """);
+
+    /// <summary>What a batch of the history says: its cause, and how the sync of each of its providers ended, in its order.</summary>
+    private static string Said(CatalogSyncBatch batch) =>
+        $"{batch.Cause}: " + string.Join(
+            ", ",
+            batch.Runs.Select(run => run.Failure is { } failure ? $"{run.Provider} {run.Result} {failure}" : $"{run.Provider} {run.Result}"));
+
+    /// <summary>Where the sync of every provider stands, in a sync that is under way, or that none is.</summary>
+    private static string Stands(CatalogSyncProgress? progress) =>
+        progress is null ? "Nothing is under way" : string.Join(", ", progress.Providers.Select(provider => $"{provider.Provider} {provider.State}"));
 
     /// <summary>
     /// Lets the next interval pass, and waits for the sync that the job then runs: the sync of

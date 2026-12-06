@@ -1,0 +1,37 @@
+@*
+    A page that asks once more before something is done: to delete, to stop, to close a
+    position, to go Live, to store or delete a key, to switch the global halt (FR-UI-3). It is a
+    page of its own, with its own address and its own form, so it works on a browser whose
+    scripts have not run, and so that what it asks is answered by one handler, on the server.
+
+    It is written as a dialog: a heading, what is asked, and the buttons that answer. Opened by
+    its address, it stands in the middle of the page. Opened from a link that is marked for it
+    (data-modal), the script of what opens over a page shows this same part over the page that
+    the link is on, and sends its form from there: see overlays.js. A form that is refused comes
+    back as this page again, with what was wrong, and takes the place of the dialog.
+
+    The page writes its form inside, with what is asked in a part of class "modal-b" and the
+    buttons in a part of class "modal-f". What leads back without doing anything is a link that
+    is marked data-close: in a dialog it puts the dialog away.
+*@
+
+<div class="dialog-page">
+    <section class="modal" data-dialog aria-labelledby="@HeadingId">
+        <h1 class="modal-h" id="@HeadingId">@Title</h1>
+
+        @ChildContent
+    </section>
+</div>
+
+@code {
+    /// <summary>The id of the heading of the dialog, which names it for a screen reader.</summary>
+    public const string HeadingId = "modal-h";
+
+    /// <summary>The heading: what is asked, in a few words.</summary>
+    [Parameter, EditorRequired]
+    public string Title { get; set; } = string.Empty;
+
+    /// <summary>What is asked, and the buttons that answer.</summary>
+    [Parameter]
+    public RenderFragment? ChildContent { get; set; }
+}

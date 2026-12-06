@@ -1,4 +1,5 @@
 using System.Globalization;
+using Ecnanib.Catalog;
 
 namespace Ecnanib.WebUi.Pages.Operator;
 
@@ -52,6 +53,13 @@ public static class OperatorSyncPages
     public static string NothingToSync =>
         "The configuration file holds a key for no provider, so there is nothing to sync on demand: the catalog of each " +
         "provider is synced when the key of a user for it is checked.";
+
+    /// <summary>
+    /// The names that the stylesheet knows the cell of how a sync ended by: <c>wrap</c>, with
+    /// <c>dn</c> for a sync that failed. The cell says in words that it failed (FR-THM-5).
+    /// </summary>
+    public static string ResultClassOf(CatalogSyncRun? run) =>
+        run is null || run.Result == CatalogSyncResult.Succeeded ? "wrap" : "wrap dn";
 
     /// <summary>What the page says after a sync that was asked for.</summary>
     public static string Done => "The sync that you asked for is over. The table says how it ended for each provider.";

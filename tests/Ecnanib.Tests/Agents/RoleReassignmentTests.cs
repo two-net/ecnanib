@@ -172,7 +172,9 @@ public class RoleReassignmentTests
         // And the form of its settings says when the service last did it, and until when it does not again.
         var form = AgentBrowser.Read(await client.PageAsync(AgentBrowser.AgentPage(agent)));
 
-        Assert.Contains($"<p role=\"note\">{AgentPages.RolesLastReassigned(Morning, Days, PageTimes.Utc)}</p>", form);
+        Assert.Equal(
+            AgentPages.RolesLastReassigned(Morning, Days, PageTimes.Utc),
+            AgentBrowser.Elements(form).QuerySelector("#agent-roles-reassigned[role='note']")!.TextContent);
         Assert.Contains("on 17 November 2026, 09:20 UTC, and reassigns none again before 22 November 2026, 09:20 UTC.", form);
     }
 
@@ -616,7 +618,7 @@ public class RoleReassignmentTests
         var form = AgentBrowser.Read(await client.PageAsync(AgentBrowser.NewAgentPage));
 
         Assert.False(AgentBrowser.ReassignsOn(form));
-        Assert.Contains($"<label for=\"agent-reassigns-roles\">{AgentPages.ReassignsRolesLabel}</label>", form);
+        Assert.Matches(DialogMarkup.Label("agent-reassigns-roles", AgentPages.ReassignsRolesLabel), form);
         Assert.Contains(AgentPages.ReassignsRolesExplained(Days), form);
         Assert.Contains("at most once in 5 days for the agent, only while the agent runs, and only while it has no open position", form);
 

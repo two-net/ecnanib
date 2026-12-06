@@ -512,6 +512,9 @@ internal sealed class StandInCandles(TimeProvider clock) : IExchangeMarketData
     public Task<ExchangePrice> GetPriceAsync(Market market, TradingMode mode, string symbol, CancellationToken cancellationToken) =>
         throw new NotSupportedException("What starts a cycle asks for no price.");
 
+    public Task<ExchangeTicker> GetTickerAsync(Market market, TradingMode mode, string symbol, CancellationToken cancellationToken) =>
+        throw new NotSupportedException("What starts a cycle asks for no statistics of a day.");
+
     public Task<ExchangeSymbols> GetSymbolsAsync(Market market, TradingMode mode, CancellationToken cancellationToken) =>
         throw new NotSupportedException("What starts a cycle asks for no symbols.");
 
@@ -629,6 +632,8 @@ internal sealed class StandInRunningAgents : IRunningAgents, IAgentHalts
 
     public Task<RunningAgent?> FindAsync(Guid agentId, CancellationToken cancellationToken) =>
         Task.FromResult(_agents.GetValueOrDefault(agentId));
+
+    public Task<int> CountAsync(CancellationToken cancellationToken) => Task.FromResult(_agents.Count);
 
     Task<Agent?> IAgentHalts.FindAsync(Guid agentId, CancellationToken cancellationToken) =>
         Task.FromResult(_agents.GetValueOrDefault(agentId)?.Agent);

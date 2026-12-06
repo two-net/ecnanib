@@ -21,7 +21,8 @@ public static class OperatorAccountPages
 
     /// <summary>
     /// The title, in the browser, of the page that finds an account, its heading, and the text
-    /// of the link that leads to it from the operator status screen.
+    /// of the link that leads to it: from the operator status screen, and back from the page of
+    /// an account.
     /// </summary>
     public static string Title => "Disable or enable an account";
 
@@ -86,7 +87,4 @@ public static class OperatorAccountPages
     public static string Recorded =>
         "Disabling and enabling an account are each recorded in the audit trail, with who did it and when. Finding an " +
         "account changes nothing, and is not recorded.";
-
-    /// <summary>The text of the link that leads from the page of an account back to the page that finds one.</summary>
-    public static string FindAnother => "Find another account";
 }

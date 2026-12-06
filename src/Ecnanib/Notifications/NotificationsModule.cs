@@ -27,6 +27,10 @@ public static class NotificationsModule
         services.AddSingleton<NotificationEmails>();
         services.AddBackgroundJob<NotificationEmailJob>();
 
+        // Which categories of notifications a user muted, which the user chooses: one of a muted
+        // category is stored as read, and announced nowhere (FR-NTF-1).
+        services.AddSingleton<INotificationMutes, StoredNotificationMutes>();
+
         // Deletes the notifications that were raised longer ago than they are kept, every hour,
         // in small batches (NFR-DAT-5). See docs/retention.md.
         services.AddSingleton<NotificationRetention>();
@@ -35,6 +39,7 @@ public static class NotificationsModule
         // The parts of the export of a user's data that this component keeps (NFR-SEC-9).
         services.AddSingleton<IExportedPart, NotificationsExport>();
         services.AddSingleton<IExportedPart, EmailOptInExport>();
+        services.AddSingleton<IExportedPart, NotificationMutesExport>();
 
         return services;
     }

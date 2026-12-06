@@ -25,7 +25,8 @@ namespace Ecnanib.Tests.Times;
 /// <remarks>
 /// None of these tests drives a browser. What is held here is what a browser is sent: the times
 /// of a page, the cookie of a device, and the row of an account. What a browser says its time
-/// zone is, the script writes into the form: see <see cref="TimeScriptTests"/>. A test says it
+/// zone is, the script writes into the form: see <c>times.js</c>, which the rules of the scripts
+/// list with what it may do. A test says it
 /// in the place of the script. How a time is written is held without an application by
 /// <see cref="PageTimesTests"/>, and that no page writes a time in another time zone than its
 /// own by <see cref="TimeZoneCoverageTests"/>.
@@ -95,15 +96,15 @@ public partial class TimePageTests
         // The page of the appearance says which time zone the device said, and what is chosen.
         var appearance = Shown(await client.PageAsync(OfAccount));
 
-        Assert.Equal(["device", "utc"], ChoicesOn(appearance));
+        Assert.Contains("<h2>Time zone</h2>", appearance);
+        Assert.Equal([("device", "This device"), ("utc", "UTC")], NamedChoicesOn(appearance));
         Assert.Equal("device", ChosenOn(appearance));
-        Assert.Contains("<label for=\"times-device\">This device</label>", appearance);
-        Assert.Contains("<label for=\"times-utc\">UTC</label>", appearance);
-        Assert.Contains("<p>This device has said that its time zone is Asia/Kolkata, which is UTC+5:30 now.</p>", appearance);
+        Assert.Contains("Times are written in the time zone of the device that you sign in on", appearance);
+        Assert.Contains(">This device has said that its time zone is Asia/Kolkata, which is UTC+5:30 now.</p>", appearance);
 
-        // And the page of the account names the choice that is stored with it.
+        // And the profile names the choice that is stored with it.
         Assert.Contains(
-            "<p>Time zone: This device. Your choice is stored with your account, and is in a download.</p>",
+            "Time zone: This device. Your choice is stored with your account, and is in a download.",
             await client.PageAsync(WebUiModule.AccountPath));
     }
 
@@ -135,7 +136,7 @@ public partial class TimePageTests
 
         Assert.Equal("device", ChosenOn(appearance));
         Assert.Contains(
-            "<p>This device has said no time zone yet, so its times are in UTC. It says one when you save this choice here, or sign in again.</p>",
+            ">This device has said no time zone yet, so its times are in UTC. It says one when you choose This device here, or sign in again.</p>",
             appearance);
     }
 
@@ -334,7 +335,7 @@ public partial class TimePageTests
         // The page still says what the device said, which is what "This device" would go by.
         Assert.Contains("This device has said that its time zone is Asia/Kolkata, which is UTC+5:30 now.", chosen);
         Assert.Contains(
-            "<p>Time zone: UTC. Your choice is stored with your account, and is in a download.</p>",
+            "Time zone: UTC. Your choice is stored with your account, and is in a download.",
             await desk.PageAsync(WebUiModule.AccountPath));
 
         // Back to the device, with what the device says now: it has moved, and need not be
@@ -421,18 +422,16 @@ public partial class TimePageTests
         await inUtc.SignInAsync(Ada);
         var agent = await application.GiveAgentAsync(user.Id, Morning, name: "Swing", state: AgentState.Draft);
 
-        // Since when the agent is in its state, and when its state changed: the same moment,
-        // in the time zone of each page, with how far that is from UTC.
-        var local = AgentBrowser.Read(await inKolkata.PageAsync(AgentBrowser.AgentStatePage(agent)));
-        var utc = AgentBrowser.Read(await inUtc.PageAsync(AgentBrowser.AgentStatePage(agent)));
+        // When the state of the agent changed, which is since when it is in its state: the
+        // same moment, in the time zone of each page, with how far that is from UTC.
+        var local = await inKolkata.PageAsync(TerminalMarkup.Tab(agent, "changes"));
+        var utc = await inUtc.PageAsync(TerminalMarkup.Tab(agent, "changes"));
 
-        Assert.Contains("<strong>Draft</strong>, since 12 November 2026, 14:30 UTC+5:30. ", local);
-        Assert.Contains("<th scope=\"row\">12 November 2026, 14:30 UTC+5:30</th>", local);
-        Assert.Contains("<strong>Draft</strong>, since 12 November 2026, 09:00 UTC. ", utc);
-        Assert.Contains("<th scope=\"row\">12 November 2026, 09:00 UTC</th>", utc);
+        Assert.Equal(["12 November 2026, 14:30 UTC+5:30"], TerminalMarkup.ChangesOn(TerminalMarkup.Open(local)).Select(change => change.When));
+        Assert.Equal(["12 November 2026, 09:00 UTC"], TerminalMarkup.ChangesOn(TerminalMarkup.Open(utc)).Select(change => change.When));
 
         // No time of the page is left in UTC: each says the time zone of the page.
-        Assert.DoesNotMatch(@"\d\d:\d\d(:\d\d)? UTC(?!\+5:30)", local);
+        Assert.DoesNotMatch(@"\d\d:\d\d(:\d\d)? UTC(?!\+5:30)", TerminalMarkup.Open(local).QuerySelector("main")!.TextContent);
     }
 
     /// <summary>What the notice before a session ends says, which names the time of day that the session ends at.</summary>
@@ -454,13 +453,14 @@ public partial class TimePageTests
     private static string DisplayOf(AccountsApplication application, string email) =>
         application.Database.Scalar<string>($"SELECT time_display FROM users WHERE email = '{email}'");
 
-    /// <summary>The choices that a page offers, in their order.</summary>
-    private static string[] ChoicesOn(string page) => [.. Choice().Matches(page).Select(choice => choice.Groups[1].Value)];
+    /// <summary>The choices that a page offers, in their order, each with what its button says.</summary>
+    private static (string Word, string Name)[] NamedChoicesOn(string page) =>
+        [.. Choice().Matches(page).Select(choice => (choice.Groups[1].Value, choice.Groups[3].Value))];
 
-    /// <summary>The choice that a page has ticked.</summary>
+    /// <summary>The choice whose button is the pressed one on a page.</summary>
     private static string ChosenOn(string page) =>
-        Assert.Single(Choice().Matches(page), choice => choice.Value.Contains(" checked", StringComparison.Ordinal)).Groups[1].Value;
+        Assert.Single(Choice().Matches(page), choice => choice.Groups[2].Value == "true").Groups[1].Value;
 
-    [GeneratedRegex("<input id=\"times-[a-z]+\" type=\"radio\" name=\"Times\" value=\"([a-z]+)\"[^>]*>")]
+    [GeneratedRegex("<button type=\"submit\" name=\"Times\" value=\"([a-z]+)\" aria-pressed=\"(true|false)\">([^<]+)</button>")]
     private static partial Regex Choice();
 }

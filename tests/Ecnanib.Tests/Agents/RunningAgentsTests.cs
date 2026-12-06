@@ -8,7 +8,8 @@ namespace Ecnanib.Tests.Agents;
 /// <summary>
 /// What starts a cycle asks Agents which agents run, of every user, when a candle closes, and
 /// whether an agent still runs when the turn of its cycle comes: only a running agent runs
-/// cycles (SRS 3.3, FR-CYC-1). See "What other components ask of Agents" in docs/agents.md.
+/// cycles (SRS 3.3, FR-CYC-1). The operator status screen asks how many run, and is told a
+/// number (FR-OPS-2). See "What other components ask of Agents" in docs/agents.md.
 /// </summary>
 public class RunningAgentsTests
 {
@@ -123,6 +124,56 @@ public class RunningAgentsTests
         application.Database.Execute($"UPDATE agents SET state = 'Paused' WHERE id = '{agent}'");
 
         Assert.Null(await application.RunningAgents.FindAsync(agent, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task The_agents_that_run_cycles_are_counted_across_users_and_timeframes_as_a_number()
+    {
+        using var application = new AccountsApplication(clock: new TestClock(Morning));
+        var ada = await application.RegisterVerifiedAsync(Ada);
+        var grace = await application.RegisterVerifiedAsync(Grace);
+
+        // Nobody has an agent: none runs.
+        Assert.Equal(0, await application.RunningAgents.CountAsync(TestContext.Current.CancellationToken));
+
+        // Ada has an agent in each state, and so one that runs. A user has one active agent for
+        // a market, a symbol, and an environment, so each has its own.
+        (Market Market, string Symbol, TradingMode Mode)[] places =
+        [
+            (Market.Spot, "BTCUSDT", TradingMode.Demo),
+            (Market.Spot, "SOLUSDT", TradingMode.Demo),
+            (Market.Futures, "BTCUSDT", TradingMode.Demo),
+            (Market.Spot, "BTCUSDT", TradingMode.Live),
+            (Market.Spot, "SOLUSDT", TradingMode.Live),
+            (Market.Futures, "BTCUSDT", TradingMode.Live),
+        ];
+
+        foreach (var (state, place) in Enum.GetValues<AgentState>().Zip(places))
+        {
+            await application.GiveAgentAsync(
+                ada.Id, Morning, state.ToString(), state, place.Market, place.Symbol, place.Mode, timeframe: Timeframe.OneHour);
+        }
+
+        Assert.Equal(1, await application.RunningAgents.CountAsync(TestContext.Current.CancellationToken));
+
+        // Grace has two that run, on two other timeframes, and one that is paused.
+        await GiveAsync(application, grace.Id, "Quarter", AgentState.Running, Timeframe.FifteenMinutes);
+        await GiveAsync(application, grace.Id, "Day", AgentState.Running, Timeframe.OneDay, symbol: "SOLUSDT");
+        var paused = await GiveAsync(application, grace.Id, "Paused", AgentState.Paused, Timeframe.OneHour, symbol: "ETHUSDT");
+
+        // Of every user and on every timeframe: what the table of the states says runs cycles,
+        // and nothing else (SRS 3.3). The answer is a number, with nothing of whose the agents are.
+        Assert.Equal(3, await application.RunningAgents.CountAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(
+            (long)Enum.GetValues<AgentState>().Count(AgentStates.RunsCycles) + 2,
+            application.Database.Scalar<long>("SELECT count(*) FROM agents WHERE state = 'Running'"));
+
+        // An agent that its user resumes is counted from then on, and one that is paused no more.
+        application.Database.Execute($"UPDATE agents SET state = 'Running' WHERE id = '{paused}'");
+        Assert.Equal(4, await application.RunningAgents.CountAsync(TestContext.Current.CancellationToken));
+
+        application.Database.Execute($"UPDATE agents SET state = 'Paused' WHERE user_id = '{grace.Id}'");
+        Assert.Equal(1, await application.RunningAgents.CountAsync(TestContext.Current.CancellationToken));
     }
 
     private static Task<Guid> GiveAsync(

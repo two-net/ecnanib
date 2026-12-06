@@ -19,8 +19,9 @@
     against request forgery: the first to another address. So the page has no second form, and
     the script needs no token of its own. Nothing is here for a visitor.
 
-    Its texts are in SessionPages, and its look in app.css. See "The notice before a session
-    ends" in docs/accounts.md.
+    Its texts are in SessionPages, and its look in app.css: the dialog of the reference design,
+    with what it is called at its head, what it says under that, and its buttons at its foot.
+    See "The notice before a session ends" in docs/accounts.md.
 *@
 
 @if (_end is { } end)
@@ -28,15 +29,18 @@
     <div id="session-notice" data-permanent
          data-left="@Seconds(end.Left)" data-warn="@Seconds(end.WarnsBefore)" data-ask="@SessionAuthentication.SessionLeftPath">
         <dialog id="session-warning" role="alertdialog" data-nosnippet
-                aria-labelledby="session-warning-title" aria-describedby="session-warning-text">
-            <p id="session-warning-title" class="session-title">@SessionPages.Title</p>
-            <p id="session-warning-text">@SessionPages.Soon</p>
-            <p id="session-warning-failed" role="alert" hidden>@SessionPages.NotReached</p>
+                aria-labelledby="session-warning-title" aria-describedby="session-warning-text" class="modal">
+            <p id="session-warning-title" class="modal-h">@SessionPages.Title</p>
+
+            <div class="modal-b">
+                <p id="session-warning-text">@SessionPages.Soon</p>
+                <p id="session-warning-failed" role="alert" hidden>@SessionPages.NotReached</p>
+            </div>
 
             @* The first button of the dialog takes the focus when it opens: the browser does that. *@
-            <div class="session-actions">
-                <button type="submit" form="@Screens.SignOutFormId" formaction="@WebUiModule.StaySignedInPath">@SessionPages.Stay</button>
-                <button type="submit" form="@Screens.SignOutFormId">@SessionPages.SignOutNow</button>
+            <div class="modal-f">
+                <button type="submit" form="@Screens.SignOutFormId" formaction="@WebUiModule.StaySignedInPath" class="btn btn-primary">@SessionPages.Stay</button>
+                <button type="submit" form="@Screens.SignOutFormId" class="btn">@SessionPages.SignOutNow</button>
             </div>
         </dialog>
     </div>

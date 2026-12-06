@@ -50,6 +50,14 @@ namespace Ecnanib.DecisionEngine;
 /// <see cref="PositionResult"/>. Until then, and for the equity of its agent, they are worked out
 /// from its orders, their executions, and its funding (<see cref="AgentResults"/>).
 /// </para>
+/// <para>
+/// <b>What it says of its margin is what was last known of it,</b> on the Futures market: the
+/// leverage that the service set for its symbol before the entry (FR-BIN-F2), which its entry
+/// keeps until the position is opened, and the price that the exchange liquidates it at, as the
+/// exchange said it when the margin of the position was last read, with when that was
+/// (FR-BIN-F5). A page says them as they are stored, and never waits for the exchange: see "The
+/// position on a page" in docs/orders.md. A position of the Spot market says none of them.
+/// </para>
 /// </remarks>
 /// <param name="id">Assigned by the application.</param>
 /// <param name="agentId">The agent whose position it is.</param>
@@ -85,6 +93,21 @@ namespace Ecnanib.DecisionEngine;
 /// the value that they had, when the exchange said another entry price. Null for a position
 /// whose records were never corrected against the account.
 /// </param>
+/// <param name="leverage">
+/// The leverage that the service set for its symbol before the entry, which the Risk Guard
+/// computed with the size of the order (FR-BIN-F2, FR-RSK-5). Null for a position of the Spot
+/// market, which has none, and for one that was opened before the service kept it.
+/// </param>
+/// <param name="liquidationPrice">
+/// The mark price at which the exchange liquidates it, as the exchange said it when the margin of
+/// the position was last read (FR-BIN-F5). Null while its margin was never read, and where the
+/// exchange named none then: a position without leverage may have none.
+/// </param>
+/// <param name="marginReadAt">
+/// When the margin of the position was last read from the exchange, which is the age of
+/// <paramref name="liquidationPrice"/>. Null while it was never read, as for every position of
+/// the Spot market.
+/// </param>
 public sealed class Position(
     Guid id,
     Guid agentId,
@@ -104,7 +127,10 @@ public sealed class Position(
     ExitReason? exitReason,
     DateTimeOffset? alertedAt,
     DateTimeOffset? fundingDueAt,
-    decimal? madeAtExchange = null) : IUserOwned
+    decimal? madeAtExchange = null,
+    int? leverage = null,
+    decimal? liquidationPrice = null,
+    DateTimeOffset? marginReadAt = null) : IUserOwned
 {
     public Guid Id { get; } = id;
 
@@ -143,6 +169,12 @@ public sealed class Position(
     public DateTimeOffset? FundingDueAt { get; } = fundingDueAt;
 
     public decimal? MadeAtExchange { get; } = madeAtExchange;
+
+    public int? Leverage { get; } = leverage;
+
+    public decimal? LiquidationPrice { get; } = liquidationPrice;
+
+    public DateTimeOffset? MarginReadAt { get; } = marginReadAt;
 
     /// <summary>The side of an order that closes or protects the position: it sells what a long position holds, and buys back what a short one sold.</summary>
     public OrderSide ClosingSide => Side == PositionSide.Long ? OrderSide.Sell : OrderSide.Buy;
@@ -220,6 +252,9 @@ internal sealed class PositionConfiguration : IEntityTypeConfiguration<Position>
         builder.Property(position => position.AlertedAt);
         builder.Property(position => position.FundingDueAt);
         builder.Property(position => position.MadeAtExchange);
+        builder.Property(position => position.Leverage);
+        builder.Property(position => position.LiquidationPrice);
+        builder.Property(position => position.MarginReadAt);
 
         // An agent holds one position at most (FR-CYC-5).
         builder.HasIndex(position => position.AgentId).IsUnique().HasFilter("closed_at IS NULL");

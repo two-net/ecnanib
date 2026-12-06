@@ -8,9 +8,9 @@ namespace Ecnanib.DecisionEngine;
 /// <summary>
 /// One check of the Risk Guard, as a row of the <c>risk_checks</c> table: which cycle it was
 /// made in, what the plan that was checked does, when, the verdict, and the quantity and the
-/// leverage that the check computed for the order (FR-RSK-5). The outcome of every rule hangs on
-/// it: see <see cref="RiskCheckRule"/> (FR-RSK-9). See "The record of a check" in
-/// docs/risk-guard.md.
+/// leverage that the check computed for the order, with the price that it computed them at
+/// (FR-RSK-5). The outcome of every rule hangs on it: see <see cref="RiskCheckRule"/>
+/// (FR-RSK-9). See "The record of a check" in docs/risk-guard.md.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -36,6 +36,12 @@ namespace Ecnanib.DecisionEngine;
 /// gave no order. Null for a plan that opens nothing, and when no size was computed.
 /// </param>
 /// <param name="leverage">The leverage of that order: 1 on Spot. Null where the quantity is.</param>
+/// <param name="entryPrice">
+/// The price that the check took the plan to enter at, which the size was computed at: the limit
+/// price of the plan, or for an entry at the market the price that the symbol last traded at.
+/// Null for a plan that opens nothing, when that price was not known, and for a check that was
+/// stored before the price was kept.
+/// </param>
 public sealed class RiskCheck(
     Guid id,
     Guid cycleId,
@@ -45,7 +51,8 @@ public sealed class RiskCheck(
     DateTimeOffset checkedAt,
     GuardVerdict verdict,
     decimal? quantity,
-    int? leverage) : IUserOwned
+    int? leverage,
+    decimal? entryPrice = null) : IUserOwned
 {
     public Guid Id { get; } = id;
 
@@ -64,6 +71,8 @@ public sealed class RiskCheck(
     public decimal? Quantity { get; } = quantity;
 
     public int? Leverage { get; } = leverage;
+
+    public decimal? EntryPrice { get; } = entryPrice;
 }
 
 /// <summary>
@@ -120,10 +129,20 @@ public sealed record RiskCheckRecord(RiskCheck Check, IReadOnlyList<RiskCheckRul
     {
         ArgumentNullException.ThrowIfNull(result);
 
-        // The size that the check computed is stored with it, as numbers: also of a plan that
-        // was rejected, so that its user sees what the rules were asked of (FR-RSK-5).
+        // The size that the check computed is stored with it, as numbers, and so is the price
+        // that it was computed at: also of a plan that was rejected, so that its user sees what
+        // the rules were asked of (FR-RSK-5).
         var check = new RiskCheck(
-            Guid.CreateVersion7(), cycleId, userId, sequence, action, checkedAt, result.Verdict, result.Size?.Quantity, result.Size?.Leverage);
+            Guid.CreateVersion7(),
+            cycleId,
+            userId,
+            sequence,
+            action,
+            checkedAt,
+            result.Verdict,
+            result.Size?.Quantity,
+            result.Size?.Leverage,
+            result.EntryPrice);
 
         return new RiskCheckRecord(
             check,
@@ -148,6 +167,7 @@ internal sealed class RiskCheckConfiguration : IEntityTypeConfiguration<RiskChec
         builder.Property(check => check.Verdict);
         builder.Property(check => check.Quantity);
         builder.Property(check => check.Leverage);
+        builder.Property(check => check.EntryPrice);
 
         // The checks of a cycle, in their order. It is also the index of the key below.
         builder.HasIndex(check => new { check.CycleId, check.UserId, check.Sequence }).IsUnique();

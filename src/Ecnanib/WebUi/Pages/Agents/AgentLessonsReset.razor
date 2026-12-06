@@ -12,39 +12,47 @@
     Rendered on the server for each request, and never interactive. Resetting the lessons of an
     agent deletes every one of them, with those that wait to be written, so that the agent starts
     with none (FR-EXP-8). It takes no proof of who the user is: it exposes no key and moves no
-    money. The page asks once more instead, and says how many lessons go. An agent of another
-    user is not found, like one that does not exist. The form is on the page whenever one is
-    posted, whatever is stored by then: a form that is sent twice finds no lesson the second
-    time, and is answered as the first one was. The badge of the agent's mode is under the
-    heading (FR-UI-3). Its texts are in LessonPages.
+    money. The page asks once more instead, as a dialog, and says how many lessons go: see
+    DialogPage. An agent of another user is not found, like one that does not exist. The form is
+    on the page whenever one is posted, whatever is stored by then: a form that is sent twice
+    finds no lesson the second time, and is answered as the first one was. The badge of the
+    agent's mode is under the heading (FR-UI-3). Its texts are in LessonPages.
 *@
 
 @if (_agent is not null)
 {
     <PageTitle>@LessonPages.ResetTitleOf(_agent.Name)</PageTitle>
 
-    <h1>@LessonPages.ResetTitleOf(_agent.Name)</h1>
+    <DialogPage Title="@LessonPages.ResetTitleOf(_agent.Name)">
+        <form method="post" @formname="@LessonPages.ResetForm" @onsubmit="ResetAsync">
+            <AntiforgeryToken />
 
-    <p>@LessonPages.ModeLabel <ModeBadge Mode="@_agent.Mode" /> @AgentPages.TradesIn(_agent.Mode)</p>
+            <div class="modal-b">
+                <p>@LessonPages.ModeLabel <ModeBadge Mode="@_agent.Mode" /> @AgentPages.TradesIn(_agent.Mode)</p>
 
-    @if (_list is not null)
-    {
-        <p>@LessonPages.ResetExplained(_list.Written, _list.Waiting)</p>
-    }
+                @if (_list is not null)
+                {
+                    <p>@LessonPages.ResetExplained(_list.Written, _list.Waiting)</p>
+                }
+            </div>
+
+            <div class="modal-f">
+                <a class="btn" href="@WebUiModule.LessonsOfAgentPath(_agent.Id)" data-close>@LessonPages.KeepAll</a>
+
+                @if (_showForm)
+                {
+                    <button class="btn btn-danger" type="submit">@LessonPages.Reset</button>
+                }
+            </div>
+        </form>
+    </DialogPage>
 }
-
-@if (_showForm)
+else if (_showForm)
 {
+    @* A form that was posted for an agent that is not there: it is answered all the same, and shows nothing. *@
     <form method="post" @formname="@LessonPages.ResetForm" @onsubmit="ResetAsync">
         <AntiforgeryToken />
-
-        <button type="submit">@LessonPages.Reset</button>
     </form>
-}
-
-@if (_agent is not null)
-{
-    <p><a href="@WebUiModule.LessonsOfAgentPath(_agent.Id)">@LessonPages.KeepAll</a></p>
 }
 
 @code {
@@ -101,6 +109,9 @@
         if (_agent is not null)
         {
             await Lessons.ResetAsync(SignedInUser.RequiredIdOf(request), _agent.Id, request.RequestAborted);
+
+            // Said once, on the page that the browser is sent to.
+            Flash.Say(request, Tone.Info, LessonPages.ResetDone, LessonPages.ResetDoneExplained);
         }
 
         // The page that says which lessons there are now. A reload of it resets nothing again.

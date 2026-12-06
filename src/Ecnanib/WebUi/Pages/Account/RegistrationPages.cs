@@ -42,12 +42,8 @@ public static class RegistrationPages
     /// <summary>What the legal documents that a visitor accepts are, on the form.</summary>
     public static string DocumentsLegend => "Before you register";
 
-    /// <summary>
-    /// What the box of a legal document says before the link to it, with the blank before it. The
-    /// blank is of the text, and not of the page: the label begins with it, and a page writes no
-    /// blank where an element begins.
-    /// </summary>
-    public static string Accept => " I have read and accept the";
+    /// <summary>What the box of a legal document says before the link to it.</summary>
+    public static string Accept => "I have read and accept the";
 
     /// <summary>Which version of a legal document a visitor accepts, as the box says it after the link, between brackets.</summary>
     /// <param name="version">The version of the document.</param>
@@ -64,16 +60,16 @@ public static class RegistrationPages
     public static string SentExplained =>
         "We sent a message to the address you entered. Open the link in it to confirm that the address is yours.";
 
-    /// <summary>How long the link works, and what to do when no message arrives, before the link that registers again.</summary>
+    /// <summary>How long the link works, and what to do when no message arrives, over the link that registers again.</summary>
     /// <param name="hours">How many hours the link works for.</param>
     public static string LinkWorksFor(int hours) =>
-        $"The link works for {Count(hours)} hours. If no message arrives, look in your spam folder, or";
+        $"The link works for {Count(hours)} hours. If no message arrives, look in your spam folder, or register again to get a new one.";
 
-    /// <summary>The text of that link, inside the sentence.</summary>
-    public static string RegisterAgainLink => "register again";
-
-    /// <summary>The end of that sentence, after the link.</summary>
-    public static string GetNewOne => "to get a new one.";
+    /// <summary>
+    /// The text of the link that registers again: under that sentence, and on the page that the
+    /// link of the message opens, under what it says of a link that does not work.
+    /// </summary>
+    public static string RegisterAgain => "Register again";
 
     /// <summary>The title of the page that the link opens, in the browser, and its heading.</summary>
     public static string VerifyTitle => "Confirm your email address";
@@ -81,16 +77,11 @@ public static class RegistrationPages
     /// <summary>What that page says when the address is confirmed.</summary>
     public static string Confirmed => "Your email address is confirmed.";
 
-    /// <summary>What that page says of a link that does not work.</summary>
+    /// <summary>What that page says of a link that does not work, and what gets a new one.</summary>
     /// <param name="hours">How many hours a link works for.</param>
     public static string LinkNotValid(int hours) =>
-        $"This link does not work any more. It may have been used, replaced by a later one, or be older than {Count(hours)} hours.";
-
-    /// <summary>The text of the link that registers again, under that, at the start of the sentence.</summary>
-    public static string RegisterAgain => "Register again";
-
-    /// <summary>The end of that sentence, after the link.</summary>
-    public static string GetNewLink => "to get a new link.";
+        "This link does not work any more. It may have been used, replaced by a later one, or be older than " +
+        $"{Count(hours)} hours. Register again to get a new link.";
 
     /// <summary>What that page asks before the button is pressed.</summary>
     public static string ConfirmToFinish => "Confirm that this email address is yours to finish registering.";

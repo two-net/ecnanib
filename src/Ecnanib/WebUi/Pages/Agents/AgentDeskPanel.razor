@@ -1,0 +1,122 @@
+@using Ecnanib.DecisionEngine
+@using Ecnanib.Shared
+@using Ecnanib.WebUi.Live
+@implements IDisposable
+@inject TimeProvider Clock
+
+@*
+    The desk of an agent's team on its screen, with the line beside its heading that says what
+    the team does now (FR-ANI-1, FR-RPT-2). While a cycle of the agent runs, the desk shows it
+    as it goes: what each role found as soon as it is validated, the rules of the Risk Guard,
+    and the ticket of the plan on its way to the exchange. At rest it shows the last cycle that
+    was recorded, as the page read it. What a model answered is written as text.
+
+    It is written with its page and then over the connection of the page, where a cycle that
+    runs tells it of each step (FR-NTF-2). Over the connection it also writes itself again
+    every few seconds while the agent runs and no cycle does, so that the ring of the line
+    fills as the candle goes: nothing else of it changes then.
+
+    Its texts are in DeskPages, and what it is made from in DeskBuilder.
+*@
+
+<section class="@(Desk.Heading is null ? "panel mt-10" : "panel mt-18")" aria-labelledby="desk-heading">
+    <div class="panel-h">
+        <h2 id="desk-heading">@(Desk.Heading ?? DeskPages.Heading)</h2>
+
+        <div class="cyc" id="a-cyc">
+            <span data-change="@_line">@_line</span>
+            <svg class="ring" viewBox="0 0 20 20" aria-hidden="true" focusable="false">
+                <circle class="bg" cx="10" cy="10" r="7.5" />
+                <circle class="fg" cx="10" cy="10" r="7.5" stroke-dasharray="@Around" stroke-dashoffset="@_offset" />
+            </svg>
+        </div>
+    </div>
+
+    <div id="a-desk">
+        <Desk View="@_view" />
+    </div>
+</section>
+
+@code {
+    // How far it is around the ring, as the reference draws it.
+    private const string Around = "47.12";
+
+    private static readonly TimeSpan Fills = TimeSpan.FromSeconds(5);
+
+    private DeskView _view = default!;
+    private string _line = string.Empty;
+    private string _offset = Around;
+    private ITimer? _timer;
+
+    /// <summary>The agent, and its desk at rest.</summary>
+    [Parameter, EditorRequired]
+    public LiveDesk Desk { get; set; } = default!;
+
+    /// <summary>The roles of the team, each with its model.</summary>
+    [Parameter, EditorRequired]
+    public IReadOnlyList<LiveRole> Team { get; set; } = [];
+
+    /// <summary>The cycles of the agent that run, or ended a moment ago.</summary>
+    [Parameter]
+    public IReadOnlyList<RunningCycle> Cycles { get; set; } = [];
+
+    /// <summary>The times of the page, which the part is handed: nothing is handed down over a connection (NFR-USA-3).</summary>
+    [Parameter]
+    public PageTimes Times { get; set; } = PageTimes.Utc;
+
+    protected override void OnParametersSet() => Make();
+
+    protected override void OnAfterRender(bool firstRender)
+    {
+        // Only over the connection of a page: a page that is being written is written once.
+        if (firstRender && RendererInfo.IsInteractive)
+        {
+            _timer = Clock.CreateTimer(
+                _ => _ = InvokeAsync(() =>
+                {
+                    Make();
+                    StateHasChanged();
+                }),
+                state: null,
+                Fills,
+                Fills);
+        }
+    }
+
+    private void Make()
+    {
+        // The newest cycle that the agent has under way, or that ended a moment ago.
+        var running = Cycles.Count == 0 ? null : Cycles.MaxBy(cycle => cycle.StartedAt);
+        var agent = Desk.Agent;
+
+        _view = running is null ? Desk.Rest : DeskBuilder.Of(Team, agent, DeskBuilder.Of(running), Times);
+
+        if (running is { EndedAt: null, Steps.Count: > 0 })
+        {
+            _line = DeskPages.Running(Times.Short(running.ClosedAt, agent.Timeframe), running.Kind, running.Steps[^1].Step);
+            _offset = Around;
+
+            return;
+        }
+
+        if (!agent.Runs)
+        {
+            _line = Desk.LastOutcome is null ? Desk.State : DeskPages.LastCycle(Desk.LastOutcome);
+            _offset = Around;
+
+            return;
+        }
+
+        // How far the candle that is forming has come: candles begin on the hour of UTC, and
+        // on its multiples.
+        var now = Clock.GetUtcNow();
+        var length = agent.Timeframe.Length();
+        var began = new DateTimeOffset(now.UtcTicks - (now.UtcTicks % length.Ticks), TimeSpan.Zero);
+        var gone = (decimal)(now - began).Ticks / length.Ticks;
+
+        _line = DeskPages.NextClose(Desk.LastOutcome, Times.Short(began + length, agent.Timeframe));
+        _offset = Amounts.Number(47.12m * (1m - Math.Clamp(gone, 0m, 1m)), 2);
+    }
+
+    public void Dispose() => _timer?.Dispose();
+}

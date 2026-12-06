@@ -2,22 +2,23 @@
 @using Ecnanib.WebUi.Pages.Catalog
 
 @*
-    The last catalog sync of each provider, as a part of a page of an operator: a heading, what
-    the table holds, and the table (FR-OPS-2, FR-CAT-7). The operator status screen has it among
-    its readings, and the page on which an operator has the catalog synced has it for how the
-    syncs ended. A row of a sync names no user and no key, so neither does this. Its texts are in
-    OperatorStatusPages.
+    The last catalog sync of each provider, as a part of a page of an operator: a panel with a
+    heading, the table, and what the table holds as the fine print under it (FR-OPS-2,
+    FR-CAT-7). The operator status screen has it among its readings, and the page on which an
+    operator has the catalog synced has it for how the syncs ended. A row of a sync names no
+    user and no key, so neither does this. Its texts are in OperatorStatusPages.
 *@
 
-<section>
-    <h2 id="@OperatorStatusPages.CatalogId">@OperatorStatusPages.CatalogHeading</h2>
-
-    <p>@OperatorStatusPages.CatalogExplained</p>
+<section class="panel">
+    @* The head of the panel carries the id that names the table and the part: it stands directly in the part, with the table. *@
+    <div class="panel-h" id="@OperatorStatusPages.CatalogId">
+        <h2>@OperatorStatusPages.CatalogHeading</h2>
+    </div>
 
     @* A table that is wider than a narrow screen scrolls by itself, also by keyboard. *@
-    <div class="status-table status-wide" role="region" aria-labelledby="@OperatorStatusPages.CatalogId" tabindex="0">
-        <table>
-            <caption>@OperatorStatusPages.SyncsCaption</caption>
+    <div class="tblw" role="region" aria-labelledby="@OperatorStatusPages.CatalogId" tabindex="0">
+        <table class="tbl">
+            <caption class="visually-hidden">@OperatorStatusPages.SyncsCaption</caption>
             <thead>
                 <tr>
                     <th scope="col">@CatalogPages.ProviderHeading</th>
@@ -33,9 +34,9 @@
                 {
                     <tr>
                         <th scope="row">@provider.ProviderName</th>
-                        <td>@OperatorStatusPages.SyncedWith(provider.HasCatalogKey)</td>
+                        <td class="wrap">@OperatorStatusPages.SyncedWith(provider.HasCatalogKey)</td>
                         <td>@OperatorStatusPages.Sync(provider.Latest, Times)</td>
-                        <td>@OperatorStatusPages.Result(provider.Latest)</td>
+                        <td class="@OperatorSyncPages.ResultClassOf(provider.Latest)">@OperatorStatusPages.Result(provider.Latest)</td>
                         <td>@OperatorStatusPages.SyncCounts(provider.Latest)</td>
                         <td>@OperatorStatusPages.Succeeded(provider.LatestSucceeded, Times)</td>
                     </tr>
@@ -43,6 +44,8 @@
             </tbody>
         </table>
     </div>
+
+    <p class="fine pf">@OperatorStatusPages.CatalogExplained</p>
 </section>
 
 @code {

@@ -36,7 +36,7 @@ public class ListeningApplicationTests
 
         // It answers with its pages, and signs a user in: the cookie of a session is sent only
         // over TLS, and kept only from a host that was reached so.
-        Assert.Contains("<h1>", await client.PageAsync("/"));
+        Assert.Contains("<h1", await client.PageAsync("/"));
 
         await client.SignInAsync(Ada);
 

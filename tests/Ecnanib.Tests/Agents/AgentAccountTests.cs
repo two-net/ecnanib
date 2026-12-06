@@ -73,7 +73,7 @@ public class AgentAccountTests
             // The agent is the draft that it was, and the page says what stands in its way,
             // with what to change at Binance (FR-BIN-F2).
             Assert.Equal(AgentBrowser.AgentStatePage(agent), path);
-            Assert.Contains($"<p class=\"form-error\" role=\"alert\">{says}</p>", AgentBrowser.Read(page));
+            Assert.Equal([says], TerminalMarkup.RefusalOn(TerminalMarkup.Open(page)));
             Assert.Equal(("Draft", "Created", Morning), AgentControlTests.StateOf(application, agent));
         }
 

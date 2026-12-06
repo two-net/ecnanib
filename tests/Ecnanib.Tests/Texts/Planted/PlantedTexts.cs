@@ -155,11 +155,43 @@ public sealed class PlantedConstant : ComponentBase
     protected override void BuildRenderTree(RenderTreeBuilder builder) => builder.AddContent(0, PlantedPages.Copied);
 }
 
+/// <summary>What a page makes in its code: a code, which is a name that the stylesheet knows, and a name, which is text.</summary>
+internal sealed record PlantedStation(string Code, string Name);
+
+/// <summary>
+/// Found: words that a method of the page is handed, as the page writes a part and as it makes
+/// something in its code. Not found: the id and the code beside them, which are handed over as
+/// arguments that are listed, though the one is written as content and the other is capitals.
+/// </summary>
+public sealed class PlantedArgument : ComponentBase
+{
+    private PlantedStation? _station;
+
+    [Parameter]
+    public int Row { get; set; }
+
+    public string? Code => _station?.Code;
+
+    protected override void BuildRenderTree(RenderTreeBuilder builder) =>
+        builder.AddContent(0, Cell("A label of its own", "cell-high", Row > 0 ? PlantedPages.Title : string.Empty));
+
+    protected override void OnInitialized() => _station = new PlantedStation("RG", "DEMO");
+
+    private static RenderFragment Cell(string name, string id, string value) => inner =>
+    {
+        inner.OpenElement(0, "b");
+        inner.AddAttribute(1, "id", id);
+        inner.AddContent(2, name);
+        inner.AddContent(3, value);
+        inner.CloseElement();
+    };
+}
+
 /// <summary>
 /// Not found, though everything in it looks like a text to something: a property of a text
 /// class, a constant that names a form, the names of classes, an id that is put together, signs
-/// and digits between two texts, what an exception and a log are told, a record whose members
-/// the compiler writes out by their names, and the names of the code.
+/// and digits between two texts, what an exception and a log are told, what a value is compared
+/// with, a record whose members the compiler writes out by their names, and the names of the code.
 /// </summary>
 public sealed class PlantedClean : ComponentBase
 {
@@ -198,6 +230,12 @@ public sealed class PlantedClean : ComponentBase
         }
 
         _logger.LogWarning("The count of {Count} was not read", state);
+
+        // A code in capitals that the field is only compared with.
+        if (Field == "SMA20" || !Field.Equals("RG", StringComparison.Ordinal))
+        {
+            state++;
+        }
 
         return new Entry(Field == "sign-in" ? "email" : "new-password", state).ToString();
     }

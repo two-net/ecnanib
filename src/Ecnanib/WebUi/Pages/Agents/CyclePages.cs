@@ -27,26 +27,17 @@ public static class CyclePages
     /// <summary>The title and the heading of the page that runs a test cycle.</summary>
     public static string TestTitleOf(string agentName) => $"Test cycle of the agent {agentName}";
 
-    /// <summary>What stands before the badge of the mode of the agent, under the heading of a page.</summary>
-    public static string ModeLabel => "Mode:";
-
     /// <summary>What leads to the list of the cycles, from the other pages of the agent.</summary>
     public static string Link => "Cycles of the agent";
 
-    /// <summary>What leads from a cycle of the list to its timeline.</summary>
-    public static string TimelineLink => "Timeline";
+    /// <summary>What leads from the timeline of a cycle back to the list of the cycles, among the links above its heading.</summary>
+    public static string Crumb => "Cycles";
 
     /// <summary>What leads from a check of the Risk Guard to the timeline of its cycle.</summary>
     public static string TimelineOfCheckLink => "Timeline of the cycle of this check";
 
-    /// <summary>What leads from a page of the cycles to the state of the agent.</summary>
-    public static string StateLink => "State of the agent";
-
     /// <summary>What leads from a page of the cycles to the settings of the agent.</summary>
     public static string SettingsLink => "Settings of the agent";
-
-    /// <summary>What leads from a page of the cycles back to the list of the agents.</summary>
-    public static string BackToAgents => "Back to your agents";
 
     /// <summary>What leads to the keys, where a key keeps a role from working in a test cycle.</summary>
     public static string KeysLink => "Your keys";
@@ -63,35 +54,32 @@ public static class CyclePages
         "No cycle of this agent has been recorded yet. A cycle is recorded when it ends, for an agent that runs when a candle of " +
         "its timeframe closes.";
 
-    /// <summary>What the list says above its table when it does not hold every cycle of the agent.</summary>
+    /// <summary>The heading of the list of the cycles.</summary>
+    public static string ListHeading => "Recorded cycles";
+
+    /// <summary>What the list says beside its heading when it does not hold every cycle of the agent.</summary>
     public static string LatestListed(int listed, int total) => $"The latest {Whole(listed)} of {Whole(total)} cycles, latest first.";
 
-    /// <summary>What the list says above its table when it holds every cycle of the agent.</summary>
+    /// <summary>What the list says beside its heading when it holds every cycle of the agent.</summary>
     public static string EveryListed => "Every cycle of the agent, latest first.";
 
-    /// <summary>The name of the table of the cycles, which is read out and not shown.</summary>
-    public static string ListCaption => "The cycles of the agent";
-
-    /// <summary>The heading of the column that says when the candle of a cycle closed.</summary>
-    public static string CandleCloseHeading => "Candle close";
-
-    /// <summary>The heading of the column that says what started a cycle.</summary>
-    public static string KindHeading => "Kind";
-
-    /// <summary>The heading of the column that says the mode that a cycle ran in.</summary>
-    public static string ModeHeading => "Mode";
-
-    /// <summary>The heading of the column that says how a cycle ended.</summary>
+    /// <summary>The heading of what the timeline of a cycle says first: how the cycle ended.</summary>
     public static string OutcomeHeading => "Outcome";
 
-    /// <summary>The heading of the column that says what the outcome of a cycle means.</summary>
-    public static string MeaningHeading => "What it means";
-
-    /// <summary>The heading of the column that says how long a cycle took.</summary>
-    public static string TookHeading => "Took";
-
-    /// <summary>The heading of the column that leads to the timeline of a cycle.</summary>
-    public static string RecordHeading => "Record";
+    /// <summary>
+    /// The names that the stylesheet knows the label of an outcome by: <c>chip acc</c>. A plan
+    /// to open that went on has the accent, a plan that reduces risk is good, a plan that was
+    /// stopped and a cycle that decided nothing are to look at, and a cycle that an error or a
+    /// loss limit ended is bad. The label says the outcome in words, whatever its colour (FR-THM-5).
+    /// </summary>
+    public static string ChipClassOf(CycleOutcome outcome) => outcome switch
+    {
+        CycleOutcome.Approved or CycleOutcome.Reduced => "chip acc",
+        CycleOutcome.Unreviewed => "chip good",
+        CycleOutcome.Vetoed or CycleOutcome.Stale or CycleOutcome.NoDecision => "chip warn",
+        CycleOutcome.Failed or CycleOutcome.Halted => "chip bad",
+        _ => "chip",
+    };
 
     /// <summary>What the timeline says above its entries.</summary>
     public static string TimelineExplained =>
@@ -103,7 +91,8 @@ public static class CyclePages
 
     /// <summary>
     /// What the timeline says of its cycle, before the badge of the mode that the cycle ran in:
-    /// <c>The cycle for the candle that closed at 17 November 2026, 09:00 UTC, in</c>.
+    /// <c>The cycle for the candle that closed at 17 November 2026, 09:00 UTC, in</c>. What the
+    /// outcome of the cycle means follows the badge.
     /// </summary>
     /// <param name="closedAt">When the candle closed, as the page writes a time.</param>
     public static string TimelineOf(string closedAt) => $"The cycle for the candle that closed at {closedAt}, in";
@@ -154,6 +143,9 @@ public static class CyclePages
 
     /// <summary>The name of the table of the candles and the indicators of a data package, which is read out and not shown.</summary>
     public static string PackageCaption => "The candles and the indicators of the data package";
+
+    /// <summary>What opens that table, which the summary of a data package keeps folded away under its sentences.</summary>
+    public static string ShowPackageTable => "Show the candles and the indicators as a table";
 
     /// <summary>The heading of the column that names what the table says of each series of candles.</summary>
     public static string LatestCloseHeading => "At the latest close";
@@ -220,6 +212,12 @@ public static class CyclePages
 
     /// <summary>What stands above the orders of the agent that rested on the exchange.</summary>
     public static string OpenOrdersLabel => "Open orders:";
+
+    /// <summary>The heading of the calls of the roles of a cycle, each with what it answered.</summary>
+    public static string TeamHeading => "The team";
+
+    /// <summary>The heading of the orders that a cycle placed.</summary>
+    public static string OrdersHeading => "Orders";
 
     /// <summary>
     /// What a call of a role says of the model that it was made with, after what the role does:
@@ -710,7 +708,7 @@ public static class CyclePages
             using var document = JsonDocument.Parse(result);
 
             return document.RootElement.ValueKind == JsonValueKind.Object
-                ? [.. document.RootElement.EnumerateObject().Select(field => new ResultField(Label(field.Name), Values(field.Name, field.Value)))]
+                ? [.. document.RootElement.EnumerateObject().Select(field => new ResultField(Label(field.Name), Values(field.Name, field.Value), field.Name))]
                 : [new ResultField("Answer", [Written(null, document.RootElement)])];
         }
         catch (JsonException)
@@ -719,6 +717,49 @@ public static class CyclePages
             return [new ResultField("Answer", [result])];
         }
     }
+
+    /// <summary>
+    /// The structured result of a call as lines of text, a field with its value on each, as a
+    /// page writes it in the look of code. The rationale is no line of it: a page writes it as
+    /// a paragraph of its own, see <see cref="RationaleOf"/>. Null for a call whose result holds
+    /// nothing else.
+    /// </summary>
+    /// <param name="result">What the record of the call keeps: one line of JSON, or null.</param>
+    public static string? Structured(string? result)
+    {
+        var lines = Fields(result)
+            .Where(field => field.Field != RationaleField)
+            .Select(field => field.Values.Count == 1
+                ? $"{field.Name}: {field.Values[0]}"
+                : $"{field.Name}:\n{string.Join('\n', field.Values.Select(value => $"  {value}"))}")
+            .ToList();
+
+        return lines.Count == 0 ? null : string.Join('\n', lines);
+    }
+
+    /// <summary>
+    /// The rationale of the structured result of a call: the one text of a role that is the
+    /// model's own, as it wrote it. Null for a call that kept none. A rejected answer may hold
+    /// something else in its place, such as a list: it is written all the same, in one line.
+    /// </summary>
+    /// <param name="result">What the record of the call keeps: one line of JSON, or null.</param>
+    public static string? RationaleOf(string? result) =>
+        Fields(result).FirstOrDefault(field => field.Field == RationaleField) is { } rationale
+            && string.Join(' ', rationale.Values) is { Length: > 0 } written
+                ? written
+                : null;
+
+    /// <summary>
+    /// Whether an order went through, for the mark beside it: true for one that is executed,
+    /// false for one that the exchange refused or that was not placed, and null for every other
+    /// one, of which nothing final is to say. The page says what has become of the order in words.
+    /// </summary>
+    public static bool? MarkOf(OrderStatus status) => status switch
+    {
+        OrderStatus.Filled => true,
+        OrderStatus.Rejected or OrderStatus.NotPlaced => false,
+        _ => null,
+    };
 
     /// <summary>What an order of a cycle is called on the timeline.</summary>
     public static string Describe(OrderPurpose purpose) => purpose switch
@@ -891,6 +932,9 @@ public static class CyclePages
         _ => throw new ArgumentOutOfRangeException(nameof(reason), reason, "No such reason."),
     };
 
+    /// <summary>The field of the schema of every role that holds the model's own words.</summary>
+    private const string RationaleField = "rationale";
+
     // The names of the fields of the schemas of the roles, as a person reads them. See "The
     // schemas" in docs/team.md.
     private static readonly IReadOnlyDictionary<string, string> Labels = new Dictionary<string, string>(StringComparer.Ordinal)
@@ -958,4 +1002,5 @@ public static class CyclePages
 /// <summary>A field of the structured result of a role call, as a page shows it.</summary>
 /// <param name="Name">The field, in words where the schema of a role defines it.</param>
 /// <param name="Values">Its value, or the entries of a list.</param>
-public sealed record ResultField(string Name, IReadOnlyList<string> Values);
+/// <param name="Field">The field as the model named it, or null for an answer that has no fields.</param>
+public sealed record ResultField(string Name, IReadOnlyList<string> Values, string? Field = null);

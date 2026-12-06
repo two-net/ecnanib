@@ -9,12 +9,18 @@ namespace Ecnanib.WebUi.Pages.Agents;
 /// </summary>
 public static class AgentModePages
 {
-    /// <summary>The title of the page that switches an agent to Live, with the name of the agent.</summary>
-    public static string ToLiveTitle(string agentName) => $"Switch the agent {agentName} to Live";
+    /// <summary>The title of the page that switches an agent to Live.</summary>
+    public static string ToLiveTitle => "Switch this agent to Live?";
 
-    /// <summary>What the page says first, before the state of the agent, which the switch does not change.</summary>
-    public static string LiveExplained =>
-        "In Live the agent trades in your real Binance account, with your Binance key for Live. Its state stays as it is:";
+    /// <summary>What the page says first, in bold: what Live is.</summary>
+    public static string LiveIsReal => "Live trades with real funds.";
+
+    /// <summary>
+    /// What it says after that, with the name of the agent, before the state of the agent,
+    /// which the switch does not change.
+    /// </summary>
+    public static string LiveExplained(string agentName) =>
+        $"In Live {agentName} trades in your real Binance account, with your Binance key for Live. Its state stays as it is:";
 
     /// <summary>What it says after that state and what the state means: switching the mode starts nothing.</summary>
     public static string NothingUntilStarted => "It trades with real money only once you start it.";
@@ -26,22 +32,35 @@ public static class AgentModePages
     public static string RiskInFull => "says this in full.";
 
     /// <summary>The label of the box that a user ticks to confirm the risk of trading with real money (FR-AGT-7).</summary>
-    public static string ConfirmRiskLabel =>
-        "I understand that in Live this agent trades with real money in my Binance account, and that I can lose all of the " +
-        "capital I allocated to it.";
+    public static string ConfirmRiskLabel => "I understand the risk and want this agent to trade Live.";
+
+    /// <summary>What the page says under that box: the switch is kept in the audit trail (FR-AGT-7).</summary>
+    public static string SwitchRecorded => "The switch is recorded in the audit trail.";
+
+    /// <summary>The button of the page, which switches the agent to Live.</summary>
+    public static string SwitchToLive => "Switch to Live";
+
+    /// <summary>
+    /// The link to the keys of the user, from the page that a Binance key for Live keeps from
+    /// switching the agent.
+    /// </summary>
+    public static string OpenKeys => "Open API keys";
 
     /// <summary>What the page says in place of its form for an agent that is in Live already.</summary>
     public static string AlreadyLive => "This agent is in Live.";
 
-    /// <summary>The link back to the page of the state, which switches nothing.</summary>
-    public static string KeepInDemo => "Keep the agent in Demo";
+    /// <summary>The link back to the screen of the agent, which switches nothing.</summary>
+    public static string KeepInDemo => "Keep Demo";
 
-    /// <summary>The title of the page that switches an agent back to Demo, with the name of the agent.</summary>
-    public static string ToDemoTitle(string agentName) => $"Switch the agent {agentName} to Demo";
+    /// <summary>The title of the page that switches an agent back to Demo.</summary>
+    public static string ToDemoTitle => "Switch this agent to Demo?";
 
-    /// <summary>What the page says first, before the state of the agent, which the switch does not change.</summary>
-    public static string DemoExplained =>
-        "In Demo the agent trades in Binance's test environment, with your Binance key for Demo, and no money is at stake. " +
+    /// <summary>
+    /// What the page says first, with the name of the agent, before the state of the agent,
+    /// which the switch does not change.
+    /// </summary>
+    public static string DemoExplained(string agentName) =>
+        $"In Demo {agentName} trades in Binance's test environment, with your Binance key for Demo, and no money is at stake. " +
         "Its state stays as it is:";
 
     /// <summary>What it says after that state: what the agent did in Live keeps its mode.</summary>
@@ -54,6 +73,9 @@ public static class AgentModePages
     /// <summary>What the page says in place of its form for an agent that is in Demo already.</summary>
     public static string AlreadyDemo => "This agent is in Demo.";
 
-    /// <summary>The link back to the page of the state, which switches nothing.</summary>
-    public static string KeepInLive => "Keep the agent in Live";
+    /// <summary>The button of the page, which switches the agent back to Demo.</summary>
+    public static string SwitchToDemo => "Switch to Demo";
+
+    /// <summary>The link back to the screen of the agent, which switches nothing.</summary>
+    public static string KeepInLive => "Keep Live";
 }

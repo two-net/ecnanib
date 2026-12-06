@@ -1,18 +1,25 @@
 @attribute [Route(WebUiModule.OperatorStatusPath)]
 @attribute [Authorize(Policy = OperatorAccess.Policy)]
 @using Ecnanib.Accounts
+@using Ecnanib.Agents
 @using Ecnanib.Catalog
 @using Ecnanib.DecisionEngine
 @using Ecnanib.ExchangeGateway
 @using Ecnanib.Platform.Availability
 @using Ecnanib.Platform.BackgroundWork
+@using Ecnanib.Platform.LiveUpdates
 @using Ecnanib.Platform.Logging
 @using Ecnanib.Platform.Performance
 @using Ecnanib.Platform.Persistence
+@using Ecnanib.Platform.Settings
+@using Ecnanib.Shared
 @using Ecnanib.WebUi.Pages.Agents
 @inject IBackgroundWorkStatus Work
 @inject ICycleLoad Cycles
+@inject IRunningAgents Running
+@inject IRoleCallRates RoleCalls
 @inject ICatalogSync Catalog
+@inject ICatalogModels Models
 @inject ICallPauses Calls
 @inject IExchangeLimits Limits
 @inject IExchangeClock Clock
@@ -21,7 +28,10 @@
 @inject ILoggedProblems Problems
 @inject IAvailability Measure
 @inject IScreenTimes Screened
+@inject IGlobalHaltSwitch Halt
+@inject RetentionSettings Kept
 @inject TimeProvider Time
+@inject ILiveSignals Live
 
 @*
     The operator status screen (FR-UI-2, FR-OPS-2). It is for operators alone: a visitor is sent
@@ -29,432 +39,562 @@
     for each request, and never interactive: it says how the service stood when it was written,
     and follows nothing.
 
-    It shows the health of the scheduler, the depth of the queue of the cycles, the last catalog
-    sync of each provider, the use of the request limits of Binance, the drift of the clock, the
-    sizes of the tables, and the rates of errors. With them it shows where the calls to the AI
-    providers are paused, and where Binance is out (NFR-REL-4), and before them how available
-    the service was, held against its target (NFR-REL-1), and how long its screens took to
-    answer, held against theirs (NFR-PRF-1). Each is said by the component that keeps it, behind
-    an interface, and each is of the service: none of them names a user, an agent, or a key, so
-    the screen shows nothing of any user (FR-OPS-5).
+    First it says whether the global halt is on, with its switch (FR-OPS-3), and the readings
+    that matter first, each as a tile: the health of the scheduler, the cycles that run, the use
+    of the request limits of Binance, the drift of the clock, and the share of the calls of the
+    roles that failed. Then each reading in full, under a heading of its own: the last catalog
+    sync of each provider, the sizes of the tables with how long their rows are kept, how
+    available the service was, held against its target (NFR-REL-1), how long its screens took
+    to answer, held against theirs (NFR-PRF-1), the jobs of the scheduler, the queue of the
+    cycles, where the calls to the AI providers are paused, the request limits and the clocks
+    of Binance, where Binance is out (NFR-REL-4), and the rates of errors. Each is said by the
+    component that keeps it, behind an interface, and each is of the service: none of them names
+    a user, an agent, or a key, so the screen shows nothing of any user (FR-OPS-5).
 
     It only shows. It has no form, so nothing of it is recorded in the audit trail: what an
-    operator does is on a page of its own, which this screen leads to with a link. See
-    "Operators" in docs/ownership.md. Its texts are in OperatorPages and OperatorStatusPages.
+    operator does is on a page of its own, which this screen leads to. The switch of the halt is
+    in no form and has no name: the script of what opens over a page puts it back as it was
+    written and opens the page of the halt, whose form switches and records (overlays.js), and
+    without scripts the link beside it leads there. See "Operators" in docs/ownership.md.
+
+    A reading is one part: its heading, what it says of itself, and its table are the children
+    of one element, and the heading names the table where it scrolls. Its texts are in
+    OperatorPages and OperatorStatusPages.
 *@
 
 <PageTitle>@Screens.OperatorStatus.Name</PageTitle>
 
-<h1>@Screens.OperatorStatus.Name</h1>
-
-<p>@OperatorPages.ForOperators</p>
+<PageHead Title="@Screens.OperatorStatus.Name" Sub="@OperatorPages.ForOperators">
+    <a href="@WebUiModule.OperatorAccountsPath" class="btn">@OperatorAccountPages.Title</a>
+    <a href="@WebUiModule.OperatorCatalogSyncPath" class="btn">@OperatorSyncPages.Title</a>
+    <a href="@WebUiModule.OperatorMaintenancePath" class="btn">@OperatorMaintenancePages.Title</a>
+</PageHead>
 
 @if (_read is { } read)
 {
-    <p>@OperatorStatusPages.AsItStood(read.At, Times)</p>
+    <p class="fine mb-12">@OperatorStatusPages.AsItStood(read.At, Times)</p>
 
-    <p>@OperatorPages.OnlyShows</p>
+    <section class="panel">
+        <div class="panel-b row jc-sb">
+            <div class="mw-60">
+                <h2 class="fw-6 fs-15" id="@OperatorStatusPages.HaltHeadingId">@OperatorPages.HaltTitle</h2>
+                <p class="fine" id="@OperatorStatusPages.HaltExplainedId">@OperatorStatusPages.HaltExplained</p>
+            </div>
 
-    <ul>
-        <li><a href="@WebUiModule.GlobalHaltPath">@OperatorPages.HaltTitle</a></li>
-        <li><a href="@WebUiModule.OperatorAccountsPath">@OperatorAccountPages.Title</a></li>
-        <li><a href="@WebUiModule.OperatorCatalogSyncPath">@OperatorSyncPages.Title</a></li>
-        <li><a href="@WebUiModule.OperatorMaintenancePath">@OperatorMaintenancePages.Title</a></li>
-    </ul>
-
-    <section>
-        <h2 id="@OperatorStatusPages.AvailabilityId">@OperatorStatusPages.AvailabilityHeading</h2>
-
-        <p>@OperatorStatusPages.AvailabilityExplained(read.Availability.TargetPercent)</p>
-
-        <p>@OperatorStatusPages.AvailabilityCounts</p>
-
-        <div class="status-table status-wide" role="region" aria-labelledby="@OperatorStatusPages.AvailabilityId" tabindex="0">
-            <table>
-                <caption>@OperatorStatusPages.AvailabilityCaption</caption>
-                <thead>
-                    <tr>
-                        <th scope="col">@OperatorStatusPages.MonthHeading</th>
-                        <th scope="col">@OperatorStatusPages.AvailableHeading</th>
-                        <th scope="col">@OperatorStatusPages.TargetHeading</th>
-                        <th scope="col">@OperatorStatusPages.DownHeading</th>
-                        <th scope="col">@OperatorStatusPages.MaintenanceHeading</th>
-                        <th scope="col">@OperatorStatusPages.MeasuredHeading</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    @foreach (var month in read.Availability.Months)
-                    {
-                        <tr>
-                            <th scope="row">@OperatorStatusPages.Month(month.Month)</th>
-                            <td>@OperatorStatusPages.Available(month)</td>
-                            <td>@OperatorStatusPages.Target(month)</td>
-                            <td>@OperatorStatusPages.Down(month)</td>
-                            <td>@OperatorStatusPages.Maintenance(month)</td>
-                            <td>@OperatorStatusPages.Measured(month, Times)</td>
-                        </tr>
-                    }
-                </tbody>
-            </table>
+            <div class="row">
+                @* In no form, and with no name: it sends nothing. A change of it opens the page of the halt. *@
+                <label class="row" for="@OperatorStatusPages.HaltSwitchId">
+                    <span id="@OperatorStatusPages.HaltStateId">@OperatorStatusPages.HaltState(read.Halt.On)</span>
+                    <input type="checkbox" class="sw" id="@OperatorStatusPages.HaltSwitchId" checked="@read.Halt.On"
+                           data-modal="@WebUiModule.GlobalHaltPath"
+                           aria-labelledby="@OperatorStatusPages.HaltNamedBy" aria-describedby="@OperatorStatusPages.HaltExplainedId" />
+                </label>
+                <noscript><a href="@WebUiModule.GlobalHaltPath" class="btn btn-sm">@OperatorStatusPages.ChangeHalt</a></noscript>
+            </div>
         </div>
     </section>
 
-    <section>
-        <h2 id="@OperatorStatusPages.ScreensId">@OperatorStatusPages.ScreensHeading</h2>
+    <div class="grid-cards tiles mt-16">
+        <section class="panel tile">
+            <span class="mut">@OperatorStatusPages.SchedulerHeading</span>
+            <div class="tv2">
+                @if (OperatorStatusPages.IsHealthy(read.Jobs))
+                {
+                    <span class="hb" aria-hidden="true"></span> <span>@OperatorStatusPages.SchedulerState(read.Jobs)</span>
+                }
+                else
+                {
+                    <span>@OperatorStatusPages.SchedulerState(read.Jobs)</span>
+                }
+            </div>
+            <span class="fine">@OperatorStatusPages.SchedulerInOneProcess</span>
+        </section>
 
-        <p>@OperatorStatusPages.ScreensExplained</p>
+        <section class="panel tile">
+            <span class="mut">@OperatorStatusPages.CyclesTile</span>
+            <div class="tv2">@OperatorStatusPages.Count(read.Load?.Running ?? 0)</div>
+            <span class="fine">@OperatorStatusPages.CyclesExplained(read.Agents, read.Load)</span>
+        </section>
 
-        <p>@OperatorStatusPages.ScreensCounted(read.Screens.MeasuredSince, Times)</p>
+        <section class="panel tile">
+            <span class="mut">@OperatorStatusPages.BudgetTile</span>
+            <div class="tv2">@OperatorStatusPages.Budget(read.Limits)</div>
+            @if (BudgetIsHigh(read))
+            {
+                <div class="meter warn"><i data-w="@BudgetWidth(read)"></i></div>
+            }
+            else
+            {
+                <div class="meter"><i data-w="@BudgetWidth(read)"></i></div>
+            }
+            <span class="fine">@OperatorStatusPages.BudgetExplained</span>
+        </section>
 
-        @if (read.Screens.Screens.Count == 0)
-        {
-            <p>@OperatorStatusPages.NoScreens</p>
-        }
-        else
-        {
-            <div class="status-table status-wide" role="region" aria-labelledby="@OperatorStatusPages.ScreensId" tabindex="0">
-                <table>
-                    <caption>@OperatorStatusPages.ScreensCaption</caption>
+        <section class="panel tile">
+            <span class="mut">@OperatorStatusPages.DriftTile</span>
+            <div class="tv2">@OperatorStatusPages.LargestDrift(read.Clocks)</div>
+            <span class="fine">@OperatorStatusPages.ToleranceExplained(read.Clocks)</span>
+        </section>
+
+        <section class="panel tile">
+            <span class="mut">@OperatorStatusPages.RoleCallsTile</span>
+            <div class="tv2">@OperatorStatusPages.RoleCallsFailed(read.RoleCalls)</div>
+            <span class="fine">@OperatorStatusPages.RoleCallsExplained(read.RoleCalls)</span>
+        </section>
+    </div>
+
+    <div class="grid-2 mt-16">
+        <section class="panel ops">
+            <h2 id="@OperatorStatusPages.CatalogId">@OperatorStatusPages.CatalogSyncHeading</h2>
+            <a class="ops-a" href="@WebUiModule.CatalogPath">@OperatorStatusPages.OpenCatalog</a>
+
+            @* A table that is wider than its panel scrolls by itself, also by keyboard. *@
+            <div class="tblw" role="region" aria-labelledby="@OperatorStatusPages.CatalogId" tabindex="0">
+                <table class="tbl">
+                    <caption class="visually-hidden">@OperatorStatusPages.SyncsCaption</caption>
                     <thead>
                         <tr>
-                            <th scope="col">@OperatorStatusPages.ScreenHeading</th>
-                            <th scope="col">@OperatorStatusPages.ShownLastHourHeading</th>
-                            <th scope="col">@OperatorStatusPages.AnsweredLastHourHeading</th>
-                            <th scope="col">@OperatorStatusPages.TargetLastHourHeading</th>
-                            <th scope="col">@OperatorStatusPages.ShownLastDayHeading</th>
-                            <th scope="col">@OperatorStatusPages.AnsweredLastDayHeading</th>
-                            <th scope="col">@OperatorStatusPages.TargetLastDayHeading</th>
+                            <th scope="col">@OperatorStatusPages.CallProviderHeading</th>
+                            <th scope="col">@OperatorStatusPages.LastResultHeading</th>
+                            <th scope="col" class="r">@OperatorStatusPages.ModelsHeading</th>
                         </tr>
                     </thead>
                     <tbody>
-                        @foreach (var screen in read.Screens.Screens.Prepend(read.Screens.All))
+                        @foreach (var sync in read.Syncs)
                         {
                             <tr>
-                                @if (screen.Route is { } route)
-                                {
-                                    <th scope="row"><code>@route</code></th>
-                                }
-                                else if (ReferenceEquals(screen, read.Screens.All))
-                                {
-                                    <th scope="row">@OperatorStatusPages.AllScreens</th>
-                                }
-                                else
-                                {
-                                    <th scope="row">@OperatorStatusPages.OtherScreens</th>
-                                }
-                                <td>@OperatorStatusPages.Count(screen.LastHour.Count)</td>
-                                <td>@OperatorStatusPages.Answered(screen.LastHour)</td>
-                                <td>@OperatorStatusPages.Target(screen.LastHour)</td>
-                                <td>@OperatorStatusPages.Count(screen.LastDay.Count)</td>
-                                <td>@OperatorStatusPages.Answered(screen.LastDay)</td>
-                                <td>@OperatorStatusPages.Target(screen.LastDay)</td>
+                                <th scope="row"><div class="row nw"><span class="@ProviderMarks.ClassOf(small: true)" data-p="@sync.Provider.Value" aria-hidden="true">@ProviderMarks.LettersOf(sync.Provider)</span>@sync.ProviderName</div></th>
+                                <td class="wrap">
+                                    @if (OperatorStatusPages.HasFailed(sync.Latest))
+                                    {
+                                        <span class="dn">@OperatorStatusPages.LastResult(sync.Latest)</span>
+                                    }
+                                    else
+                                    {
+                                        <span>@OperatorStatusPages.LastResult(sync.Latest)</span>
+                                    }
+                                    @if (sync.Latest is not null)
+                                    {
+                                        <span class="fine blk">@OperatorStatusPages.SyncedWhen(sync, Times)</span>
+                                    }
+                                </td>
+                                <td class="r">@OperatorStatusPages.Count(ModelsOf(read, sync.Provider))</td>
                             </tr>
                         }
                     </tbody>
                 </table>
             </div>
-        }
-    </section>
+        </section>
 
-    <section>
-        <h2 id="@OperatorStatusPages.SchedulerId">@OperatorStatusPages.SchedulerHeading</h2>
+        <section class="panel ops">
+            <h2 id="@OperatorStatusPages.TablesId">@OperatorStatusPages.TablesHeading</h2>
+            <span class="fine ops-a">@OperatorStatusPages.NotPartitioned</span>
 
-        <p>@OperatorStatusPages.SchedulerExplained</p>
+            <p class="fine">@OperatorStatusPages.TablesExplained</p>
 
-        <p>@OperatorStatusPages.SchedulerHealth(read.Jobs)</p>
+            <p class="fine">@OperatorStatusPages.TotalSize(read.Tables)</p>
 
-        @* A table that is wider than a narrow screen scrolls by itself, also by keyboard. *@
-        <div class="status-table status-wide" role="region" aria-labelledby="@OperatorStatusPages.SchedulerId" tabindex="0">
-            <table>
-                <caption>@OperatorStatusPages.JobsCaption</caption>
-                <thead>
-                    <tr>
-                        <th scope="col">@OperatorStatusPages.JobHeading</th>
-                        <th scope="col">@OperatorStatusPages.ScheduleHeading</th>
-                        <th scope="col">@OperatorStatusPages.StartedHeading</th>
-                        <th scope="col">@OperatorStatusPages.EndedHeading</th>
-                        <th scope="col">@OperatorStatusPages.OutcomeHeading</th>
-                        <th scope="col">@OperatorStatusPages.DueHeading</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    @foreach (var job in read.Jobs)
-                    {
-                        <tr>
-                            <th scope="row"><code>@job.Name</code></th>
-                            <td>@OperatorStatusPages.Schedule(job.Schedule)</td>
-                            <td>@OperatorStatusPages.Started(job, Times)</td>
-                            <td>@OperatorStatusPages.Ended(job, Times)</td>
-                            <td>@OperatorStatusPages.NameOf(job.State)</td>
-                            <td>@OperatorStatusPages.Due(job, Times)</td>
-                        </tr>
-                    }
-                </tbody>
-            </table>
-        </div>
-    </section>
-
-    <section>
-        <h2 id="@OperatorStatusPages.QueueId">@OperatorStatusPages.QueueHeading</h2>
-
-        <p>@OperatorStatusPages.QueueExplained</p>
-
-        @if (read.Load is { } load)
-        {
-            <div class="status-table" role="region" aria-labelledby="@OperatorStatusPages.QueueId" tabindex="0">
-                <table>
-                    <caption>@OperatorStatusPages.QueueCaption</caption>
+            <div class="tblw cap" role="region" aria-labelledby="@OperatorStatusPages.TablesId" tabindex="0">
+                <table class="tbl">
+                    <caption class="visually-hidden">@OperatorStatusPages.TablesCaption</caption>
                     <thead>
                         <tr>
-                            <th scope="col">@OperatorStatusPages.CloseHeading</th>
-                            <th scope="col">@OperatorStatusPages.AwaitingCandlesHeading</th>
-                            <th scope="col">@OperatorStatusPages.QueuedHeading</th>
-                            <th scope="col">@OperatorStatusPages.RunningHeading</th>
+                            <th scope="col">@OperatorStatusPages.TableHeading</th>
+                            <th scope="col" class="r">@OperatorStatusPages.RowsHeading</th>
+                            <th scope="col" class="r">@OperatorStatusPages.SizeHeading</th>
+                            <th scope="col">@OperatorStatusPages.RetentionHeading</th>
                         </tr>
                     </thead>
                     <tbody>
-                        <tr>
-                            <th scope="row">@Times.At(load.ClosedAt)</th>
-                            <td>@OperatorStatusPages.Count(load.AwaitingCandles)</td>
-                            <td>@OperatorStatusPages.Count(load.Queued)</td>
-                            <td>@OperatorStatusPages.Count(load.Running)</td>
-                        </tr>
-                    </tbody>
-                </table>
-            </div>
-        }
-        else
-        {
-            <p>@OperatorStatusPages.NoCloseUnderWay</p>
-        }
-    </section>
-
-    <CatalogSyncs Syncs="read.Syncs" />
-
-    <section>
-        <h2 id="@OperatorStatusPages.CallsId">@OperatorStatusPages.CallsHeading</h2>
-
-        <p>@OperatorStatusPages.CallsExplained</p>
-
-        <div class="status-table status-wide" role="region" aria-labelledby="@OperatorStatusPages.CallsId" tabindex="0">
-            <table>
-                <caption>@OperatorStatusPages.CallsCaption</caption>
-                <thead>
-                    <tr>
-                        <th scope="col">@OperatorStatusPages.CallProviderHeading</th>
-                        <th scope="col">@OperatorStatusPages.CallStateHeading</th>
-                        <th scope="col">@OperatorStatusPages.CallFailuresHeading</th>
-                        <th scope="col">@OperatorStatusPages.CallTripsHeading</th>
-                        <th scope="col">@OperatorStatusPages.KeysInTroubleHeading</th>
-                        <th scope="col">@OperatorStatusPages.KeysPausedHeading</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    @foreach (var pause in read.Calls)
-                    {
-                        <tr>
-                            <th scope="row">@NameOf(read, pause)</th>
-                            <td>@OperatorStatusPages.NameOf(pause, Times)</td>
-                            <td>@OperatorStatusPages.Count(pause.Failures)</td>
-                            <td>@OperatorStatusPages.Count(pause.Trips)</td>
-                            <td>@OperatorStatusPages.Count(pause.KeysInTrouble)</td>
-                            <td>@OperatorStatusPages.Count(pause.KeysPaused)</td>
-                        </tr>
-                    }
-                </tbody>
-            </table>
-        </div>
-    </section>
-
-    <section>
-        <h2 id="@OperatorStatusPages.LimitsId">@OperatorStatusPages.LimitsHeading</h2>
-
-        <p>@OperatorStatusPages.LimitsExplained</p>
-
-        <div class="status-table status-wide" role="region" aria-labelledby="@OperatorStatusPages.LimitsId" tabindex="0">
-            <table>
-                <caption>@OperatorStatusPages.LimitsCaption</caption>
-                <thead>
-                    <tr>
-                        <th scope="col">@OperatorStatusPages.LimitHeading</th>
-                        <th scope="col">@OperatorStatusPages.EnvironmentHeading</th>
-                        <th scope="col">@OperatorStatusPages.UsedHeading</th>
-                        <th scope="col">@OperatorStatusPages.AllowedHeading</th>
-                        <th scope="col">@OperatorStatusPages.LimitOfBinanceHeading</th>
-                        <th scope="col">@OperatorStatusPages.ReportedHeading</th>
-                        <th scope="col">@OperatorStatusPages.WaitingHeading</th>
-                        <th scope="col">@OperatorStatusPages.HeldHeading</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    @foreach (var limit in read.Limits)
-                    {
-                        <tr>
-                            <th scope="row">@limit.Name</th>
-                            <td>@AgentPages.NameOf(limit.Environment)</td>
-                            <td>@OperatorStatusPages.Used(limit)</td>
-                            <td>@OperatorStatusPages.Count(limit.Allowed)</td>
-                            <td>@OperatorStatusPages.Count(limit.Limit)</td>
-                            <td>@OperatorStatusPages.Reported(limit, Times)</td>
-                            <td>@OperatorStatusPages.Count(limit.Waiting)</td>
-                            <td>@OperatorStatusPages.Held(limit, Times)</td>
-                        </tr>
-                    }
-                </tbody>
-            </table>
-        </div>
-    </section>
-
-    <section>
-        <h2 id="@OperatorStatusPages.ClockId">@OperatorStatusPages.ClockHeading</h2>
-
-        <p>@OperatorStatusPages.ClockExplained</p>
-
-        <div class="status-table status-wide" role="region" aria-labelledby="@OperatorStatusPages.ClockId" tabindex="0">
-            <table>
-                <caption>@OperatorStatusPages.ClocksCaption</caption>
-                <thead>
-                    <tr>
-                        <th scope="col">@OperatorStatusPages.MarketHeading</th>
-                        <th scope="col">@OperatorStatusPages.EnvironmentHeading</th>
-                        <th scope="col">@OperatorStatusPages.ClockStateHeading</th>
-                        <th scope="col">@OperatorStatusPages.DriftHeading</th>
-                        <th scope="col">@OperatorStatusPages.RoundTripHeading</th>
-                        <th scope="col">@OperatorStatusPages.ReadHeading</th>
-                        <th scope="col">@OperatorStatusPages.ToleranceHeading</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    @foreach (var clock in read.Clocks)
-                    {
-                        <tr>
-                            <th scope="row">@AgentPages.NameOf(clock.Market)</th>
-                            <td>@AgentPages.NameOf(clock.Environment)</td>
-                            <td>@OperatorStatusPages.NameOf(clock.State)</td>
-                            <td>@OperatorStatusPages.Drift(clock.Drift)</td>
-                            <td>@OperatorStatusPages.Milliseconds(clock.RoundTrip)</td>
-                            <td>@OperatorStatusPages.Read(clock.ReadAt, Times)</td>
-                            <td>@OperatorStatusPages.Milliseconds(clock.Tolerance)</td>
-                        </tr>
-                    }
-                </tbody>
-            </table>
-        </div>
-    </section>
-
-    <section>
-        <h2 id="@OperatorStatusPages.OutagesId">@OperatorStatusPages.OutagesHeading</h2>
-
-        <p>@OperatorStatusPages.OutagesExplained</p>
-
-        <div class="status-table status-wide" role="region" aria-labelledby="@OperatorStatusPages.OutagesId" tabindex="0">
-            <table>
-                <caption>@OperatorStatusPages.OutagesCaption</caption>
-                <thead>
-                    <tr>
-                        <th scope="col">@OperatorStatusPages.MarketHeading</th>
-                        <th scope="col">@OperatorStatusPages.EnvironmentHeading</th>
-                        <th scope="col">@OperatorStatusPages.AnswersHeading</th>
-                        <th scope="col">@OperatorStatusPages.UnansweredHeading</th>
-                        <th scope="col">@OperatorStatusPages.AnsweredHeading</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    @foreach (var answers in read.Outages)
-                    {
-                        <tr>
-                            <th scope="row">@AgentPages.NameOf(answers.Market)</th>
-                            <td>@AgentPages.NameOf(answers.Environment)</td>
-                            <td>@OperatorStatusPages.NameOf(answers, Times)</td>
-                            <td>@OperatorStatusPages.Count(answers.Unanswered)</td>
-                            <td>@OperatorStatusPages.Answered(answers.AnsweredAt, Times)</td>
-                        </tr>
-                    }
-                </tbody>
-            </table>
-        </div>
-    </section>
-
-    <section>
-        <h2 id="@OperatorStatusPages.TablesId">@OperatorStatusPages.TablesHeading</h2>
-
-        <p>@OperatorStatusPages.TablesExplained</p>
-
-        <p>@OperatorStatusPages.TotalSize(read.Tables)</p>
-
-        <div class="status-table" role="region" aria-labelledby="@OperatorStatusPages.TablesId" tabindex="0">
-            <table>
-                <caption>@OperatorStatusPages.TablesCaption</caption>
-                <thead>
-                    <tr>
-                        <th scope="col">@OperatorStatusPages.TableHeading</th>
-                        <th scope="col">@OperatorStatusPages.SizeHeading</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    @foreach (var table in read.Tables)
-                    {
-                        <tr>
-                            <th scope="row"><code>@table.Name</code></th>
-                            <td>@OperatorStatusPages.Size(table.Bytes)</td>
-                        </tr>
-                    }
-                </tbody>
-            </table>
-        </div>
-    </section>
-
-    <section>
-        <h2 id="@OperatorStatusPages.ProblemsId">@OperatorStatusPages.ProblemsHeading</h2>
-
-        <p>@OperatorStatusPages.ProblemsExplained(read.Problems.CountedSince, Times)</p>
-
-        @if (read.Problems.Areas.Count == 0)
-        {
-            <p>@OperatorStatusPages.NoProblems</p>
-        }
-        else
-        {
-            <div class="status-table" role="region" aria-labelledby="@OperatorStatusPages.ProblemsId" tabindex="0">
-                <table>
-                    <caption>@OperatorStatusPages.ProblemsCaption</caption>
-                    <thead>
-                        <tr>
-                            <th scope="col">@OperatorStatusPages.AreaHeading</th>
-                            <th scope="col">@OperatorStatusPages.ErrorsLastHourHeading</th>
-                            <th scope="col">@OperatorStatusPages.WarningsLastHourHeading</th>
-                            <th scope="col">@OperatorStatusPages.ErrorsLastDayHeading</th>
-                            <th scope="col">@OperatorStatusPages.WarningsLastDayHeading</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        @foreach (var area in read.Problems.Areas)
+                        @foreach (var table in read.Tables)
                         {
                             <tr>
-                                @if (area.Area is { } name)
-                                {
-                                    <th scope="row"><code>@name</code></th>
-                                }
-                                else
-                                {
-                                    <th scope="row">@OperatorStatusPages.OutsideTheApplication</th>
-                                }
-                                <td>@OperatorStatusPages.Count(area.ErrorsLastHour)</td>
-                                <td>@OperatorStatusPages.Count(area.WarningsLastHour)</td>
-                                <td>@OperatorStatusPages.Count(area.ErrorsLastDay)</td>
-                                <td>@OperatorStatusPages.Count(area.WarningsLastDay)</td>
+                                <th scope="row"><code>@table.Name</code></th>
+                                <td class="r">@OperatorStatusPages.Rows(table.Rows)</td>
+                                <td class="r">@OperatorStatusPages.Size(table.Bytes)</td>
+                                <td>@OperatorStatusPages.Retention(table.Name, Kept)</td>
                             </tr>
                         }
                     </tbody>
                 </table>
             </div>
-        }
-    </section>
+        </section>
+    </div>
 
-    <p>@OperatorStatusPages.OfThisInstance</p>
+    <div class="stack mt-16">
+        <section class="panel ops">
+            <h2 id="@OperatorStatusPages.AvailabilityId">@OperatorStatusPages.AvailabilityHeading</h2>
+
+            <p class="fine">@OperatorStatusPages.AvailabilityExplained(read.Availability.TargetPercent)</p>
+
+            <p class="fine">@OperatorStatusPages.AvailabilityCounts</p>
+
+            <div class="tblw" role="region" aria-labelledby="@OperatorStatusPages.AvailabilityId" tabindex="0">
+                <table class="tbl">
+                    <caption class="visually-hidden">@OperatorStatusPages.AvailabilityCaption</caption>
+                    <thead>
+                        <tr>
+                            <th scope="col">@OperatorStatusPages.MonthHeading</th>
+                            <th scope="col" class="r">@OperatorStatusPages.AvailableHeading</th>
+                            <th scope="col">@OperatorStatusPages.TargetHeading</th>
+                            <th scope="col">@OperatorStatusPages.DownHeading</th>
+                            <th scope="col">@OperatorStatusPages.MaintenanceHeading</th>
+                            <th scope="col">@OperatorStatusPages.MeasuredHeading</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var month in read.Availability.Months)
+                        {
+                            <tr>
+                                <th scope="row">@OperatorStatusPages.Month(month.Month)</th>
+                                <td class="r">@OperatorStatusPages.Available(month)</td>
+                                <td>@OperatorStatusPages.Target(month)</td>
+                                <td>@OperatorStatusPages.Down(month)</td>
+                                <td>@OperatorStatusPages.Maintenance(month)</td>
+                                <td class="wrap">@OperatorStatusPages.Measured(month, Times)</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+        <section class="panel ops">
+            <h2 id="@OperatorStatusPages.ScreensId">@OperatorStatusPages.ScreensHeading</h2>
+
+            <p class="fine">@OperatorStatusPages.ScreensExplained</p>
+
+            <p class="fine">@OperatorStatusPages.ScreensCounted(read.Screens.MeasuredSince, Times)</p>
+
+            @if (read.Screens.Screens.Count == 0)
+            {
+                <p class="fine">@OperatorStatusPages.NoScreens</p>
+            }
+            else
+            {
+                <div class="tblw" role="region" aria-labelledby="@OperatorStatusPages.ScreensId" tabindex="0">
+                    <table class="tbl">
+                        <caption class="visually-hidden">@OperatorStatusPages.ScreensCaption</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col">@OperatorStatusPages.ScreenHeading</th>
+                                <th scope="col" class="r">@OperatorStatusPages.ShownLastHourHeading</th>
+                                <th scope="col">@OperatorStatusPages.AnsweredLastHourHeading</th>
+                                <th scope="col">@OperatorStatusPages.TargetLastHourHeading</th>
+                                <th scope="col" class="r">@OperatorStatusPages.ShownLastDayHeading</th>
+                                <th scope="col">@OperatorStatusPages.AnsweredLastDayHeading</th>
+                                <th scope="col">@OperatorStatusPages.TargetLastDayHeading</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var screen in read.Screens.Screens.Prepend(read.Screens.All))
+                            {
+                                <tr>
+                                    @if (screen.Route is { } route)
+                                    {
+                                        <th scope="row"><code>@route</code></th>
+                                    }
+                                    else if (ReferenceEquals(screen, read.Screens.All))
+                                    {
+                                        <th scope="row">@OperatorStatusPages.AllScreens</th>
+                                    }
+                                    else
+                                    {
+                                        <th scope="row">@OperatorStatusPages.OtherScreens</th>
+                                    }
+                                    <td class="r">@OperatorStatusPages.Count(screen.LastHour.Count)</td>
+                                    <td>@OperatorStatusPages.Answered(screen.LastHour)</td>
+                                    <td>@OperatorStatusPages.Target(screen.LastHour)</td>
+                                    <td class="r">@OperatorStatusPages.Count(screen.LastDay.Count)</td>
+                                    <td>@OperatorStatusPages.Answered(screen.LastDay)</td>
+                                    <td>@OperatorStatusPages.Target(screen.LastDay)</td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            }
+        </section>
+
+        <section class="panel ops">
+            <h2 id="@OperatorStatusPages.SchedulerId">@OperatorStatusPages.SchedulerHeading</h2>
+
+            <p class="fine">@OperatorStatusPages.SchedulerExplained</p>
+
+            <p class="fine">@OperatorStatusPages.SchedulerHealth(read.Jobs)</p>
+
+            <div class="tblw" role="region" aria-labelledby="@OperatorStatusPages.SchedulerId" tabindex="0">
+                <table class="tbl">
+                    <caption class="visually-hidden">@OperatorStatusPages.JobsCaption</caption>
+                    <thead>
+                        <tr>
+                            <th scope="col">@OperatorStatusPages.JobHeading</th>
+                            <th scope="col">@OperatorStatusPages.ScheduleHeading</th>
+                            <th scope="col">@OperatorStatusPages.StartedHeading</th>
+                            <th scope="col">@OperatorStatusPages.EndedHeading</th>
+                            <th scope="col">@OperatorStatusPages.OutcomeHeading</th>
+                            <th scope="col">@OperatorStatusPages.DueHeading</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var job in read.Jobs)
+                        {
+                            <tr>
+                                <th scope="row"><code>@job.Name</code></th>
+                                <td>@OperatorStatusPages.Schedule(job.Schedule)</td>
+                                <td>@OperatorStatusPages.Started(job, Times)</td>
+                                <td>@OperatorStatusPages.Ended(job, Times)</td>
+                                <td>@OperatorStatusPages.NameOf(job.State)</td>
+                                <td>@OperatorStatusPages.Due(job, Times)</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+        <section class="panel ops">
+            <h2 id="@OperatorStatusPages.QueueId">@OperatorStatusPages.QueueHeading</h2>
+
+            <p class="fine">@OperatorStatusPages.QueueExplained</p>
+
+            @if (read.Load is { } load)
+            {
+                <div class="tblw" role="region" aria-labelledby="@OperatorStatusPages.QueueId" tabindex="0">
+                    <table class="tbl">
+                        <caption class="visually-hidden">@OperatorStatusPages.QueueCaption</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col">@OperatorStatusPages.CloseHeading</th>
+                                <th scope="col" class="r">@OperatorStatusPages.AwaitingCandlesHeading</th>
+                                <th scope="col" class="r">@OperatorStatusPages.QueuedHeading</th>
+                                <th scope="col" class="r">@OperatorStatusPages.RunningHeading</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr>
+                                <th scope="row">@Times.At(load.ClosedAt)</th>
+                                <td class="r">@OperatorStatusPages.Count(load.AwaitingCandles)</td>
+                                <td class="r">@OperatorStatusPages.Count(load.Queued)</td>
+                                <td class="r">@OperatorStatusPages.Count(load.Running)</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            }
+            else
+            {
+                <p class="fine">@OperatorStatusPages.NoCloseUnderWay</p>
+            }
+        </section>
+
+        <section class="panel ops">
+            <h2 id="@OperatorStatusPages.CallsId">@OperatorStatusPages.CallsHeading</h2>
+
+            <p class="fine">@OperatorStatusPages.CallsExplained</p>
+
+            <div class="tblw" role="region" aria-labelledby="@OperatorStatusPages.CallsId" tabindex="0">
+                <table class="tbl">
+                    <caption class="visually-hidden">@OperatorStatusPages.CallsCaption</caption>
+                    <thead>
+                        <tr>
+                            <th scope="col">@OperatorStatusPages.CallProviderHeading</th>
+                            <th scope="col">@OperatorStatusPages.CallStateHeading</th>
+                            <th scope="col" class="r">@OperatorStatusPages.CallFailuresHeading</th>
+                            <th scope="col" class="r">@OperatorStatusPages.CallTripsHeading</th>
+                            <th scope="col" class="r">@OperatorStatusPages.KeysInTroubleHeading</th>
+                            <th scope="col" class="r">@OperatorStatusPages.KeysPausedHeading</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var pause in read.Calls)
+                        {
+                            <tr>
+                                <th scope="row"><div class="row nw"><span class="@ProviderMarks.ClassOf(small: true)" data-p="@pause.Provider.Value" aria-hidden="true">@ProviderMarks.LettersOf(pause.Provider)</span>@NameOf(read, pause)</div></th>
+                                <td class="wrap">@OperatorStatusPages.NameOf(pause, Times)</td>
+                                <td class="r">@OperatorStatusPages.Count(pause.Failures)</td>
+                                <td class="r">@OperatorStatusPages.Count(pause.Trips)</td>
+                                <td class="r">@OperatorStatusPages.Count(pause.KeysInTrouble)</td>
+                                <td class="r">@OperatorStatusPages.Count(pause.KeysPaused)</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+        <section class="panel ops">
+            <h2 id="@OperatorStatusPages.LimitsId">@OperatorStatusPages.LimitsHeading</h2>
+
+            <p class="fine">@OperatorStatusPages.LimitsExplained</p>
+
+            <div class="tblw" role="region" aria-labelledby="@OperatorStatusPages.LimitsId" tabindex="0">
+                <table class="tbl">
+                    <caption class="visually-hidden">@OperatorStatusPages.LimitsCaption</caption>
+                    <thead>
+                        <tr>
+                            <th scope="col">@OperatorStatusPages.LimitHeading</th>
+                            <th scope="col">@OperatorStatusPages.EnvironmentHeading</th>
+                            <th scope="col">@OperatorStatusPages.UsedHeading</th>
+                            <th scope="col" class="r">@OperatorStatusPages.AllowedHeading</th>
+                            <th scope="col" class="r">@OperatorStatusPages.LimitOfBinanceHeading</th>
+                            <th scope="col">@OperatorStatusPages.ReportedHeading</th>
+                            <th scope="col" class="r">@OperatorStatusPages.WaitingHeading</th>
+                            <th scope="col">@OperatorStatusPages.HeldHeading</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var limit in read.Limits)
+                        {
+                            <tr>
+                                <th scope="row">@limit.Name</th>
+                                <td>@AgentPages.NameOf(limit.Environment)</td>
+                                <td class="wrap">@OperatorStatusPages.Used(limit)</td>
+                                <td class="r">@OperatorStatusPages.Count(limit.Allowed)</td>
+                                <td class="r">@OperatorStatusPages.Count(limit.Limit)</td>
+                                <td>@OperatorStatusPages.Reported(limit, Times)</td>
+                                <td class="r">@OperatorStatusPages.Count(limit.Waiting)</td>
+                                <td class="wrap">@OperatorStatusPages.Held(limit, Times)</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+        <section class="panel ops">
+            <h2 id="@OperatorStatusPages.ClockId">@OperatorStatusPages.ClockHeading</h2>
+
+            <p class="fine">@OperatorStatusPages.ClockExplained</p>
+
+            <div class="tblw" role="region" aria-labelledby="@OperatorStatusPages.ClockId" tabindex="0">
+                <table class="tbl">
+                    <caption class="visually-hidden">@OperatorStatusPages.ClocksCaption</caption>
+                    <thead>
+                        <tr>
+                            <th scope="col">@OperatorStatusPages.MarketHeading</th>
+                            <th scope="col">@OperatorStatusPages.EnvironmentHeading</th>
+                            <th scope="col">@OperatorStatusPages.ClockStateHeading</th>
+                            <th scope="col">@OperatorStatusPages.DriftHeading</th>
+                            <th scope="col">@OperatorStatusPages.RoundTripHeading</th>
+                            <th scope="col">@OperatorStatusPages.ReadHeading</th>
+                            <th scope="col">@OperatorStatusPages.ToleranceHeading</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var clock in read.Clocks)
+                        {
+                            <tr>
+                                <th scope="row">@AgentPages.NameOf(clock.Market)</th>
+                                <td>@AgentPages.NameOf(clock.Environment)</td>
+                                <td class="wrap">@OperatorStatusPages.NameOf(clock.State)</td>
+                                <td>@OperatorStatusPages.Drift(clock.Drift)</td>
+                                <td>@OperatorStatusPages.Milliseconds(clock.RoundTrip)</td>
+                                <td>@OperatorStatusPages.Read(clock.ReadAt, Times)</td>
+                                <td>@OperatorStatusPages.Milliseconds(clock.Tolerance)</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+        <section class="panel ops">
+            <h2 id="@OperatorStatusPages.OutagesId">@OperatorStatusPages.OutagesHeading</h2>
+
+            <p class="fine">@OperatorStatusPages.OutagesExplained</p>
+
+            <div class="tblw" role="region" aria-labelledby="@OperatorStatusPages.OutagesId" tabindex="0">
+                <table class="tbl">
+                    <caption class="visually-hidden">@OperatorStatusPages.OutagesCaption</caption>
+                    <thead>
+                        <tr>
+                            <th scope="col">@OperatorStatusPages.MarketHeading</th>
+                            <th scope="col">@OperatorStatusPages.EnvironmentHeading</th>
+                            <th scope="col">@OperatorStatusPages.AnswersHeading</th>
+                            <th scope="col" class="r">@OperatorStatusPages.UnansweredHeading</th>
+                            <th scope="col">@OperatorStatusPages.AnsweredHeading</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var answers in read.Outages)
+                        {
+                            <tr>
+                                <th scope="row">@AgentPages.NameOf(answers.Market)</th>
+                                <td>@AgentPages.NameOf(answers.Environment)</td>
+                                <td class="wrap">@OperatorStatusPages.NameOf(answers, Times)</td>
+                                <td class="r">@OperatorStatusPages.Count(answers.Unanswered)</td>
+                                <td>@OperatorStatusPages.Answered(answers.AnsweredAt, Times)</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+        <section class="panel ops">
+            <h2 id="@OperatorStatusPages.ProblemsId">@OperatorStatusPages.ProblemsHeading</h2>
+
+            <p class="fine">@OperatorStatusPages.ProblemsExplained(read.Problems.CountedSince, Times)</p>
+
+            @if (read.Problems.Areas.Count == 0)
+            {
+                <p class="fine">@OperatorStatusPages.NoProblems</p>
+            }
+            else
+            {
+                <div class="tblw" role="region" aria-labelledby="@OperatorStatusPages.ProblemsId" tabindex="0">
+                    <table class="tbl">
+                        <caption class="visually-hidden">@OperatorStatusPages.ProblemsCaption</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col">@OperatorStatusPages.AreaHeading</th>
+                                <th scope="col" class="r">@OperatorStatusPages.ErrorsLastHourHeading</th>
+                                <th scope="col" class="r">@OperatorStatusPages.WarningsLastHourHeading</th>
+                                <th scope="col" class="r">@OperatorStatusPages.ErrorsLastDayHeading</th>
+                                <th scope="col" class="r">@OperatorStatusPages.WarningsLastDayHeading</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var area in read.Problems.Areas)
+                            {
+                                <tr>
+                                    @if (area.Area is { } name)
+                                    {
+                                        <th scope="row"><code>@name</code></th>
+                                    }
+                                    else
+                                    {
+                                        <th scope="row">@OperatorStatusPages.OutsideTheApplication</th>
+                                    }
+                                    <td class="r">@OperatorStatusPages.Count(area.ErrorsLastHour)</td>
+                                    <td class="r">@OperatorStatusPages.Count(area.WarningsLastHour)</td>
+                                    <td class="r">@OperatorStatusPages.Count(area.ErrorsLastDay)</td>
+                                    <td class="r">@OperatorStatusPages.Count(area.WarningsLastDay)</td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            }
+        </section>
+    </div>
+
+    <div class="fine explain">
+        <p>@OperatorStatusPages.OfThisInstance</p>
+        <p class="mt-6">@OperatorPages.OnlyShows</p>
+    </div>
+
+    @* How the service stands is of no row that says its change: the screen reads it again as
+       time passes, for as long as it is open, and says each time of when it is (FR-OPS-2). *@
+    <LiveUpdates Follows="@Nothing" Every="@ReadsAgainEvery" Since="@_since" />
 }
 
 @code {
+    // Above this share of what the service allows itself of a request limit, in percent, the
+    // tile of the limits says so with its colour as well as with its figure.
+    private const decimal HighBudget = 60m;
+
     // Everything that the screen shows, read once, as the page is written.
     private Reading? _read;
 
@@ -465,6 +605,14 @@
     [CascadingParameter]
     private PageTimes Times { get; set; } = PageTimes.Utc;
 
+    // The screen follows no subject: nothing of a user is on it. It reads again by the clock.
+    private static readonly LiveSubject[] Nothing = [];
+
+    /// <summary>How often the screen asks for itself again while it is open.</summary>
+    public static readonly TimeSpan ReadsAgainEvery = TimeSpan.FromSeconds(15);
+
+    private long _since;
+
     protected override async Task OnInitializedAsync()
     {
         if (HttpContext is not { } request)
@@ -472,15 +620,23 @@
             return;
         }
 
+        _since = Live.Mark();
+
         var cancellationToken = request.RequestAborted;
 
         // Each is of the service, and is asked of the component that keeps it. Nothing of a
-        // user is read: no row is asked for by owner, and none of another user either.
+        // user is read: no row is asked for by owner, and none of another user either. The
+        // agents that run and the calls of the roles are numbers alone, and the halt is the
+        // one of the service, which is the same for every operator.
         _read = new Reading(
             Time.GetUtcNow(),
+            await Halt.StateAsync(cancellationToken),
             await Work.ReadAsync(cancellationToken),
             Cycles.Now(),
+            await Running.CountAsync(cancellationToken),
+            await RoleCalls.RecentAsync(cancellationToken),
             await Catalog.StatusAsync(cancellationToken),
+            await Models.ListAsync(cancellationToken),
             Calls.Now(),
             Limits.Usage(),
             Clock.Drift(),
@@ -496,11 +652,26 @@
     private static string NameOf(Reading read, CallPause pause) =>
         read.Syncs.FirstOrDefault(sync => sync.Provider == pause.Provider)?.ProviderName ?? pause.Provider.Value;
 
+    // How many models of a provider the catalog holds that the provider still offers.
+    private static int ModelsOf(Reading read, AiProviderCode provider) =>
+        read.Catalogs.FirstOrDefault(catalog => catalog.Provider == provider)?.Models.Count(model => model.Status == AiModelStatus.Active) ?? 0;
+
+    private static bool BudgetIsHigh(Reading read) => OperatorStatusPages.BudgetPercent(read.Limits) > HighBudget;
+
+    // How wide the meter of the limits is, in percent of its track: the figure that the tile
+    // says, to one place, and the whole track for a limit that is used up or more.
+    private static string BudgetWidth(Reading read) =>
+        Amounts.Plain(decimal.Round(Math.Min(OperatorStatusPages.BudgetPercent(read.Limits), 100m), 1));
+
     private sealed record Reading(
         DateTimeOffset At,
+        GlobalHaltState Halt,
         IReadOnlyList<BackgroundJobStatus> Jobs,
         CycleLoad? Load,
+        int Agents,
+        RoleCallRate RoleCalls,
         IReadOnlyList<ProviderSyncStatus> Syncs,
+        IReadOnlyList<ProviderCatalog> Catalogs,
         IReadOnlyList<CallPause> Calls,
         IReadOnlyList<ExchangeLimitUsage> Limits,
         IReadOnlyList<ExchangeClockDrift> Clocks,

@@ -55,6 +55,12 @@ namespace Ecnanib.Tests.ExchangeGateway;
 /// a market's symbols arrives within the limit of a call (FR-BIN-3).
 /// </para>
 /// <para>
+/// The market streams need no credential either, and are followed under the same condition.
+/// Those tests settle that Binance serves them at the addresses of the tracked file, in each
+/// market and each environment, on the routes that the gateway asks them on, under the names
+/// that it gives them, and that each message reads as the gateway reads it (FR-NTF-2).
+/// </para>
+/// <para>
 /// The variables are read here, by the tests. The application reads none.
 /// </para>
 /// </remarks>
@@ -299,10 +305,141 @@ public class LiveBinanceTests
         Assert.InRange(markPrice.FundingRate!.Value, -0.1m, 0.1m);
         Assert.InRange(markPrice.NextFundingAt!.Value, now.AddMinutes(-5), now.AddHours(9));
 
+        // The index price, which the mark price is held to, comes with the same answer.
+        Assert.True(markPrice.IndexPrice > 0);
+
         var openInterest = await data.GetOpenInterestAsync(mode, TrackedSymbol, TestContext.Current.CancellationToken);
 
         Assert.Equal(ExchangeCallOutcome.Succeeded, openInterest.Outcome);
         Assert.True(openInterest.OpenInterest >= 0);
+    }
+
+    [Theory]
+    [MemberData(nameof(MarketsAndEnvironments))]
+    public async Task The_statistics_of_a_day_of_a_symbol_are_read_for_the_weight_that_binance_documents(Market market, TradingMode mode)
+    {
+        _ = GivenFor(mode);
+        using var application = OnTheNetwork();
+        var data = application.Services.GetRequiredService<IExchangeMarketData>();
+
+        var ticker = await data.GetTickerAsync(market, mode, TrackedSymbol, TestContext.Current.CancellationToken);
+
+        // Binance took the call, and what it sent reads as the statistics of the last 24 hours.
+        Assert.Equal(ExchangeCallOutcome.Succeeded, ticker.Outcome);
+        Assert.True(ticker.LastPrice > 0);
+        Assert.True(ticker.High >= ticker.Low && ticker.Low > 0);
+        Assert.True(ticker.BaseVolume >= 0 && ticker.QuoteVolume >= 0);
+        Assert.InRange(ticker.ChangePercent!.Value, -100m, 1000m);
+
+        // For one symbol it costs 2 of request weight on the Spot market, and 1 on the Futures
+        // market, which is what the limiter counted, and Binance has counted no less.
+        var usage = application.Services.GetRequiredService<IExchangeLimits>().Usage()
+            .Single(limit => limit.Name == market.ToString() && limit.Environment == mode);
+
+        Assert.Equal(market == Market.Spot ? 2 : 1, usage.Used);
+        Assert.InRange(usage.Reported ?? 0, usage.Used, usage.Limit);
+    }
+
+    [Theory]
+    [MemberData(nameof(MarketsAndEnvironments))]
+    public async Task The_market_streams_of_a_market_say_the_statistics_of_its_symbols(Market market, TradingMode mode)
+    {
+        _ = GivenFor(mode);
+        using var application = OnTheNetwork();
+        var watch = application.Services.GetRequiredService<IExchangeMarketWatch>();
+
+        using var following = watch.FollowMarket(market, mode, () => { });
+
+        // Binance serves its market streams at the address of the tracked file, on the Futures
+        // market under the route of its regular market data, and names the statistics of a
+        // symbol as the gateway asks for them: within seconds it says them, and on the Futures
+        // market the mark price with the index price and the funding as well.
+        await UntilAsync(
+            () => watch.Board(market, mode) is { State: MarketFeedState.Streaming, Tickers: var tickers }
+                && tickers.Any(ticker => ticker.Symbol == TrackedSymbol && (market == Market.Spot || ticker.Futures is not null)),
+            $"the market streams of {market} {mode} to say the statistics of {TrackedSymbol}. They are {watch.Board(market, mode).State}");
+
+        var now = DateTimeOffset.UtcNow;
+        var said = watch.Board(market, mode).Tickers.Single(ticker => ticker.Symbol == TrackedSymbol);
+
+        Assert.True(said.LastPrice > 0);
+        Assert.True(said.High >= said.Low && said.Low > 0);
+        Assert.InRange(said.At, now.AddMinutes(-5), now.AddMinutes(5));
+
+        if (market == Market.Futures)
+        {
+            Assert.True(said.Futures!.MarkPrice > 0 && said.Futures.IndexPrice > 0);
+            Assert.InRange(said.Futures.FundingRate, -0.1m, 0.1m);
+            Assert.InRange(said.Futures.NextFundingAt, now.AddMinutes(-5), now.AddHours(9));
+        }
+
+        // The trend is read with the shared candles of an hour: the closes of the last day.
+        await UntilAsync(
+            () => watch.Board(market, mode).Tickers.Single(ticker => ticker.Symbol == TrackedSymbol).Trend.Count == SymbolTicker.TrendCloses,
+            $"the trend of {TrackedSymbol} on {market} {mode} to be read");
+    }
+
+    [Theory]
+    [MemberData(nameof(MarketsAndEnvironments))]
+    public async Task The_market_streams_of_a_symbol_say_its_candle_in_progress_the_top_of_its_order_book_and_its_trades(
+        Market market, TradingMode mode)
+    {
+        _ = GivenFor(mode);
+        using var application = OnTheNetwork();
+        var watch = application.Services.GetRequiredService<IExchangeMarketWatch>();
+        var changed = (SymbolChange)0;
+
+        using var following = watch.FollowSymbol(
+            market, mode, TrackedSymbol, CandleInterval.FifteenMinutes, change => changed |= change);
+
+        // On the Futures market Binance serves the order book on a route of its own, and the
+        // rest under that of its regular market data: a stream that is asked for on the route
+        // of the other is not said, and Binance says nothing of that either. So everything
+        // arriving here is what settles the routes, the names of the streams, and how each
+        // message reads, in each environment.
+        await UntilAsync(
+            () => watch.Symbol(market, mode, TrackedSymbol, CandleInterval.FifteenMinutes)
+                is { State: MarketFeedState.Streaming, Ticker: not null, InProgress: not null, Depth: not null, Trades.Count: > 0 } heard
+                && (market == Market.Spot || heard.Ticker.Futures is not null),
+            $"the market streams of {TrackedSymbol} on {market} {mode} to say everything. So far: {Heard(watch.Symbol(market, mode, TrackedSymbol, CandleInterval.FifteenMinutes))}",
+            TimeSpan.FromSeconds(60));
+
+        var now = DateTimeOffset.UtcNow;
+        var board = watch.Symbol(market, mode, TrackedSymbol, CandleInterval.FifteenMinutes)!;
+
+        // The candle in progress is of the length that was asked for, and now is within it.
+        Assert.Equal(TimeSpan.FromMinutes(15), board.InProgress!.ClosedAt - board.InProgress.OpenedAt);
+        Assert.InRange(now, board.InProgress.OpenedAt.AddMinutes(-1), board.InProgress.ClosedAt.AddMinutes(1));
+        Assert.True(board.InProgress.High >= board.InProgress.Low && board.InProgress.Low > 0);
+
+        // The top of the order book: up to ten prices of each side, best first, and the best
+        // bid below the best ask.
+        Assert.InRange(board.Depth!.Bids.Count, 1, 10);
+        Assert.InRange(board.Depth.Asks.Count, 1, 10);
+        Assert.Equal(board.Depth.Bids.OrderByDescending(level => level.Price), board.Depth.Bids);
+        Assert.Equal(board.Depth.Asks.OrderBy(level => level.Price), board.Depth.Asks);
+        Assert.True(board.Depth.Bids[0].Price < board.Depth.Asks[0].Price);
+        Assert.All(board.Depth.Bids.Concat(board.Depth.Asks), level => Assert.True(level.Quantity > 0));
+        Assert.InRange(board.Depth.At, now.AddMinutes(-5), now.AddMinutes(5));
+
+        // The trades, newest first, each with the numbers of its executions.
+        Assert.All(board.Trades, trade =>
+        {
+            Assert.True(trade.Price > 0 && trade.Quantity > 0);
+            Assert.True(trade.LastTradeId >= trade.FirstTradeId);
+            Assert.InRange(trade.At, now.AddMinutes(-5), now.AddMinutes(5));
+        });
+        Assert.Equal(board.Trades.OrderByDescending(trade => trade.At).Select(trade => trade.At), board.Trades.Select(trade => trade.At));
+
+        // What follows is told of each of them: half a second after it was last told, at the latest.
+        await UntilAsync(
+            () => changed.HasFlag(SymbolChange.Ticker | SymbolChange.Candle | SymbolChange.Depth | SymbolChange.Trades),
+            $"what follows {TrackedSymbol} on {market} {mode} to be told of everything. It was told of {changed}");
+
+        static string Heard(SymbolBoard? board) => board is null
+            ? "nothing"
+            : $"{board.State}, statistics {board.Ticker is not null}, mark price {board.Ticker?.Futures is not null}, candle {board.InProgress is not null}, "
+                + $"order book {board.Depth is not null}, trades {board.Trades.Count}";
     }
 
     [Theory]
@@ -856,6 +993,21 @@ public class LiveBinanceTests
                         Guid.CreateVersion7().ToString("N"), TrackedSymbol, ExchangeOrderSide.Sell, ExchangeOrderType.Market, quantity, Price: null, Closes: true),
                     CancellationToken.None);
             }
+        }
+    }
+
+    /// <summary>Waits for something that Binance says in its own time, on a stream.</summary>
+    private static async Task UntilAsync(Func<bool> holds, string what, TimeSpan? within = null)
+    {
+        var began = System.Diagnostics.Stopwatch.GetTimestamp();
+
+        while (!holds())
+        {
+            Assert.True(
+                System.Diagnostics.Stopwatch.GetElapsedTime(began) < (within ?? TimeSpan.FromSeconds(30)),
+                $"Binance was waited for, and this did not happen: {what}");
+
+            await Task.Delay(TimeSpan.FromMilliseconds(100), TestContext.Current.CancellationToken);
         }
     }
 

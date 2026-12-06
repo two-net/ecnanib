@@ -1,0 +1,128 @@
+@using Ecnanib.Accounts
+@using Ecnanib.Catalog
+@using Ecnanib.Experience
+@using Ecnanib.WebUi.Pages.Catalog
+@using Ecnanib.WebUi.Pages.Experience
+@inject ILessons Stored
+@inject NavigationManager Navigation
+
+@*
+    The lessons of an agent on its screen (FR-EXP-6, FR-EXP-7): what the Risk Manager wrote
+    after each closed position, newest first, each with a switch that keeps it in or out of
+    later prompts, and a way to delete it, which asks once more. All of them are reset from
+    here, which asks once more as well. A lesson is asked for by owner: the one of another
+    user is not found, and stays as it is (NFR-SEC-3). The whole list, with its filters and
+    its pages, is the page of the lessons.
+
+    A lesson is what a model wrote, and is written as text (NFR-SEC-4). Its texts are in
+    LessonPages and TerminalPages.
+*@
+
+<div class="panel-b row jc-sb bb">
+    <span class="mut">@TerminalPages.LessonsExplained</span>
+
+    <div class="row nw">
+        <a class="btn btn-sm btn-ghost" href="@WebUiModule.LessonsOfAgentPath(AgentId)">@TerminalPages.AllLessons</a>
+
+        @if (Lessons.Lessons.Count > 0)
+        {
+            <a class="btn btn-sm" href="@WebUiModule.ResetAgentLessonsPath(AgentId)" data-modal>@TerminalPages.ResetLessons</a>
+        }
+    </div>
+</div>
+
+@if (Lessons.Lessons.Count == 0)
+{
+    <div class="empty">@TerminalPages.NoLessons</div>
+}
+
+@foreach (var lesson in Lessons.Lessons)
+{
+    <article class="@LessonPages.ClassOf(lesson.Enabled)" aria-labelledby="@LessonPages.HeadingId(lesson.Id)" data-key="@lesson.Id">
+        <h3 class="fs-15 fw-6" id="@LessonPages.HeadingId(lesson.Id)">@LessonPages.HeadingOf(lesson)</h3>
+
+        @* Its controls, beside its heading. Each is named after the lesson, so that it says what it is for by itself. *@
+        <div class="row nw">
+            @if (lesson.Enabled)
+            {
+                <form class="row nw" method="post" @formname="@LessonPages.DisableForm(lesson.Id)" @onsubmit="() => SetEnabledAsync(lesson, enabled: false)" data-auto>
+                    <AntiforgeryToken />
+
+                    <input type="checkbox" class="sw" checked aria-label="@LessonPages.UseLesson(lesson, Times)" />
+                    <noscript><button class="btn btn-sm" type="submit" aria-label="@LessonPages.DisableLesson(lesson, Times)">@LessonPages.Disable</button></noscript>
+                </form>
+            }
+            else
+            {
+                <form class="row nw" method="post" @formname="@LessonPages.EnableForm(lesson.Id)" @onsubmit="() => SetEnabledAsync(lesson, enabled: true)" data-auto>
+                    <AntiforgeryToken />
+
+                    <input type="checkbox" class="sw" aria-label="@LessonPages.UseLesson(lesson, Times)" />
+                    <noscript><button class="btn btn-sm" type="submit" aria-label="@LessonPages.EnableLesson(lesson, Times)">@LessonPages.Enable</button></noscript>
+                </form>
+            }
+
+            <a class="btn btn-sm btn-ghost" href="@WebUiModule.DeleteAgentLessonPath(lesson.AgentId, lesson.Id)" data-modal aria-label="@LessonPages.DeleteLesson(lesson, Times)">@LessonPages.DeleteLink</a>
+        </div>
+
+        <div class="span-all">
+            <dl class="parts">
+                <dt>@LessonPages.SetupLabel</dt>
+                <dd>@lesson.Setup</dd>
+                <dt>@LessonPages.ExpectedLabel</dt>
+                <dd>@lesson.Expected</dd>
+                <dt>@LessonPages.HappenedLabel</dt>
+                <dd>@lesson.Happened</dd>
+                <dt>@LessonPages.TakeawayLabel</dt>
+                <dd>@lesson.Takeaway</dd>
+            </dl>
+
+            <div class="row fine mt-6">
+                <span>@LessonPages.TradedIn(lesson) @LessonPages.ClosedAt(Times.At(lesson.ClosedAt))</span>
+
+                @if (lesson.Tags.Count > 0)
+                {
+                    <span class="visually-hidden">@LessonPages.TagsLabel</span>
+
+                    @foreach (var tag in lesson.Tags)
+                    {
+                        <span class="chip">@LessonPages.Describe(tag)</span>
+                    }
+                }
+            </div>
+        </div>
+    </article>
+}
+
+@code {
+    /// <summary>The times of the page: every time is written in its time zone (NFR-USA-3). See docs/times.md.</summary>
+    [CascadingParameter]
+    private PageTimes Times { get; set; } = PageTimes.Utc;
+
+    [CascadingParameter]
+    private HttpContext? HttpContext { get; set; }
+
+    /// <summary>The agent.</summary>
+    [Parameter, EditorRequired]
+    public Guid AgentId { get; set; }
+
+    /// <summary>The newest lessons of the agent.</summary>
+    [Parameter, EditorRequired]
+    public LessonList Lessons { get; set; } = default!;
+
+    private async Task SetEnabledAsync(LessonView lesson, bool enabled)
+    {
+        if (HttpContext is not { } request)
+        {
+            return;
+        }
+
+        // Asked for by owner again: the lesson that the form names, among those of the user of
+        // the session. One that went meanwhile changes nothing.
+        await Stored.SetEnabledAsync(SignedInUser.RequiredIdOf(request), lesson.Id, enabled, request.RequestAborted);
+
+        // The screen as it is now, by a request that changes nothing: a reload of it sends no
+        // form again.
+        Navigation.NavigateTo(TerminalPages.PathOf(AgentId, AgentTab.Lessons));
+    }
+}

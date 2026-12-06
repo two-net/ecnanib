@@ -37,7 +37,7 @@ public class OwnershipModelTests
                 "agent_roles", "agent_state_changes", "agents", "ai_credentials", "analyst_calls", "audit_events",
                 "board_opt_outs", "decision_cycles", "email_opt_ins", "equity_marks", "equity_snapshots", "exchange_credentials", "fills",
                 "fundings",
-                "legal_acceptances", "lessons", "notifications", "orders", "pending_sign_ins", "position_results",
+                "legal_acceptances", "lessons", "notification_mutes", "notifications", "orders", "pending_sign_ins", "position_results",
                 "position_roles", "positions", "risk_check_rules", "risk_checks", "role_outputs", "sessions", "shadow_trades",
                 "two_factor_recovery_codes",
             ],

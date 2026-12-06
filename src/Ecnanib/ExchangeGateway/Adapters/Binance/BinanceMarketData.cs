@@ -5,8 +5,8 @@ namespace Ecnanib.ExchangeGateway.Adapters.Binance;
 
 /// <summary>
 /// The market data of Binance, read once and shared by all who need it (FR-BIN-3): candles,
-/// prices, and the rules of the symbols, and on the Futures market the mark price with its
-/// funding, and the open interest. Binance counts its limit on requests against the address of
+/// prices, the statistics of a day, and the rules of the symbols, and on the Futures market the
+/// mark price with its funding, and the open interest. Binance counts its limit on requests against the address of
 /// the service, so a read for each agent would spend the budget of all users. See
 /// docs/exchange.md.
 /// </summary>
@@ -37,7 +37,7 @@ internal sealed class BinanceMarketData : IExchangeMarketData, IDisposable
     /// </summary>
     public static readonly TimeSpan CandlesCount = TimeSpan.FromMinutes(1);
 
-    /// <summary>For how long a price, a mark price, and an open interest count: they are of the moment.</summary>
+    /// <summary>For how long a price, the statistics of a day, a mark price, and an open interest count: they are of the moment.</summary>
     public static readonly TimeSpan MomentCounts = TimeSpan.FromSeconds(1);
 
     /// <summary>For how long the rules of the symbols count. Binance changes them seldom, and says so before.</summary>
@@ -53,6 +53,7 @@ internal sealed class BinanceMarketData : IExchangeMarketData, IDisposable
 
     private readonly BinanceShared<(Market Market, TradingMode Mode, string Symbol, CandleInterval Interval), ExchangeCandles> _candles;
     private readonly BinanceShared<(Market Market, TradingMode Mode, string Symbol), ExchangePrice> _prices;
+    private readonly BinanceShared<(Market Market, TradingMode Mode, string Symbol), ExchangeTicker> _tickers;
     private readonly BinanceShared<(Market Market, TradingMode Mode), ExchangeSymbols> _symbols;
     private readonly BinanceShared<(TradingMode Mode, string Symbol), ExchangeMarkPrice> _markPrices;
     private readonly BinanceShared<(TradingMode Mode, string Symbol), ExchangeOpenInterest> _openInterests;
@@ -72,6 +73,7 @@ internal sealed class BinanceMarketData : IExchangeMarketData, IDisposable
 
         _candles = new(clock, stopping);
         _prices = new(clock, stopping);
+        _tickers = new(clock, stopping);
         _symbols = new(clock, stopping);
         _markPrices = new(clock, stopping);
         _openInterests = new(clock, stopping);
@@ -132,6 +134,35 @@ internal sealed class BinanceMarketData : IExchangeMarketData, IDisposable
             cancellationToken);
     }
 
+    public Task<ExchangeTicker> GetTickerAsync(Market market, TradingMode mode, string symbol, CancellationToken cancellationToken)
+    {
+        var endpoint = BinanceEndpoint.TickerOf(market, Listed(symbol));
+        Known(market, mode);
+
+        return _tickers.AskAsync(
+            (market, mode, symbol),
+            async stopping =>
+            {
+                var answer = await _call.AskAsync(endpoint, mode, BinanceMarketAnswers.Ticker, stopping);
+
+                return answer.Value is { } read
+                    ? new(
+                        new ExchangeTicker(
+                            answer.Outcome,
+                            read.LastPrice,
+                            read.Change,
+                            read.ChangePercent,
+                            read.High,
+                            read.Low,
+                            read.BaseVolume,
+                            read.QuoteVolume,
+                            answer.SentAt),
+                        MomentCounts)
+                    : new(new ExchangeTicker(answer.Outcome, null, null, null, null, null, null, null, null), FailureCounts);
+            },
+            cancellationToken);
+    }
+
     public Task<ExchangeSymbols> GetSymbolsAsync(Market market, TradingMode mode, CancellationToken cancellationToken)
     {
         var endpoint = BinanceEndpoint.SymbolsOf(market);
@@ -163,7 +194,10 @@ internal sealed class BinanceMarketData : IExchangeMarketData, IDisposable
                 var answer = await _call.AskAsync(endpoint, mode, BinanceMarketAnswers.MarkPrice, stopping);
 
                 return answer.Value is { } read
-                    ? new(new ExchangeMarkPrice(answer.Outcome, read.MarkPrice, read.FundingRate, read.NextFundingAt, answer.SentAt), MomentCounts)
+                    ? new(
+                        new ExchangeMarkPrice(
+                            answer.Outcome, read.MarkPrice, read.FundingRate, read.NextFundingAt, answer.SentAt, read.IndexPrice),
+                        MomentCounts)
                     : new(new ExchangeMarkPrice(answer.Outcome, null, null, null, null), FailureCounts);
             },
             cancellationToken);
@@ -191,6 +225,7 @@ internal sealed class BinanceMarketData : IExchangeMarketData, IDisposable
     {
         _candles.Dispose();
         _prices.Dispose();
+        _tickers.Dispose();
         _symbols.Dispose();
         _markPrices.Dispose();
         _openInterests.Dispose();

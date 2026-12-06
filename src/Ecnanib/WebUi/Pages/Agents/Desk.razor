@@ -1,0 +1,99 @@
+@using Ecnanib.Shared
+@*
+    The desk of an agent's team (FR-ANI-1): six stations, each with what it does now and what it
+    says, the wires between them, and the ticket that carries the plan from the Strategist to
+    the exchange, with the stamp of the station that it passed last. It shows what it is handed:
+    what the stations say is worked out by whoever writes the desk, from the cycle that runs or
+    the one that was recorded last.
+
+    Everything of the cycle is said here in words, so a page whose scripts have not run tells it
+    all, and so does a screen reader: each station says its state as a word beside its mark, and
+    the marks of the rules, which a pointer reads one by one, are said together by the Risk
+    Guard. The script of the desk draws the wires where the stations stand on this screen, sets
+    the ticket on its tray, and shows what a station says letter by letter: see desk.js. Where
+    something moves for as long as a state lasts, it rests while nobody sees it (FR-ANI-6).
+    Its texts are in DeskPages.
+*@
+
+<div class="deskw" data-moves>
+    <div class="desk" data-desk data-wires="@View.Wires">
+        <svg class="wires" aria-hidden="true" focusable="false"></svg>
+
+        @foreach (var station in View.Stations)
+        {
+            <div class="@Desks.ClassOf(station.State)" data-r="@station.Code">
+                <div class="st-h">
+                    <span class="st-n">@station.Name</span>
+                    <span class="sti" aria-hidden="true"></span>
+                    <span class="visually-hidden">@DeskPages.Describe(station.State)</span>
+                </div>
+
+                <div class="st-id">
+                    @if (station.Provider is { Length: > 0 } provider && station.Model is { } model)
+                    {
+                        <ProviderChip Provider="@(new AiProviderCode(provider))" Model="@model" />
+                        <span>@model</span>
+                    }
+                    else if (station.Note is not null)
+                    {
+                        <span>@station.Note</span>
+                    }
+                </div>
+
+                @if (station.Code == Desks.RiskGuard)
+                {
+                    @* One mark for each rule. The station says below what they came to. *@
+                    <div class="rules" aria-hidden="true">
+                        @foreach (var rule in View.Rules)
+                        {
+                            <span class="@Desks.ClassOf(rule)" title="@rule.Says">
+                                <svg class="ic-c" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="m5 12.5 4.5 4.5L19 7.5" /></svg>
+                                <svg class="ic-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" focusable="false"><path d="M6 6l12 12M18 6 6 18" /></svg>
+                            </span>
+                        }
+                    </div>
+                }
+
+                <div class="st-out" data-type>@station.Says</div>
+
+                @if (Desks.HasTray(station.Code))
+                {
+                    <div class="tray" aria-hidden="true">@DeskPages.Tray</div>
+                }
+            </div>
+        }
+
+        <div class="dock">
+            <div class="dock-at">@View.Dock</div>
+            <div class="tray" aria-hidden="true">@DeskPages.Tray</div>
+        </div>
+
+        @* The ticket. The script sets it where the page says it is, and has it leave when the page names no station. *@
+        <div class="tkw pre" data-at="@(View.Ticket?.At ?? string.Empty)" data-ticket="@(View.Ticket?.Id ?? string.Empty)" data-bad="@(View.Ticket?.Refused ?? false)">
+            <div class="ticket">
+                @if (View.Ticket is { } ticket)
+                {
+                    <div class="tk-h"><b>@ticket.Action</b><span>@ticket.Tag</span></div>
+
+                    <div class="tk-g">
+                        @foreach (var cell in ticket.Cells)
+                        {
+                            <span>@cell.Label</span><b>@cell.Value</b>
+                        }
+                    </div>
+
+                    @if (ticket.Stamp is not null)
+                    {
+                        <span class="@Desks.StampClassOf(ticket.StampTone)" @key="ticket.Stamp">@ticket.Stamp</span>
+                    }
+                }
+            </div>
+        </div>
+    </div>
+</div>
+
+@code {
+    /// <summary>The desk as it is at the moment.</summary>
+    [Parameter, EditorRequired]
+    public DeskView View { get; set; } = default!;
+}

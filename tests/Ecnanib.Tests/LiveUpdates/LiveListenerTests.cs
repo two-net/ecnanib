@@ -197,11 +197,14 @@ public class LiveListenerTests
         using var follows = new Following(application.LiveSignals, ada.Id);
 
         // When the service last gave a role another model, when an order was last asked about,
-        // that the user of a position was told of it, when its funding is read next, what
-        // became of the email of a notification, and when a session was last used.
+        // that the user of a position was told of it, when its funding is read next, what the
+        // exchange last said of its margin, which is read every few minutes, what became of
+        // the email of a notification, and when a session was last used.
         application.Database.Execute("UPDATE agents SET roles_reassigned_at = now()");
         application.Database.Execute("UPDATE orders SET checked_at = now()");
         application.Database.Execute("UPDATE positions SET alerted_at = now(), funding_due_at = now()");
+        application.Database.Execute("UPDATE positions SET liquidation_price = 50000, margin_read_at = now()");
+        application.Database.Execute("UPDATE positions SET liquidation_price = 51000, margin_read_at = now() + interval '5 minutes'");
         application.Database.Execute("UPDATE notifications SET email_pending = true, emailed_at = now()");
         application.Database.Execute("UPDATE sessions SET last_active_at = now()");
 

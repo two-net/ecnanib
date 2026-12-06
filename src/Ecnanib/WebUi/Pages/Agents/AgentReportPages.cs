@@ -85,12 +85,6 @@ public static class AgentReportPages
     /// <summary>What is written for the result of a trade that is not recorded yet.</summary>
     public static string NotRecorded => "Not recorded yet";
 
-    /// <summary>The heading of the equity of the agent over time.</summary>
-    public static string EquityHeading => "Equity curve";
-
-    /// <summary>What the picture of the equity is called, for whoever does not see it.</summary>
-    public static string CurveLabel => "The equity of the agent over time";
-
     /// <summary>The heading of the closed trades of the agent.</summary>
     public static string TradesHeading => "Trades";
 
@@ -281,39 +275,6 @@ public static class AgentReportPages
     /// <summary>The largest drawdown as the fall that it is, in percent of the peak: <c>4.2 percent</c>.</summary>
     public static string Drawdown(EquityDrawdown? drawdown) =>
         drawdown is null ? NoDrawdown : $"{Rounded(drawdown.Percent).ToString("0.##", CultureInfo.InvariantCulture)} percent";
-
-    /// <summary>What the page says above the curve: what is recorded, when, and in which mode.</summary>
-    public static string EquityExplained(TradingMode mode) =>
-        $"The equity of the agent as it was recorded in {AgentPages.NameOf(mode)}: its capital, plus its net profit or loss, with what its open position " +
-        "was worth then. It is recorded when it changes, and once in a quarter of an hour while the agent holds a position.";
-
-    /// <summary>What the page says of an agent whose equity was not recorded in its mode.</summary>
-    public static string NoEquity(TradingMode mode) =>
-        $"The equity of the agent was not recorded in {AgentPages.NameOf(mode)} yet. It is recorded once the agent runs.";
-
-    /// <summary>What the curve says, in words: where the equity began, where it is, and how low and how high it was.</summary>
-    public static string Says(EquityCurve curve, string asset, PageTimes times)
-    {
-        ArgumentNullException.ThrowIfNull(curve);
-
-        if (curve is not { First: { } first, Latest: { } latest, Lowest: { } lowest, Highest: { } highest })
-        {
-            return string.Empty;
-        }
-
-        var recorded = curve.Recorded == 1 ? "Recorded once" : $"Recorded {Count(curve.Recorded)} times";
-
-        if (curve.Recorded == 1)
-        {
-            return $"{recorded}: {DashboardPages.Amount(first.Equity, asset)} at {times.At(first.At)}. A line is drawn once it is recorded again.";
-        }
-
-        return $"{recorded}, from {DashboardPages.Amount(first.Equity, asset)} at {times.At(first.At)} to " +
-            $"{DashboardPages.Amount(latest.Equity, asset)} at {times.At(latest.At)}. " +
-            $"Lowest: {DashboardPages.Amount(lowest.Equity, asset)} at {times.At(lowest.At)}. " +
-            $"Highest: {DashboardPages.Amount(highest.Equity, asset)} at {times.At(highest.At)}. " +
-            "The line holds each value until the next, and the dashed line is the capital that the agent is allocated.";
-    }
 
     /// <summary>How many trades are listed, and which page of them it is.</summary>
     public static string Listed(AgentTrades trades)

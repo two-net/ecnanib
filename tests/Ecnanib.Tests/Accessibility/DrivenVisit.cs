@@ -13,28 +13,38 @@ internal sealed class DrivenVisit(IPage page) : IVisit
     private const float Arrives = 15_000;
     private const float Settles = 3_000;
 
+    // How long a page that answers a form in place is given to say that the answer leads elsewhere.
+    private static readonly TimeSpan InPlace = TimeSpan.FromSeconds(1);
+
     /// <summary>
     /// Fills the form with a name as its user would, and keeps the button that is to be pressed.
     /// The browser is told not to hold the form back: a state of a form that was refused is what
     /// the server says of it. A field that the form has no control for is brought all the same,
     /// as a client that posts it would bring it.
     /// </summary>
-    /// <returns>Nothing when the form is ready, or what is wrong.</returns>
+    /// <returns>Where the form is sent to when it is ready, or nothing where the page has no such form.</returns>
     private const string Prepare =
         """
         ({ form, fields }) => {
-            const posted = [...document.querySelectorAll("form")]
-                .find(candidate => candidate.querySelector("input[name='_handler']")?.value === form);
+            const submits = candidate => [...candidate.querySelectorAll("button, input[type='submit']")]
+                .filter(button => !button.disabled && (button.getAttribute("type") ?? "submit").toLowerCase() === "submit");
+            const names = (button, [name, value]) => button.getAttribute("name") === name && (button.getAttribute("value") ?? "") === value;
+
+            // The forms of the name: by what they carry as their name, or by where they are
+            // posted to. Of more than one, the one that has the button which a field names.
+            const named = [...document.querySelectorAll("form")]
+                .filter(candidate => candidate.querySelector("input[name='_handler']")?.value === form
+                    || (form.startsWith("/") && candidate.getAttribute("action") === form));
+            const posted = named.find(candidate => submits(candidate).some(button => fields.some(field => names(button, field))))
+                ?? named[0];
 
             if (!posted) {
-                return "missing";
+                return null;
             }
 
             posted.noValidate = true;
 
-            const buttons = [...posted.querySelectorAll("button, input[type='submit']")]
-                .filter(button => !button.disabled && (button.getAttribute("type") ?? "submit").toLowerCase() === "submit");
-            const names = (button, [name, value]) => button.getAttribute("name") === name && (button.getAttribute("value") ?? "") === value;
+            const buttons = submits(posted);
             const pressed = buttons.find(button => fields.some(field => names(button, field)))
                 ?? buttons.find(button => !button.hasAttribute("name"))
                 ?? buttons[0]
@@ -80,7 +90,10 @@ internal sealed class DrivenVisit(IPage page) : IVisit
 
             window.answeredByTheVisit = { posted, pressed };
 
-            return null;
+            // Where the browser sends it: what the button or the form names, or the page itself.
+            const target = pressed?.getAttribute("formaction") || posted.getAttribute("action");
+
+            return new URL(target || location.href, target ? document.baseURI : location.href).pathname;
         }
         """;
 
@@ -111,16 +124,15 @@ internal sealed class DrivenVisit(IPage page) : IVisit
 
     public async Task SubmitAsync(string form, params (string Name, string Value)[] fields)
     {
-        var wrong = await page.EvaluateAsync<string?>(
+        var sentTo = await page.EvaluateAsync<string?>(
             Prepare, new { form, fields = fields.Select(field => new[] { field.Name, field.Value }).ToArray() });
 
-        if (wrong is not null)
+        if (sentTo is null)
         {
             throw new VisitFailedException($"The page at {Address} has no form called \"{form}\".");
         }
 
-        // The answer is a page of its own, at the same address or where the answer leads: the
-        // browser says when it has come to it.
+        // The browser says when it has come to a page: one of its own, or the same one at another address.
         var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         void Arrived(object? sender, IFrame frame)
@@ -135,9 +147,26 @@ internal sealed class DrivenVisit(IPage page) : IVisit
 
         try
         {
-            await page.EvaluateAsync(Press);
-            await arrived.Task.WaitAsync(TimeSpan.FromMilliseconds(Arrives), TestContext.Current.CancellationToken);
-            await page.WaitForLoadStateAsync(LoadState.Load, new PageWaitForLoadStateOptions { Timeout = Arrives });
+            // What the form is answered with, wherever the answer leads from there.
+            var answered = await page.RunAndWaitForResponseAsync(
+                () => page.EvaluateAsync(Press),
+                answer => answer.Request.Method == "POST" && new Uri(answer.Url).AbsolutePath == sentTo,
+                new PageRunAndWaitForResponseOptions { Timeout = Arrives });
+
+            if (answered.Request.IsNavigationRequest)
+            {
+                // The answer is a page of its own, at the same address or where the answer leads.
+                await arrived.Task.WaitAsync(TimeSpan.FromMilliseconds(Arrives), TestContext.Current.CancellationToken);
+                await page.WaitForLoadStateAsync(LoadState.Load, new PageWaitForLoadStateOptions { Timeout = Arrives });
+            }
+            else
+            {
+                // A script of the page sent the form, and writes the answer into the page that
+                // is open: the theme is answered so, and a form that the framework answers in
+                // place. Where the answer leads elsewhere, the page says so by its address.
+                await answered.FinishedAsync();
+                await Task.WhenAny(arrived.Task, Task.Delay(InPlace, TestContext.Current.CancellationToken));
+            }
         }
         finally
         {

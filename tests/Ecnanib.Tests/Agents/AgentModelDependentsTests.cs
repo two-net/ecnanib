@@ -123,24 +123,26 @@ public class AgentModelDependentsTests
         Assert.DoesNotContain(
             StoredAuditEvent.All(application.Database), recorded => recorded.Action.StartsWith("Agent", StringComparison.Ordinal));
 
-        // The page of the agent says the state, and why. The form of its settings shows the
-        // model that the role has, and that it cannot be selected now.
-        var state = AgentBrowser.Read(await client.PageAsync(AgentBrowser.AgentStatePage(onHaiku)));
+        // The screen of the agent says the state, since when, and why. The form of its settings
+        // shows the model that the role has, and that it cannot be selected now.
+        var state = TerminalMarkup.Open(await client.PageAsync(TerminalMarkup.Tab(onHaiku, "changes")));
 
-        Assert.Contains("<strong>Attention required</strong>, since 15 November 2026, 09:50 UTC.", state);
-        Assert.Contains($"<p>{AgentPages.Says(AgentStateCause.ModelUnavailable)}</p>", state);
+        Assert.Equal(("Attention required", "15 November 2026, 09:50 UTC"), (TerminalMarkup.StateOn(state), TerminalMarkup.ChangesOn(state)[0].When));
+        Assert.Contains(AgentPages.Says(AgentStateCause.ModelUnavailable), TerminalMarkup.WhyOn(state));
 
         var editor = AgentBrowser.Read(await client.PageAsync(AgentBrowser.AgentPage(onHaiku)));
 
         Assert.Equal("Claude Haiku 4.5 (claude-haiku-4-5), cannot be selected now", AgentBrowser.ModelChosenOn(editor, "strategist"));
         Assert.Equal("Claude Opus 5.5 (claude-opus-5-5)", AgentBrowser.ModelChosenOn(editor, "risk-manager"));
-        Assert.Contains($" role=\"note\">{AgentPages.ModelNotSelectableNow}</p>", editor);
+        Assert.Equal(
+            AgentPages.ModelNotSelectableNow,
+            AgentBrowser.Elements(editor).QuerySelector("#agent-strategist-unselectable[role='note'] span")!.TextContent);
 
         // The agent is not resumed with the model that is gone, and the page names the role.
         var (_, refused) = await client.ResumeAgentAsync(onHaiku);
         var read = AgentBrowser.Read(refused);
 
-        Assert.Contains($"<p class=\"form-error\" role=\"alert\">{AgentPages.RolesBlock(AgentControl.Resume)}</p>", read);
+        Assert.Equal(AgentPages.RolesBlock(AgentControl.Resume), TerminalMarkup.RefusalOn(TerminalMarkup.Open(refused))[0]);
         Assert.Contains(
             $"<li>{AgentPages.Says(new RoleBlock(Role.Strategist, RoleProblem.NotSelectable, "Claude", "Claude Haiku 4.5"))}</li>", read);
         Assert.Equal("AttentionRequired", AgentControlTests.StateOf(application, onHaiku).State);

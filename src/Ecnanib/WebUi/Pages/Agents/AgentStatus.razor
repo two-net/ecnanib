@@ -4,285 +4,267 @@
 @using Ecnanib.Agents
 @using Ecnanib.Catalog
 @using Ecnanib.DecisionEngine
+@using Ecnanib.Experience
 @using Ecnanib.Notifications
 @using Ecnanib.Platform.LiveUpdates
 @using Ecnanib.Shared
 @using Ecnanib.WebUi.Live
 @using Ecnanib.WebUi.Pages.Account
+@using Ecnanib.WebUi.Pages.Experience
 @using Ecnanib.WebUi.Pages.Notifications
 @inject IStoredAgents Agents
 @inject IAgentControls Controls
 @inject INotifications Notifications
 @inject IAgentReports Reports
 @inject IRecordedCycles Cycles
+@inject IOrderRecords OrderRecords
+@inject IPromptTemplates Templates
+@inject ILessons Lessons
+@inject IAiUsage Usage
+@inject ITestCycles Tests
 @inject ICatalogModels Models
 @inject ILiveSignals Live
 @inject NavigationManager Navigation
 
 @*
-    Rendered on the server for each request. The page says what state an
-    agent of the user is in, what the state means, and why the agent is in it, and lists the
-    changes of its state with their causes and times (FR-AGT-10, NFR-USA-2). Its forms start,
-    pause, and resume the agent: each is offered in the states that AgentStates.After names, and
-    what a form asks for is decided again on the server, under the lock, by IAgentControls.
-    Stopping the agent and closing its position each have a page that asks once more. For an
-    agent in Live, starting, pausing, and resuming lead to a page that asks once more as well,
-    and a form that is posted here all the same changes nothing: StartAsync, PauseAsync, and
-    ResumeAsync are told that nobody was asked (FR-UI-3). When a form is posted, all three forms
-    are on the page: a form that is not there cannot be answered, and one that is sent twice
-    finds the agent in another state the second time. The badge of the mode is under the
-    heading, and each change of the state says the mode it happened in (FR-BIN-11). What the
-    service has to tell the user about the agent, and they have not read, is said first: that a
-    stop-loss could not be placed, and what became of the position (FR-RSK-7, FR-NTF-1). Each
-    has a form that marks it as read, which takes it off this page: it stays on the page of the
-    notifications. The page follows what changes (FR-NTF-2): when the agent, what it holds, or a
-    notification of its user changes, the page asks for itself again, so its state, its controls,
-    and its notifications are those of now without a manual refresh. And two parts are written
-    to it over its connection as they change: the steps of a cycle of the agent that runs, and
-    its open position with the price that it is valued at. A page that answers a form asks for
-    itself again on nothing: what the form answered stays on it. See docs/live-updates.md. Its
-    texts are in AgentStatePages and AgentPages.
+    The screen of an agent (FR-RPT-2, FR-UI-2, FR-AGT-10): its state with why it is in it, its
+    controls, the market of its pair, its team at work, the chart of its candles with the order
+    book and the trades of the market, its position, its figures, how much of its loss limits
+    is used, and its records: the decisions of its team with every role's output and the Risk
+    Guard result, its orders, its closed trades, its performance, its prompts, its lessons, and
+    the changes of its state. The records are shown one at a time, as the address says.
 
-    It is the screen of the agent (FR-RPT-2, FR-UI-2): beside the state and the controls it shows
-    the live team status, the current position and its protective orders, an equity curve, the
-    trade list, the performance figures, and the decision timeline with every role's output and
-    the Risk Guard result. The team is shown at work, as a pipeline (FR-ANI-1): the four roles
-    with the model of each, in the order that they work in, each with what it does now, and
-    under them the steps of a cycle that runs, or that the team is at rest. The pipeline is of
-    the part that is written over the connection, so the page hands that part the team as it
-    read it. The figures and the curve are of the mode that the agent is in, and nothing of the
-    other mode is in them. The trades and the decisions each say their mode (FR-BIN-11). They
-    are asked for by owner: the Decision Engine, which may not use Accounts, is handed the user
-    who is signed in. The equity is worked out as the dashboard works it out, with the open
-    position at the price that the watch has, and the page never waits for the exchange: a
-    figure that is not known says so, and the page asks for itself again when the price of the
-    position is first read. It asks for itself again as well when a cycle of the agent is
-    recorded and when its equity is. The trades are read a page at a time, which the address
-    names: a page that there is not is not found. The page has no field. See
-    docs/agent-screen.md.
+    Rendered on the server for each request. Its forms start, pause, and resume the agent:
+    each is offered in the states that AgentStates.After names, and what a form asks for is
+    decided again on the server, under the lock, by IAgentControls. Stopping the agent and
+    closing its position each have a page that asks once more. For an agent in Live, starting,
+    pausing, and resuming lead to a page that asks once more as well, and a form that is posted
+    here all the same changes nothing (FR-UI-3). When a form is posted, all three forms are on
+    the page: a form that is not there cannot be answered. A test cycle is run from here: it
+    places no order, and the desk shows it as it goes (FR-CYC-12).
+
+    Everything is asked for by owner: an agent of another user is not found, like one that does
+    not exist, and the Decision Engine, which may not use Accounts, is handed the user who is
+    signed in (NFR-SEC-3). The figures are of the mode that the agent is in, and the trades,
+    the decisions, and the changes each say their mode (FR-BIN-11). What the service has to tell
+    the user about the agent, and they have not read, is said first, each with a form that marks
+    it as read (FR-RSK-7, FR-NTF-1).
+
+    The page follows what changes (FR-NTF-2). When the agent, what it holds, a cycle of it, its
+    equity, or what its user is told changes, the page asks for itself again. Four parts are
+    written over its connection as they change: the bar of the pair and the chart with the
+    order book and the trades, which follow the market data of the environment that the agent
+    trades in; the desk, which shows a cycle as it goes; and the position with the figures and
+    the limits, which are valued again as the price moves. A page that answers a form asks for
+    itself again on nothing. See docs/agent-screen.md and docs/live-updates.md. Its texts are in
+    TerminalPages, AgentStatePages, AgentReportPages, and AgentPages.
 *@
 
-@if (_agent is not null)
+@if (_agent is not null && _report is not null)
 {
+    var market = new TerminalMarketView(_agent.Id, _agent.Market, _agent.Mode, _agent.Symbol, Base, _agent.QuoteAsset, _agent.Timeframe);
+
     <PageTitle>@AgentStatePages.StateTitle(_agent.Name)</PageTitle>
 
-    <h1>@AgentStatePages.StateTitle(_agent.Name)</h1>
+    <div id="a-head">
+        <PageHead Title="@_agent.Name" Sub="@Why()" Tight="true">
+            <Crumb><a href="@WebUiModule.AgentsPath">@TerminalPages.Agents</a></Crumb>
+            <Heading>
+                <div class="row">
+                    <h1>@_agent.Name</h1>
+                    <ModeBadge Mode="@_agent.Mode" />
+                    <StatePill State="@_agent.State" />
+                </div>
+            </Heading>
+            <ChildContent>
+                @foreach (var control in Moves)
+                {
+                    @if (Shows(control))
+                    {
+                        <form method="post" @formname="@AgentPages.FormOf(control)" @onsubmit="() => AnswerAsync(control)">
+                            <AntiforgeryToken />
 
-    <p>@AgentPages.ModeLabel <ModeBadge Mode="@_agent.Mode" /> @AgentStatePages.AgentTrades <code>@_agent.Symbol</code> @AgentStatePages.WhereItTrades(_agent.Market, _agent.Mode).</p>
+                            <button class="@(control == AgentControl.Pause ? "btn" : "btn btn-primary")" type="submit">@AgentListPages.Describe(control)</button>
+                        </form>
+                    }
+                    else if (AsksFirst(control))
+                    {
+                        @* In Live: the control leads to the page that asks once more, as stopping does. *@
+                        <a class="@(control == AgentControl.Pause ? "btn" : "btn btn-primary")" href="@WebUiModule.ConfirmAgentControlPath(_agent.Id, control)" data-modal>@AgentListPages.Describe(control)</a>
+                    }
+                }
 
-    @* That the page follows what changes, with what pauses it: see LivePause (NFR-USA-1). *@
-    <LivePause Prices="true" />
+                <form method="post" @formname="@AgentPages.TestCycleForm" @onsubmit="RunTestAsync">
+                    <AntiforgeryToken />
+
+                    <button class="btn" type="submit">@TerminalPages.RunTestCycle</button>
+                </form>
+
+                @if (_agent.HasOpenPosition)
+                {
+                    <a class="btn" href="@WebUiModule.CloseAgentPositionPath(_agent.Id)" data-modal>@AgentPages.ClosePositionNow</a>
+                }
+
+                @if (AgentStates.After(_agent.State, AgentControl.Stop) is not null)
+                {
+                    <a class="btn" href="@WebUiModule.StopAgentPath(_agent.Id)" data-modal>@TerminalPages.Stop</a>
+                }
+
+                <a class="btn" href="@WebUiModule.AgentPath(_agent.Id)">@TerminalPages.Edit</a>
+            </ChildContent>
+        </PageHead>
+    </div>
 
     @if (_refused is not null)
     {
-        <p class="form-error" role="alert">@_refused</p>
+        <div class="form-error mb-12" role="alert">
+            <p>@_refused</p>
 
-        @if (_roles is not null)
-        {
-            @* Each role that keeps the agent from running, with what to do about it (FR-TEAM-1). *@
-            <ul class="agent-role-blocks">
-                @foreach (var role in _roles)
-                {
-                    <li>@AgentPages.Says(role)</li>
-                }
-            </ul>
+            @if (_roles is not null)
+            {
+                @* Each role that keeps the agent from running, with what to do about it (FR-TEAM-1). *@
+                <ul class="agent-role-blocks">
+                    @foreach (var role in _roles)
+                    {
+                        <li>@AgentPages.Says(role)</li>
+                    }
+                </ul>
 
-            <p><a href="@WebUiModule.AgentPath(_agent.Id)">@AgentPages.SettingsLink</a></p>
-        }
+                <p><a href="@WebUiModule.AgentPath(_agent.Id)">@AgentPages.SettingsLink</a></p>
+            }
 
-        @if (_keyBlocks || (_roles?.Any(role => AgentPages.IsAboutAKey(role.Problem)) ?? false))
-        {
-            <p><a href="@WebUiModule.KeysPath">@AgentPages.KeysLink</a></p>
-        }
+            @if (_keyBlocks || (_roles?.Any(role => AgentPages.IsAboutAKey(role.Problem)) ?? false))
+            {
+                <p><a href="@WebUiModule.KeysPath">@AgentPages.KeysLink</a></p>
+            }
+        </div>
     }
 
     @if (_notifications is { Count: > 0 })
     {
-        <h2 id="notifications-heading">@AgentStatePages.NotificationsHeading</h2>
+        @* What the service has to tell its user about the agent, and they have not read (FR-RSK-7). *@
+        <section class="panel mb-12" aria-labelledby="notifications-heading">
+            <h2 class="visually-hidden" id="notifications-heading">@AgentStatePages.NotificationsHeading</h2>
 
-        <p>@AgentStatePages.NotificationsExplained</p>
+            <ul class="notifications" aria-labelledby="notifications-heading">
+                @foreach (var notification in _notifications.Take(ToldShown))
+                {
+                    var tone = Tones.Of(notification.Type);
 
-        <ul class="agent-notifications" aria-labelledby="notifications-heading">
-            @foreach (var notification in _notifications)
+                    <li class="act" data-key="@notification.Id">
+                        <span class="chip @Tones.ChipClassOf(tone)"><Icon Of="@Tones.IconOf(tone)" /></span>
+                        <span id="@NotificationPages.TextId(notification.Id)"><b class="fw-5">@NotificationTypes.Describe(notification.Type)</b><span class="fine blk">@Times.At(notification.CreatedAt). @notification.Content</span></span>
+
+                        <form method="post" @formname="@NotificationPages.MarkReadForm(notification.Id)" @onsubmit="() => MarkReadAsync(notification.Id)">
+                            <AntiforgeryToken />
+
+                            @* Every such button says the same: it is described by what its notification says. *@
+                            <button class="btn btn-sm" type="submit" aria-describedby="@NotificationPages.TextId(notification.Id)">@NotificationPages.MarkRead</button>
+                        </form>
+                    </li>
+                }
+            </ul>
+
+            @if (_notifications.Count > ToldShown)
             {
-                <li data-key="@notification.Id">
-                    <span id="@NotificationPages.TextId(notification.Id)"><strong>@NotificationTypes.Describe(notification.Type)</strong>, @Times.At(notification.CreatedAt). @notification.Content</span>
-
-                    <form method="post" @formname="@NotificationPages.MarkReadForm(notification.Id)" @onsubmit="() => MarkReadAsync(notification.Id)">
-                        <AntiforgeryToken />
-
-                        @* Every such button says the same: it is described by what its notification says. *@
-                        <button type="submit" aria-describedby="@NotificationPages.TextId(notification.Id)">@NotificationPages.MarkRead</button>
-                    </form>
-                </li>
+                <p class="fine pf"><a href="@WebUiModule.NotificationsPath">@TerminalPages.MoreTold(_notifications.Count - ToldShown, orMore: _notifications.Count >= INotifications.MostOfAgent)</a></p>
             }
-        </ul>
-
-        <p><a href="@WebUiModule.NotificationsPath">@NotificationPages.AllLink</a></p>
+        </section>
     }
 
-    @* The state by its name, so that what moves shows a change of it as one (FR-ANI-3): see docs/motion.md. *@
-    <p data-change="@_agent.State">@AgentPages.StateLabel <strong>@AgentPages.Describe(_agent.State)</strong>, @AgentStatePages.Since(Times.At(_agent.StateChangedAt)). @AgentPages.Explain(_agent.State)</p>
-
-    <p>@AgentPages.Says(_agent.StateCause)</p>
-
-    @if (AgentStates.HaltEnds(_agent.State, _agent.StateCause, _agent.StateChangedAt) is { } ends)
+    @* The bar of the pair: the market data of the environment that the agent trades in. *@
+    @if (Paused)
     {
-        @* A daily loss limit halts until the next UTC day (FR-RSK-8): the page says when that is. *@
-        <p>@AgentPages.HaltEnds(ends, Times)</p>
-    }
-
-    @* The team of the agent: who decides for it, and what each of them does now (FR-RPT-2, FR-ANI-1). *@
-    <h2 id="team-heading">@AgentReportPages.TeamHeading</h2>
-
-    <p>@AgentReportPages.TeamExplained</p>
-
-    @* The team at work and what the agent holds now, written over the connection of the page as it changes. *@
-    <LiveUpdates AgentId="@_agent.Id"
-                 Follows="@Followed"
-                 Shows="@(LiveShows.Cycle | LiveShows.Position | LiveShows.Team)"
-                 Market="@_agent.Market"
-                 Mode="@_agent.Mode"
-                 Symbol="@_agent.Symbol"
-                 QuoteAsset="@_agent.QuoteAsset"
-                 Values="true"
-                 Team="@_team"
-                 Since="@_since" />
-
-    <h2>@AgentStatePages.ControlsHeading</h2>
-
-    @foreach (var control in Moves)
-    {
-        @if (Shows(control))
-        {
-            <form method="post" @formname="@AgentPages.FormOf(control)" @onsubmit="() => AnswerAsync(control)">
-                <AntiforgeryToken />
-
-                <p>@AgentPages.Explain(control)</p>
-
-                <button type="submit">@AgentPages.Describe(control)</button>
-            </form>
-        }
-        else if (AsksFirst(control))
-        {
-            @* In Live: the control leads to the page that asks once more, as stopping does. *@
-            <p>@AgentPages.Explain(control)</p>
-
-            <p><a href="@WebUiModule.ConfirmAgentControlPath(_agent.Id, control)">@AgentPages.Describe(control)</a></p>
-        }
-    }
-
-    @if (AgentStates.After(_agent.State, AgentControl.Stop) is not null)
-    {
-        <p>@AgentPages.Explain(AgentControl.Stop)</p>
-
-        <p><a href="@WebUiModule.StopAgentPath(_agent.Id)">@AgentPages.Describe(AgentControl.Stop)</a></p>
-    }
-
-    @if (_agent.HasOpenPosition)
-    {
-        <p>@AgentStatePages.ClosePositionExplained</p>
-
-        <p><a href="@WebUiModule.CloseAgentPositionPath(_agent.Id)">@AgentPages.ClosePositionNow</a></p>
-    }
-
-    @if (_report is not null)
-    {
-        @* How the agent has performed, in the mode that it is in (FR-RPT-2). *@
-        <AgentPerformance Report="@_report" />
-
-        <AgentEquityCurve Curve="@_report.Curve" Mode="@_report.Equity.Mode" Asset="@_report.Equity.Asset" />
-
-        <AgentTradeList AgentId="@_agent.Id" Trades="@_report.Trades" />
-
-        <AgentDecisions AgentId="@_agent.Id" Decisions="@_decisions" />
-    }
-
-    <h2>@AgentPages.ModeHeading</h2>
-
-    @if (_agent.Mode == TradingMode.Demo)
-    {
-        <p>@AgentStatePages.ModesExplainedInDemo</p>
-    }
-    else
-    {
-        <p>@AgentStatePages.ModesExplainedInLive</p>
-    }
-
-    @if (!_agent.StructureCanChange)
-    {
-        <p role="note">@AgentPages.ModeLocked</p>
-    }
-    else if (_agent.Mode == TradingMode.Demo)
-    {
-        <p><a href="@WebUiModule.SwitchAgentToLivePath(_agent.Id)">@AgentPages.SwitchToLive</a></p>
-    }
-    else
-    {
-        <p><a href="@WebUiModule.SwitchAgentToDemoPath(_agent.Id)">@AgentPages.SwitchToDemo</a></p>
-    }
-
-    @if (_history is not null)
-    {
-        <h2 id="changes-heading">@AgentStatePages.ChangesHeading</h2>
-
-        @if (_history.Total > _history.Changes.Count)
-        {
-            <p>@AgentStatePages.LatestChanges(_history.Changes.Count, _history.Total)</p>
-        }
-        else
-        {
-            <p>@AgentStatePages.AllChanges</p>
-        }
-
-        @* The table scrolls by itself on a narrow screen, also by keyboard, as the list of agents does. *@
-        <div class="agents agent-changes" role="region" aria-labelledby="changes-heading" tabindex="0">
-            <table>
-                <caption>@AgentStatePages.ChangesHeading</caption>
-                <thead>
-                    <tr>
-                        <th scope="col">@AgentStatePages.WhenHeading</th>
-                        <th scope="col">@AgentPages.ModeHeading</th>
-                        <th scope="col">@AgentPages.StateHeading</th>
-                        <th scope="col">@AgentStatePages.WhyHeading</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    @foreach (var change in _history.Changes)
-                    {
-                        <tr data-key="@change.ChangedAt.UtcTicks">
-                            @* The time names its row, as in the other tables. *@
-                            <th scope="row">@Times.At(change.ChangedAt)</th>
-                            <td><ModeBadge Mode="@change.Mode" /></td>
-                            <td>@AgentPages.Describe(change.State)</td>
-                            <td>@AgentPages.Says(change.Cause)</td>
-                        </tr>
-                    }
-                </tbody>
-            </table>
+        <div class="live-parts" data-live="paused">
+            <LiveAgentMarket Of="@market" Part="TerminalPart.Pair" TimeZone="@Times.ZoneId" />
         </div>
-
-        @* What each state of the table means, under it: a state is explained where it appears (NFR-USA-2). *@
-        <h3>@AgentPages.StatesHeading</h3>
-
-        <AgentStateMeanings States="@StatesOf(_history)" />
+    }
+    else
+    {
+        <div class="live-parts">
+            <LiveAgentMarket @key="@($"pair-{_agent.Id}")" @rendermode="InteractiveServer" Of="@market" Part="TerminalPart.Pair" TimeZone="@Times.ZoneId" />
+        </div>
     }
 
-    <p><a href="@WebUiModule.AgentPath(_agent.Id)">@AgentPages.SettingsLink</a></p>
+    @* The team of the agent at work, as a desk: a cycle as it goes, and at rest the last one (FR-ANI-1). *@
+    <LiveUpdates AgentId="@_agent.Id" Shows="LiveShows.Cycle | LiveShows.Team" Team="@_team" Desk="@_desk" Since="@_since" />
 
-    <p><a href="@WebUiModule.AgentPromptsPath(_agent.Id)">@AgentPages.PromptsLink</a></p>
+    @if (Paused)
+    {
+        <div class="live-parts" data-live="paused">
+            <LiveAgentMarket Of="@market" Part="TerminalPart.Term" Lines="@_lines" Marks="@_marks" Fills="@_fills" TimeZone="@Times.ZoneId" />
+        </div>
+    }
+    else
+    {
+        <div class="live-parts">
+            <LiveAgentMarket @key="@($"term-{_agent.Id}")" @rendermode="InteractiveServer" Of="@market" Part="TerminalPart.Term" Lines="@_lines" Marks="@_marks" Fills="@_fills" TimeZone="@Times.ZoneId" />
+        </div>
+    }
 
-    <p><a href="@WebUiModule.AgentCyclesPath(_agent.Id)">@CyclePages.Link</a></p>
+    <div class="grid-ag mt-10">
+        <aside class="ag-side" id="a-side" aria-label="@TerminalPages.Position">
+            @* The position, the figures, and the limits, valued again as the price moves (FR-NTF-2). *@
+            <LiveUpdates AgentId="@_agent.Id"
+                         Shows="LiveShows.Position"
+                         Market="@_agent.Market"
+                         Mode="@_agent.Mode"
+                         Symbol="@_agent.Symbol"
+                         QuoteAsset="@_agent.QuoteAsset"
+                         Side="@_side"
+                         Since="@_since" />
+        </aside>
 
-    <p><a href="@WebUiModule.AgentTestCyclePath(_agent.Id)">@CyclePages.TestLink</a></p>
+        <section class="panel ag-tabs" aria-label="@TerminalPages.Records">
+            <nav class="tabs" id="a-tabs" aria-label="@TerminalPages.Records">
+                @foreach (var tab in TerminalPages.AllTabs)
+                {
+                    <a class="tab" href="@TerminalPages.PathOf(_agent.Id, tab)" aria-current="@(tab == _tab ? "page" : null)">@TerminalPages.NameOf(tab, _orders?.Open.Count ?? 0)</a>
+                }
+            </nav>
 
-    <p><a href="@WebUiModule.AgentRiskChecksPath(_agent.Id)">@RiskCheckPages.Link</a></p>
+            <div id="a-tab">
+                @switch (_tab)
+                {
+                    case AgentTab.Decisions:
+                        <AgentDecisions AgentId="@_agent.Id" Timeframe="@_agent.Timeframe" Mode="@_agent.Mode" Decisions="@_decisions" Providers="@_providers" />
+                        break;
 
-    <p><a href="@WebUiModule.LessonsOfAgentPath(_agent.Id)">@Ecnanib.WebUi.Pages.Experience.LessonPages.OfAgentLink</a></p>
+                    case AgentTab.OpenOrders or AgentTab.OrderHistory when _orders is not null:
+                        <AgentOrdersTab AgentId="@_agent.Id"
+                                        Orders="@_orders"
+                                        Open="@(_tab == AgentTab.OpenOrders)"
+                                        Market="@_agent.Market"
+                                        Base="@Base"
+                                        LastPrice="@_report.Equity.Price?.Price" />
+                        break;
 
-    <p><a href="@WebUiModule.UsageOfAgentPath(_agent.Id)">@Ecnanib.WebUi.Pages.Usage.UsagePages.OfAgentLink</a></p>
+                    case AgentTab.Trades:
+                        <AgentTradeList AgentId="@_agent.Id" Trades="@_report.Trades" />
+                        break;
 
-    <p><a href="@WebUiModule.AgentsPath">@AgentPages.BackToAgents</a></p>
+                    case AgentTab.Performance:
+                        <AgentPerformance Report="@_report" />
+                        break;
+
+                    case AgentTab.Prompts when _templates is not null:
+                        <AgentPromptsTab AgentId="@_agent.Id" Market="@_agent.Market" Timeframe="@_agent.Timeframe" Role="@_role" Templates="@_templates" />
+                        break;
+
+                    case AgentTab.Lessons when _lessons is not null:
+                        <AgentLessonsTab AgentId="@_agent.Id" Lessons="@_lessons" />
+                        break;
+
+                    case AgentTab.Changes when _history is not null:
+                        <AgentChangesTab History="@_history" />
+                        break;
+                }
+            </div>
+        </section>
+    </div>
+
+    @* What has the page ask for itself again: see Followed. *@
+    <LiveUpdates AgentId="@_agent.Id" Follows="@Followed" Since="@_since" />
 }
 
 @code {
@@ -290,7 +272,8 @@
     [CascadingParameter]
     private PageTimes Times { get; set; } = PageTimes.Utc;
 
-    // The controls that this page has a form for. Stopping has a page of its own.
+    // The controls that change whether an agent runs cycles, in the order that the page offers
+    // them. Stopping has a page of its own.
     private static readonly AgentControl[] Moves = [AgentControl.Start, AgentControl.Pause, AgentControl.Resume];
 
     // What the page asks for itself again on: the agent, what it holds, a cycle of it that is
@@ -298,17 +281,28 @@
     private static readonly LiveSubject[] Followed =
         [LiveSubject.Agent, LiveSubject.Holdings, LiveSubject.Cycle, LiveSubject.Equity, LiveSubject.Notification];
 
+    // How many of what its user has not read about the agent stand above the screen.
+    private const int ToldShown = 3;
+
+    // How many of the latest decisions the screen shows, as complete records.
+    private const int DecisionsShown = 18;
+
     private long _since;
-
-    // The states that the changes of the table show, in the order that the states have: what
-    // each of them means is said under the table.
-    private static IReadOnlyList<AgentState> StatesOf(AgentStateHistory history) =>
-        [.. Enum.GetValues<AgentState>().Where(state => history.Changes.Any(change => change.State == state))];
-
     private AgentView? _agent;
     private AgentReport? _report;
+    private AgentTab _tab;
+    private Role _role = Role.Strategist;
     private IReadOnlyList<CycleRecord> _decisions = [];
+    private IReadOnlyDictionary<string, AiProviderCode> _providers = new Dictionary<string, AiProviderCode>();
     private IReadOnlyList<LiveRole> _team = [];
+    private LiveDesk? _desk;
+    private LiveSide? _side;
+    private ChartLines? _lines;
+    private ChartMark[] _marks = [];
+    private AgentFill[] _fills = [];
+    private AgentOrderList? _orders;
+    private TemplatesInUse? _templates;
+    private LessonList? _lessons;
     private AgentStateHistory? _history;
     private IReadOnlyList<NotificationView>? _notifications;
     private bool _posted;
@@ -322,6 +316,11 @@
     [CascadingParameter]
     private HttpContext? HttpContext { get; set; }
 
+    private bool Paused => HttpContext is { } request && DeviceLive.IsPaused(request.Request);
+
+    // The asset that the agent buys and sells: its symbol without the asset that it is priced in.
+    private string Base => _agent is null ? string.Empty : Dashboard.DashboardPages.BaseOf(_agent.Symbol, _agent.QuoteAsset);
+
     protected override async Task OnInitializedAsync()
     {
         if (HttpContext is not { } request)
@@ -329,30 +328,14 @@
             return;
         }
 
-        // An address that makes a choice of following which there is not has no page, as one
-        // with a page number that is none has not: see LivePause.
-        if (LivePages.PausedOf(request.Request.Query) is null)
-        {
-            Navigation.NotFound();
-
-            return;
-        }
-
         // Before the page reads: what changes from here on is what the page may not show.
         _since = Live.Mark();
 
         // The agent that the path names, among those of the user of the session. An agent of
-        // another user is not found, like one that does not exist.
-        if (!await ReadAsync(request))
-        {
-            Navigation.NotFound();
-
-            return;
-        }
-
-        // How the agent has performed, its decisions, and its team, read once for the request:
-        // a form that is answered reads the agent again, and these stay as they were read.
-        if (!await ReadReportAsync(request, _agent!))
+        // another user is not found, like one that does not exist. And an address that names a
+        // part, a role, or a page which there is not has no page: the screen shows what its
+        // address asks for, and never something else in its place.
+        if (!await ReadAsync(request) || !await ReadRecordsAsync(request, _agent!))
         {
             _agent = null;
             Navigation.NotFound();
@@ -360,7 +343,7 @@
             return;
         }
 
-        // A form was posted, and is answered by AnswerAsync, whatever state the agent is in now.
+        // A form was posted, and is answered by its handler, whatever state the agent is in now.
         _posted = !HttpMethods.IsGet(request.Request.Method);
     }
 
@@ -383,9 +366,9 @@
         switch (result.Outcome)
         {
             case AgentControlOutcome.Done:
-                // The page as it is now, by a request that changes nothing: a reload of it
-                // sends no form again.
-                Navigation.NavigateTo(LivePages.Kept(request.Request, WebUiModule.AgentStatePath(Id)));
+                // The page as it is now, at the part that the form was sent from, by a request
+                // that changes nothing: a reload of it sends no form again.
+                Navigation.NavigateTo(Here(request));
 
                 return;
 
@@ -442,6 +425,57 @@
         _refused ??= AgentPages.NotOffered(control, _agent!.State);
     }
 
+    /// <summary>
+    /// Runs a cycle of the agent as a test: its team is asked as at a candle close, the Risk
+    /// Guard checks what it plans, and no order is placed (FR-CYC-12). The request lasts as long
+    /// as the cycle, and the desk of the page shows the cycle as it goes.
+    /// </summary>
+    private async Task RunTestAsync()
+    {
+        if (HttpContext is not { } request || _agent is null)
+        {
+            return;
+        }
+
+        var result = await Tests.RunAsync(SignedInUser.RequiredIdOf(request), Id, request.RequestAborted);
+
+        switch (result.Outcome)
+        {
+            case TestCycleOutcome.Recorded:
+                // The screen as it is now, with the test among its decisions: a reload of it
+                // runs nothing again.
+                Flash.Say(request, Tone.Info, TerminalPages.TestRecorded, TerminalPages.TestRecordedSays);
+                Navigation.NavigateTo(WebUiModule.AgentStatePath(Id));
+
+                return;
+
+            case TestCycleOutcome.NotFound:
+                _agent = null;
+                Navigation.NotFound();
+
+                return;
+
+            case TestCycleOutcome.RolesBlock when result.Roles is { } roles:
+                _refused = CyclePages.TestRolesBlock;
+                _roles = roles;
+                break;
+
+            case TestCycleOutcome.AlreadyRunning:
+                _refused = CyclePages.TestAlreadyRunning;
+                break;
+
+            case TestCycleOutcome.NoCandles:
+                _refused = CyclePages.TestNoCandles;
+                break;
+
+            default:
+                _refused = CyclePages.TestNotRecorded;
+                break;
+        }
+
+        _posted = false;
+    }
+
     private async Task MarkReadAsync(Guid notificationId)
     {
         if (HttpContext is not { } request)
@@ -453,10 +487,17 @@
         // user of the session.
         await Notifications.MarkReadAsync(request, notificationId);
 
-        // The page as it is now, by a request that changes nothing: a reload of it sends no
-        // form again. A page that was paused stays paused.
-        Navigation.NavigateTo(LivePages.Kept(request.Request, WebUiModule.AgentStatePath(Id)));
+        // The page as it is now, at the part that the form was sent from, by a request that
+        // changes nothing: a reload of it sends no form again.
+        Navigation.NavigateTo(Here(request));
     }
+
+    /// <summary>
+    /// The address of the screen at the part of the records that a form was sent from: its user
+    /// stays where they were. An address that names a part which there is not leads to the first.
+    /// </summary>
+    private string Here(HttpContext request) =>
+        TerminalPages.PathOf(Id, TerminalPages.TabOf(request.Request.Query) ?? AgentTab.Decisions);
 
     /// <summary>
     /// Reads the agent, the changes of its state, and what the service has to tell its user
@@ -475,15 +516,25 @@
     }
 
     /// <summary>
-    /// Reads how the agent has performed, with the page of its trades that the address names,
-    /// its latest decisions, and its team. False when the address names a page of the trades
-    /// which there is not, and when the agent is gone since it was read.
+    /// Reads what the screen shows of the agent beside its state: how it has performed, its
+    /// orders, the part of its records that the address names, its team, and its desk at rest.
+    /// False when the address names something that there is not, and when the agent is gone
+    /// since it was read.
     /// </summary>
-    private async Task<bool> ReadReportAsync(HttpContext request, AgentView agent)
+    private async Task<bool> ReadRecordsAsync(HttpContext request, AgentView agent)
     {
-        // An address that names a choice which there is not is not found: the page shows what
-        // its address asks for, and never something else in its place.
-        if (AgentReportPages.TradesPageOf(request.Request.Query) is not { } tradesPage)
+        var query = request.Request.Query;
+
+        if (TerminalPages.TabOf(query) is not { } tab
+            || AgentReportPages.TradesPageOf(query) is not { } tradesPage
+            || PageNumbers.Of(query, AgentOrdersTab.PageKey) is not { } ordersPage
+            || RoleOf(query) is not { } role)
+        {
+            return false;
+        }
+
+        // A page of the trades or of the orders is a page of its own part, and of no other.
+        if ((tradesPage > 1 && tab != AgentTab.Trades) || (ordersPage > 1 && tab != AgentTab.OrderHistory) || (query.ContainsKey(TerminalPages.RoleKey) && tab != AgentTab.Prompts))
         {
             return false;
         }
@@ -494,36 +545,129 @@
         var cancellationToken = request.RequestAborted;
 
         var report = await Reports.OfAgentAsync(userId, agent.Id, tradesPage, cancellationToken);
+        var orders = await OrderRecords.OfAgentAsync(userId, agent.Id, ordersPage, cancellationToken);
 
         // A page after the last one is none that there is. The first page is always there.
-        if (report is null || tradesPage > report.Trades.Pages)
+        if (report is null || orders is null || tradesPage > report.Trades.Pages || (ordersPage > 1 && ordersPage > orders.Pages))
         {
             return false;
         }
 
+        _tab = tab;
+        _role = role;
         _report = report;
-        _decisions = await Cycles.LatestRecordsAsync(userId, agent.Id, CycleRecord.Detailed, cancellationToken);
+        _orders = orders;
 
-        // Each role of the team with the model that it was given, by the names that the catalog
-        // has for the model and for its provider. A model that several roles were given is
-        // asked for once. A role that was given none says so.
-        var providers = new Dictionary<Guid, string?>();
+        // The latest decisions, with the cycles that were run as a test among them. Another
+        // part of the records needs the last one alone, for the desk at rest.
+        _decisions = await Cycles.LatestRecordsAsync(userId, agent.Id, tab == AgentTab.Decisions ? DecisionsShown : 1, includeTests: true, cancellationToken);
 
-        foreach (var modelId in agent.Roles.Select(given => given.ModelId).Distinct())
+        switch (tab)
         {
-            providers[modelId] = (await Models.FindAsync(modelId, cancellationToken))?.ProviderName;
+            case AgentTab.Decisions:
+                // The providers by their names: the record of a call names its provider as
+                // users read it, and the mark of its model is drawn by the code of the provider.
+                _providers = (await Models.ProviderNamesAsync(cancellationToken))
+                    .GroupBy(provider => provider.Value, StringComparer.Ordinal)
+                    .ToDictionary(named => named.Key, named => named.First().Key, StringComparer.Ordinal);
+                break;
+
+            case AgentTab.Prompts:
+                _templates = await Templates.InUseAsync(agent.Market, agent.Timeframe, cancellationToken);
+                break;
+
+            case AgentTab.Lessons:
+                _lessons = await Lessons.OfUserAsync(userId, agent.Id, page: 1, cancellationToken);
+                break;
         }
 
-        _team =
+        // The team of the agent, and its desk at rest: with the last cycle on it, as its record says it.
+        (_team, _desk) = DeskBuilder.For(agent, _decisions.Count > 0 ? _decisions[0] : null, Times);
+
+        // What stands beside the records: the equity with the price that it was valued at, the
+        // limits, and the figures that no price moves.
+        var equity = report.Equity;
+        var figures = report.Figures;
+        var usage = await Usage.OfUserAsync(userId, new AiUsageFilter(agent.Id, UsagePeriod.Last90Days), cancellationToken);
+        var calls = usage.Providers.Sum(provider => (long)provider.Figures.Calls);
+        var tokens = usage.Providers.Sum(provider => (provider.Figures.InputTokens ?? 0L) + (provider.Figures.OutputTokens ?? 0L));
+
+        List<SideFigure> beside =
         [
-            .. Enum.GetValues<Role>().Select(role => new LiveRole(
-                role,
-                agent.Roles.FirstOrDefault(given => given.Role == role) is { } given
-                    ? AgentReportPages.Model(given, providers[given.ModelId])
-                    : null)),
+            new(TerminalPages.ClosedTrades, Amounts.Count(figures.Closed)),
+            new(TerminalPages.WinRate, figures.Record.WinRate is { } won ? Amounts.Share(won * 100m, 0) : TerminalPages.NotApplicable),
+            new(TerminalPages.AverageResult, figures.Record.AverageR is { } average ? Amounts.InR(average) : TerminalPages.NotApplicable),
+            new(TerminalPages.FeesPaid, Amounts.Money(figures.Fees, equity.Asset)),
         ];
 
+        if (agent.Market == Market.Futures)
+        {
+            beside.Add(new SideFigure(TerminalPages.FundingPaid, Amounts.Money(-figures.Funding, equity.Asset)));
+        }
+
+        beside.Add(new SideFigure(TerminalPages.AiCalls, Amounts.Count(calls), WebUiModule.UsageOfAgentPath(agent.Id)));
+        // Tokens are counted, so a few of them are a whole number, and many are cut short.
+        beside.Add(new SideFigure(TerminalPages.Tokens, tokens < 10_000 ? Amounts.Count(tokens) : Amounts.Short(tokens)));
+
+        _side = new LiveSide(
+            equity.Asset,
+            Base,
+            agent.Market,
+            equity.Capital,
+            equity.Equity,
+            equity.Price?.Price,
+            equity.Limits,
+            beside,
+            TerminalPages.LimitsNote(agent.Risk, agent.Market));
+
+        // What the chart draws beside its candles: the lines of the open position, and the
+        // marks of the closed trades of the page that was read.
+        _lines = equity.Position is { } position
+            ? new ChartLines(position.Side == PositionSide.Long, position.EntryPrice, position.StopLoss, position.TakeProfit, position.OpenedAt)
+            : null;
+        _marks =
+        [
+            .. report.Trades.Trades
+                .Where(trade => trade.ExitPrice is not null)
+                .Select(trade => new ChartMark(
+                    trade.OpenedAt, trade.EntryPrice, trade.Side == PositionSide.Long, trade.ClosedAt, trade.ExitPrice!.Value, trade.Result is { NetResult: > 0m })),
+        ];
+
+        // The latest executions of the agent, which the trades of the market show among them.
+        _fills = [.. await OrderRecords.LatestFillsAsync(userId, agent.Id, cancellationToken)];
+
         return true;
+    }
+
+    /// <summary>The role whose prompts an address asks for: the Strategist without a choice, and null for a role that there is not.</summary>
+    private static Role? RoleOf(IQueryCollection query)
+    {
+        var said = query[TerminalPages.RoleKey];
+
+        return said.Count switch
+        {
+            0 => Role.Strategist,
+            1 when AgentRoleRules.All.Where(role => AgentPages.IdOf(role) == said[0]).Select(role => (Role?)role).FirstOrDefault() is { } role => role,
+            _ => null,
+        };
+    }
+
+    /// <summary>
+    /// Under the name of the agent: its state with since when, why it is in it (FR-AGT-10),
+    /// until when a daily loss limit halts it (FR-RSK-8), and what the state means, where the
+    /// state appears (NFR-USA-2).
+    /// </summary>
+    private string Why()
+    {
+        var why = TerminalPages.StateSince(
+            AgentPages.Describe(_agent!.State), AgentStatePages.Since(Times.At(_agent.StateChangedAt)), AgentPages.Says(_agent.StateCause));
+
+        if (AgentStates.HaltEnds(_agent.State, _agent.StateCause, _agent.StateChangedAt) is { } ends)
+        {
+            why = $"{why} {AgentPages.HaltEnds(ends, Times)}";
+        }
+
+        return $"{why} {TerminalPages.MeaningAfter(AgentPages.Says(_agent.StateCause), AgentPages.Explain(_agent.State))}";
     }
 
     /// <summary>
@@ -535,5 +679,5 @@
 
     /// <summary>Whether a control leads to the page that asks once more: for an agent in Live, in the states that it is offered in.</summary>
     private bool AsksFirst(AgentControl control) =>
-        _agent is { Mode: TradingMode.Live } && AgentStates.After(_agent.State, control) is not null;
+        !_posted && _agent is { Mode: TradingMode.Live } && AgentStates.After(_agent.State, control) is not null;
 }

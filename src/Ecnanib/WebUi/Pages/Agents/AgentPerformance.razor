@@ -3,73 +3,59 @@
 @using Ecnanib.WebUi.Pages.Experience
 
 @*
-    The performance figures of an agent, on its screen (FR-RPT-2): its equity, its net result,
-    its return, its win rate, its average R, its profit factor, its largest drawdown, its fees,
-    and its funding. They are of the mode that the agent is in, and nothing of the other mode is
-    in them (FR-BIN-11). The equity, the net result, and the return are worked out as the
-    dashboard works out the equity of an agent, with its open position at the price that the
-    watch has: a figure that is not known says so, and is never written as a number. The win
-    rate, the average R, and the profit factor are those of a track record, in R, by the rule of
-    the experience screens. The largest drawdown is counted over the recorded equity, as the
-    drawdown limit counts a drawdown. A profit and a loss are told apart by their sign
-    (FR-THM-5). Under the figures the page says what each is of. The texts are in
-    AgentReportPages. See docs/agent-screen.md. The equity, the net result, and the return
-    count from their old value to their new one as the page asks for itself again (FR-ANI-2):
-    see docs/motion.md.
+    How an agent has performed, on its screen (FR-RPT-2): its equity after each closed trade,
+    drawn from the capital that it began with to what it is worth now, and its figures: net
+    result, return, win rate, average R, profit factor, largest drawdown, fees, and funding.
+    They are of the mode that the agent is in, and nothing of the other mode is in them
+    (FR-BIN-11). The equity is the capital plus what the agent made, with its open position at
+    the price that the watch has: a figure that is not known says so.
+
+    The chart is drawn by a script from what this part writes, and the script computes nothing
+    (charts.js). What it shows is also in the list of the trades, and its values are read with
+    the arrow keys. A profit and a loss are told apart by their sign (FR-THM-5). Under the
+    figures the page says what each is of. Its texts are in AgentReportPages and TerminalPages.
 *@
 
-<section class="agent-performance" aria-labelledby="performance-heading">
-    <h2 id="performance-heading">@AgentReportPages.PerformanceHeading</h2>
+<div class="panel-b">
+    <p class="mut mb-8">@TerminalPages.EquityAfterTrades(Equity.Mode, Equity.Asset)</p>
 
-    <p>@AgentReportPages.PerformanceExplained(Equity.Mode)</p>
+    @* The script draws inside it, and what it drew stays when the page is written again. *@
+    <div class="chart eq" id="a-eqc" data-chart="equity" data-permanent
+         data-points="@Points()"
+         data-capital="@Amounts.Plain(Equity.Capital)"
+         data-now="@(Equity.Equity is { } now ? Amounts.Plain(now) : null)"
+         data-open="@(Equity.Position is null ? null : "true")"
+         data-before="@Amounts.Before(Equity.Asset)"
+         data-after="@Amounts.After(Equity.Asset)"
+         data-names="@ChartData.Names(TerminalPages.EquityNames)"
+         data-label="@TerminalPages.EquityChartLabel"></div>
 
-    <dl class="dashboard-figures agent-figures">
-        <div>
-            <dt>@AgentReportPages.Equity</dt>
-            <dd><FigureText Of="@DashboardPages.AmountFigureOrNot(Equity.Equity, Equity.Asset)" Otherwise="@DashboardPages.NotKnown" /></dd>
-        </div>
-        <div>
-            <dt>@AgentReportPages.NetResult</dt>
-            <dd><FigureText Of="@DashboardPages.SignedFigureOrNot(Figures.NetResult, Equity.Asset)" Otherwise="@DashboardPages.NotKnown" /></dd>
-        </div>
-        <div>
-            <dt>@AgentReportPages.Return</dt>
-            <dd><FigureText Of="@AgentReportPages.SignedPercentFigure(Figures.ReturnPercent)" Otherwise="@DashboardPages.NotKnown" /></dd>
-        </div>
-        <div>
-            <dt>@AgentReportPages.WinRate</dt>
-            <dd>@ExperiencePages.WinRate(Figures.Record)</dd>
-        </div>
-        <div>
-            <dt>@AgentReportPages.AverageR</dt>
-            <dd>@ExperiencePages.InR(Figures.Record.AverageR)</dd>
-        </div>
-        <div>
-            <dt>@AgentReportPages.ProfitFactor</dt>
-            <dd>@ExperiencePages.ProfitFactor(Figures.Record)</dd>
-        </div>
-        <div>
-            <dt>@AgentReportPages.LargestDrawdown</dt>
-            <dd>@AgentReportPages.Drawdown(Report.Curve.LargestDrawdown)</dd>
-        </div>
-        <div>
-            <dt>@AgentReportPages.Fees</dt>
-            <dd>@DashboardPages.Amount(Figures.Fees, Equity.Asset)</dd>
-        </div>
-        <div>
-            <dt>@AgentReportPages.Funding</dt>
-            <dd>@DashboardPages.Signed(Figures.Funding, Equity.Asset)</dd>
-        </div>
+    <dl class="kv mt-12">
+        <dt>@AgentReportPages.Equity</dt>
+        <dd>@(Equity.Equity is { } worth ? Amounts.Money(worth, Equity.Asset) : DashboardPages.NotKnown)</dd>
+        <dt>@AgentReportPages.NetResult</dt>
+        <dd class="@Amounts.ClassOf(Figures.NetResult ?? 0m)">@(Figures.NetResult is { } made ? Amounts.SignedMoney(made, Equity.Asset) : DashboardPages.NotKnown)</dd>
+        <dt>@AgentReportPages.Return</dt>
+        <dd class="@Amounts.ClassOf(Figures.ReturnPercent ?? 0m)">@(Figures.ReturnPercent is { } returned ? Amounts.Percent(returned) : DashboardPages.NotKnown)</dd>
+        <dt>@AgentReportPages.WinRate</dt>
+        <dd>@(Figures.Record.WinRate is { } won ? Amounts.Share(won * 100m, 0) : TerminalPages.NotApplicable)</dd>
+        <dt>@AgentReportPages.AverageR</dt>
+        <dd>@(Figures.Record.AverageR is { } average ? Amounts.InR(average) : TerminalPages.NotApplicable)</dd>
+        <dt>@AgentReportPages.ProfitFactor</dt>
+        <dd>@ExperiencePages.ProfitFactor(Figures.Record)</dd>
+        <dt>@AgentReportPages.LargestDrawdown</dt>
+        <dd>@AgentReportPages.Drawdown(Report.Curve.LargestDrawdown)</dd>
+        <dt>@AgentReportPages.Fees</dt>
+        <dd>@Amounts.Money(Figures.Fees, Equity.Asset)</dd>
+        <dt>@AgentReportPages.Funding</dt>
+        <dd>@Amounts.SignedMoney(Figures.Funding, Equity.Asset)</dd>
     </dl>
 
-    <p class="figures-valued">@AgentReportPages.Valued(Equity, Times) @AgentReportPages.ReturnExplained(Equity)</p>
-
-    <p class="figures-counted">@AgentReportPages.Counted(Figures, Equity.Mode)</p>
-
-    <p class="figures-drawdown">@AgentReportPages.DrawdownExplained(Report.Curve.LargestDrawdown, Equity.Asset, Times)</p>
-
-    <p class="figures-costs">@AgentReportPages.CostsExplained(Figures)</p>
-</section>
+    <p class="fine mt-10">@AgentReportPages.Valued(Equity, Times) @AgentReportPages.ReturnExplained(Equity)</p>
+    <p class="fine">@AgentReportPages.Counted(Figures, Equity.Mode)</p>
+    <p class="fine">@AgentReportPages.DrawdownExplained(Report.Curve.LargestDrawdown, Equity.Asset, Times)</p>
+    <p class="fine">@AgentReportPages.CostsExplained(Figures)</p>
+</div>
 
 @code {
     /// <summary>The times of the page: every time is written in its time zone (NFR-USA-3). See docs/times.md.</summary>
@@ -83,4 +69,8 @@
     private AgentEquity Equity => Report.Equity;
 
     private AgentFigures Figures => Report.Figures;
+
+    /// <summary>The equity after each closed trade, with what the trade made, as the script reads it.</summary>
+    private string Points() =>
+        System.Text.Json.JsonSerializer.Serialize(Report.TradeCurve.Select(point => new object?[] { point.Equity, point.NetResult, null }));
 }

@@ -39,9 +39,6 @@ public static class LessonPages
     /// <summary>The text of the link from the lessons of an agent to its state.</summary>
     public static string StateLink => "State of the agent";
 
-    /// <summary>The text of the link from the page of the lessons to the list of the agents.</summary>
-    public static string AgentsLink => "Your agents";
-
     /// <summary>The text of the link from the lessons of an agent to the page that resets them: <c>Reset the lessons of Swing</c>.</summary>
     public static string ResetOf(string agentName) => $"{Reset} of {agentName}";
 
@@ -144,8 +141,23 @@ public static class LessonPages
     /// <summary>What leads to the page of the lessons whose positions were closed before those shown.</summary>
     public static string OlderLessons => "Older lessons";
 
-    /// <summary>What stands before the name of the agent of a lesson, which leads to the lessons of that agent.</summary>
+    /// <summary>
+    /// What stands before the name of the agent of a lesson, which leads to the lessons of that
+    /// agent, and the name of the choice of an agent above the lessons.
+    /// </summary>
     public static string AgentLabel => "Agent";
+
+    /// <summary>The name of the form that chooses whose lessons the page shows, as a screen reader says it.</summary>
+    public static string FilterLabel => "Which lessons are shown";
+
+    /// <summary>The choice that names no agent: the page then shows the lessons of every agent.</summary>
+    public static string AllAgents => "All your agents";
+
+    /// <summary>
+    /// The button that sends the choice of an agent, for a browser whose scripts have not run.
+    /// With scripts, a choice that changes sends it.
+    /// </summary>
+    public static string Show => "Show";
 
     /// <summary>
     /// What stands in the place of the name of the agent of a lesson where its agent is not
@@ -175,17 +187,44 @@ public static class LessonPages
     /// <summary>The name of the takeaway of a lesson.</summary>
     public static string TakeawayLabel => "Takeaway";
 
-    /// <summary>The name of the tags of a lesson: what it is about.</summary>
+    /// <summary>
+    /// The name of the tags of a lesson: what it is about. A screen reader says it before the
+    /// tags, which stand side by side as small labels.
+    /// </summary>
     public static string TagsLabel => "About";
 
-    /// <summary>The button that disables a lesson, named after the lesson.</summary>
+    /// <summary>
+    /// What the switch of a lesson is called, named after the lesson: it is on while the lesson
+    /// may be recalled into prompts.
+    /// </summary>
+    public static string UseLesson(LessonView lesson, PageTimes times) => $"Use the {NameOf(lesson, times)} in prompts";
+
+    /// <summary>What the button that disables a lesson is called, named after the lesson.</summary>
     public static string DisableLesson(LessonView lesson, PageTimes times) => $"Disable the {NameOf(lesson, times)}";
 
-    /// <summary>The button that enables a lesson again, named after the lesson.</summary>
+    /// <summary>What the button that enables a lesson again is called, named after the lesson.</summary>
     public static string EnableLesson(LessonView lesson, PageTimes times) => $"Enable the {NameOf(lesson, times)}";
 
-    /// <summary>The link to the page that deletes a lesson, named after the lesson.</summary>
+    /// <summary>What the link to the page that deletes a lesson is called, named after the lesson.</summary>
     public static string DeleteLesson(LessonView lesson, PageTimes times) => $"Delete the {NameOf(lesson, times)}";
+
+    /// <summary>
+    /// What the button that disables a lesson shows, beside the lesson that it is of. It is
+    /// there for a browser whose scripts have not run: with scripts, the switch does it.
+    /// </summary>
+    public static string Disable => "Disable";
+
+    /// <summary>What the button that enables a lesson again shows, beside the lesson that it is of.</summary>
+    public static string Enable => "Enable";
+
+    /// <summary>What the link to the page that deletes a lesson shows, beside the lesson that it is of.</summary>
+    public static string DeleteLink => "Delete";
+
+    /// <summary>
+    /// The names that the stylesheet knows a lesson by, where it stands as a row: <c>lesson</c>,
+    /// with <c>off</c> for one that is disabled.
+    /// </summary>
+    public static string ClassOf(bool enabled) => enabled ? "lesson" : "lesson off";
 
     /// <summary>
     /// What a lesson is named by where a control says which lesson it is for: its symbol, and
@@ -239,14 +278,6 @@ public static class LessonPages
         _ => throw new ArgumentOutOfRangeException(nameof(tag), tag, "No such tag of a lesson."),
     };
 
-    /// <summary>The tags of a lesson, side by side.</summary>
-    public static string Tags(LessonView lesson)
-    {
-        ArgumentNullException.ThrowIfNull(lesson);
-
-        return string.Join(", ", lesson.Tags.Select(Describe));
-    }
-
     /// <summary>The id of the heading of a lesson on a page, which names the lesson to a screen reader.</summary>
     public static string HeadingId(Guid lessonId) => $"lesson-{lessonId}";
 
@@ -269,6 +300,12 @@ public static class LessonPages
         return $"{going}{waits} The agent recalls none of its own lessons from then on, and neither do your other agents. " +
             "The lessons of your other agents stay. It cannot be undone.";
     }
+
+    /// <summary>What the notice says once the lessons of an agent were reset, in a few words.</summary>
+    public static string ResetDone => "Lessons reset";
+
+    /// <summary>What that notice adds: what the reset means for the agent.</summary>
+    public static string ResetDoneExplained => "Later prompts start without recalled lessons.";
 
     /// <summary>
     /// What the address of the page of the lessons asks for: the lessons of one agent, or of

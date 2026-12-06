@@ -46,6 +46,12 @@ public sealed record RiskCheckHistory(int Total, IReadOnlyList<RiskCheckView> Ch
 /// What started the cycle of the check. A check of a test cycle led to no order, whatever its
 /// verdict, and its stale limit counted from the moment that the cycle was run (FR-CYC-12).
 /// </param>
+/// <param name="EntryPrice">
+/// The price that the check took the plan to enter at, which the size was computed at: the limit
+/// price of the plan, or for an entry at the market the price that the symbol last traded at.
+/// Null for a plan that opens nothing, when that price was not known, and for a check that was
+/// stored before the price was kept.
+/// </param>
 public sealed record RiskCheckView(
     Guid CycleId,
     DateTimeOffset ClosedAt,
@@ -57,7 +63,8 @@ public sealed record RiskCheckView(
     decimal? Quantity,
     int? Leverage,
     IReadOnlyList<RuleResult> Rules,
-    CycleKind Kind = CycleKind.Scheduled);
+    CycleKind Kind = CycleKind.Scheduled,
+    decimal? EntryPrice = null);
 
 /// <summary>Reads the stored checks of an agent, of the user that it is asked for.</summary>
 internal sealed class RiskCheckRecords(IDbContextFactory<EcnanibDbContext> contexts) : IRiskCheckRecords
@@ -140,7 +147,8 @@ internal static class RiskCheckViews
                         .OrderBy(rule => rule.Rule)
                         .Select(rule => new RuleResult(rule.Rule, rule.Outcome, rule.Measured, rule.Threshold)),
                 ],
-                found.Kind)),
+                found.Kind,
+                found.Check.EntryPrice)),
         ];
     }
 }

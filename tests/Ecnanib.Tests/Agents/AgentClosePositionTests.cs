@@ -16,7 +16,8 @@ public class AgentClosePositionTests
 {
     private const string Ada = "ada@example.com";
 
-    private const string CloseButton = "<button type=\"submit\">Close position now</button>";
+    // The button of the page that closes a position, as a pattern: see DialogMarkup.
+    private static readonly string CloseButton = DialogMarkup.Button("Close position");
 
     private static readonly DateTimeOffset Morning = new(2026, 11, 12, 9, 0, 0, TimeSpan.Zero);
 
@@ -41,21 +42,22 @@ public class AgentClosePositionTests
         exposure.Holds(agent);
         var stored = application.RowsOf(user.Id);
 
-        // The list and the page of the agent's state lead to the control, which is called the
-        // same wherever it is.
+        // The screen of the agent leads to the control, among the controls of its head, in
+        // whatever state the agent is.
         var closePage = AgentBrowser.ClosePositionPage(agent);
 
-        Assert.Contains($"<a href=\"{closePage}\">Close position now for Holding</a>", await client.PageAsync(AgentBrowser.AgentsPage));
-        Assert.Contains($"<a href=\"{closePage}\">Close position now</a>", await client.PageAsync(AgentBrowser.AgentStatePage(agent)));
+        Assert.Contains(ClosePosition(agent), await ControlsOfAsync(client, agent));
 
         // Its page asks once more, says what closing does, and that the state stays as it is.
         var page = AgentBrowser.Read(await client.PageAsync(closePage));
 
-        Assert.Contains("<h1>Close the position of the agent Holding</h1>", page);
+        Assert.Matches(DialogMarkup.Heading("Close the position now?"), page);
+        Assert.Contains(
+            "This sends a market order for the full position of <strong>Holding</strong> and cancels its protective orders.", page);
         Assert.Contains("It cannot be undone.", page, StringComparison.OrdinalIgnoreCase);
         Assert.Contains($"The state of the agent stays as it is: <strong>{AgentPages.Describe(state)}</strong>.", page);
-        Assert.Contains(CloseButton, page);
-        Assert.Contains($"<a href=\"{AgentBrowser.AgentStatePage(agent)}\">Keep the position</a>", page);
+        Assert.Matches(CloseButton, page);
+        Assert.Matches(DialogMarkup.Link(AgentBrowser.AgentStatePage(agent), "Cancel"), page);
         Assert.Empty(exposure.Closes);
 
         // The button closes the position, and the page says so.
@@ -67,7 +69,7 @@ public class AgentClosePositionTests
             $"<p class=\"form-done\" role=\"status\">The position was closed at market. The agent is {AgentPages.Describe(state)}, " +
             $"as it was. {AgentPages.Explain(state)}</p>",
             AgentBrowser.Read(closed));
-        Assert.DoesNotContain(CloseButton, closed);
+        Assert.DoesNotMatch(CloseButton, closed);
         Assert.Equal([agent], exposure.Closes);
 
         // The agent is in the state it was in: closing a position changes none.
@@ -81,9 +83,8 @@ public class AgentClosePositionTests
             ("AgentPositionCloseRequested", $"agent:{agent}", Morning.AddHours(2), user.Id, "203.0.113.7"),
             (recorded.Action, recorded.Target, recorded.OccurredAt, recorded.UserId, recorded.Origin));
 
-        // With the position gone, so is the control, on the list and on the page of the state.
-        Assert.DoesNotContain(AgentPages.ClosePositionNow, await client.PageAsync(AgentBrowser.AgentsPage));
-        Assert.DoesNotContain(AgentPages.ClosePositionNow, await client.PageAsync(AgentBrowser.AgentStatePage(agent)));
+        // With the position gone, so is the control.
+        Assert.DoesNotContain(ClosePosition(agent), await ControlsOfAsync(client, agent));
     }
 
     [Fact]
@@ -158,17 +159,15 @@ public class AgentClosePositionTests
         exposure.Holds(draft);
         exposure.HoldsOrders(withOrders);
 
-        Assert.DoesNotContain(AgentPages.ClosePositionNow, await client.PageAsync(AgentBrowser.AgentsPage));
-
         foreach (var agent in new[] { draft, running, withOrders })
         {
-            Assert.DoesNotContain(AgentPages.ClosePositionNow, await client.PageAsync(AgentBrowser.AgentStatePage(agent)));
+            Assert.DoesNotContain(ClosePosition(agent), await ControlsOfAsync(client, agent));
 
             // The page of the control says that nothing is open, and has no button.
             var page = await client.PageAsync(AgentBrowser.ClosePositionPage(agent));
 
             Assert.Contains($"<p role=\"status\">{AgentPages.NothingOpen}</p>", page);
-            Assert.DoesNotContain(CloseButton, page);
+            Assert.DoesNotMatch(CloseButton, page);
         }
 
         // A form that is posted all the same closes nothing, and records nothing.
@@ -198,7 +197,7 @@ public class AgentClosePositionTests
 
         Assert.Equal(AgentBrowser.ClosePositionPage(agent), path);
         Assert.Contains($"<p class=\"form-error\" role=\"alert\">{AgentPages.NotClosed}</p>", failed);
-        Assert.Contains(CloseButton, failed);
+        Assert.Matches(CloseButton, failed);
         Assert.DoesNotContain("The position was closed", failed);
         Assert.Equal("Paused", AgentControlTests.StateOf(application, agent).State);
 
@@ -210,4 +209,12 @@ public class AgentClosePositionTests
         Assert.Equal([agent, agent], exposure.Closes);
         Assert.Equal(2, StoredAuditEvent.All(application.Database).Count(recorded => recorded.Action == "AgentPositionCloseRequested"));
     }
+
+    /// <summary>The control of the screen of an agent that leads to the page which closes its open position, and asks once more there.</summary>
+    private static Control ClosePosition(Guid agentId) =>
+        new("Close position now", ControlKind.AsksFirst, AgentBrowser.ClosePositionPage(agentId));
+
+    /// <summary>The controls of the head of the screen of an agent, as the page offers them now.</summary>
+    private static async Task<IReadOnlyList<Control>> ControlsOfAsync(HttpClient client, Guid agentId) =>
+        TerminalMarkup.ControlsOn(TerminalMarkup.Open(await client.PageAsync(AgentBrowser.AgentStatePage(agentId))));
 }

@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Ecnanib.Accounts;
 
 namespace Ecnanib.Tests.Accounts;
@@ -26,9 +27,11 @@ public class PasswordResetPageTests
 
         var (path, sent) = await client.SubmitAsync("/forgot-password", "forgot-password", ("Email", Ada));
 
+        // The page says how long the link works, and leads to asking for a new one.
         Assert.Equal("/forgot-password/sent", path);
         Assert.Contains("<h1>Check your email</h1>", sent);
         Assert.Contains("The link works for 60 minutes.", sent);
+        Assert.Contains("href=\"/forgot-password\"", ContentOf(sent));
 
         // Opening the link shows the form, on a page that does not pass its address on.
         var message = application.Email.Sent[^1];
@@ -44,7 +47,7 @@ public class PasswordResetPageTests
         // A page of its own, without the token in its address, that leads to the sign-in page.
         Assert.Equal("/reset-password/done", done);
         Assert.Contains("<h1>Your password was changed</h1>", changed);
-        Assert.Contains($"href=\"{SessionAuthentication.SignInPath}\"", changed);
+        Assert.Contains($"href=\"{SessionAuthentication.SignInPath}\"", ContentOf(changed));
         Assert.Empty(StoredSession.All(application.Database));
 
         // The earlier password signs nobody in, and the new one does.
@@ -135,8 +138,9 @@ public class PasswordResetPageTests
         using var application = new AccountsApplication();
         using var client = application.CreateClient();
 
-        var page = await client.PageAsync(path);
+        var page = ContentOf(await client.PageAsync(path));
 
+        // In place of the form, the page says so, and leads to asking for a new link.
         Assert.Contains("This link does not work any more.", page);
         Assert.Contains("href=\"/forgot-password\"", page);
         Assert.DoesNotContain("<form", page);
@@ -170,5 +174,14 @@ public class PasswordResetPageTests
 
         Assert.Equal(before.PasswordHash, StoredUser.Of(application.Database, Ada)!.PasswordHash);
         Assert.NotNull(StoredUser.Of(application.Database, Ada)!.ResetTokenHash);
+    }
+
+    /// <summary>What a page holds between the tags of its content. The bar around it has links and forms of its own.</summary>
+    private static string ContentOf(string page)
+    {
+        var content = Regex.Match(page, "<main[^>]*>(.*?)</main>", RegexOptions.Singleline);
+        Assert.True(content.Success, "The page has no main element.");
+
+        return content.Groups[1].Value;
     }
 }

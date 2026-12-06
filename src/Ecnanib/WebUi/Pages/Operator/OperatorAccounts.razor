@@ -15,40 +15,43 @@
     that account, which names it by its id: no address is in an address of a page. Finding an
     account changes nothing, so nothing of it is recorded: what disables and enables an account
     is on the page that this one leads to (FR-OPS-4, FR-OPS-5). There is no list of the accounts.
+    The form stands in a panel, with what disabling an account does as the fine print under it.
     Its texts are in OperatorAccountPages.
 *@
 
 <PageTitle>@OperatorAccountPages.Title</PageTitle>
 
-<h1>@OperatorAccountPages.Title</h1>
+<PageHead Title="@OperatorAccountPages.Title" Sub="@OperatorAccountPages.Explained">
+    <Crumb>
+        <a href="@WebUiModule.OperatorStatusPath">@Screens.OperatorStatus.Name</a>
+    </Crumb>
+</PageHead>
 
-<p>@OperatorAccountPages.Explained</p>
+<section class="panel narrow">
+    <form class="panel-b stack" method="post" @formname="@OperatorAccountPages.FindForm" @onsubmit="FindAsync">
+        <AntiforgeryToken />
 
-<p>@OperatorAccountPages.DisabledMeans</p>
+        @if (_notFound)
+        {
+            <p class="form-error" role="alert">@OperatorAccountPages.NoSuchAccount</p>
+        }
 
-@if (_notFound)
-{
-    <p class="form-error" role="alert">@OperatorAccountPages.NoSuchAccount</p>
-}
+        <div class="fld">
+            <label for="email">@AccountPages.EmailLabel</label>
+            @* The address of another user, and none of the operator's own: so it is a field of text
+               that is typed as an address is, and the browser offers nothing of the operator for it.
+               Whether it is an address is for what finds the account to say. *@
+            <input class="in" id="email" name="Email" type="text" inputmode="email" autocapitalize="none" spellcheck="false"
+                   autocomplete="off" required value="@Email" />
+        </div>
 
-<form method="post" @formname="@OperatorAccountPages.FindForm" @onsubmit="FindAsync">
-    <AntiforgeryToken />
+        <div class="row jc-e">
+            <button class="btn btn-primary" type="submit">@OperatorAccountPages.Find</button>
+        </div>
+    </form>
 
-    <div class="field">
-        <label for="email">@AccountPages.EmailLabel</label>
-        @* The address of another user, and none of the operator's own: so it is a field of text
-           that is typed as an address is, and the browser offers nothing of the operator for it.
-           Whether it is an address is for what finds the account to say. *@
-        <input id="email" name="Email" type="text" inputmode="email" autocapitalize="none" spellcheck="false"
-               autocomplete="off" required value="@Email" />
-    </div>
-
-    <button type="submit">@OperatorAccountPages.Find</button>
-</form>
-
-<p>@OperatorAccountPages.Recorded</p>
-
-<p><a href="@WebUiModule.OperatorStatusPath">@OperatorPages.BackToStatus</a></p>
+    <p class="fine pf">@OperatorAccountPages.DisabledMeans @OperatorAccountPages.Recorded</p>
+</section>
 
 @code {
     private bool _notFound;

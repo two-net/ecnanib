@@ -1,0 +1,110 @@
+@attribute [Route(WebUiModule.MarketsPath)]
+@attribute [Authorize]
+@using Ecnanib.Agents
+@using Ecnanib.Platform.Settings
+@using Ecnanib.Shared
+@using Ecnanib.WebUi.Live
+@using Ecnanib.WebUi.Pages.Agents
+@using Ecnanib.WebUi.Pages.Dashboard
+@inject IStoredAgents Agents
+@inject BinanceSettings Binance
+@inject NavigationManager Navigation
+
+@*
+    The list of the markets (FR-UI-2, FR-BIN-3): every pair that an agent can trade, on the
+    Spot market and on the USDT-margined perpetual futures, each with what it last traded at,
+    how far it moved in a day, its high, its low, and its volume of the day, the funding rate
+    of a contract, where its price has been going, and the agents of the user that trade it. A
+    row starts an agent on its pair.
+
+    The page is rendered on the server for each request. Here it reads what is of its user, and
+    what does not move: which pairs the market has, of those that the configuration file names
+    (FR-AGT-6), and the agents of the user who is signed in, each asked for by owner
+    (NFR-SEC-3). What moves is MarketsBoard's: the figures of the pairs, which are the public
+    market data of Binance for its Live environment, whatever mode an agent is in. It is
+    given a connection unless the pages of this device are paused (NFR-USA-1).
+
+    Its address says what it shows: the market, the order, and what the pairs are searched
+    for. An address that names what there is not has no page. See docs/markets.md. Its texts
+    are in MarketsPages.
+*@
+
+<PageTitle>@MarketsPages.Title</PageTitle>
+
+@if (_view is not null)
+{
+    @if (Paused)
+    {
+        <div class="live-parts" data-live="paused">
+            <LiveMarkets View="@_view" Pairs="@_pairs" CanCreate="@_canCreate" TimeZone="@Times.ZoneId" />
+        </div>
+    }
+    else
+    {
+        <div class="live-parts">
+            <LiveMarkets @key="_key" @rendermode="InteractiveServer" View="@_view" Pairs="@_pairs" CanCreate="@_canCreate" TimeZone="@Times.ZoneId" />
+        </div>
+    }
+}
+
+@code {
+    /// <summary>The times of the page: every time is written in its time zone (NFR-USA-3). See docs/times.md.</summary>
+    [CascadingParameter]
+    private PageTimes Times { get; set; } = PageTimes.Utc;
+
+    private MarketsView? _view;
+    private MarketPair[] _pairs = [];
+    private bool _canCreate;
+    private string _key = string.Empty;
+
+    [CascadingParameter]
+    private HttpContext? HttpContext { get; set; }
+
+    private bool Paused => HttpContext is { } request && DeviceLive.IsPaused(request.Request);
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (HttpContext is not { } request)
+        {
+            return;
+        }
+
+        if (MarketsPages.Of(request.Request.Query) is not { } view)
+        {
+            Navigation.NotFound();
+
+            return;
+        }
+
+        // The part that follows a market is another one for the other market.
+        _key = $"markets-{view.Market}";
+
+        // The agents of the user who is signed in, and whether they may create another.
+        var list = await Agents.ListAsync(request);
+
+        _canCreate = AgentPages.Says(list.Creation, list.MaxAgents) is null;
+
+        // The pairs that the market has, of those that the file names. Where Binance gave no
+        // answer about them, the pairs of the file, each by its symbol alone: the list is of
+        // public market data, and stays up while the rules of the market are not known.
+        var listed = (await Agents.SymbolsAsync(TickerPrices.Of, request.RequestAborted)).Single(symbols => symbols.Market == view.Market);
+        var pairs = listed.Known
+            ? listed.Symbols.Select(symbol => (symbol.Symbol, Base: DashboardPages.BaseOf(symbol.Symbol, symbol.QuoteAsset), Quote: symbol.QuoteAsset))
+            : Binance.Symbols.Select(symbol => (Symbol: symbol, MarketsPages.Split(symbol).Base, MarketsPages.Split(symbol).Quote));
+
+        _pairs =
+        [
+            .. pairs.Select(pair => new MarketPair(
+                pair.Symbol,
+                pair.Base,
+                pair.Quote,
+                [
+                    .. list.Agents
+                        .Where(agent => agent.Market == view.Market && string.Equals(agent.Symbol, pair.Symbol, StringComparison.Ordinal))
+                        .Select(agent => new MarketAgent(agent.Id, agent.Name)),
+                ])),
+        ];
+
+        _view = view;
+    }
+}

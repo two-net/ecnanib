@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
+using AngleSharp.Dom;
+using AngleSharp.Html.Parser;
 using Ecnanib.Agents;
 using Ecnanib.Catalog;
 using Ecnanib.Credentials;
@@ -273,15 +275,19 @@ internal static class AgentBrowser
         return [Recommended, ("Recommended", WebUtility.HtmlDecode(carried.Groups[1].Value))];
     }
 
-    /// <summary>The button of the form of an agent that shows the strongest candidates and stores nothing.</summary>
+    /// <summary>
+    /// What a form brings that asks for the strongest candidates and stores nothing: any button
+    /// that is named <c>Show</c> shows the form again, with the candidates of the market and the
+    /// timeframe that it holds.
+    /// </summary>
     public static readonly (string Name, string Value) ShowCandidates = ("Show", "candidates");
 
     /// <summary>The box of the form of an agent that turns on the automatic reassignment of its roles, ticked (FR-TEAM-10).</summary>
     public static readonly (string Name, string Value) Reassigns = ("ReassignsRoles", "on");
 
-    /// <summary>The badge of a mode, as a page writes it.</summary>
+    /// <summary>The badge of a mode, as a page writes it: the mode in capitals, as a label is written.</summary>
     public static string Badge(TradingMode mode) =>
-        $"<span class=\"mode-badge mode-{mode.ToString().ToLowerInvariant()}\">{mode}</span>";
+        $"<span class=\"{(mode == TradingMode.Live ? "mode live" : "mode")}\">{mode.ToString().ToUpperInvariant()}</span>";
 
     /// <summary>
     /// What the form brings for an agent whose settings are all in order: within the bounds of
@@ -338,21 +344,23 @@ internal static class AgentBrowser
     public static (string Name, string Value)[] WithTeam(this (string Name, string Value)[] fields, string provider, Guid model) =>
         Roles.Aggregate(fields, (brought, role) => brought.WithRole(role, provider, model));
 
-    /// <summary>The choice of a page with an id, whole.</summary>
-    private static string ChoiceOn(string page, string id)
-    {
-        var choice = System.Text.RegularExpressions.Regex.Match(
-            page, $"<select id=\"{id}\".*?</select>", System.Text.RegularExpressions.RegexOptions.Singleline);
-        Assert.True(choice.Success, $"The page has no choice with the id {id}:{Environment.NewLine}{page}");
+    /// <summary>A page as a browser reads its markup: its elements.</summary>
+    public static IDocument Elements(string page) => new HtmlParser().ParseDocument(page);
 
-        return choice.Value;
+    /// <summary>The choice of a page with an id.</summary>
+    private static IElement ChoiceOn(string page, string id)
+    {
+        var choice = Elements(page).QuerySelector($"select#{id}");
+        Assert.True(choice is not null, $"The page has no choice with the id {id}:{Environment.NewLine}{page}");
+
+        return choice;
     }
 
     /// <summary>What a choice of a page offers, in order: each as its value and what it says.</summary>
     private static IReadOnlyList<(string Value, string Text, bool Selected)> OptionsOn(string page, string id) =>
     [
-        .. System.Text.RegularExpressions.Regex.Matches(ChoiceOn(page, id), "<option value(?:=\"([^\"]*)\")?( selected)?>([^<]*)</option>")
-            .Select(option => (option.Groups[1].Value, WebUtility.HtmlDecode(option.Groups[3].Value), option.Groups[2].Success)),
+        .. ChoiceOn(page, id).QuerySelectorAll("option")
+            .Select(option => (option.GetAttribute("value") ?? string.Empty, option.TextContent, option.HasAttribute("selected"))),
     ];
 
     /// <summary>The code of the provider that the form on a page has chosen for a role: <c>market-analyst</c>.</summary>
@@ -367,39 +375,50 @@ internal static class AgentBrowser
     public static string ModelChosenOn(string page, string role) =>
         OptionsOn(page, $"agent-{role}-model").Single(option => option.Selected).Text;
 
-    /// <summary>What a page warns of, in order.</summary>
+    /// <summary>What the form on a page warns of for the team that it holds, under the roles, in order: each a note.</summary>
     public static IReadOnlyList<string> WarningsOn(string page) =>
-    [
-        .. System.Text.RegularExpressions.Regex.Matches(page, "<p class=\"form-warning\" role=\"note\">([^<]*)</p>")
-            .Select(warning => WebUtility.HtmlDecode(warning.Groups[1].Value)),
-    ];
+        [.. Elements(page).QuerySelectorAll("#agent-team-says .note[role='note'] span").Select(warning => warning.TextContent)];
 
     /// <summary>What a page warns of for the team that the button of the recommended team would save, in order.</summary>
     public static IReadOnlyList<string> RecommendedWarningsOn(string page) =>
-    [
-        .. System.Text.RegularExpressions.Regex.Matches(page, "<p class=\"form-warning recommended-team\" role=\"note\">([^<]*)</p>")
-            .Select(warning => WebUtility.HtmlDecode(warning.Groups[1].Value)),
-    ];
+        [.. Elements(page).QuerySelectorAll("#agent-recommended-says .note[role='note'] span").Select(warning => warning.TextContent)];
 
     /// <summary>
     /// What the form on a page says under a role about its strongest candidate, or null when it
     /// says nothing there: <c>market-analyst</c>.
     /// </summary>
-    public static string? CandidateOn(string page, string role)
-    {
-        var line = System.Text.RegularExpressions.Regex.Match(
-            page, $"<p id=\"agent-{role}-candidate\" class=\"role-candidate\">([^<]*)</p>");
+    public static string? CandidateOn(string page, string role) =>
+        Elements(page).QuerySelector($"p#agent-{role}-candidate")?.TextContent;
 
-        return line.Success ? WebUtility.HtmlDecode(line.Groups[1].Value) : null;
+    /// <summary>
+    /// What the form on a page says beside the model of a role about its strength there, or null
+    /// when it says nothing: the chip, and under it which data the score is of, where it has one.
+    /// </summary>
+    public static (string Chip, string? Basis)? StrengthOn(string page, string role) =>
+        Elements(page).QuerySelector($"#agent-{role}-strength") is { } cell && cell.QuerySelector(".chip") is { } chip
+            ? (chip.TextContent, cell.QuerySelector(".fine")?.TextContent)
+            : null;
+
+    /// <summary>What the form on a page says the Risk Guard would size for the settings that it holds: the note, whole.</summary>
+    public static string SizingOn(string page)
+    {
+        var note = Elements(page).QuerySelector("#agent-sizing span");
+        Assert.True(note is not null, $"The page says nothing of a size:{Environment.NewLine}{page}");
+
+        return note.TextContent;
     }
 
-    /// <summary>Whether the box that turns on the automatic reassignment of the roles is ticked on a page.</summary>
+    /// <summary>What the form on a page has pressed in a choice of buttons, or null when none is pressed: <c>agent-market</c>, <c>agent-timeframe</c>.</summary>
+    public static string? PressedOn(string page, string choice) =>
+        Elements(page).QuerySelector($"#{choice} button[aria-pressed='true']")?.GetAttribute("value");
+
+    /// <summary>Whether the switch that turns on the automatic reassignment of the roles is on, on a page.</summary>
     public static bool ReassignsOn(string page)
     {
-        var box = System.Text.RegularExpressions.Regex.Match(page, "<input id=\"agent-reassigns-roles\"[^>]*>");
-        Assert.True(box.Success, $"The page has no box for the automatic reassignment:{Environment.NewLine}{page}");
+        var box = Elements(page).QuerySelector("input#agent-reassigns-roles[type='checkbox']");
+        Assert.True(box is not null, $"The page has no switch for the automatic reassignment:{Environment.NewLine}{page}");
 
-        return box.Value.Contains(" checked", StringComparison.Ordinal);
+        return box.HasAttribute("checked");
     }
 
     /// <summary>Fills in the form that creates an agent and saves it, and follows where the answer leads.</summary>
@@ -484,28 +503,32 @@ internal static class AgentBrowser
     public static string Read(string page) => WebUtility.HtmlDecode(page);
 
     /// <summary>The symbols that the form on a page offers, in order.</summary>
-    public static IReadOnlyList<string> SymbolsOfferedOn(string page)
-    {
-        var choice = System.Text.RegularExpressions.Regex.Match(
-            page, "<select id=\"agent-symbol\".*?</select>", System.Text.RegularExpressions.RegexOptions.Singleline);
-        Assert.True(choice.Success, $"The page has no choice of a symbol:{Environment.NewLine}{page}");
+    public static IReadOnlyList<string> SymbolsOfferedOn(string page) =>
+        [.. OptionsOn(page, "agent-symbol").Select(option => option.Value)];
 
-        return
-        [
-            .. System.Text.RegularExpressions.Regex.Matches(choice.Value, "<option value=\"([^\"]*)\"")
-                .Select(option => option.Groups[1].Value),
-        ];
-    }
+    /// <summary>The symbol that the form on a page has chosen, or null when it has chosen none: a browser shows the first then.</summary>
+    public static string? SymbolChosenOn(string page) =>
+        OptionsOn(page, "agent-symbol").Where(option => option.Selected).Select(option => option.Value).SingleOrDefault();
 }
 
 /// <summary>
 /// Stands for the market data of the exchange where the pages of agents ask it which symbols a
 /// market has. By default the Spot market has both symbols of the file of the tests, and the
-/// Futures market has the first of them only, in either environment.
+/// Futures market has the first of them only, in either environment. The form of an agent also
+/// asks for a price and for closed candles, to say what the Risk Guard would size: by default
+/// the exchange gives neither, so the form says that there is no market data, unless a test
+/// says a price and candles.
 /// </summary>
 internal sealed class StandInMarketData : IExchangeMarketData
 {
     private readonly ConcurrentQueue<(Market Market, TradingMode Mode)> _asked = new();
+    private readonly ConcurrentQueue<(Market Market, TradingMode Mode, string Symbol, CandleInterval Interval)> _askedCandles = new();
+
+    /// <summary>The price that every symbol last traded at, when the exchange says one: by default it gives no answer.</summary>
+    public decimal? Price { get; set; }
+
+    /// <summary>The candles it was asked for, in order: each as its market, its environment, its symbol, and its length.</summary>
+    public IReadOnlyList<(Market Market, TradingMode Mode, string Symbol, CandleInterval Interval)> AskedCandles => [.. _askedCandles];
 
     /// <summary>What the exchange says of the symbols of a market in an environment.</summary>
     public Func<Market, TradingMode, ExchangeSymbols> Symbols { get; set; } =
@@ -531,12 +554,62 @@ internal sealed class StandInMarketData : IExchangeMarketData
         return Task.FromResult(Symbols(market, mode));
     }
 
+    /// <summary>
+    /// What the exchange says of the candles of a symbol: the screen of an agent draws them.
+    /// Without a word of the test, the exchange gave no answer, and the screen says so.
+    /// </summary>
+    public Func<Market, TradingMode, string, CandleInterval, ExchangeCandles> Candles { get; set; } =
+        (_, _, _, _) => new ExchangeCandles(ExchangeCallOutcome.Failed, [], null);
+
+    /// <summary>
+    /// Candles that close one after the other up to a moment, each a little above the one
+    /// before, as a reading that succeeded gives them: enough for the moving averages of a chart.
+    /// </summary>
+    public static ExchangeCandles Rising(DateTimeOffset until, CandleInterval interval, int count = 120, decimal from = 99_000m)
+    {
+        // A step of the price that suits it: ten at a hundred thousand, a cent at a hundred.
+        var step = decimal.Round(from / 9_900m, 2);
+
+        var length = interval switch
+        {
+            CandleInterval.FifteenMinutes => TimeSpan.FromMinutes(15),
+            CandleInterval.OneHour => TimeSpan.FromHours(1),
+            CandleInterval.FourHours => TimeSpan.FromHours(4),
+            CandleInterval.OneDay => TimeSpan.FromDays(1),
+            _ => TimeSpan.FromDays(7),
+        };
+        var last = new DateTimeOffset(until.UtcTicks - (until.UtcTicks % length.Ticks), TimeSpan.Zero);
+
+        return new ExchangeCandles(
+            ExchangeCallOutcome.Succeeded,
+            [
+                .. Enumerable.Range(0, count).Select(index =>
+                {
+                    var opened = last - (length * (count - index));
+                    var open = from + (index * step) + (index % 3 == 0 ? -1.5m * step : 0m);
+                    var close = from + ((index + 1) * step);
+
+                    return new ExchangeCandle(opened, opened + length, open, Math.Max(open, close) + (1.25m * step), Math.Min(open, close) - (0.95m * step), close, 12.5m + (index % 5));
+                }),
+            ],
+            until);
+    }
+
     public Task<ExchangeCandles> GetCandlesAsync(
-        Market market, TradingMode mode, string symbol, CandleInterval interval, CancellationToken cancellationToken) =>
-        throw new NotSupportedException("The pages of agents ask for no candles.");
+        Market market, TradingMode mode, string symbol, CandleInterval interval, CancellationToken cancellationToken)
+    {
+        _askedCandles.Enqueue((market, mode, symbol, interval));
+
+        return Task.FromResult(Candles(market, mode, symbol, interval));
+    }
 
     public Task<ExchangePrice> GetPriceAsync(Market market, TradingMode mode, string symbol, CancellationToken cancellationToken) =>
-        throw new NotSupportedException("The pages of agents ask for no price.");
+        Task.FromResult(Price is { } price
+            ? new ExchangePrice(ExchangeCallOutcome.Succeeded, price, DateTimeOffset.UnixEpoch)
+            : new ExchangePrice(ExchangeCallOutcome.Failed, null, null));
+
+    public Task<ExchangeTicker> GetTickerAsync(Market market, TradingMode mode, string symbol, CancellationToken cancellationToken) =>
+        throw new NotSupportedException("The pages of agents ask for no statistics of a day.");
 
     public Task<ExchangeMarkPrice> GetMarkPriceAsync(TradingMode mode, string symbol, CancellationToken cancellationToken) =>
         throw new NotSupportedException("The pages of agents ask for no mark price.");

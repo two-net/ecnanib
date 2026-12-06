@@ -92,8 +92,8 @@ public partial class PromptPageTests
             other);
 
         // The page leads back to the other pages of the agent.
-        Assert.Contains($"<a href=\"{AgentBrowser.AgentStatePage(swing)}\">State of the agent</a>", page);
-        Assert.Contains($"<a href=\"{AgentBrowser.AgentPage(swing)}\">Settings of the agent</a>", page);
+        Assert.Matches(DialogMarkup.Link(AgentBrowser.AgentStatePage(swing), "State of the agent"), page);
+        Assert.Matches(DialogMarkup.Link(AgentBrowser.AgentPage(swing), "Settings of the agent"), page);
 
         PromptBrowser.Shown Stored(string name, PromptTemplateKind kind, string subject) =>
             PromptBrowser.AsShown(name, StoredTemplate.InUse(application.Database, kind, subject));
@@ -108,10 +108,15 @@ public partial class PromptPageTests
         await client.SignInAsync(Ada);
         var agent = await application.GiveAgentAsync(user.Id, Morning);
 
-        var link = $"<a href=\"{AgentBrowser.AgentPromptsPage(agent)}\">Prompts of the agent</a>";
-
-        Assert.Contains(link, await client.PageAsync(AgentBrowser.AgentStatePage(agent)));
-        Assert.Contains(link, await client.PageAsync(AgentBrowser.AgentPage(agent)));
+        // The page of its settings leads to the page of its prompts. Its screen has them as a
+        // part of its records, one role at a time: see AgentTerminalPageTests.
+        Assert.Contains(
+            $"<a href=\"{AgentBrowser.AgentPromptsPage(agent)}\">Prompts of the agent</a>", await client.PageAsync(AgentBrowser.AgentPage(agent)));
+        Assert.Equal(
+            "Prompts",
+            TerminalMarkup.Said(
+                TerminalMarkup.Open(await client.PageAsync(AgentBrowser.AgentStatePage(agent)))
+                    .QuerySelector($"#a-tabs a[href='{TerminalMarkup.Tab(agent, "prompts")}']")));
     }
 
     [Fact]
@@ -153,14 +158,16 @@ public partial class PromptPageTests
         var page = await client.PageAsync(path);
         var before = StoredTemplate.All(application.Database);
 
-        // The one form of the page is the button of the bar at the top, which signs out. Nothing
-        // on the page takes a text.
-        var form = Assert.Single(Form().Matches(page));
-        Assert.Contains("action=\"/sign-out\"", form.Value);
+        // The page has no form of its own, and nothing on it takes a text: the forms of the
+        // frame that every page stands in are the frame's, and none of them is posted to this page.
+        var content = DialogMarkup.ContentOf(page);
+
+        Assert.Empty(Form().Matches(content));
+        Assert.Empty(Input().Matches(content));
+        Assert.All(Form().Matches(page), form => Assert.DoesNotContain(path, form.Value));
         Assert.DoesNotContain("<textarea", page);
         Assert.DoesNotContain("<select", page);
         Assert.DoesNotContain("contenteditable", page);
-        Assert.All(Input().Matches(page), input => Assert.Contains("type=\"hidden\"", input.Value));
 
         // A form that is posted at it all the same is the form of no page, whatever it is
         // called and whatever it brings.

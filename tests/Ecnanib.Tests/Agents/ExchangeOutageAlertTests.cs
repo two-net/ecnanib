@@ -325,6 +325,12 @@ public class ExchangeOutageAlertTests
 
         public Task<int> UnreadCountAsync(HttpContext request) => notifications.UnreadCountAsync(request);
 
+        public Task<NotificationGlance> GlanceOfUserAsync(Guid userId, CancellationToken cancellationToken) =>
+            notifications.GlanceOfUserAsync(userId, cancellationToken);
+
+        public Task<IReadOnlyList<NotificationView>> AlertsAsync(HttpContext request, TradingMode mode) =>
+            notifications.AlertsAsync(request, mode);
+
         public Task MarkReadAsync(HttpContext request, Guid notificationId) => notifications.MarkReadAsync(request, notificationId);
 
         public Task<int> MarkAllReadAsync(HttpContext request, Guid through) => notifications.MarkAllReadAsync(request, through);

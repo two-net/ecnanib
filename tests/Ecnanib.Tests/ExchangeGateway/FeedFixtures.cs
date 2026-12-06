@@ -11,9 +11,10 @@ using Microsoft.Extensions.Logging;
 namespace Ecnanib.Tests.ExchangeGateway;
 
 /// <summary>
-/// Stands for the account event feeds of Binance: a WebSocket server on this machine, at an
-/// address of its own, which takes the connections that the gateway opens, keeps what each was
-/// sent, and says on each what the test has it say. No connection leaves the machine.
+/// Stands for the account event feeds of Binance, and for its market streams: a WebSocket server
+/// on this machine, at an address of its own, which takes the connections that the gateway
+/// opens, keeps what each was sent, and says on each what the test has it say. No connection
+/// leaves the machine.
 /// </summary>
 /// <remarks>
 /// On the Spot market Binance's feed is its WebSocket API, where a request is answered under its
@@ -26,6 +27,7 @@ internal sealed class FeedServer : IDisposable
     private readonly WebApplication _server;
     private readonly Channel<FeedSession> _sessions = Channel.CreateUnbounded<FeedSession>();
     private readonly List<FeedSession> _all = [];
+    private int _refused;
 
     public FeedServer()
     {
@@ -52,6 +54,9 @@ internal sealed class FeedServer : IDisposable
 
     /// <summary>The status that an attempt to connect is refused with, when the test says that it is.</summary>
     public int? Refuses { get; set; }
+
+    /// <summary>How many attempts to connect the server has refused.</summary>
+    public int Refusals => Volatile.Read(ref _refused);
 
     /// <summary>
     /// What a request that a connection sends is answered with, or null for no answer. Unless a
@@ -103,6 +108,7 @@ internal sealed class FeedServer : IDisposable
     {
         if (Refuses is { } status)
         {
+            Interlocked.Increment(ref _refused);
             context.Response.StatusCode = status;
 
             return;

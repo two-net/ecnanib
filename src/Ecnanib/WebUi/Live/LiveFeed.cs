@@ -1,11 +1,14 @@
 using System.Security.Claims;
 using System.Threading.Channels;
 using Ecnanib.Accounts;
+using Ecnanib.Agents;
 using Ecnanib.DecisionEngine;
 using Ecnanib.ExchangeGateway;
+using Ecnanib.Notifications;
 using Ecnanib.Platform.LiveUpdates;
 using Ecnanib.Shared;
 using Ecnanib.WebUi.Pages;
+using Ecnanib.WebUi.Pages.Agents;
 
 namespace Ecnanib.WebUi.Live;
 
@@ -24,11 +27,18 @@ public enum LiveShows
 
     /// <summary>
     /// What the team of the agent does now, also when it does nothing: with
-    /// <see cref="Cycle"/>, the page shows the team at work as a pipeline (FR-ANI-1), says so
-    /// when no cycle of the agent runs, and shows a cycle that ended a moment ago with how
-    /// each role ended, as the screen of the agent does (FR-RPT-2).
+    /// <see cref="Cycle"/>, the page shows the team at work at its desk (FR-ANI-1), at rest
+    /// when no cycle of the agent runs, and with a cycle that ended a moment ago and how each
+    /// role ended, as the screen of the agent does (FR-RPT-2).
     /// </summary>
     Team = 4,
+
+    /// <summary>
+    /// What the user of the page was told: the newest notifications, and how many of them are
+    /// not read, which the bar of every page shows (FR-NTF-1). A part that shows them asks its
+    /// page for nothing: it is written again by itself when one is raised or read.
+    /// </summary>
+    Notifications = 8,
 }
 
 /// <summary>What a page follows, as the page says it when it is written.</summary>
@@ -58,6 +68,22 @@ public enum LiveShows
 /// the parts that are written over the connection say a time as the page does. See
 /// <see cref="PageTimes.ZoneId"/>.
 /// </param>
+/// <param name="Desk">
+/// The desk of the team of the agent, for a page that shows it (FR-ANI-1): the agent, and the
+/// desk as it is at rest, made from the record of the last cycle. A cycle that runs is shown on
+/// it as it goes.
+/// </param>
+/// <param name="Side">
+/// What the screen of an agent shows beside its records, as the page read it: its equity with
+/// the price that it was valued at, how much of its loss limits is used, and its figures. The
+/// part that shows them values the position again as its price moves (FR-NTF-2).
+/// </param>
+/// <param name="EverySeconds">
+/// How often the page asks for itself again by the clock, in seconds, or zero for a page that
+/// does not. A page shows something that no row of its user says the change of, as how far a
+/// sync of the catalog has come, or how the service stands: it reads that again as time passes,
+/// and only while it is open (FR-NTF-2).
+/// </param>
 /// <remarks>
 /// It travels with the page, sealed by the framework, to the connection that the page makes,
 /// so it holds what can be written as text and read again.
@@ -74,8 +100,14 @@ public sealed record LiveView(
     string Address,
     bool Values = false,
     IReadOnlyList<LiveRole>? Team = null,
-    string? TimeZone = null)
+    string? TimeZone = null,
+    int EverySeconds = 0,
+    LiveDesk? Desk = null,
+    LiveSide? Side = null)
 {
+    /// <summary>The least that a page may ask for itself again by the clock: every two seconds.</summary>
+    public const int SoonestEvery = 2;
+
     /// <summary>
     /// What a page follows, as the request that writes the page makes it. A page that answers
     /// a form asks for itself again on nothing: what the form answered would be gone from it.
@@ -96,6 +128,10 @@ public sealed record LiveView(
     /// answers a form does on nothing.
     /// </param>
     /// <param name="team">The roles of the team of the agent, each with its model, for a page that shows the team at work.</param>
+    /// <param name="every">
+    /// How often the page asks for itself again by the clock, when it was asked for, or nothing
+    /// for a page that does not. No oftener than <see cref="SoonestEvery"/> seconds.
+    /// </param>
     public static LiveView Of(
         HttpRequest request,
         Guid? agentId,
@@ -107,10 +143,18 @@ public sealed record LiveView(
         string? quoteAsset,
         long since,
         bool values = false,
-        IReadOnlyList<LiveRole>? team = null)
+        IReadOnlyList<LiveRole>? team = null,
+        TimeSpan? every = null,
+        LiveDesk? desk = null,
+        LiveSide? side = null)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(follows);
+
+        if (every is { } often)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(often, TimeSpan.FromSeconds(SoonestEvery), nameof(every));
+        }
 
         var asked = HttpMethods.IsGet(request.Method);
 
@@ -126,7 +170,10 @@ public sealed record LiveView(
             request.Path.ToUriComponent() + request.QueryString.ToUriComponent(),
             asked && values,
             team,
-            PageTimes.Of(request.HttpContext).ZoneId);
+            PageTimes.Of(request.HttpContext).ZoneId,
+            asked && every is { } paced ? (int)Math.Ceiling(paced.TotalSeconds) : 0,
+            desk,
+            side);
     }
 }
 
@@ -136,7 +183,44 @@ public sealed record LiveView(
 /// </summary>
 /// <param name="Role">The role.</param>
 /// <param name="Model">The model that the role was given, with its provider, or null when it was given none.</param>
-public sealed record LiveRole(Role Role, string? Model);
+/// <param name="Provider">The code of the provider of that model, in letters, for its mark on the desk, or null when the role was given none.</param>
+/// <param name="Name">The name of that model alone, as the desk says it under the role, or null when the role was given none.</param>
+public sealed record LiveRole(Role Role, string? Model, string? Provider = null, string? Name = null);
+
+/// <summary>The desk of an agent's team, as a page hands it to the part that shows it.</summary>
+/// <param name="Agent">The agent.</param>
+/// <param name="Rest">The desk at rest: with the last cycle that was recorded on it, or with none.</param>
+/// <param name="LastOutcome">How that cycle ended, in the words of the page, or null for an agent that has run none.</param>
+/// <param name="State">The state of the agent, in the words of the page, for the line of a desk that is not running.</param>
+/// <param name="Heading">
+/// What the desk is headed with where it stands on a page that is not of its agent, as on the
+/// start page, which names the agent. Null on the screen of the agent, where it is "The desk".
+/// </param>
+public sealed record LiveDesk(DeskAgent Agent, DeskView Rest, string? LastOutcome, string State, string? Heading = null);
+
+/// <summary>What the screen of an agent shows beside its records, as the page read it.</summary>
+/// <param name="Asset">The asset that the agent is valued in.</param>
+/// <param name="BaseAsset">The asset that it buys and sells.</param>
+/// <param name="Market">Its market.</param>
+/// <param name="Capital">Its allocated capital.</param>
+/// <param name="Equity">Its equity as the page worked it out, or null where that is not known.</param>
+/// <param name="PricedAt">The price that its open position was valued at for that equity, or null.</param>
+/// <param name="Limits">How much of its loss limits is used at that equity, or null where that is not known.</param>
+/// <param name="Figures">Its figures that no price moves, each with its name, in the order of the page.</param>
+/// <param name="LimitsNote">What the page says under the limits.</param>
+public sealed record LiveSide(
+    string Asset,
+    string BaseAsset,
+    Market Market,
+    decimal Capital,
+    decimal? Equity,
+    decimal? PricedAt,
+    LossLimitUse? Limits,
+    IReadOnlyList<SideFigure> Figures,
+    string LimitsNote);
+
+/// <summary>A figure of the screen of an agent that no price moves: its name, what it says, and where it leads, if anywhere.</summary>
+public sealed record SideFigure(string Name, string Value, string? Leads = null);
 
 /// <summary>A price that a page follows: which one, of which symbol, where.</summary>
 public sealed record LivePrice(Market Market, TradingMode Mode, string Symbol, ExchangePriceKind Kind);
@@ -149,11 +233,21 @@ public sealed record LivePrice(Market Market, TradingMode Mode, string Symbol, E
 /// <param name="Position">The open position of the agent, or null when it holds none.</param>
 /// <param name="Followed">The price that is followed, or null when none is.</param>
 /// <param name="Price">That price as it was last read, or null while none was.</param>
-public sealed record LiveState(IReadOnlyList<RunningCycle> Cycles, OpenPosition? Position, LivePrice? Followed, WatchedPrice? Price)
+/// <param name="Told">What the bar shows of what the user was told, or null for a part that does not show it.</param>
+public sealed record LiveState(
+    IReadOnlyList<RunningCycle> Cycles, OpenPosition? Position, LivePrice? Followed, WatchedPrice? Price, LiveTold? Told = null)
 {
     /// <summary>What a page shows before anything was read.</summary>
     public static LiveState Nothing { get; } = new([], Position: null, Followed: null, Price: null);
 }
+
+/// <summary>What the bar of a page shows of what its user was told (FR-NTF-1).</summary>
+/// <param name="Glance">The newest notifications of the user, with how many are not read.</param>
+/// <param name="Agents">
+/// The names of the agents of the user, by their ids: a notification about an agent leads to
+/// the screen of that agent, and one about an agent that was deleted leads nowhere.
+/// </param>
+public sealed record LiveTold(NotificationGlance Glance, IReadOnlyDictionary<Guid, string> Agents);
 
 /// <summary>The page that a feed writes to: what the feed asks of it.</summary>
 public interface ILivePage
@@ -187,6 +281,8 @@ public sealed class LiveFeeds(
     ICycleProgress progress,
     IOpenPositions positions,
     IExchangePriceWatch prices,
+    INotifications notifications,
+    IAgentNames agents,
     TimeProvider clock)
 {
     /// <summary>Opens the feed of a page of a user. It reads and follows nothing until it is told to.</summary>
@@ -199,7 +295,7 @@ public sealed class LiveFeeds(
         ArgumentNullException.ThrowIfNull(view);
         ArgumentNullException.ThrowIfNull(page);
 
-        return new LiveFeed(signals, session, progress, positions, prices, clock, user, view, page);
+        return new LiveFeed(signals, session, progress, positions, prices, notifications, agents, clock, user, view, page);
     }
 }
 
@@ -231,22 +327,25 @@ public sealed class LiveFeeds(
 /// the connection is back.
 /// </para>
 /// <para>
-/// <b>For a page that values what its user holds, it follows the prices of that,</b> which is
-/// the dashboard (FR-RPT-1): the symbols that the agents of its user hold a position in, asked
-/// for by owner, when it begins and each time that what they hold changes. A page is written
-/// with the price that the watch has, and never waits for the exchange, so someone has to
-/// follow a price for the watch to have it: the feed of the page does. The first time that a
-/// price which it began to follow is read, the page asks for itself again, and is written with
-/// it. A price that is read again asks for nothing: the figures of such a page say the time of
-/// their prices, and are worked out anew when something that the page shows changes.
+/// <b>For a page that values what its user holds, it follows the prices of that,</b> as the
+/// dashboard and the list of the agents do (FR-RPT-1): the symbols that the agents of its user
+/// hold a position in, asked for by owner, when it begins and each time that what they hold
+/// changes. A page is written with the price that the watch has, and never waits for the
+/// exchange, so someone has to follow a price for the watch to have it: the feed of the page
+/// does. The first time that a price which it began to follow is read, the page asks for
+/// itself again, and is written with it. A price that has moved since the page was written
+/// with it has the page ask again as well, at most every two seconds, and one that is read
+/// again unchanged asks for nothing: see <see cref="ValuesAtMostEvery"/>.
 /// </para>
 /// <para>
-/// <b>For a page of one agent that values what the agent holds, it follows no other price</b>
-/// than the one that the page shows with the position, which is the screen of the agent
-/// (FR-RPT-2). The first time that this price is read for a position that the agent holds, the
-/// page asks for itself again, and is written with the equity of the agent at it. The prices of
-/// what the other agents of its user hold are not followed: a price that is followed is read
-/// from the exchange once a second.
+/// <b>For a page of one agent, it follows no other price</b> than the one of the position of
+/// that agent, or of its symbol while it holds nothing. The screen of an agent shows the
+/// position with its figures in a part that is valued again over the connection as that price
+/// is read (FR-RPT-2), so its page asks for nothing on a price. A page of one agent that says
+/// that it values what the agent holds asks for itself again on that one price, as a page of
+/// every agent does on each of its prices: no page says so now. The prices of what the other
+/// agents of its user hold are not followed: a price that is followed is read from the
+/// exchange once a second.
 /// </para>
 /// <para>
 /// <b>For a page that shows the team at work, it shows a cycle that has ended for a moment,</b>
@@ -267,6 +366,13 @@ public sealed class LiveFeed : IAsyncDisposable
     /// <summary>The least time between two requests of a page for itself.</summary>
     public static readonly TimeSpan AsksAtMostEvery = TimeSpan.FromSeconds(1);
 
+    /// <summary>
+    /// The least time between two requests of a page for itself that a price which moved causes:
+    /// a page that values what its user holds says a figure of now within two seconds (FR-NTF-2),
+    /// and is not written for every tick of a price.
+    /// </summary>
+    public static readonly TimeSpan ValuesAtMostEvery = TimeSpan.FromSeconds(2);
+
     /// <summary>How often the feed asks whether the session of its connection still stands, when nothing says that one ended.</summary>
     public static readonly TimeSpan AsksAboutSessionEvery = TimeSpan.FromMinutes(1);
 
@@ -275,6 +381,8 @@ public sealed class LiveFeed : IAsyncDisposable
     private readonly ICycleProgress _progress;
     private readonly IOpenPositions _positions;
     private readonly IExchangePriceWatch _prices;
+    private readonly INotifications _notifications;
+    private readonly IAgentNames _agents;
     private readonly TimeProvider _clock;
     private readonly ClaimsPrincipal _user;
     private readonly LiveView _view;
@@ -291,6 +399,7 @@ public sealed class LiveFeed : IAsyncDisposable
     private ITimer? _sessionTimer;
     private ITimer? _askTimer;
     private ITimer? _restTimer;
+    private ITimer? _clockTimer;
 
     // The prices that are followed for a page that values what its user holds, and those of
     // them that were not read yet since they were first followed. Only the line of the feed
@@ -313,6 +422,8 @@ public sealed class LiveFeed : IAsyncDisposable
         ICycleProgress progress,
         IOpenPositions positions,
         IExchangePriceWatch prices,
+        INotifications notifications,
+        IAgentNames agents,
         TimeProvider clock,
         ClaimsPrincipal user,
         LiveView view,
@@ -323,6 +434,8 @@ public sealed class LiveFeed : IAsyncDisposable
         _progress = progress;
         _positions = positions;
         _prices = prices;
+        _notifications = notifications;
+        _agents = agents;
         _clock = clock;
         _user = user;
         _view = view;
@@ -349,7 +462,33 @@ public sealed class LiveFeed : IAsyncDisposable
 
         Volatile.Write(
             ref _state,
-            new LiveState(cycles, position, followed, followed is null ? null : _prices.Latest(followed.Market, followed.Mode, followed.Symbol, followed.Kind)));
+            new LiveState(
+                cycles,
+                position,
+                followed,
+                followed is null ? null : _prices.Latest(followed.Market, followed.Mode, followed.Symbol, followed.Kind),
+                await ToldAsync(userId, cancellationToken)));
+    }
+
+    /// <summary>
+    /// What the user of the page was told, where the part shows it: asked for by owner, as a
+    /// page asks, so nothing of another user is found (NFR-SEC-3).
+    /// </summary>
+    private async Task<LiveTold?> ToldAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        if (!_view.Shows.HasFlag(LiveShows.Notifications))
+        {
+            return null;
+        }
+
+        var glance = await _notifications.GlanceOfUserAsync(userId, cancellationToken);
+
+        // The agents are asked for only where something was said about one.
+        return new LiveTold(
+            glance,
+            glance.Latest.Any(notification => notification.AgentId is not null)
+                ? await _agents.OfUserAsync(userId, cancellationToken)
+                : new Dictionary<Guid, string>());
     }
 
     /// <summary>
@@ -455,11 +594,20 @@ public sealed class LiveFeed : IAsyncDisposable
                 }
 
                 // The first read of a price that the page values at: the page was written
-                // without it, or with an older one, and is written again with it. What is read
-                // after that is on the page the next time that it is written.
+                // without it, or with an older one, and is written again with it. A price that
+                // moves after that changes what the page says its user is worth, so the page is
+                // written again for it too, and no oftener than its figures are told apart
+                // (FR-NTF-2): see ValuesAtMostEvery.
                 if (_awaited.Remove(read.Of))
                 {
+                    // The page that this asks for is written with this price: read again and
+                    // unchanged, it has not moved.
+                    _valuedAt[read.Of] = read.Price.Price;
                     AskSoon();
+                }
+                else if (_view.Values && Moved(read))
+                {
+                    AskSoon(ValuesAtMostEvery);
                 }
 
                 break;
@@ -488,6 +636,11 @@ public sealed class LiveFeed : IAsyncDisposable
 
                 break;
 
+            case ClockDue:
+                // The time of the page has come: it asks for itself again, as on a signal.
+                AskSoon();
+                break;
+
             case ConnectedAgain when _owesAsking:
                 _owesAsking = false;
                 AskSoon();
@@ -506,6 +659,14 @@ public sealed class LiveFeed : IAsyncDisposable
 
         _sessionTimer = _clock.CreateTimer(
             _ => Post(new SessionDue()), state: null, AsksAboutSessionEvery, AsksAboutSessionEvery);
+
+        // A page that reads something again as time passes: no row says the change of it.
+        if (_view.EverySeconds > 0)
+        {
+            var every = TimeSpan.FromSeconds(Math.Max(_view.EverySeconds, LiveView.SoonestEvery));
+
+            _clockTimer = _clock.CreateTimer(_ => Post(new ClockDue()), state: null, every, every);
+        }
 
         // A cycle that had ended a moment before the page read: the page shows it until its
         // moment is over.
@@ -567,6 +728,13 @@ public sealed class LiveFeed : IAsyncDisposable
 
             Volatile.Write(ref _state, State with { Position = position });
             FollowPrice(followed);
+            shows = true;
+        }
+
+        // The user was told something, or read what they were told: the bar shows it as it is now.
+        if (_view.Shows.HasFlag(LiveShows.Notifications) && (missed || signal.Subject == LiveSubject.Notification))
+        {
+            Volatile.Write(ref _state, State with { Told = await ToldAsync(userId, _stop.Token) });
             shows = true;
         }
 
@@ -740,8 +908,28 @@ public sealed class LiveFeed : IAsyncDisposable
         }
     }
 
+    // The prices that the page was last written with, by what each is of: a price that is read
+    // again and has not moved changes no figure.
+    private readonly Dictionary<LivePrice, decimal> _valuedAt = [];
+
+    /// <summary>Whether a price that was read is another than the one that the page was written with.</summary>
+    private bool Moved(PriceRead read)
+    {
+        if (_valuedAt.TryGetValue(read.Of, out var before) && before == read.Price.Price)
+        {
+            return false;
+        }
+
+        _valuedAt[read.Of] = read.Price.Price;
+
+        return true;
+    }
+
     /// <summary>Has the page ask for itself again soon: after a moment, and no sooner than a second after it last did.</summary>
-    private void AskSoon()
+    private void AskSoon() => AskSoon(AsksAtMostEvery);
+
+    /// <summary>Has the page ask for itself again soon: after a moment, and no sooner after it last did than what causes this may.</summary>
+    private void AskSoon(TimeSpan atMostEvery)
     {
         if (_asks)
         {
@@ -753,7 +941,7 @@ public sealed class LiveFeed : IAsyncDisposable
 
         var wait = AsksAfter;
 
-        if (_askedAt is { } askedAt && AsksAtMostEvery - _clock.GetElapsedTime(askedAt) is var rest && rest > wait)
+        if (_askedAt is { } askedAt && atMostEvery - _clock.GetElapsedTime(askedAt) is var rest && rest > wait)
         {
             wait = rest;
         }
@@ -817,6 +1005,8 @@ public sealed class LiveFeed : IAsyncDisposable
         _askTimer = null;
         _restTimer?.Dispose();
         _restTimer = null;
+        _clockTimer?.Dispose();
+        _clockTimer = null;
     }
 
     public async ValueTask DisposeAsync()
@@ -867,6 +1057,8 @@ public sealed class LiveFeed : IAsyncDisposable
     private sealed record RestDue : Work;
 
     private sealed record SessionDue : Work;
+
+    private sealed record ClockDue : Work;
 
     private sealed record ConnectedAgain : Work;
 

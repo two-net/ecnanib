@@ -17,8 +17,8 @@ namespace Ecnanib.Tests.Catalog;
 /// An Operator can trigger a catalog sync (FR-OPS-4): the catalog is synced on demand, outside
 /// its schedule, with the key that the configuration file holds for each provider (FR-CAT-2,
 /// FR-CAT-3). That an operator asked for it is recorded in the audit trail, and the page shows
-/// no key and nothing of any user (FR-OPS-5). What a sync does to the catalog is in
-/// <c>CatalogSyncTests</c>.
+/// no key and nothing of any user (FR-OPS-5). A sync can be started as well, without being
+/// waited for, one at a time. What a sync does to the catalog is in <c>CatalogSyncTests</c>.
 /// </summary>
 public class OperatorCatalogSyncTests
 {
@@ -27,13 +27,26 @@ public class OperatorCatalogSyncTests
 
     private const string SyncPage = WebUiModule.OperatorCatalogSyncPath;
     private const string SyncForm = "sync-catalog";
-    private const string SyncButton = "<button type=\"submit\">Sync the catalog now</button>";
+    // The end of the button, after its drawing, whatever the stylesheet knows it by.
+    private const string SyncButton = "</svg>Sync the catalog now</button>";
     private const string Target = "catalog:models";
 
     private const string AskedTemplate = "User {UserId} asked for a sync of the model catalog, outside its schedule";
 
     private const string NothingTemplate =
         "User {UserId} asked for a sync of the model catalog, and the configuration file holds a catalog key for no provider: nothing is synced";
+
+    private const string RefusedTemplate = "User {UserId} was refused a sync of the model catalog, which is for an operator";
+
+    private const string StartedTemplate = "The sync of the model catalog that user {UserId} asked for is under way, as batch {BatchId}";
+
+    private const string UnderWayTemplate =
+        "User {UserId} asked for a sync of the model catalog while one is under way, batch {BatchId}: nothing is started";
+
+    // Something that reaches the start of a sync past any page, as nothing of the application
+    // does yet: it has a sync started for whoever sent the request.
+    private const string StartsDirectly = "/starts-a-sync-of-the-catalog-directly";
+    private const string NothingStarted = "Nothing started";
 
     private static readonly DateTimeOffset Morning = new(2026, 11, 26, 9, 0, 0, TimeSpan.Zero);
 
@@ -55,6 +68,7 @@ public class OperatorCatalogSyncTests
         var before = await client.PageAsync(SyncPage);
 
         Assert.Contains("<h1>Sync the model catalog</h1>", before);
+        Assert.Contains($"<a href=\"{WebUiModule.OperatorStatusPath}\">Operator</a>", before);
         Assert.Contains("a model that the list of its provider lacks in 3 syncs in a row is marked unavailable", before);
         Assert.Contains("26 November 2026, 09:00 UTC, on the schedule", before);
         Assert.Contains(SyncButton, before);
@@ -125,7 +139,7 @@ public class OperatorCatalogSyncTests
         Assert.Equal(SyncPage, path);
         Assert.Contains("The sync that you asked for is over.", page);
         Assert.Contains("26 November 2026, 09:05 UTC, on demand", page);
-        Assert.Contains("Failed: the provider took too long", page);
+        Assert.Contains("<td class=\"wrap dn\">Failed: the provider took too long</td>", page);
         Assert.Contains("<td>26 November 2026, 09:00 UTC</td>", page);
 
         // It was asked for all the same, and that is what the trail records.
@@ -296,6 +310,195 @@ public class OperatorCatalogSyncTests
         Assert.All(application.ModelLists.Asked, asked => Assert.Equal(SettingsJson.CatalogKey, asked.Key));
         Assert.DoesNotContain(SettingsJson.CatalogKey, application.EverythingStored());
         Assert.DoesNotContain(SettingsJson.CatalogKey, application.LogText());
+    }
+
+    [Fact]
+    public async Task An_operator_starts_a_sync_that_nothing_waits_for_which_is_recorded_when_it_is_asked_for()
+    {
+        var clock = new TestClock(Morning);
+        using var application = Application(clock, host: host =>
+        {
+            host.From("203.0.113.7");
+            host.HandleAtTheEnd(StartDirectlyAsync);
+        });
+        using var anOperator = application.CreateClient();
+        var olive = await application.RegisterVerifiedAsync(Olive);
+        await anOperator.SignInAsync(Olive);
+        await SyncedAtTheStartAsync(application);
+
+        // The provider lists a model more by now, and answers when the test lets it.
+        var answer = new TaskCompletionSource<AiModelList>(TaskCreationOptions.RunContinuationsAsynchronously);
+        application.ModelLists.AnswerInTime = (_, _, givenUp) => answer.Task.WaitAsync(givenUp);
+        clock.Set(Morning.AddMinutes(5));
+
+        // She is answered at once, with the batch of the sync, while the provider has not answered.
+        var batch = BatchIn(await anOperator.PageAsync(StartsDirectly));
+
+        Assert.False(answer.Task.IsCompleted);
+        Assert.Equal(batch, application.Catalog.UnderWay()?.BatchId);
+
+        // That she asked is in the audit trail by then, before a provider said anything: who,
+        // what, when, and from where (FR-OPS-5).
+        var recorded = Assert.Single(StoredAuditEvent.All(application.Database), audited => audited.Target == Target);
+
+        Assert.Equal(
+            (olive.Id, "CatalogSyncRequested", Morning.AddMinutes(5), "203.0.113.7"),
+            (recorded.UserId, recorded.Action, recorded.OccurredAt, recorded.Origin));
+        Assert.Single(StoredCatalogSync.All(application.Database));
+
+        // The log says who asked, and which batch came of it, by the id of the account.
+        Assert.Equal(olive.Id.ToString(), Assert.Single(application.Events(), written => written.Template == AskedTemplate).Text("UserId"));
+
+        var said = Assert.Single(application.Events(), written => written.Template == StartedTemplate);
+
+        Assert.Equal((olive.Id.ToString(), batch.ToString()), (said.Text("UserId"), said.Text("BatchId")));
+
+        // The provider answers, and the sync is over: a row of the catalog's own, with the
+        // batch that she was answered with (FR-CAT-7).
+        await Wait.UntilAsync(() => application.ModelLists.Asked.Count == 2, "the provider being asked for its models");
+        answer.SetResult(StandInModelLists.Listed(
+            StandInModelLists.Model("claude-test-model"),
+            StandInModelLists.Model("claude-test-model-mini"),
+            StandInModelLists.Model("claude-test-model-new")));
+        await Wait.UntilAsync(() => application.Catalog.UnderWay() is null, "the sync that was started ending");
+
+        Assert.Equal(
+            [
+                new StoredCatalogSync("claude", "Scheduled", Morning, Morning, "Succeeded", null, Added: 2, Changed: 0, Unavailable: 0),
+                new StoredCatalogSync("claude", "OnDemand", Morning.AddMinutes(5), Morning.AddMinutes(5), "Succeeded", null, Added: 1, Changed: 0, Unavailable: 0),
+            ],
+            StoredCatalogSync.All(application.Database));
+        Assert.Equal(("claude", "OnDemand", (Guid?)batch), StoredCatalogSync.Batches(application.Database)[^1]);
+
+        // The key was handed to the provider, and to nothing that is stored or logged.
+        Assert.All(application.ModelLists.Asked, asked => Assert.Equal(SettingsJson.CatalogKey, asked.Key));
+        Assert.DoesNotContain(SettingsJson.CatalogKey, application.EverythingStored());
+        Assert.DoesNotContain(SettingsJson.CatalogKey, application.LogText());
+    }
+
+    [Fact]
+    public async Task One_sync_is_started_at_a_time_and_a_request_that_starts_nothing_records_nothing()
+    {
+        var clock = new TestClock(Morning);
+        using var application = Application(clock, host: host => host.HandleAtTheEnd(StartDirectlyAsync));
+        using var anOperator = application.CreateClient();
+        var olive = await application.RegisterVerifiedAsync(Olive);
+        await anOperator.SignInAsync(Olive);
+        await SyncedAtTheStartAsync(application);
+
+        var answer = new TaskCompletionSource<AiModelList>(TaskCreationOptions.RunContinuationsAsynchronously);
+        application.ModelLists.AnswerInTime = (_, _, givenUp) => answer.Task.WaitAsync(givenUp);
+
+        var first = BatchIn(await anOperator.PageAsync(StartsDirectly));
+        await Wait.UntilAsync(() => application.ModelLists.Asked.Count == 2, "the provider being asked for its models");
+
+        // While it is under way, a request starts nothing: no provider is asked again, and
+        // nothing more is recorded. What was asked for is being done.
+        Assert.Equal(NothingStarted, await anOperator.PageAsync(StartsDirectly));
+        Assert.Equal(NothingStarted, await anOperator.PageAsync(StartsDirectly));
+
+        Assert.Equal(first, application.Catalog.UnderWay()?.BatchId);
+        Assert.Equal(2, application.ModelLists.Asked.Count);
+        Assert.Single(StoredAuditEvent.All(application.Database), audited => audited.Target == Target);
+
+        // The log says so, with who asked and the batch that is under way.
+        var refused = application.Events().Where(written => written.Template == UnderWayTemplate).ToList();
+
+        Assert.Equal(2, refused.Count);
+        Assert.All(refused, written => Assert.Equal((olive.Id.ToString(), first.ToString()), (written.Text("UserId"), written.Text("BatchId"))));
+
+        // Once it is over, a sync is started again, which is another batch, and is recorded again.
+        answer.SetResult(StandInModelLists.Listed(StandInModelLists.Model("claude-test-model")));
+        await Wait.UntilAsync(() => application.Catalog.UnderWay() is null, "the first sync ending");
+
+        application.ModelLists.AnswerInTime = null;
+
+        var second = BatchIn(await anOperator.PageAsync(StartsDirectly));
+
+        Assert.NotEqual(first, second);
+        await Wait.UntilAsync(() => StoredCatalogSync.All(application.Database).Count == 3, "the second sync being recorded");
+
+        Assert.Equal([first, second], StoredCatalogSync.Batches(application.Database).Skip(1).Select(sync => sync.BatchId!.Value));
+        Assert.Equal(2, StoredAuditEvent.All(application.Database).Count(audited => audited.Target == Target));
+    }
+
+    [Fact]
+    public async Task What_starts_a_sync_asks_again_whether_the_user_of_its_request_is_an_operator()
+    {
+        using var application = Application(new TestClock(Morning), host: host => host.HandleAtTheEnd(StartDirectlyAsync));
+        using var visitor = application.CreateClient();
+        using var user = application.CreateClient();
+        using var anOperator = application.CreateClient();
+        var ada = await application.RegisterVerifiedAsync(Ada);
+        await application.RegisterVerifiedAsync(Olive);
+        await user.SignInAsync(Ada);
+        await anOperator.SignInAsync(Olive);
+        await SyncedAtTheStartAsync(application);
+
+        // Nobody who is not an operator has a sync started, signed in or not (NFR-SEC-3):
+        // nothing is under way, no provider is asked, and nothing is recorded.
+        Assert.Equal(NothingStarted, await visitor.PageAsync(StartsDirectly));
+        Assert.Equal(NothingStarted, await user.PageAsync(StartsDirectly));
+
+        Assert.Null(application.Catalog.UnderWay());
+        Assert.Single(application.ModelLists.Asked);
+        Assert.Single(StoredCatalogSync.All(application.Database));
+        Assert.DoesNotContain(StoredAuditEvent.All(application.Database), audited => audited.Target == Target);
+
+        // It says so in the log, by the account of whoever asked, where there is one.
+        Assert.Contains(
+            application.Events(),
+            written => written.Level == "Warning" && written.Template == RefusedTemplate && written.Text("UserId") == ada.Id.ToString());
+        Assert.Equal(2, application.Events().Count(written => written.Template == RefusedTemplate));
+
+        // An operator has one started, for the one provider that the file holds a key for.
+        BatchIn(await anOperator.PageAsync(StartsDirectly));
+        await Wait.UntilAsync(() => StoredCatalogSync.All(application.Database).Count == 2, "the sync that was started being recorded");
+
+        Assert.Single(StoredAuditEvent.All(application.Database), audited => audited.Target == Target);
+    }
+
+    [Fact]
+    public async Task Where_the_file_holds_a_key_for_no_provider_nothing_is_started_and_nothing_is_recorded()
+    {
+        using var application = new AccountsApplication(
+            clock: new TestClock(Morning), settings: Operators, host: host => host.HandleAtTheEnd(StartDirectlyAsync));
+        using var client = application.CreateClient();
+        var olive = await application.RegisterVerifiedAsync(Olive);
+        await client.SignInAsync(Olive);
+
+        // There is nothing to sync on demand, so nothing is started for an operator either.
+        Assert.Equal(NothingStarted, await client.PageAsync(StartsDirectly));
+
+        Assert.Null(application.Catalog.UnderWay());
+        Assert.Empty(application.ModelLists.Asked);
+        Assert.Empty(StoredCatalogSync.All(application.Database));
+
+        // Nothing was done, so nothing is recorded. The log says who asked.
+        Assert.DoesNotContain(StoredAuditEvent.All(application.Database), audited => audited.Target == Target);
+        Assert.Equal(olive.Id.ToString(), Assert.Single(application.Events(), written => written.Template == NothingTemplate).Text("UserId"));
+    }
+
+    /// <summary>Has a sync started for whoever sent a request at <see cref="StartsDirectly"/>, and answers with what came of it.</summary>
+    private static async Task<bool> StartDirectlyAsync(HttpContext request)
+    {
+        if (!request.Request.Path.StartsWithSegments(StartsDirectly))
+        {
+            return false;
+        }
+
+        var batch = await request.RequestServices.GetRequiredService<IOperatorCatalogSync>().StartAsync(request);
+        await request.Response.WriteAsync(batch is { } started ? $"Started {started}" : NothingStarted);
+
+        return true;
+    }
+
+    /// <summary>The batch that an answer of <see cref="StartDirectlyAsync"/> says was started, which must be one.</summary>
+    private static Guid BatchIn(string answer)
+    {
+        Assert.StartsWith("Started ", answer);
+
+        return Guid.Parse(answer["Started ".Length..]);
     }
 
     /// <summary>The application with one operator, and a key of the service for the models of Claude.</summary>

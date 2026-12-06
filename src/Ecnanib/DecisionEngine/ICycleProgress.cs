@@ -1,14 +1,16 @@
 using System.Collections.Concurrent;
 using Ecnanib.Platform.LiveUpdates;
+using Ecnanib.RiskGuard;
 using Ecnanib.Shared;
 
 namespace Ecnanib.DecisionEngine;
 
 /// <summary>
-/// The cycles that run now, each with how far it has come and what each role of its team does:
-/// cycle progress updates in the UI without a manual refresh (FR-NTF-2), and the agent screen
-/// shows the team at work (FR-ANI-1). A cycle is recorded once, when it ends, so what it does
-/// until then is said here, and nowhere else. See "The progress of a cycle" in docs/cycles.md.
+/// The cycles that run now, each with how far it has come, what each role of its team does, and
+/// what it has found so far: cycle progress updates in the UI without a manual refresh
+/// (FR-NTF-2), and the agent screen shows the team at work (FR-ANI-1). A cycle is recorded once,
+/// when it ends, so what it does until then is said here, and nowhere else. See "The progress
+/// of a cycle" in docs/cycles.md.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -18,13 +20,20 @@ namespace Ecnanib.DecisionEngine;
 /// <para>
 /// It answers from memory, at once, for this process: the cycles that this instance runs. A
 /// cycle that a candle close started runs on the one instance that runs the background work.
-/// Nothing of it is stored, and it holds nothing of what a model answered: the record of the
-/// cycle has that, when the cycle has ended.
+/// Nothing of it is stored: the record of the cycle has all of it, when the cycle has ended.
+/// </para>
+/// <para>
+/// <b>It holds what each role gave as a valid result,</b> from the moment that the role gave
+/// it, and what became of the plan: what the team decided, what each check of the Risk Guard
+/// made of what goes on, and how the cycle ended. See <see cref="CycleFindings"/>. An answer
+/// that was rejected is not among it: a cycle says that the call was made and how it ended, and
+/// the record of the cycle has the answer. The results are those that the cycle goes on with,
+/// and nothing reads one from here to decide anything.
 /// </para>
 /// <para>
 /// A cycle that has ended is kept for a moment, <see cref="RunningCycle.KeptAfterEnd"/>, with
-/// how each role ended, so that a page shows that before its team is at rest again: without
-/// it, what the last role gave would be gone as it is said.
+/// how each role ended, what it found, and its outcome, so that a page shows that before its
+/// team is at rest again: without it, what the last role gave would be gone as it is said.
 /// </para>
 /// </remarks>
 public interface ICycleProgress
@@ -39,8 +48,9 @@ public interface ICycleProgress
 }
 
 /// <summary>
-/// A cycle that runs, with the steps that it has come to so far and what each role of its team
-/// does, or one that ended a moment ago, with how each role ended.
+/// A cycle that runs, with the steps that it has come to so far, what each role of its team
+/// does, and what it has found, or one that ended a moment ago, with how each role ended and
+/// how the cycle did.
 /// </summary>
 /// <param name="CycleId">The id of the cycle, which its record will have.</param>
 /// <param name="Kind">What started it: the close of a candle, or its user, as a test.</param>
@@ -49,6 +59,17 @@ public interface ICycleProgress
 /// <param name="Steps">The steps that it has come to, in their order. The last of them is what it does now.</param>
 /// <param name="Roles">The four roles of its team, in the order of <see cref="Role"/>, each with what it does now.</param>
 /// <param name="EndedAt">When it ended, or null while it runs.</param>
+/// <param name="Findings">
+/// What the cycle has found so far: the valid result of each role, what goes on of the plan, and
+/// what the Risk Guard made of it. It is what <see cref="CycleFindings.Of"/> reads from the
+/// record of the cycle once that is stored. Null where whatever says the cycle keeps none.
+/// </param>
+/// <param name="Outcome">
+/// What the team decided, from the moment that it has, and how the cycle ended, once it has
+/// ended: what its record says. Null until then: a cycle that runs and says none has not decided
+/// yet. A cycle that an error or a stop ends while the Risk Guard checks what goes on ends as
+/// its record says, which is another outcome than the decision that it said before.
+/// </param>
 public sealed record RunningCycle(
     Guid CycleId,
     CycleKind Kind,
@@ -56,7 +77,9 @@ public sealed record RunningCycle(
     DateTimeOffset StartedAt,
     IReadOnlyList<ReachedStep> Steps,
     IReadOnlyList<RoleProgress> Roles,
-    DateTimeOffset? EndedAt = null)
+    DateTimeOffset? EndedAt = null,
+    CycleFindings? Findings = null,
+    CycleOutcome? Outcome = null)
 {
     /// <summary>
     /// How long a cycle that has ended is kept, so that a page shows how each role ended
@@ -74,10 +97,27 @@ public sealed record RunningCycle(
 /// <param name="At">When the cycle came to it.</param>
 public sealed record ReachedStep(CycleStep Step, DateTimeOffset At);
 
-/// <summary>A role of the team of a cycle, with what it does now.</summary>
+/// <summary>A role of the team of a cycle, with what it does now and what became of its calls so far.</summary>
 /// <param name="Role">The role.</param>
 /// <param name="State">What it does now.</param>
-public sealed record RoleProgress(Role Role, RoleState State);
+/// <param name="Attempts">
+/// How many calls of the role are over in the cycle: none while its first is under way, and two
+/// at the most (FR-TEAM-9). A role that works on after a call that timed out, or whose answer
+/// was not valid, is being called once more. A call is said as it is over, a moment before its
+/// role is: a role that works with a valid call over is done with the next signal.
+/// </param>
+/// <param name="LastOutcome">How the last of those calls ended, or null while none is over.</param>
+/// <param name="LastValidation">
+/// What the validation made of the answer of that call, or null while none is over. A call that
+/// succeeded gave an answer, and this says whether the answer was valid: a role whose answer was
+/// rejected is called once more, as one whose call timed out is.
+/// </param>
+public sealed record RoleProgress(
+    Role Role,
+    RoleState State,
+    int Attempts = 0,
+    RoleCallOutcome? LastOutcome = null,
+    RoleValidation? LastValidation = null);
 
 /// <summary>
 /// What a role of a team does in a cycle (FR-ANI-1). A role moves from waiting to working when
@@ -143,6 +183,8 @@ public enum CycleStep
 /// <remarks>
 /// <para>
 /// What a cycle says here is beside what it does: nothing of it fails a cycle, or holds one up.
+/// What is kept of a cycle is what the cycle hands over: the results that were validated, the
+/// decision, and the checks. Nothing here makes one, or changes one.
 /// </para>
 /// <para>
 /// A cycle that has ended is kept for <see cref="RunningCycle.KeptAfterEnd"/>, and no timer
@@ -175,8 +217,9 @@ internal sealed class RunningCycles(ILiveSignals signals, TimeProvider clock) : 
     }
 
     /// <summary>
-    /// Begins to keep a cycle that starts. What it returns is disposed of when the cycle has
-    /// ended and is recorded, and the cycle is kept for a moment longer, as one that has ended.
+    /// Begins to keep a cycle that starts. What it returns is told how the cycle ended once its
+    /// record is stored, and is disposed of then, and the cycle is kept for a moment longer, as
+    /// one that has ended.
     /// </summary>
     /// <param name="cycle">The cycle.</param>
     /// <param name="startedAt">When it started.</param>
@@ -221,6 +264,22 @@ internal sealed class RunningCycles(ILiveSignals signals, TimeProvider clock) : 
 
         // What each role does, by the number of the role. Each waits as the cycle starts.
         private readonly RoleState[] _roles = new RoleState[Team.Length];
+
+        // The calls of each role that are over, and how the last of them ended.
+        private readonly int[] _attempts = new int[Team.Length];
+        private readonly RoleCallOutcome?[] _lastOutcomes = new RoleCallOutcome?[Team.Length];
+        private readonly RoleValidation?[] _lastValidations = new RoleValidation?[Team.Length];
+
+        // What the cycle has found so far. Each is a result that was validated, which nothing
+        // changes once it is made: what is handed out holds the same objects.
+        private MarketReport? _market;
+        private SentimentFinding? _sentiment;
+        private TradePlan? _plan;
+        private RiskReview? _review;
+        private TradePlan? _goesOn;
+        private IReadOnlyList<GuardFinding> _checks = [];
+        private NoEntryReason? _noEntry;
+        private CycleOutcome? _outcome;
         private DateTimeOffset? _endedAt;
 
         public Guid UserId { get; } = cycle.Agent.UserId;
@@ -259,16 +318,125 @@ internal sealed class RunningCycles(ILiveSignals signals, TimeProvider clock) : 
         }
 
         /// <summary>
-        /// Says that a role is over, to the open pages of its user: it is done when it gave a
-        /// valid result, and has failed when it gave none (FR-TEAM-9).
+        /// Says that a call of a role is over, and how it ended, to the open pages of its user:
+        /// each call as it ends, also the one after which the role is called once more
+        /// (FR-TEAM-9). The role works on until its run is over: see <see cref="Reported"/>.
         /// </summary>
-        /// <param name="role">The role.</param>
-        /// <param name="valid">Whether it gave a valid result.</param>
-        public void Over(Role role, bool valid)
+        /// <param name="call">The call, as the record of the cycle keeps it. Nothing of its answer is kept here.</param>
+        public void Tried(RoleOutput call)
         {
+            ArgumentNullException.ThrowIfNull(call);
+
             lock (_gate)
             {
-                _roles[(int)role] = valid ? RoleState.Done : RoleState.Failed;
+                var role = (int)call.Role;
+
+                // The calls of a role end in their order, one after the other.
+                if (call.Attempt >= _attempts[role])
+                {
+                    _attempts[role] = call.Attempt;
+                    _lastOutcomes[role] = call.Outcome;
+                    _lastValidations[role] = call.Validation;
+                }
+            }
+
+            cycles._signals.Raise(UserId, AgentId, LiveSubject.CycleStep);
+        }
+
+        /// <summary>
+        /// Says that a role is over, and what it gave, to the open pages of its user: it is
+        /// done when it gave a valid result, which the cycle keeps from here on, and has
+        /// failed when it gave none (FR-TEAM-9).
+        /// </summary>
+        /// <typeparam name="T">The result of the role.</typeparam>
+        /// <param name="role">The role.</param>
+        /// <param name="run">What its run gave: the valid result, with the call that gave it, or none.</param>
+        public void Reported<T>(Role role, RoleRun<T> run)
+            where T : class
+        {
+            ArgumentNullException.ThrowIfNull(run);
+
+            lock (_gate)
+            {
+                _roles[(int)role] = run.Result is not null ? RoleState.Done : RoleState.Failed;
+
+                switch (run.Result?.Value)
+                {
+                    case MarketReport report:
+                        _market = report;
+                        break;
+
+                    case SentimentRead read:
+                        // With the mark of the service, by the rule of the report that the
+                        // Strategist reads: see SentimentReport.
+                        _sentiment = new SentimentFinding(
+                            read, run.Answer is { } answer && SentimentReport.RestsOnLiveData(run.Call, answer));
+                        break;
+
+                    case TradePlan plan:
+                        _plan = plan;
+                        break;
+
+                    case RiskReview review:
+                        _review = review;
+                        break;
+
+                    default:
+                        break;
+                }
+            }
+
+            cycles._signals.Raise(UserId, AgentId, LiveSubject.CycleStep);
+        }
+
+        /// <summary>
+        /// Says what the team decided, to the open pages of its user: what became of the plan,
+        /// and what goes on of it to the Risk Guard.
+        /// </summary>
+        /// <param name="decision">The decision.</param>
+        public void Decided(TeamDecision decision)
+        {
+            ArgumentNullException.ThrowIfNull(decision);
+
+            lock (_gate)
+            {
+                _outcome = decision.Outcome;
+                _goesOn = decision.GoesOn;
+            }
+
+            cycles._signals.Raise(UserId, AgentId, LiveSubject.CycleStep);
+        }
+
+        /// <summary>
+        /// Says what the Risk Guard made of what goes on, to the open pages of its user: every
+        /// check of the cycle, each with the outcome of every rule and the size that it
+        /// computed (FR-RSK-5, FR-RSK-9).
+        /// </summary>
+        /// <param name="checks">The checks that the cycle keeps for its record, in their order.</param>
+        public void Checked(IReadOnlyList<RiskCheckRecord> checks)
+        {
+            ArgumentNullException.ThrowIfNull(checks);
+
+            // A check that an error ended before it was made kept nothing: there is nothing to say.
+            if (checks.Count == 0)
+            {
+                return;
+            }
+
+            lock (_gate)
+            {
+                _checks =
+                [
+                    .. checks.Select(check => GuardFinding.Of(
+                        check.Check.Sequence,
+                        check.Check.Action,
+                        check.Check.Verdict,
+                        [.. check.Rules.Select(rule => new RuleResult(rule.Rule, rule.Outcome, rule.Measured, rule.Threshold))],
+                        check.Check.Quantity,
+                        check.Check.Leverage,
+                        check.Check.EntryPrice,
+                        _goesOn)),
+                ];
             }
 
             cycles._signals.Raise(UserId, AgentId, LiveSubject.CycleStep);
@@ -284,17 +452,36 @@ internal sealed class RunningCycles(ILiveSignals signals, TimeProvider clock) : 
                     cycle.ClosedAt,
                     startedAt,
                     [.. _steps],
-                    [.. Team.Select(role => new RoleProgress(role, _roles[(int)role]))],
-                    _endedAt);
+                    [
+                        .. Team.Select(role => new RoleProgress(
+                            role, _roles[(int)role], _attempts[(int)role], _lastOutcomes[(int)role], _lastValidations[(int)role])),
+                    ],
+                    _endedAt,
+                    new CycleFindings(_market, _sentiment, _plan, _review, _goesOn, _checks, _noEntry),
+                    _outcome);
             }
         }
 
         /// <summary>
-        /// The cycle has ended: it runs no longer, and is kept for a moment as one that has
-        /// ended. A role that still worked has failed: the cycle was stopped, or ended with an
-        /// error, before the role gave a result.
+        /// The cycle has ended, as its record says it: with its outcome, and with why it placed
+        /// no entry where it placed none (FR-CYC-10). It runs no longer, and is kept for a
+        /// moment as one that has ended.
         /// </summary>
-        public void Dispose()
+        /// <param name="outcome">How the cycle ended.</param>
+        /// <param name="noEntry">Why no entry was placed for a plan to open a position that the Risk Guard accepted, or null.</param>
+        public void Ended(CycleOutcome outcome, NoEntryReason? noEntry) => End(outcome, noEntry);
+
+        /// <summary>
+        /// The cycle is over, also when nothing said how it ended: it is then kept as one that
+        /// has ended, with what it said last.
+        /// </summary>
+        public void Dispose() => End(outcome: null, noEntry: null);
+
+        /// <summary>
+        /// Ends the cycle, once. A role that still worked has failed: the cycle was stopped, or
+        /// ended with an error, before the role gave a result.
+        /// </summary>
+        private void End(CycleOutcome? outcome, NoEntryReason? noEntry)
         {
             lock (_gate)
             {
@@ -304,6 +491,8 @@ internal sealed class RunningCycles(ILiveSignals signals, TimeProvider clock) : 
                 }
 
                 _endedAt = cycles._clock.GetUtcNow();
+                _outcome = outcome ?? _outcome;
+                _noEntry = noEntry;
 
                 for (var role = 0; role < _roles.Length; role++)
                 {

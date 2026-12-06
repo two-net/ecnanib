@@ -12,9 +12,6 @@ namespace Ecnanib.Notifications;
 internal sealed class StoredNotifications(
     IDbContextFactory<EcnanibDbContext> contexts, TimeProvider clock, ILogger<StoredNotifications> logger) : INotifications
 {
-    /// <summary>The most notifications that the page of an agent shows.</summary>
-    public const int Shown = 20;
-
     public async Task RaiseAsync(
         Guid userId, NotificationType type, Guid? agentId, TradingMode? mode, string content, CancellationToken cancellationToken)
     {
@@ -97,7 +94,7 @@ internal sealed class StoredNotifications(
                     .Where(notification => notification.AgentId == agentId && !notification.IsRead)
                     .OrderByDescending(notification => notification.CreatedAt)
                     .ThenByDescending(notification => notification.Id)
-                    .Take(Shown))
+                    .Take(INotifications.MostOfAgent))
             .ToListAsync(cancellationToken);
     }
 
@@ -186,6 +183,50 @@ internal sealed class StoredNotifications(
             .CountAsync(notification => !notification.IsRead, request.RequestAborted);
     }
 
+    public async Task<NotificationGlance> GlanceOfUserAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        await using var context = await contexts.CreateDbContextAsync(cancellationToken);
+
+        // The list and the count as they were at one moment.
+        await using var snapshot = await context.BeginSnapshotAsync(cancellationToken);
+
+        // Asked for by owner: what another user was told is not counted and not found.
+        var owned = context.Set<Notification>().AsNoTracking().OwnedBy(userId);
+
+        var latest = await Views(
+                owned
+                    .OrderByDescending(notification => notification.CreatedAt)
+                    .ThenByDescending(notification => notification.Id)
+                    .Take(NotificationGlance.Shown))
+            .ToListAsync(cancellationToken);
+
+        return latest.Count == 0
+            ? NotificationGlance.Nothing
+            : new NotificationGlance(latest, await owned.CountAsync(notification => !notification.IsRead, cancellationToken));
+    }
+
+    public async Task<IReadOnlyList<NotificationView>> AlertsAsync(HttpContext request, TradingMode mode)
+    {
+        var userId = SignedInUser.RequiredIdOf(request);
+
+        await using var context = await contexts.CreateDbContextAsync(request.RequestAborted);
+
+        // Asked for by owner. Those of the mode and those of no mode, and none of the other
+        // mode (FR-BIN-11). Which kinds are critical is NotificationTypes' to say.
+        return await Views(
+                context.Set<Notification>()
+                    .AsNoTracking()
+                    .OwnedBy(userId)
+                    .Where(notification => Critical.Contains(notification.Type) && (notification.Mode == mode || notification.Mode == null))
+                    .OrderByDescending(notification => notification.CreatedAt)
+                    .ThenByDescending(notification => notification.Id)
+                    .Take(NotificationGlance.Alerts))
+            .ToListAsync(request.RequestAborted);
+    }
+
+    // The kinds that are critical events, as a list that a query can ask with.
+    private static readonly NotificationType[] Critical = [.. Enum.GetValues<NotificationType>().Where(NotificationTypes.IsCritical)];
+
     public async Task MarkReadAsync(HttpContext request, Guid notificationId)
     {
         var userId = SignedInUser.RequiredIdOf(request);
@@ -251,8 +292,17 @@ internal sealed class StoredNotifications(
         var emailPending = NotificationTypes.IsCritical(type)
             && await context.Set<EmailOptIn>().AsNoTracking().OwnedBy(userId).AnyAsync(cancellationToken);
 
+        // One of a category that its user muted is written all the same, as one that is read:
+        // it is on the page of the notifications, and raises no count and no alert. Its email is
+        // decided above, and not by this (FR-NTF-1, FR-NTF-3). See NotificationMute.
+        var muted = NotificationTypes.CategoryOf(type) is { } category
+            && await context.Set<NotificationMute>()
+                .AsNoTracking()
+                .OwnedBy(userId)
+                .AnyAsync(mute => mute.Category == category, cancellationToken);
+
         context.Set<Notification>().Add(
-            new Notification(Guid.CreateVersion7(now), userId, type, agentId, mode, content, isRead: false, now, emailPending, emailedAt: null));
+            new Notification(Guid.CreateVersion7(now), userId, type, agentId, mode, content, isRead: muted, now, emailPending, emailedAt: null));
 
         await context.SaveChangesAsync(cancellationToken);
 

@@ -1,6 +1,8 @@
 using System.Net;
+using AngleSharp.Dom;
 using AngleSharp.Html.Parser;
 using Ecnanib.Accounts;
+using Ecnanib.Agents;
 using Ecnanib.AiProviderGateway;
 using Ecnanib.DecisionEngine;
 using Ecnanib.ExchangeGateway;
@@ -30,7 +32,8 @@ namespace Ecnanib.Tests.Operator;
 /// <c>LayoutPageTests</c>, that it shows nothing of any user in <c>GlobalHaltTests</c>, and what
 /// each reading is worked out from in the tests of the component that keeps it. With them the
 /// screen shows where the calls to the AI providers are paused and where Binance is out
-/// (NFR-REL-4).
+/// (NFR-REL-4). Before its readings it says whether the global halt is on, with the switch that
+/// leads to the page of the halt (FR-OPS-3), and the readings that matter first, each as a tile.
 /// </summary>
 public class OperatorStatusPageTests
 {
@@ -49,29 +52,248 @@ public class OperatorStatusPageTests
         using var client = await OperatorAsync(application);
 
         var page = await client.PageAsync(WebUiModule.OperatorStatusPath);
+        var parsed = Parsed(page);
 
-        // The seven readings of the requirement, in its order, each under a heading of its own.
-        // With them, where the calls to the AI providers are paused, after the catalog of the
-        // providers, and where Binance is out, after its limits and its clock (NFR-REL-4). And
-        // before them all, how available the service was (NFR-REL-1), and how long its screens
-        // took to answer (NFR-PRF-1): the two that are held against a target.
+        // Its heading, and under it what the screen is for and whom.
+        Assert.Equal("Operator", parsed.QuerySelector("main h1")?.TextContent.Trim());
+        Assert.Equal(
+            "System status and safety controls. Operators are the users listed in the configuration file.",
+            parsed.QuerySelector("main .vh .sub")?.TextContent.Trim());
+
+        // The global halt first, then the catalog syncs and the tables side by side, and then
+        // the other readings of the requirement, each under a heading of its own. With them,
+        // how available the service was (NFR-REL-1) and how long its screens took to answer
+        // (NFR-PRF-1), the two that are held against a target, and where the calls to the AI
+        // providers are paused and where Binance is out (NFR-REL-4).
         Assert.Equal(
             [
-                "Availability", "Response times of the screens", "Scheduler", "Queue of the cycles", "Catalog syncs",
-                "Calls to the AI providers", "Request limits of Binance", "Clock", "Outages of Binance", "Tables",
+                "Global halt", "Catalog sync", "Table sizes", "Availability", "Response times of the screens", "Scheduler",
+                "Queue of the cycles", "Calls to the AI providers", "Request limits of Binance", "Clock", "Outages of Binance",
                 "Errors and warnings",
             ],
-            Parsed(page).QuerySelectorAll("main h2").Select(heading => heading.TextContent.Trim()));
+            parsed.QuerySelectorAll("main h2").Select(heading => heading.TextContent.Trim()));
 
-        // It follows nothing, so it says of when it is, in the time zone of whoever reads it,
-        // and which of its readings are of the one instance that answered.
+        // The readings that matter first, each as a tile, by what it is of.
+        Assert.Equal(
+            ["Scheduler", "Cycles in progress", "Binance request budget", "Clock drift", "Role calls that failed"],
+            parsed.QuerySelectorAll("main .tiles .tile .mut").Select(label => label.TextContent.Trim()));
+
+        // It says of when it is, in the time zone of whoever reads it, and which of its
+        // readings are of the one instance that answered. No row says the change of how the
+        // service stands, so the screen follows no subject: it carries the one part that has
+        // it ask for itself again as time passes, while it is open (FR-OPS-2, FR-NTF-2).
         Assert.Contains("This is how the service stood on 16 November 2026, 10:07:00 UTC.", page);
         Assert.Contains("are kept in memory by the instance that answered this page", page);
-        Assert.DoesNotContain("<!--Blazor:{\"type\":\"server\"", page);
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(
+            parsed.QuerySelector("main")!.InnerHtml, "<!--Blazor:\\{\"type\":\"server\"[^>]*-->"));
 
-        // And nothing can be done on it: what an operator does is on a page that it leads to.
-        Assert.Empty(Parsed(page).QuerySelectorAll("main form, main button, main input"));
-        Assert.NotNull(Parsed(page).QuerySelector($"main a[href='{WebUiModule.GlobalHaltPath}']"));
+        // Every table has a name, which a screen reader says and the page does not show, and
+        // scrolls in a part of its own, which the heading of its reading names.
+        Assert.All(parsed.QuerySelectorAll("main table"), table =>
+        {
+            var scrolls = table.ParentElement!;
+
+            Assert.Equal("tbl", table.ClassName);
+            Assert.Equal("visually-hidden", table.QuerySelector("caption")?.ClassName);
+            Assert.Equal("region", scrolls.GetAttribute("role"));
+            Assert.Equal("0", scrolls.GetAttribute("tabindex"));
+            Assert.Equal(scrolls.ParentElement?.Children.First(child => child.LocalName == "h2").Id, scrolls.GetAttribute("aria-labelledby"));
+        });
+
+        // And nothing can be done on it: what an operator does is on a page that it leads to,
+        // from the head of the screen.
+        Assert.Empty(parsed.QuerySelectorAll("main form, main button"));
+        Assert.Equal(
+            [
+                (WebUiModule.OperatorAccountsPath, "Disable or enable an account"),
+                (WebUiModule.OperatorCatalogSyncPath, "Sync the model catalog"),
+                (WebUiModule.OperatorMaintenancePath, "Maintenance"),
+            ],
+            parsed.QuerySelectorAll("main .vh .acts a.btn").Select(link => (link.GetAttribute("href")!, link.TextContent.Trim())));
+        Assert.Contains("What an operator does is on a page of its own, which records it.", page);
+    }
+
+    [Fact]
+    public async Task The_global_halt_is_said_with_a_switch_that_sends_nothing_and_leads_to_the_page_of_the_halt()
+    {
+        using var application = Application(new TestClock(Morning));
+        using var client = await OperatorAsync(application);
+
+        var off = Parsed(await client.PageAsync(WebUiModule.OperatorStatusPath));
+        var panel = off.GetElementById("o-halt-h")?.Closest("section") ?? throw new Xunit.Sdk.XunitException("The screen has no part for the halt.");
+
+        // What the halt does, and that a change of it is recorded.
+        Assert.Equal("Global halt", off.GetElementById("o-halt-h")?.TextContent.Trim());
+        Assert.Equal(
+            "While it is on, no agent opens a new position. Open positions stay managed and protected. Every change is recorded in the audit trail.",
+            panel.QuerySelector("p.fine")?.TextContent.Trim());
+
+        // The halt was never switched: it is off, in a word and by the switch.
+        var theSwitch = Assert.Single(off.QuerySelectorAll("main input"));
+
+        Assert.Equal("Off", off.GetElementById("o-halt-t")?.TextContent.Trim());
+        Assert.Equal("o-halt", theSwitch.Id);
+        Assert.Equal("checkbox", theSwitch.GetAttribute("type"));
+        Assert.Equal("sw", theSwitch.ClassName);
+        Assert.False(theSwitch.HasAttribute("checked"));
+
+        // The switch is named by the heading and by its state, and described by what the halt does.
+        Assert.Equal("o-halt-h o-halt-t", theSwitch.GetAttribute("aria-labelledby"));
+        Assert.Equal(panel.QuerySelector("p.fine")?.Id, theSwitch.GetAttribute("aria-describedby"));
+        Assert.Equal("o-halt", panel.QuerySelector("label")?.GetAttribute("for"));
+
+        // It switches nothing itself: it is in no form and has no name, so no browser sends it.
+        // It names the page of the halt, which the script of the frame opens over this one, and
+        // where no script runs the link beside it leads there (FR-OPS-3, FR-OPS-5).
+        Assert.Null(theSwitch.Closest("form"));
+        Assert.False(theSwitch.HasAttribute("name"));
+        Assert.False(theSwitch.HasAttribute("form"));
+        Assert.Equal(WebUiModule.GlobalHaltPath, theSwitch.GetAttribute("data-modal"));
+
+        var link = panel.QuerySelector("noscript a") ?? throw new Xunit.Sdk.XunitException("The halt has no link for a browser without scripts.");
+
+        Assert.Equal(WebUiModule.GlobalHaltPath, link.GetAttribute("href"));
+        Assert.Equal("Change the global halt", link.TextContent.Trim());
+
+        // An operator switches the halt on, on its page. The screen then says that it is on.
+        await client.SubmitAsync(WebUiModule.GlobalHaltPath, "halt-on");
+
+        var on = Parsed(await client.PageAsync(WebUiModule.OperatorStatusPath));
+
+        Assert.Equal("On", on.GetElementById("o-halt-t")?.TextContent.Trim());
+        Assert.True(on.GetElementById("o-halt")?.HasAttribute("checked"));
+
+        // And off again.
+        await client.SubmitAsync(WebUiModule.GlobalHaltPath, "halt-off");
+
+        var again = Parsed(await client.PageAsync(WebUiModule.OperatorStatusPath));
+
+        Assert.Equal("Off", again.GetElementById("o-halt-t")?.TextContent.Trim());
+        Assert.False(again.GetElementById("o-halt")?.HasAttribute("checked"));
+    }
+
+    [Fact]
+    public async Task The_tiles_say_a_service_that_nothing_was_asked_of_yet()
+    {
+        using var application = Application(new TestClock(Morning));
+        using var client = await OperatorAsync(application);
+        await Wait.UntilAsync(
+            () => StoredJob.Of(application.Database, CatalogApplication.Job)?.Outcome == "Succeeded", "the first run of the job that syncs the catalog");
+
+        var page = await client.PageAsync(WebUiModule.OperatorStatusPath);
+
+        // No job is overdue and none failed: the scheduler is healthy, with the dot that says so.
+        var scheduler = TileOf(page, "Scheduler");
+
+        Assert.Equal("Healthy", scheduler.Figure);
+        Assert.NotNull(scheduler.Tile.QuerySelector(".tv2 .hb[aria-hidden='true']"));
+        Assert.Equal("Candle closes and cycles run in one process", scheduler.Under);
+
+        // No close is under way, and no agent runs.
+        var cycles = TileOf(page, "Cycles in progress");
+
+        Assert.Equal("0", cycles.Figure);
+        Assert.Equal("No agent running", cycles.Under);
+
+        // No test reaches Binance: nothing of its limits is used, and the meter is empty.
+        var budget = TileOf(page, "Binance request budget");
+
+        Assert.Equal("0% of the limit", budget.Figure);
+        Assert.Equal("meter", budget.Tile.QuerySelector(".meter")?.ClassName);
+        Assert.Equal("0", budget.Tile.QuerySelector(".meter > i")?.GetAttribute("data-w"));
+        Assert.Equal("Limits are per IP address, shared by all users", budget.Under);
+
+        // No clock of Binance was read, so no drift is known. The tolerance is the one of the
+        // configuration file, which is 400 milliseconds in the file of the tests.
+        var drift = TileOf(page, "Clock drift");
+
+        Assert.Equal("Not known", drift.Figure);
+        Assert.Equal("Tolerance 400 ms for signed requests", drift.Under);
+
+        // No role was called: there is no share of the calls to say, and none is said.
+        var calls = TileOf(page, "Role calls that failed");
+
+        Assert.Equal("n/a", calls.Figure);
+        Assert.Equal("No role was called in the last 24 hours", calls.Under);
+    }
+
+    [Fact]
+    public async Task The_tiles_say_the_load_the_limit_that_is_nearest_the_largest_drift_and_the_share_of_calls_that_failed()
+    {
+        var load = new StandInLoad { Said = new CycleLoad(Quarter, AwaitingCandles: 1, Queued: 2, Running: 4) };
+        var agents = new StandInAgents { Count = 3 };
+        var rates = new StandInRates { Said = new RoleCallRate(TimeSpan.FromHours(24), Calls: 250, Failed: 2) };
+
+        // Two limits, of which the second is the one that is nearest to being used up: 2,520 of
+        // the 3,600 that the service allows itself, which is 70 percent.
+        var limits = new StandInLimits
+        {
+            Said =
+            [
+                new ExchangeLimitUsage("Spot", TradingMode.Live, Limit: 6000, Allowed: 3600, Used: 360, Reported: null, ReportedAt: null, Waiting: 0, HeldUntil: null),
+                new ExchangeLimitUsage("Futures", TradingMode.Live, Limit: 6000, Allowed: 3600, Used: 2520, Reported: null, ReportedAt: null, Waiting: 0, HeldUntil: null),
+            ],
+        };
+
+        // Three clocks: one ahead, one further behind, and one that was not read.
+        var clocks = new StandInClock
+        {
+            Said =
+            [
+                Read(Market.Spot, TradingMode.Live, 18.2),
+                Read(Market.Futures, TradingMode.Live, -24.4),
+                Read(Market.Futures, TradingMode.Demo, null),
+            ],
+        };
+
+        using var application = Application(
+            new TestClock(Morning),
+            services: services => services
+                .AddSingleton<ICycleLoad>(load)
+                .AddSingleton<IRunningAgents>(agents)
+                .AddSingleton<IRoleCallRates>(rates)
+                .AddSingleton<IExchangeLimits>(limits)
+                .AddSingleton<IExchangeClock>(clocks));
+        using var client = await OperatorAsync(application);
+
+        var page = await client.PageAsync(WebUiModule.OperatorStatusPath);
+
+        // The cycles that run, and under them the agents that run, as a number alone, with the
+        // cycles of the close that still wait for their candles or for a place.
+        var cycles = TileOf(page, "Cycles in progress");
+
+        Assert.Equal("4", cycles.Figure);
+        Assert.Equal("3 agents running, 3 cycles queued", cycles.Under);
+
+        // The limit that is nearest to being used up, in the figure and in the meter, which
+        // says with its colour as well that more than 60 percent is used.
+        var budget = TileOf(page, "Binance request budget");
+
+        Assert.Equal("70% of the limit", budget.Figure);
+        Assert.Equal("meter warn", budget.Tile.QuerySelector(".meter")?.ClassName);
+        Assert.Equal("70", budget.Tile.QuerySelector(".meter > i")?.GetAttribute("data-w"));
+
+        // The largest drift, whichever way, in whole milliseconds, and the tolerance of the readings.
+        var drift = TileOf(page, "Clock drift");
+
+        Assert.Equal("24 ms", drift.Figure);
+        Assert.Equal("Tolerance 1,000 ms for signed requests", drift.Under);
+
+        // Two of 250 calls failed, which is 0.8 percent, over the 24 hours that are counted.
+        var calls = TileOf(page, "Role calls that failed");
+
+        Assert.Equal("0.8%", calls.Figure);
+        Assert.Equal("2 of 250 calls of every agent in the last 24 hours", calls.Under);
+
+        static ExchangeClockDrift Read(Market market, TradingMode environment, double? milliseconds) =>
+            new(
+                market,
+                environment,
+                milliseconds is null ? ExchangeClockState.Unknown : ExchangeClockState.Within,
+                milliseconds is { } ahead ? TimeSpan.FromMilliseconds(ahead) : null,
+                milliseconds is null ? null : TimeSpan.FromMilliseconds(12),
+                milliseconds is null ? null : Morning,
+                TimeSpan.FromSeconds(1));
     }
 
     [Fact]
@@ -216,6 +438,9 @@ public class OperatorStatusPageTests
             ],
             RowsOf(page, "status-scheduler"));
         Assert.Contains("No job is overdue.", SaidIn(page, "status-scheduler"));
+
+        // The names of the jobs are words of the code, and are written as such.
+        Assert.Equal(["catalog-sync", "key-validation"], PartOf(page, "status-scheduler").QuerySelectorAll("tbody th[scope='row'] code").Select(job => job.TextContent));
     }
 
     [Fact]
@@ -265,6 +490,13 @@ public class OperatorStatusPageTests
         Assert.Contains(
             "2 jobs are overdue: no instance runs the background work, a run outlasts its schedule, or the work has just started and still settles and reconciles first.",
             SaidIn(page, "status-scheduler"));
+
+        // The tile of the scheduler says what is wrong in words, and has no dot that says
+        // healthy: two jobs are overdue, and the latest run of one job of this version failed.
+        var scheduler = TileOf(page, "Scheduler");
+
+        Assert.Equal("2 overdue, 1 failed", scheduler.Figure);
+        Assert.Null(scheduler.Tile.QuerySelector(".hb"));
     }
 
     [Fact]
@@ -295,6 +527,13 @@ public class OperatorStatusPageTests
             ColumnsOf(during, "status-queue"));
         Assert.Equal([["16 November 2026, 10:15 UTC", "0", "2", "1"]], RowsOf(during, "status-queue"));
 
+        // The tile says the cycle that runs, and under it the three agents that run, as a
+        // number, with the two cycles that wait.
+        var tile = TileOf(during, "Cycles in progress");
+
+        Assert.Equal("1", tile.Figure);
+        Assert.Equal("3 agents running, 2 cycles queued", tile.Under);
+
         // The queue names no user and no agent: it is numbers, and the time of the close.
         Assert.All(cycles.Cycles.Started, cycle => Assert.DoesNotContain(cycle.Agent.Id.ToString(), during));
 
@@ -314,24 +553,36 @@ public class OperatorStatusPageTests
             () => StoredJob.Of(application.Database, CatalogApplication.Job)?.Outcome == "Succeeded", "the sync of the start");
 
         var synced = await client.PageAsync(WebUiModule.OperatorStatusPath);
+        var part = PartOf(synced, "status-catalog");
 
-        Assert.Equal(
-            ["Provider", "Synced with", "Latest sync", "How it ended", "Models", "Latest sync that succeeded"],
-            ColumnsOf(synced, "status-catalog"));
+        // Beside its heading, the part leads to the catalog itself.
+        Assert.Equal("Catalog sync", part.QuerySelector("h2")?.TextContent.Trim());
+        Assert.Equal("Open the catalog", part.QuerySelector($"a[href='{WebUiModule.CatalogPath}']")?.TextContent.Trim());
 
-        // The file holds a key of the service for Claude alone: the others are synced when a
-        // user's key is checked, and none was.
+        Assert.Equal(["Provider", "Last result", "Models"], ColumnsOf(synced, "status-catalog"));
+
+        // The file holds a key of the service for Claude alone, so its catalog was synced as the
+        // application started: what the sync changed, when it started and why, and the models
+        // that the catalog holds of it. The others are synced when a user's key is checked, and
+        // none was: no run, and no model.
         Assert.Equal(
             [
-                ["Claude", "The key of the service, on the schedule and on demand", "16 November 2026, 10:07 UTC, on the schedule", "Succeeded",
-                    "2 added, 0 changed, 0 marked unavailable", "16 November 2026, 10:07 UTC"],
-                ["Gemini", "The keys of users, as each is checked", "Not synced yet", "None", "None", "None yet"],
-                ["GPT", "The keys of users, as each is checked", "Not synced yet", "None", "None", "None yet"],
-                ["Grok", "The keys of users, as each is checked", "Not synced yet", "None", "None", "None yet"],
+                ["Claude", "2 models added 16 November 2026, 10:07 UTC, on the schedule", "2"],
+                ["Gemini", "No run yet", "0"],
+                ["GPT", "No run yet", "0"],
+                ["Grok", "No run yet", "0"],
             ],
             RowsOf(synced, "status-catalog"));
 
-        // A later sync fails. It is the latest, and the one before it is what the catalog holds.
+        // Each provider has the mark of its models before its name, which a screen reader
+        // passes over: the name says it.
+        Assert.Equal(
+            ["claude=Cl", "gemini=Ge", "gpt=Gp", "grok=Gk"],
+            part.QuerySelectorAll("tbody th[scope='row'] .pc.sm[aria-hidden='true']").Select(mark => $"{mark.GetAttribute("data-p")}={mark.TextContent}"));
+        Assert.Empty(part.QuerySelectorAll("tbody .dn"));
+
+        // A later sync fails. It is the latest: the part says why it failed, in red as well as
+        // in words, and that the sync before it is what the catalog holds, with its models.
         application.ModelLists.Answer = (_, _) => StandInModelLists.Ended(AiModelListOutcome.AuthenticationFailed);
         clock.Set(Morning.AddMinutes(20));
         await application.Catalog.SyncAsync(TestContext.Current.CancellationToken);
@@ -339,11 +590,14 @@ public class OperatorStatusPageTests
         var failed = await client.PageAsync(WebUiModule.OperatorStatusPath);
 
         Assert.Equal(
-            ["Claude", "The key of the service, on the schedule and on demand", "16 November 2026, 10:27 UTC, on demand",
-                "Failed: the provider refused the key", "0 added, 0 changed, 0 marked unavailable", "16 November 2026, 10:07 UTC"],
+            ["Claude", "Sync failed: the provider refused the key. The existing catalog was kept. 16 November 2026, 10:27 UTC, on demand. " +
+                "The catalog holds the sync of 16 November 2026, 10:07 UTC.", "2"],
             RowsOf(failed, "status-catalog")[0]);
+        Assert.Equal(
+            "Sync failed: the provider refused the key. The existing catalog was kept.",
+            Assert.Single(PartOf(failed, "status-catalog").QuerySelectorAll("tbody .dn")).TextContent.Trim());
 
-        // The key of the service is said to be there, and is not shown (FR-OPS-5).
+        // The key of the service is not shown (FR-OPS-5).
         Assert.DoesNotContain(SettingsJson.CatalogKey, failed);
     }
 
@@ -479,23 +733,50 @@ public class OperatorStatusPageTests
 
         var page = await client.PageAsync(WebUiModule.OperatorStatusPath);
         var tables = RowsOf(page, "status-tables");
+        var said = string.Join(" ", SaidIn(page, "status-tables"));
 
-        Assert.Equal(["Table", "Size"], ColumnsOf(page, "status-tables"));
+        Assert.Equal("Table sizes", PartOf(page, "status-tables").QuerySelector("h2")?.TextContent.Trim());
+        Assert.Equal("No table is partitioned", PartOf(page, "status-tables").QuerySelector("h2 + .fine")?.TextContent.Trim());
+        Assert.Equal(["Table", "Rows", "Size", "Retention"], ColumnsOf(page, "status-tables"));
 
-        // Every table of the database, each once, with a size in a unit.
+        // Every table of the database, each once, with how many rows the database estimates
+        // that it holds, which the part says is no count, and with a size in a unit.
         using var context = application.Database.Context();
         var expected = context.Model.GetEntityTypes().Select(entity => entity.GetTableName()!).Append("__EFMigrationsHistory").Distinct();
 
         Assert.Equal(expected.Order(StringComparer.Ordinal), tables.Select(table => table[0]).Order(StringComparer.Ordinal));
-        Assert.All(tables, table => Assert.Matches(@"^[\d,]+(\.\d)? (bytes|kB|MB|GB)$", table[1]));
+        Assert.All(tables, table => Assert.Matches(@"^([\d,]+|Not known)$", table[1]));
+        Assert.All(tables, table => Assert.Matches(@"^[\d,]+(\.\d)? (bytes|kB|MB|GB)$", table[2]));
+        Assert.Contains("The rows are what the database estimates, and no count.", said);
 
         // The largest first: a size in a larger unit never follows one in a smaller.
         string[] units = ["GB", "MB", "kB", "bytes"];
-        var order = tables.Select(table => Array.IndexOf(units, table[1].Split(' ')[1])).ToList();
+        var order = tables.Select(table => Array.IndexOf(units, table[2].Split(' ')[1])).ToList();
         Assert.Equal(order.Order(), order);
 
-        Assert.Matches(
-            $@"The {tables.Count} tables take [\d,]+(\.\d)? (kB|MB|GB) together\.", string.Join(" ", SaidIn(page, "status-tables")));
+        Assert.Matches($@"The {tables.Count} tables take [\d,]+(\.\d)? (kB|MB|GB) together\.", said);
+
+        // How long the rows of each table are kept, by the days of the configuration file,
+        // which keeps what a role answered for 30 days, the record of a cycle for 180, a
+        // notification for 45, and an event of the audit trail for 365 in the file of the
+        // tests (NFR-DAT-5). What hangs on a cycle goes with it. The equity over time is
+        // thinned and not deleted, and no job deletes from any other table.
+        var retention = tables.ToDictionary(table => table[0], table => table[3]);
+
+        Assert.Equal("30 days", retention["role_outputs"]);
+        Assert.Equal("180 days", retention["decision_cycles"]);
+        Assert.Equal("180 days", retention["risk_checks"]);
+        Assert.Equal("180 days", retention["risk_check_rules"]);
+        Assert.Equal("180 days", retention["analyst_calls"]);
+        Assert.Equal("180 days", retention["shadow_trades"]);
+        Assert.Equal("45 days", retention["notifications"]);
+        Assert.Equal("365 days", retention["audit_events"]);
+        Assert.Equal("One a day after 90 days", retention["equity_snapshots"]);
+
+        string[] kept = ["orders", "fills", "positions", "lessons", "users", "agents"];
+
+        Assert.All(kept, table => Assert.Equal("Kept", retention[table]));
+        Assert.Equal(9, retention.Values.Count(how => how != "Kept"));
     }
 
     [Fact]
@@ -571,6 +852,56 @@ public class OperatorStatusPageTests
         public ScreenTimesReading Read() => Said;
     }
 
+    /// <summary>Stands for what says the cycles of the close that is under way: it says what the test says.</summary>
+    private sealed class StandInLoad : ICycleLoad
+    {
+        public CycleLoad? Said { get; init; }
+
+        public CycleLoad? Now() => Said;
+    }
+
+    /// <summary>Stands for what says which agents run cycles: it has none to hand over, and says how many the test says.</summary>
+    private sealed class StandInAgents : IRunningAgents
+    {
+        public int Count { get; init; }
+
+        public Task<IReadOnlyList<RunningAgent>> OfTimeframesAsync(IReadOnlyCollection<Timeframe> timeframes, CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlyList<RunningAgent>>([]);
+
+        public Task<RunningAgent?> FindAsync(Guid agentId, CancellationToken cancellationToken) => Task.FromResult<RunningAgent?>(null);
+
+        public Task<int> CountAsync(CancellationToken cancellationToken) => Task.FromResult(Count);
+    }
+
+    /// <summary>Stands for what counts the calls of the roles: it says what the test says.</summary>
+    private sealed class StandInRates : IRoleCallRates
+    {
+        public required RoleCallRate Said { get; init; }
+
+        public Task<RoleCallRate> RecentAsync(CancellationToken cancellationToken) => Task.FromResult(Said);
+    }
+
+    /// <summary>Stands for the limiter of the gateway: it says what the test says, and has room for every read.</summary>
+    private sealed class StandInLimits : IExchangeLimits
+    {
+        public IReadOnlyList<ExchangeLimitUsage> Said { get; init; } = [];
+
+        public IReadOnlyList<ExchangeLimitUsage> Usage() => Said;
+
+        public bool HasRoom(Market market, TradingMode environment) => true;
+    }
+
+    /// <summary>Stands for the readings of the clocks of the exchange: it says what the test says.</summary>
+    private sealed class StandInClock : IExchangeClock
+    {
+        public IReadOnlyList<ExchangeClockDrift> Said { get; init; } = [];
+
+        public IReadOnlyList<ExchangeClockDrift> Drift() => Said;
+
+        public bool EntriesPaused(Market market, TradingMode mode) =>
+            Said.Any(clock => clock.Market == market && clock.Environment == mode && clock.EntriesPaused);
+    }
+
     private static SettingsJson Operators(SettingsJson file) => file.WithJson("Application:Operators", $"[ \"{Olive}\" ]");
 
     /// <summary>A browser that is signed in as the operator of the configuration file.</summary>
@@ -598,10 +929,32 @@ public class OperatorStatusPageTests
     private static IReadOnlyList<string> ColumnsOf(string page, string headingId) =>
         [.. PartOf(page, headingId).QuerySelectorAll("thead th").Select(heading => heading.TextContent.Trim())];
 
-    /// <summary>The rows of the table of a part, each as the texts of its cells. Empty when the part has no table.</summary>
+    /// <summary>The rows of the table of a part, each as what its cells say. Empty when the part has no table.</summary>
     private static IReadOnlyList<IReadOnlyList<string>> RowsOf(string page, string headingId) =>
     [
         .. PartOf(page, headingId).QuerySelectorAll("tbody tr")
-            .Select(row => (IReadOnlyList<string>)[.. row.Children.Select(cell => cell.TextContent.Trim())]),
+            .Select(row => (IReadOnlyList<string>)[.. row.Children.Select(Said)]),
     ];
+
+    /// <summary>The tile with a label: its figure, what stands under it, and the tile itself.</summary>
+    private static (string Figure, string Under, AngleSharp.Dom.IElement Tile) TileOf(string page, string label)
+    {
+        var tile = Assert.Single(Parsed(page).QuerySelectorAll("main .tiles .tile"), candidate => candidate.QuerySelector(".mut")?.TextContent.Trim() == label);
+
+        return (
+            Said(tile.QuerySelector(".tv2") ?? throw new Xunit.Sdk.XunitException($"The tile {label} has no figure.")),
+            Said(tile.QuerySelector(".fine") ?? throw new Xunit.Sdk.XunitException($"The tile {label} says nothing under its figure.")),
+            tile);
+    }
+
+    /// <summary>
+    /// What an element says, as a screen reader reads it: the texts of its parts in their
+    /// order, one space between two, without the marks that are hidden from a screen reader.
+    /// </summary>
+    private static string Said(AngleSharp.Dom.IElement element) =>
+        string.Join(
+            ' ',
+            element.Descendants<AngleSharp.Dom.IText>()
+                .Where(text => text.ParentElement?.Closest("[aria-hidden='true']") is null)
+                .SelectMany(text => text.Data.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)));
 }

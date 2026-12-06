@@ -56,7 +56,7 @@ public static class UsagePages
         "The usage is worked out from the recorded calls, each time it is shown. When an agent is deleted, its calls go " +
         "with it, and so does its usage.";
 
-    /// <summary>The heading of the filter of the usage.</summary>
+    /// <summary>The name of the form of the choices of the usage, as a screen reader says it.</summary>
     public static string FilterHeading => "Which calls are counted";
 
     /// <summary>The name of the choice of an agent, in the filter.</summary>
@@ -68,7 +68,10 @@ public static class UsagePages
     /// <summary>The name of the choice of a period, in the filter.</summary>
     public static string PeriodLabel => "Period";
 
-    /// <summary>The button that sends the filter: the page then shows what was chosen.</summary>
+    /// <summary>
+    /// The button that sends the filter, for a browser whose scripts have not run: the page
+    /// then shows what was chosen. With scripts, a choice that changes sends it.
+    /// </summary>
     public static string Show => "Show";
 
     /// <summary>The heading of the usage of each provider.</summary>
@@ -112,9 +115,6 @@ public static class UsagePages
 
     /// <summary>The text of the link that leads from the page to the API keys.</summary>
     public static string KeysLink => "Your API keys";
-
-    /// <summary>The text of the link that leads from the page to the agents.</summary>
-    public static string AgentsLink => "Your agents";
 
     /// <summary>The heading of the page of the usage of one agent.</summary>
     public static string TitleOf(string agentName) => $"AI usage of {agentName}";

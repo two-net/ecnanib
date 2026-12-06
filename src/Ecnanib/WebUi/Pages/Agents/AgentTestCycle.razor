@@ -19,7 +19,7 @@
     ended and is recorded. What kept a test cycle from running is said here, with what to do
     about it. A test cycle affects no trading, so the page asks nothing once more for an agent in
     Live (FR-UI-3): it says that nothing is placed in the real account either. The badge of the
-    mode is under the heading. A cycle of the agent that runs says its steps under the button, as
+    mode is beside the heading, and the head leads back to the agent. A cycle of the agent that runs says its steps under the button, as
     it comes to them, over the connection of the page (FR-NTF-2): the form waits for the test
     cycle, and the page that waits shows how far it has come. The page asks for itself again on
     nothing: it would lose what its form answers. See docs/live-updates.md. Its texts are in
@@ -30,69 +30,76 @@
 {
     <PageTitle>@CyclePages.TestTitleOf(_agent.Name)</PageTitle>
 
-    <h1>@CyclePages.TestTitleOf(_agent.Name)</h1>
+    <PageHead Sub="@AgentPages.TradesIn(_agent.Mode)">
+        <Crumb>
+            <a href="@WebUiModule.AgentsPath">@Screens.Agents.Name</a> / <a href="@WebUiModule.AgentStatePath(_agent.Id)">@_agent.Name</a>
+        </Crumb>
+        <Heading>
+            <div class="row">
+                <h1>@CyclePages.TestTitleOf(_agent.Name)</h1>
+                <ModeBadge Mode="@_agent.Mode" />
+            </div>
+        </Heading>
+        <ChildContent>
+            <a class="btn" href="@WebUiModule.AgentCyclesPath(_agent.Id)">@CyclePages.Link</a>
+            <a class="btn" href="@WebUiModule.AgentPath(_agent.Id)">@CyclePages.SettingsLink</a>
+        </ChildContent>
+    </PageHead>
 
-    <p>@CyclePages.ModeLabel <ModeBadge Mode="@_agent.Mode" /> @AgentPages.TradesIn(_agent.Mode)</p>
-
-    @* That the page follows what changes, with what pauses it: see LivePause (NFR-USA-1). *@
-    <LivePause />
-
-    @if (_refused is not null)
-    {
-        <p class="form-error" role="alert">@_refused</p>
-
-        @if (_roles is not null)
-        {
-            @* Each role that keeps the team from working, with what to do about it (FR-TEAM-1). *@
-            <ul class="agent-role-blocks">
-                @foreach (var role in _roles)
+    <div class="stack">
+        <div class="panel">
+            <div class="panel-b prose">
+                @if (_refused is not null)
                 {
-                    <li>@AgentPages.Says(role)</li>
+                    <p class="form-error" role="alert">@_refused</p>
+
+                    @if (_roles is not null)
+                    {
+                        @* Each role that keeps the team from working, with what to do about it (FR-TEAM-1). *@
+                        <ul class="agent-role-blocks">
+                            @foreach (var role in _roles)
+                            {
+                                <li>@AgentPages.Says(role)</li>
+                            }
+                        </ul>
+
+                        <p><a href="@WebUiModule.AgentPath(_agent.Id)">@CyclePages.SettingsLink</a></p>
+
+                        @if (_roles.Any(role => AgentPages.IsAboutAKey(role.Problem)))
+                        {
+                            <p><a href="@WebUiModule.KeysPath">@CyclePages.KeysLink</a></p>
+                        }
+                    }
                 }
-            </ul>
 
-            <p><a href="@WebUiModule.AgentPath(_agent.Id)">@CyclePages.SettingsLink</a></p>
+                <p>@CyclePages.TestExplained</p>
 
-            @if (_roles.Any(role => AgentPages.IsAboutAKey(role.Problem)))
-            {
-                <p><a href="@WebUiModule.KeysPath">@CyclePages.KeysLink</a></p>
-            }
-        }
-    }
+                <p><strong>@CyclePages.TestPlacesNoOrder</strong></p>
 
-    <p>@CyclePages.TestExplained</p>
+                @if (_agent.Mode == TradingMode.Live)
+                {
+                    <p>@CyclePages.TestInLive</p>
+                }
 
-    <p><strong>@CyclePages.TestPlacesNoOrder</strong></p>
+                <p>@CyclePages.TestCosts</p>
 
-    @if (_agent.Mode == TradingMode.Live)
-    {
-        <p>@CyclePages.TestInLive</p>
-    }
+                <p>@CyclePages.TestStaleLimit</p>
 
-    <p>@CyclePages.TestCosts</p>
+                <p>@CyclePages.TestAgentIs <strong>@AgentPages.Describe(_agent.State)</strong>, @CyclePages.TestDoesNotStart @AgentPages.Explain(_agent.State)</p>
+            </div>
 
-    <p>@CyclePages.TestStaleLimit</p>
+            <form class="pf" method="post" @formname="@AgentPages.TestCycleForm" @onsubmit="RunAsync">
+                <AntiforgeryToken />
 
-    <p>@CyclePages.TestAgentIs <strong>@AgentPages.Describe(_agent.State)</strong>, @CyclePages.TestDoesNotStart @AgentPages.Explain(_agent.State)</p>
+                <p class="fine mb-12">@CyclePages.TestTakes</p>
 
-    <form method="post" @formname="@AgentPages.TestCycleForm" @onsubmit="RunAsync">
-        <AntiforgeryToken />
+                <button class="btn btn-primary" type="submit">@CyclePages.TestLink</button>
+            </form>
+        </div>
 
-        <p>@CyclePages.TestTakes</p>
-
-        <button type="submit">@CyclePages.TestLink</button>
-    </form>
-
-    @* The cycles of the agent that run now, the test cycle that the form waits for among them. *@
-    <LiveUpdates AgentId="@_agent.Id" Shows="@LiveShows.Cycle" Since="@_since" />
-
-    <p><a href="@WebUiModule.AgentCyclesPath(_agent.Id)">@CyclePages.Link</a></p>
-
-    <p><a href="@WebUiModule.AgentStatePath(_agent.Id)">@CyclePages.StateLink</a></p>
-
-    <p><a href="@WebUiModule.AgentPath(_agent.Id)">@CyclePages.SettingsLink</a></p>
-
-    <p><a href="@WebUiModule.AgentsPath">@CyclePages.BackToAgents</a></p>
+        @* The cycles of the agent that run now, the test cycle that the form waits for among them. *@
+        <LiveUpdates AgentId="@_agent.Id" Shows="@LiveShows.Cycle" Since="@_since" />
+    </div>
 }
 
 @code {
@@ -111,15 +118,6 @@
     {
         if (HttpContext is not { } request)
         {
-            return;
-        }
-
-        // An address that makes a choice of following which there is not has no page, as one
-        // with a page number that is none has not: see LivePause.
-        if (LivePages.PausedOf(request.Request.Query) is null)
-        {
-            Navigation.NotFound();
-
             return;
         }
 

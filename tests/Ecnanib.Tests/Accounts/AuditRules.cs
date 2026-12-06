@@ -3,8 +3,11 @@ using Ecnanib.Accounts;
 using Ecnanib.Tests.Architecture;
 using Ecnanib.WebUi;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Components.Authorization;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
+using Mono.Cecil;
+using Mono.Cecil.Cil;
 
 namespace Ecnanib.Tests.Accounts;
 
@@ -154,26 +157,78 @@ internal static class AuditRules
     /// screen that is listed here requires the operator policy and does not count as one: it
     /// does nothing that the audit trail could record, and switches nothing that the Risk Guard
     /// would have to be told. To list one is to decide that, here where it shows.
-    /// <see cref="AuditRulesTests"/> holds each to it: its page has no form of its own, so the
+    /// <see cref="AuditRulesTests"/> holds each to it: its content, which is what stands
+    /// between the frame of the page, has no form and nothing that a form could send, so the
     /// first thing that an operator can do on it fails a test, and it is taken off this list.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The forms of the frame are none of the screen's: every page of every user has them, and
+    /// <see cref="FormsOfTheFrame"/> lists them.
+    /// </para>
+    /// <para>
+    /// A control of the content that only leads is no form either: it has no name, stands in no
+    /// form, and names the page that it opens, which is an operator function of
+    /// <see cref="RecordedOperatorFunctions"/>. That page asks, and is what does and records.
+    /// </para>
+    /// <para>
+    /// A screen may read itself again as time passes. What has it do so is a part with a
+    /// connection that writes nothing to the page and takes nothing from it: each reading is a
+    /// request of its own, and who is an operator is decided for that request.
+    /// </para>
+    /// </remarks>
     public static readonly IReadOnlyDictionary<string, string> OperatorScreensThatOnlyShow = new Dictionary<string, string>
     {
         [WebUiModule.OperatorStatusPath] =
             "The operator status screen has its route and its place in the bar of an operator (FR-UI-2), and shows how " +
             "the service stands: its availability, the scheduler, the queue of the cycles, the catalog syncs, the request " +
             "limits and the clock of Binance, the sizes of the tables, and the rates of errors (FR-OPS-2, NFR-REL-1). It " +
-            "only reads, has no form, and shows nothing of any user: it switches no halt, disables no account, triggers no " +
-            "sync, and announces no maintenance, which are the actions of an operator. It leads to the page of each with " +
-            "a link, and each such page is an operator function of its own.",
+            "only reads, has no form of its own, and shows nothing of any user: it switches no halt, disables no account, " +
+            "triggers no sync, and announces no maintenance, which are the actions of an operator. It leads to the page " +
+            "of each, and each such page is an operator function of its own: to the page of the global halt with a " +
+            "switch that sends nothing and opens that page, which asks before the halt is switched, and to the others " +
+            "with a link. It reads itself again as time passes, so that it shows how the service stands now: each " +
+            "reading is a request, which decides anew who is an operator, and what has the screen read again writes " +
+            "nothing to it.",
+    };
+
+    /// <summary>
+    /// The forms of the frame, each by the address that it is posted to, with what it does.
+    /// They are on every page of every user, the screens of an operator among them, and none
+    /// of them is an operator's to send: so none is a form of a screen that only shows. A form
+    /// that is added to the frame is listed here, where it shows that it is none either.
+    /// </summary>
+    public static readonly IReadOnlyDictionary<string, string> FormsOfTheFrame = new Dictionary<string, string>
+    {
+        [WebUiModule.ThemePath] = "The button of the bar that changes the theme, for the account of its user or for the device of a visitor.",
+        [WebUiModule.LivePath] = "The button of the strip that pauses the pages of the device, and has them follow again.",
+        [WebUiModule.SignOutPath] = "The button behind the account of the bar that signs its user out.",
+        [WebUiModule.NotificationsSeenPath] = "What marks the notifications of its user as read when they open them in the bar.",
+    };
+
+    /// <summary>
+    /// The components of the Web UI that show a part of themselves to operators and to nobody
+    /// else, on a page that every user opens, and whose part only leads: each with what the
+    /// part is. Such a component asks the policy for the part, with <c>AuthorizeView</c>, and
+    /// is no operator function while the part does nothing. <see cref="AuditRulesTests"/> holds
+    /// each to it: an operator is shown no form and no control more than any other user. One
+    /// whose part does something is listed in <see cref="RecordedOperatorFunctions"/> instead.
+    /// </summary>
+    public static readonly IReadOnlyDictionary<string, string> PartsForOperatorsThatOnlyLead = new Dictionary<string, string>
+    {
+        ["Ecnanib.WebUi.Layout.MainLayout"] =
+            "The frame of every page shows an operator the link to the operator status screen: in the bar, among the " +
+            "further pages of a narrow screen, and in what every page says while the global halt is on (FR-UI-2, " +
+            "FR-OPS-3). A link does nothing, and the screen that it leads to requires the policy itself.",
     };
 
     /// <summary>
     /// The operator functions that are built, each with the members that record what an
-    /// operator does there (FR-OPS-5): a route that requires the operator policy, or a type
-    /// outside Accounts that calls <see cref="OperatorAccess.IsOperator"/>. To list one is to
-    /// decide, here where it shows, that everything an operator can do there is recorded by
-    /// those members. <see cref="AuditRulesTests"/> holds each to being there.
+    /// operator does there (FR-OPS-5): a route that requires the operator policy, a type
+    /// outside Accounts that calls <see cref="OperatorAccess.IsOperator"/>, or a component of
+    /// the Web UI that shows a part of itself to operators only, on a page that every user
+    /// opens. To list one is to decide, here where it shows, that everything an operator can do
+    /// there is recorded by those members. <see cref="AuditRulesTests"/> holds each to being there.
     /// </summary>
     public static readonly IReadOnlyDictionary<string, IReadOnlyList<AuditAction>> RecordedOperatorFunctions =
         new Dictionary<string, IReadOnlyList<AuditAction>>
@@ -197,6 +252,15 @@ internal static class AuditRules
             [WebUiModule.OperatorCatalogSyncPath] = [AuditAction.CatalogSyncRequested],
             ["Ecnanib.Credentials.OperatorCatalogSync"] = [AuditAction.CatalogSyncRequested],
 
+            // The screen of the catalog, which every user opens: it shows an operator, and
+            // nobody else, the button that has the catalog synced now, and why a sync failed
+            // (FR-CAT-2, FR-OPS-4). The button is a form of that page, so the route of the page
+            // requires no policy: the form that another user posts is the form of no page, and
+            // what starts the sync is the type above, which asks again whether the user of its
+            // request is an operator, and records that the sync was asked for. Why a sync
+            // failed is read, and reading records nothing.
+            ["Ecnanib.WebUi.Pages.Catalog.ModelCatalog"] = [AuditAction.CatalogSyncRequested],
+
             // The page on which an operator announces maintenance, cancels it, and ends it
             // (NFR-REL-6). What does each is of Accounts, and asks whether the user of its
             // request is an operator there. The platform keeps what is announced, and writes
@@ -210,10 +274,12 @@ internal static class AuditRules
 
     /// <summary>
     /// Why a further operator function counts as built, or null while none is: an endpoint that
-    /// requires the operator policy, or a call of <see cref="OperatorAccess.IsOperator"/> from
-    /// outside Accounts. A screen of <see cref="OperatorScreensThatOnlyShow"/> is none, and one
-    /// of <see cref="RecordedOperatorFunctions"/> is built and recorded already. What an
-    /// operator will do and is not recorded yet waits for this.
+    /// requires the operator policy, a call of <see cref="OperatorAccess.IsOperator"/> from
+    /// outside Accounts, or a component of the Web UI that asks the policy for a part of
+    /// itself. A screen of <see cref="OperatorScreensThatOnlyShow"/> is none, nor is a part of
+    /// <see cref="PartsForOperatorsThatOnlyLead"/>, and one of
+    /// <see cref="RecordedOperatorFunctions"/> is built and recorded already. What an operator
+    /// will do and is not recorded yet waits for this.
     /// </summary>
     /// <param name="services">The services of a running application, which knows its endpoints.</param>
     public static string? WhyFurtherOperatorFunctionsAreBuilt(IServiceProvider services)
@@ -232,7 +298,58 @@ internal static class AuditRules
         var caller = CallersOfIsOperator()
             .FirstOrDefault(caller => !IsWithin(caller, "Ecnanib.Accounts") && !RecordedOperatorFunctions.Keys.Any(listed => IsOf(caller, listed)));
 
-        return caller is null ? null : $"{caller} asks whether its user is an operator";
+        if (caller is not null)
+        {
+            return $"{caller} asks whether its user is an operator";
+        }
+
+        var part = ComponentsThatAskThePolicy()
+            .FirstOrDefault(component => !(PartsForOperatorsThatOnlyLead.ContainsKey(component) || RecordedOperatorFunctions.ContainsKey(component)));
+
+        return part is null ? null : $"{part} shows a part of itself to operators only";
+    }
+
+    /// <summary>
+    /// The components of the Web UI that ask the operator policy for a part of themselves, each
+    /// by its full name: one that hands the name of the policy to an <c>AuthorizeView</c>. A
+    /// page that requires the policy as a whole says so with an attribute, which its route
+    /// carries, and is none of these.
+    /// </summary>
+    /// <remarks>
+    /// What was compiled of the components is read: the name of the policy is a constant, which
+    /// the compiler copies to where it is handed over, right after the name of the parameter
+    /// that takes it.
+    /// </remarks>
+    public static IReadOnlyList<string> ComponentsThatAskThePolicy()
+    {
+        using var read = AssemblyDefinition.ReadAssembly(typeof(Program).Assembly.Location);
+
+        return
+        [
+            .. read.MainModule.Types
+                .Where(type => IsWithin(type.Namespace, "Ecnanib.WebUi"))
+                .Where(type => WithNested(type).SelectMany(nested => nested.Methods).Any(HandsOverThePolicy))
+                .Select(type => type.FullName)
+                .Order(StringComparer.Ordinal),
+        ];
+
+        static IEnumerable<TypeDefinition> WithNested(TypeDefinition type) => type.NestedTypes.SelectMany(WithNested).Prepend(type);
+
+        static bool HandsOverThePolicy(MethodDefinition method)
+        {
+            if (!method.HasBody)
+            {
+                return false;
+            }
+
+            var instructions = method.Body.Instructions;
+
+            return instructions
+                .Select((instruction, index) => (instruction, index))
+                .Any(at => at.index > 0
+                    && at.instruction is { OpCode.Code: Code.Ldstr, Operand: OperatorAccess.Policy }
+                    && instructions[at.index - 1] is { OpCode.Code: Code.Ldstr, Operand: nameof(AuthorizeView.Policy) });
+        }
     }
 
     /// <summary>

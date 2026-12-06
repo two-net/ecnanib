@@ -41,12 +41,16 @@ public class ExperienceStatementTests
             .Order(StringComparer.Ordinal)
             .ToList();
 
-        // The track records, the platform-wide board, which shows the same records across all
-        // users (FR-EXP-10), the record of one model, and the lessons, which are a page of
-        // experience as well: what one trade taught is the smallest sample that there is.
+        // The experience screen, the address that the platform-wide board had, which leads to
+        // the scope of the platform on that screen (FR-EXP-10), the record of one model, and the
+        // lessons, which are a page of experience as well: what one trade taught is the
+        // smallest sample that there is.
         Assert.Equal(["/experience", "/experience/board", "/experience/lessons", "/experience/models/{ModelId:guid}"], routes);
 
-        async Task EveryScreenStatesAsync(string what)
+        // So the scope of the platform is asked by the address that the board had.
+        Assert.Equal("/experience?scope=platform", (await client.OpenAsync("/experience/board")).Address);
+
+        async Task EveryScreenStatesAsync(string what, Guid? agent = null)
         {
             foreach (var route in routes)
             {
@@ -56,10 +60,16 @@ public class ExperienceStatementTests
                     path.Contains('{', StringComparison.Ordinal),
                     $"The route {route} has a parameter that this test does not fill. Say here what a path of it is.");
 
-                // Told no mode, and told each: a screen states the same in Demo and in Live.
-                foreach (var query in new[] { string.Empty, "?mode=demo", "?mode=live", "?mode=live&market=futures&period=7" })
+                // Told no mode, and told each: a screen states the same in Demo and in Live. And
+                // the experience screen with the recommended team of an agent, in either scope.
+                string[] ofAgent = route == "/experience" && agent is { } chosen ? [$"?agent={chosen}", $"?scope=platform&agent={chosen}"] : [];
+
+                foreach (var query in (string[])[string.Empty, "?mode=demo", "?mode=live", "?mode=live&market=futures&period=7", .. ofAgent])
                 {
                     var page = AgentBrowser.Read(await client.PageAsync(path + query));
+
+                    // The three stand together, as the fine print under what the screen shows.
+                    var stated = System.Text.RegularExpressions.Regex.Match(page, "<p class=\"fine pf\">(Past results[^<]*)</p>").Groups[1].Value;
 
                     foreach (var statement in new[]
                     {
@@ -69,7 +79,7 @@ public class ExperienceStatementTests
                     })
                     {
                         Assert.True(
-                            page.Contains($"<li>{statement}", StringComparison.Ordinal),
+                            stated.Contains(statement, StringComparison.Ordinal),
                             $"The page {path}{query} does not state \"{statement}\" {what}:{Environment.NewLine}{page}");
                     }
                 }
@@ -83,9 +93,9 @@ public class ExperienceStatementTests
         // With trades in Demo alone, and then with trades in both.
         var agent = await application.GiveAgentAsync(user.Id, Morning.AddDays(-2));
         await application.GiveTradeAsync(user.Id, agent, Morning.AddHours(-3), resultInR: 1m);
-        await EveryScreenStatesAsync("when the user has trades in Demo");
+        await EveryScreenStatesAsync("when the user has trades in Demo", agent);
 
         await application.GiveTradeAsync(user.Id, agent, Morning.AddHours(-2), resultInR: -1m, mode: TradingMode.Live);
-        await EveryScreenStatesAsync("when the user has trades in Demo and in Live");
+        await EveryScreenStatesAsync("when the user has trades in Demo and in Live", agent);
     }
 }

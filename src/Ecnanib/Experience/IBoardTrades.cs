@@ -9,9 +9,9 @@ namespace Ecnanib.Experience;
 /// <para>
 /// <b>It answers across users, which <see cref="IClosedTrades"/> never does.</b> So it is a
 /// question of its own, and what asks for the trades of one user cannot come by those of
-/// another through it. Only the board asks it, and the board says of them what at least
-/// <c>Experience:Board:MinUsers</c> users and <c>Experience:Board:MinTrades</c> trades add up
-/// to, and nothing of one user or of one trade.
+/// another through it. Only the board asks it, for its records and for its strength scores, and
+/// the board says of them what at least <c>Experience:Board:MinUsers</c> users and
+/// <c>Experience:Board:MinTrades</c> trades add up to, and nothing of one user or of one trade.
 /// </para>
 /// <para>
 /// <b>Whoever answers leaves out the users who left the board:</b> those with a row of

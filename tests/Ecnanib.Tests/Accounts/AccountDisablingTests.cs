@@ -31,8 +31,9 @@ public class AccountDisablingTests
     private const string DisableForm = "disable-account";
     private const string EnableForm = "enable-account";
 
-    private const string DisableButton = "<button type=\"submit\">Disable the account</button>";
-    private const string EnableButton = "<button type=\"submit\">Enable the account</button>";
+    // The end of each button, whatever the stylesheet knows it by.
+    private const string DisableButton = " type=\"submit\">Disable the account</button>";
+    private const string EnableButton = " type=\"submit\">Enable the account</button>";
 
     private const string IsDisabled = "This account is disabled, so you cannot sign in.";
     private const string NotRight = "The email address or the password is not right.";
@@ -66,6 +67,9 @@ public class AccountDisablingTests
         Assert.Equal(WebUiModule.OperatorAccountPath(ada.Id), found);
         Assert.Contains("<h1>Account of a user</h1>", before);
         Assert.Contains($"The account of {Ada} is enabled.", before);
+
+        // The head of the page leads back: to the screen of an operator, and to where an account is found.
+        Assert.Contains($"<a href=\"{WebUiModule.OperatorStatusPath}\">Operator</a> / <a href=\"{FindPage}\">Disable or enable an account</a>", before);
         Assert.Contains(DisableButton, before);
         Assert.DoesNotContain(EnableButton, before);
         Assert.Null(DisabledAt(application, ada.Id));
@@ -322,7 +326,7 @@ public class AccountDisablingTests
         Assert.DoesNotContain(StoredAuditEvent.All(application.Database), audited => audited.Action == "AccountDisabled");
 
         // She is still signed in, and still an operator.
-        Assert.Contains("<h1>Operator status</h1>", await client.PageAsync(WebUiModule.OperatorStatusPath));
+        Assert.Matches("<h1[^>]*>Operator</h1>", await client.PageAsync(WebUiModule.OperatorStatusPath));
     }
 
     [Fact]

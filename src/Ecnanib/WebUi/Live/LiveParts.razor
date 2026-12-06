@@ -1,9 +1,11 @@
 @using System.Security.Claims
+@using Ecnanib.WebUi.Pages.Agents
 @implements ILivePage
 @implements IAsyncDisposable
 @inject LiveFeeds Feeds
 @inject LiveCircuit Circuit
 @inject NavigationManager Navigation
+@inject TimeProvider Clock
 
 @*
     The parts of a page that are written to it over its connection, and what has the page ask
@@ -11,27 +13,54 @@
     follows once the connection of the page is made: the connection is the one push channel
     from the application to the browser (NFR-ARC-6). What it does is LiveFeed's to say. Here is
     what a feed asks of its page: to write its parts again, to ask for itself again, and to be
-    loaded anew when the session of the connection has ended. Its user is the one of the
+    loaded anew when the session of the connection has ended, which it is after a moment, and
+    only if its connection still stands: see LeavesAfter. Its user is the one of the
     connection, which may be signed in again when the connection is made again: the feed is
     told, and stops for a user or a session that it was not opened for.
 *@
 
-@if (View.Shows.HasFlag(LiveShows.Cycle))
+@if (View.Desk is { } desk)
 {
-    @* A page that shows the team at work has it as a pipeline, with each cycle and at rest (FR-ANI-1). *@
-    <LiveCycleSteps Cycles="@_shown.Cycles"
-                    SaysRest="@View.Shows.HasFlag(LiveShows.Team)"
-                    Team="@(View.Shows.HasFlag(LiveShows.Team) ? View.Team ?? [] : null)"
-                    Times="@_times" />
+    @* The screen of an agent shows its team at work as a desk, with each cycle and at rest (FR-ANI-1). *@
+    <AgentDeskPanel Desk="@desk" Team="@(View.Team ?? [])" Cycles="@_shown.Cycles" Times="@_times" />
+}
+else if (View.Shows.HasFlag(LiveShows.Cycle))
+{
+    @* Another page of an agent says the steps of each cycle that runs, as words. *@
+    <LiveCycleSteps Cycles="@_shown.Cycles" Times="@_times" />
 }
 
-@if (View.Shows.HasFlag(LiveShows.Position))
+@if (View.Shows.HasFlag(LiveShows.Notifications))
+{
+    @* What the bar shows of what its user was told, with how many they have not read (FR-NTF-1). *@
+    <LiveBell Told="@_shown.Told" Times="@_times" />
+}
+
+@if (View.Side is { } side)
+{
+    @* The position of the agent, its figures, and how much of its limits is used, valued again as the price moves (FR-NTF-2). *@
+    <AgentSide Side="@side" Position="@_shown.Position" Price="@_shown.Price" Times="@_times" />
+}
+else if (View.Shows.HasFlag(LiveShows.Position))
 {
     <LivePositionView Position="@_shown.Position" Followed="@_shown.Followed" Price="@_shown.Price" QuoteAsset="@View.QuoteAsset"
                       Times="@_times" />
 }
 
 @code {
+    /// <summary>
+    /// How long a page whose session ended waits before its browser is told to load it anew. A
+    /// session that its user ended on this very page, by the form that signs out, has the browser
+    /// leave by itself with the answer of that form, and the connection of the page goes with
+    /// the page. A page that were loaded anew at once would overtake that answer, and lead to
+    /// the page that signs in instead. A page that is still there after the moment is another
+    /// one of the same session, or one whose session ran out: that one is loaded anew.
+    /// </summary>
+    public static readonly TimeSpan LeavesAfter = TimeSpan.FromSeconds(1.5);
+
+    // Stops the wait of a page that is taken away.
+    private readonly CancellationTokenSource _gone = new();
+
     private LiveFeed? _feed;
     private LiveState _shown = LiveState.Nothing;
 
@@ -56,11 +85,14 @@
         // The user of the request that writes the page, and then of the connection of the page.
         var user = Authentication is null ? new ClaimsPrincipal() : (await Authentication).User;
 
-        _feed = Feeds.Open(user, View, this);
+        // Held here as well: a page that is taken away while it reads lets go of its feed.
+        var feed = Feeds.Open(user, View, this);
+
+        _feed = feed;
 
         // What the parts show as the page is written, and again as its connection is made.
-        await _feed.ReadAsync(CancellationToken.None);
-        _shown = _feed.State;
+        await feed.ReadAsync(CancellationToken.None);
+        _shown = feed.State;
     }
 
     protected override async Task OnParametersSetAsync()
@@ -95,12 +127,38 @@
 
     Task ILivePage.AskAgainAsync() => InvokeAsync(() => Navigation.Refresh());
 
-    Task ILivePage.LeaveAsync() => InvokeAsync(() => Navigation.Refresh(forceReload: true));
+    Task ILivePage.LeaveAsync() =>
+        InvokeAsync(async () =>
+        {
+            // What was shown is taken back at once: nothing of its user stays in the parts.
+            if (_feed is { } feed)
+            {
+                _shown = feed.State;
+                StateHasChanged();
+            }
+
+            try
+            {
+                await Task.Delay(LeavesAfter, Clock, _gone.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                // The page was taken away meanwhile: its browser left by itself.
+                return;
+            }
+
+            if (Circuit.IsConnected)
+            {
+                Navigation.Refresh(forceReload: true);
+            }
+        });
 
     Task ILivePage.FailAsync(Exception error) => DispatchExceptionAsync(error);
 
     public async ValueTask DisposeAsync()
     {
+        await _gone.CancelAsync();
+
         if (_feed is { } feed)
         {
             Circuit.Up -= feed.Connected;
@@ -108,5 +166,7 @@
 
             await feed.DisposeAsync();
         }
+
+        _gone.Dispose();
     }
 }

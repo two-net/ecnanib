@@ -129,13 +129,13 @@ public interface IExportedRecords
 
 ## The page
 
-Both downloads have a link on `/account`, beside the download of the data of the account, and at the foot of the dashboard. The texts of the links are in `ExportFiles` (NFR-USA-4). An endpoint is no page: it answers with the file.
+Both downloads have a link on `/account`, the profile among the preferences, beside the download of the data of the account. The dashboard does not lead to them. The texts of the links are in `ExportFiles` (NFR-USA-4). An endpoint is no page: it answers with the file.
 
 ## Testing
 
 | Test class | What it holds |
 |---|---|
-| `CsvExportTests` | Both files over HTTP, against the real database. The columns of each, and a row of each cell by cell: a trade as the trade list of its agent says it, and a cycle with every role's answer and the Risk Guard result. A trade without a result, a cycle without a data package, a rejected check, and a test cycle. That a file is an attachment in UTF-8 that nothing stores, and that the account page and the dashboard lead to it. That a file holds nothing of another user, whatever its address names, and that asking writes nothing: the test is marked for the eight tables that are read. That a visitor is sent to sign in. That neither file holds a secret, in any form that bytes are written in. That a row of Demo stays labeled as Demo when its agent is switched to Live. That a name which starts as a formula is written as words. That more rows than one part come out once each, latest first. And what the log says. |
+| `CsvExportTests` | Both files over HTTP, against the real database. The columns of each, and a row of each cell by cell: a trade as the trade list of its agent says it, and a cycle with every role's answer and the Risk Guard result. A trade without a result, a cycle without a data package, a rejected check, and a test cycle. That a file is an attachment in UTF-8 that nothing stores, and that the account page leads to it. That a file holds nothing of another user, whatever its address names, and that asking writes nothing: the test is marked for the eight tables that are read. That a visitor is sent to sign in. That neither file holds a secret, in any form that bytes are written in. That a row of Demo stays labeled as Demo when its agent is switched to Live. That a name which starts as a formula is written as words. That more rows than one part come out once each, latest first. And what the log says. |
 | `CsvTextTests` | The rule of a cell and of a line, with no database: quotes, the end of a line, what starts a formula, numbers under a culture that writes a comma, times, and names. |
 
 `AgentReportTests` and `CycleRecordTests` in `tests/Ecnanib.Tests/DecisionEngine` hold what a trade and a cycle say, by the rules that the files share with the screen.

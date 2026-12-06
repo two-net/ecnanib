@@ -6,7 +6,8 @@ namespace Ecnanib.Tests.DecisionEngine;
 /// The agent screen shows an equity curve, and the largest drawdown among its performance
 /// figures (FR-RPT-2). This is the one rule for what the recorded equity of an agent says: its
 /// largest drawdown, counted as the drawdown limit counts a drawdown (FR-RSK-8), and what of a
-/// long series is drawn. See docs/agent-screen.md.
+/// long series is drawn. And the one rule for the equity trade by trade: the capital, with the
+/// running sum of the net results of the closed trades. See docs/agent-screen.md.
 /// </summary>
 /// <remarks>
 /// The agent of these tests has a capital of 1000, unless a test says that its user changed it.
@@ -172,6 +173,45 @@ public class EquityCurveTests
         var curve = EquityCurves.Of(recorded);
 
         Assert.Equal(3, curve.Recorded);
+    }
+
+    [Fact]
+    public void The_equity_after_each_closed_trade_is_the_capital_with_the_running_sum_of_the_net_results()
+    {
+        // Three trades an hour apart: one that made 20, one that lost 10.7, and one that made nothing.
+        (DateTimeOffset ClosedAt, decimal NetResult)[] trades =
+        [
+            (Morning, 20m),
+            (Morning.AddHours(1), -10.7m),
+            (Morning.AddHours(2), 0m),
+        ];
+
+        // From a capital of 1000, a step for each trade, in the order they closed in.
+        Assert.Equal(
+            [
+                new TradePoint(Morning, NetResult: 20m, Equity: 1020m),
+                new TradePoint(Morning.AddHours(1), NetResult: -10.7m, Equity: 1009.3m),
+                new TradePoint(Morning.AddHours(2), NetResult: 0m, Equity: 1009.3m),
+            ],
+            TradeCurves.Of(capital: 1000m, earlier: 0m, trades));
+
+        // The trades before the first that is said are in where the line starts: they came to 150.
+        Assert.Equal([1170m, 1159.3m, 1159.3m], TradeCurves.Of(capital: 1000m, earlier: 150m, trades).Select(point => point.Equity));
+
+        // The capital is the one of now: another capital moves the whole line, and steps it nowhere.
+        Assert.Equal([520m, 509.3m, 509.3m], TradeCurves.Of(capital: 500m, earlier: 0m, trades).Select(point => point.Equity));
+
+        // An agent that closed nothing has no line. A line says as many trades as the curve of the recorded equity has points, at the most.
+        Assert.Empty(TradeCurves.Of(capital: 1000m, earlier: 0m, []));
+        Assert.Equal(EquityCurves.MostPoints, TradeCurves.MostPoints);
+    }
+
+    [Fact]
+    public void A_line_of_trades_that_cannot_be_added_up_says_nothing_and_fails_nothing()
+    {
+        (DateTimeOffset ClosedAt, decimal NetResult)[] trades = [(Morning, decimal.MaxValue), (Morning.AddHours(1), decimal.MaxValue)];
+
+        Assert.Empty(TradeCurves.Of(capital: 1000m, earlier: 0m, trades));
     }
 
     /// <summary>Recordings an hour apart from the morning, under a capital of 1000.</summary>

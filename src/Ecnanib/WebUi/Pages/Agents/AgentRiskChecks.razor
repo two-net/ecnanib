@@ -16,63 +16,74 @@
     a plan that opens a position says the size that the system computed for its order as well:
     its quantity, and on Futures its leverage (FR-RSK-5). The page
     has no form: nothing that is posted at it is taken, and nothing on it switches a rule off
-    (FR-RSK-3). An outcome is said as words, and does not rely on a colour. The badge of the mode
-    is under the heading, and each check says the mode it was made in (FR-UI-3, FR-BIN-11). A
-    check of a test cycle says that it is one: whatever its verdict, it led to no order (FR-CYC-12).
-    Its texts are in RiskCheckPages.
+    (FR-RSK-3). A verdict is said as a word, and an outcome by a mark that says it in words too:
+    neither relies on a colour. The badge of the mode stands beside the heading, and each check
+    says the mode it was made in (FR-UI-3, FR-BIN-11). A check of a test cycle says that it is
+    one: whatever its verdict, it led to no order (FR-CYC-12). Its texts are in RiskCheckPages.
 *@
 
 @if (_agent is not null && _history is not null)
 {
     <PageTitle>@RiskCheckPages.TitleOf(_agent.Name)</PageTitle>
 
-    <h1>@RiskCheckPages.TitleOf(_agent.Name)</h1>
+    <PageHead Sub="@RiskCheckPages.Explained">
+        <Crumb>
+            <a href="@WebUiModule.AgentsPath">@Screens.Agents.Name</a> / <a href="@WebUiModule.AgentStatePath(_agent.Id)">@_agent.Name</a>
+        </Crumb>
+        <Heading>
+            <div class="row">
+                <h1>@RiskCheckPages.TitleOf(_agent.Name)</h1>
+                <ModeBadge Mode="@_agent.Mode" />
+            </div>
+        </Heading>
+        <ChildContent>
+            <a class="btn" href="@WebUiModule.AgentCyclesPath(_agent.Id)">@CyclePages.Link</a>
+        </ChildContent>
+    </PageHead>
 
-    <p>@RiskCheckPages.ModeLabel <ModeBadge Mode="@_agent.Mode" /> @AgentPages.TradesIn(_agent.Mode)</p>
+    <div class="stack">
+        <div class="note">
+            <Icon Of="IconName.Info" />
+            <span>@RiskCheckPages.ReducingRiskExplained</span>
+        </div>
 
-    <p>@RiskCheckPages.Explained</p>
+        @if (_history.Checks.Count == 0)
+        {
+            <section class="panel">
+                <div class="empty">@RiskCheckPages.NoneYet</div>
+            </section>
+        }
+        else
+        {
+            <p class="fine">@(_history.Total > _history.Checks.Count ? RiskCheckPages.LatestListed(_history.Checks.Count, _history.Total) : RiskCheckPages.EveryListed)</p>
+        }
 
-    <p>@RiskCheckPages.ReducingRiskExplained</p>
+        @for (var index = 0; index < _history.Checks.Count; index++)
+        {
+            var check = _history.Checks[index];
+            var heading = $"check-{index + 1}-heading";
 
-    @if (_history.Checks.Count == 0)
-    {
-        <p>@RiskCheckPages.NoneYet</p>
-    }
-    else if (_history.Total > _history.Checks.Count)
-    {
-        <p>@RiskCheckPages.LatestListed(_history.Checks.Count, _history.Total)</p>
-    }
-    else
-    {
-        <p>@RiskCheckPages.EveryListed</p>
-    }
+            <section class="panel">
+                <div class="panel-h">
+                    <h2 id="@heading">@Times.At(check.ClosedAt): @RiskCheckPages.Describe(check.Action)</h2>
+                    <span class="@RiskCheckPages.ChipClassOf(check.Verdict)">@RiskCheckPages.Describe(check.Verdict)</span>
+                </div>
 
-    @for (var index = 0; index < _history.Checks.Count; index++)
-    {
-        var check = _history.Checks[index];
-        var heading = $"check-{index + 1}-heading";
+                <div class="panel-b stack g-10">
+                    <p>
+                        @RiskCheckPages.MadeIn <ModeBadge Mode="@check.Mode" />, @RiskCheckPages.ForCandle(Times.At(check.ClosedAt), check.Kind).
+                        @RiskCheckPages.Explain(check)
+                    </p>
 
-        <h2 id="@heading">@Times.At(check.ClosedAt): @RiskCheckPages.Describe(check.Action)</h2>
+                    @* Every rule with its outcome and why, and the size that the check computed. *@
+                    <RiskCheckRules Check="@check" LabelledBy="@heading" />
+                </div>
 
-        <p>
-            <strong class="guard-verdict">@RiskCheckPages.Describe(check.Verdict)</strong>, @RiskCheckPages.MadeIn <ModeBadge Mode="@check.Mode" />, @RiskCheckPages.ForCandle(Times.At(check.ClosedAt), check.Kind).
-            @RiskCheckPages.Explain(check)
-        </p>
-
-        @* The size that the check computed, and every rule with its outcome and why. *@
-        <RiskCheckRules Check="@check" LabelledBy="@heading" />
-
-        @* The cycle that the check was made in, with what its team was given and answered (FR-CYC-10). *@
-        <p><a href="@WebUiModule.AgentCyclePath(_agent.Id, check.CycleId)">@CyclePages.TimelineOfCheckLink</a></p>
-    }
-
-    <p><a href="@WebUiModule.AgentCyclesPath(_agent.Id)">@CyclePages.Link</a></p>
-
-    <p><a href="@WebUiModule.AgentStatePath(_agent.Id)">@RiskCheckPages.StateLink</a></p>
-
-    <p><a href="@WebUiModule.AgentPath(_agent.Id)">@RiskCheckPages.SettingsLink</a></p>
-
-    <p><a href="@WebUiModule.AgentsPath">@RiskCheckPages.BackToAgents</a></p>
+                @* The cycle that the check was made in, with what its team was given and answered (FR-CYC-10). *@
+                <p class="fine pf"><a href="@WebUiModule.AgentCyclePath(_agent.Id, check.CycleId)">@CyclePages.TimelineOfCheckLink</a></p>
+            </section>
+        }
+    </div>
 }
 
 @code {

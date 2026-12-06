@@ -247,7 +247,7 @@ public class CsvExportTests
     }
 
     [Fact]
-    public async Task Each_download_is_a_CSV_file_to_keep_that_no_browser_stores_and_the_account_page_and_the_dashboard_lead_to_it()
+    public async Task Each_download_is_a_CSV_file_to_keep_that_no_browser_stores_and_the_profile_of_the_account_leads_to_it()
     {
         using var application = Application();
         using var client = application.CreateClient();
@@ -276,16 +276,13 @@ public class CsvExportTests
             Assert.Equal($"{string.Join(',', columns)}\r\n", Encoding.UTF8.GetString(bytes[3..]));
         }
 
-        // Each as a download: the browser asks for the file once and does not try to show it as a page.
+        // Each as a download: the browser asks for the file once and does not try to show it as
+        // a page. The profile of the account, among the preferences, leads to both.
         var account = await client.PageAsync("/account");
-        var dashboard = await client.PageAsync(WebUiModule.DashboardPath);
 
-        foreach (var page in new[] { account, dashboard })
-        {
-            Assert.Contains("<a href=\"/export/trades\" download>Download your trades (CSV)</a>", page);
-            Assert.Contains("<a href=\"/export/decisions\" download>Download your decisions (CSV)</a>", page);
-            Assert.Contains("each row says whether it is of Demo or of Live", page);
-        }
+        Assert.Matches("<a [^>]*href=\"/export/trades\"[^>]* download[^>]*>Download your trades \\(CSV\\)</a>", account);
+        Assert.Matches("<a [^>]*href=\"/export/decisions\"[^>]* download[^>]*>Download your decisions \\(CSV\\)</a>", account);
+        Assert.Contains("each row says whether it is of Demo or of Live", account);
     }
 
     [Fact]

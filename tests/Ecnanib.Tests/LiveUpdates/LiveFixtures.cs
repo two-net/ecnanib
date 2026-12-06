@@ -1,5 +1,4 @@
 using System.Security.Claims;
-using System.Text.RegularExpressions;
 using Ecnanib.DecisionEngine;
 using Ecnanib.ExchangeGateway;
 using Ecnanib.Platform.LiveUpdates;
@@ -84,44 +83,6 @@ internal static class LiveFixtures
 
         await Wait.UntilAsync(() => first.Heard.Contains(Missed), "the application to listen to what its database says");
     }
-}
-
-/// <summary>
-/// The team at work as a page has it (FR-ANI-1): the cards of its roles, and the stages that
-/// the work was handed to. A test reads a page as a person does, with
-/// <see cref="Agents.AgentBrowser.Read"/>, before it asks.
-/// </summary>
-internal static partial class TeamPipeline
-{
-    /// <summary>The pipelines of a page, each as it is written: one for each cycle, or one of the team at rest.</summary>
-    public static IReadOnlyList<string> On(string page) => [.. Pipeline().Matches(page).Select(pipeline => pipeline.Value)];
-
-    /// <summary>
-    /// The cards of a pipeline, in the order that they are written in: the role, its model with
-    /// the provider, what the role does as the page says it, and as the stylesheet is told it.
-    /// </summary>
-    public static IReadOnlyList<(string Role, string Model, string State, string Class)> CardsOf(string pipeline) =>
-    [
-        .. Card().Matches(pipeline).Select(card => (
-            card.Groups["role"].Value.Trim(), card.Groups["model"].Value.Trim(), card.Groups["state"].Value.Trim(), card.Groups["class"].Value)),
-    ];
-
-    /// <summary>Whether the work was handed to each of the three stages of a pipeline: the first never says so.</summary>
-    public static IReadOnlyList<bool> HandedOf(string pipeline) =>
-        [.. Stage().Matches(pipeline).Select(stage => stage.Groups[1].Success)];
-
-    [GeneratedRegex("<ol class=\"team-pipeline\" aria-labelledby=\"team-heading\" data-moves>.*?</ol>", RegexOptions.Singleline)]
-    private static partial Regex Pipeline();
-
-    [GeneratedRegex(
-        "<div class=\"pipeline-role (?<class>role-[a-z]+)\" aria-atomic=\"true\">\\s*<span class=\"role-name\">(?<role>.*?)</span>\\s*" +
-        "<span class=\"role-model\">(?<model>.*?)</span>\\s*" +
-        "<span class=\"role-state\"><span class=\"role-marker\" aria-hidden=\"true\"></span>(?<state>.*?)</span>\\s*</div>",
-        RegexOptions.Singleline)]
-    private static partial Regex Card();
-
-    [GeneratedRegex("<li class=\"pipeline-stage( stage-handed)?\">")]
-    private static partial Regex Stage();
 }
 
 /// <summary>Stands for a page that follows what changes: it keeps what its feed asked of it.</summary>
@@ -325,6 +286,14 @@ internal sealed class Feeding : IDisposable
     }
 
     /// <summary>Opens the feed of a page of a user, as a page that is written does. It follows once the test says so.</summary>
+    /// <param name="connection">The connection of the page.</param>
+    /// <param name="page">The page.</param>
+    /// <param name="agentId">The agent that the page is of, or null for a page of every agent of its user.</param>
+    /// <param name="follows">The subjects that the page asks for itself again on.</param>
+    /// <param name="shows">The parts that are written to the page over its connection.</param>
+    /// <param name="since">What the page read at, in place of now.</param>
+    /// <param name="values">Whether the page values what its user holds.</param>
+    /// <param name="every">How often the page asks for itself again by the clock, in seconds, or zero for a page that does not.</param>
     public LiveFeed Open(
         ClaimsPrincipal connection,
         StandInPage page,
@@ -332,11 +301,22 @@ internal sealed class Feeding : IDisposable
         LiveSubject[]? follows = null,
         LiveShows shows = LiveShows.None,
         long? since = null,
-        bool values = false) =>
+        bool values = false,
+        int every = 0) =>
         Application.LiveFeeds.Open(
             connection,
             new LiveView(
-                agentId, follows ?? [], shows, Market.Spot, TradingMode.Demo, "BTCUSDT", "USDT", since ?? Signals.Mark(), page.Address, values),
+                agentId,
+                follows ?? [],
+                shows,
+                Market.Spot,
+                TradingMode.Demo,
+                "BTCUSDT",
+                "USDT",
+                since ?? Signals.Mark(),
+                page.Address,
+                values,
+                EverySeconds: every),
             page);
 
     /// <summary>A cycle that runs, at the steps that a test says, with every role of its team waiting.</summary>

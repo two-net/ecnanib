@@ -1,1743 +1,895 @@
-/* The themes (FR-THM-1 to FR-THM-5). A page is dark, light, or as the device is set, and its
-   first element says which: data-theme="dark", data-theme="light", or nothing. The server writes
-   that into the page, so the page is in its theme before anything of it is painted, and no script
-   has a part in it. A page that says nothing follows the device, and changes when the setting of
-   the device does: the browser does that by itself.
-
-   A colour below is that of the text around it, a colour of the system, one that brings its own
-   background and so reads on both, or one of the colours here. Each of these is said once, as a
-   light value and a dark one, and the browser takes the one of the theme: light-dark() follows
-   color-scheme. No rule asks the device what it is set to, because a user may have chosen
-   otherwise. Each value reads on the page of its theme with a contrast of 4.5 to 1 or more.
-   A line in one of them is first a line in the colour of the text, and then given its colour: a
-   browser that does not know light-dark() keeps the line. ThemeStyleTests holds the stylesheet
-   to all of this. See docs/themes.md. */
-:root {
-    color-scheme: light dark;
-
-    /* What is wrong, or at stake: the error of a form, and the line beside what a user is told. */
-    --danger: light-dark(#b3261e, #f2b8b5);
-
-    /* What a form warns of, and does not refuse: the line beside it. */
-    --warning: light-dark(#9a6700, #d4a72c);
-}
-
-:root[data-theme="light"] {
-    color-scheme: light;
-}
-
-:root[data-theme="dark"] {
-    color-scheme: dark;
-}
-
-/* The page (FR-UI-1). The text is in the typeface of the device and at its size, and a control is
-   in the typeface of the text around it, so a phone does not enlarge the page when a field is
-   typed in. The page is at least as tall as the screen, so its foot is at the bottom of a page
-   that says little. */
-
-html {
-    -webkit-text-size-adjust: 100%;
-    text-size-adjust: 100%;
-}
-
-body {
-    display: flex;
-    flex-direction: column;
-    min-height: 100vh;
-    min-height: 100dvh;
-    margin: 0;
-    font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-    line-height: 1.5;
-
-    /* The colours of the browser for a page and its text, said here: they are what a page has
-       when it says nothing, in the theme of the page. Said, they can be read off the page, by
-       a tool that measures the contrast of what the page shows (NFR-USA-1). */
-    background: Canvas;
-    color: CanvasText;
-}
-
-button, input, select, textarea {
-    font: inherit;
-}
-
-h1, h2, h3, h4 {
-    line-height: 1.25;
-}
-
-/* What has the focus of the keyboard (NFR-USA-1): a line around it, in the colour of the text
-   of its page, so it shows on a light page, on a dark one, and in a part that is light in both.
-   It is the same on every control, and two lines of the stylesheet take it away: from the
-   heading of a page and from its content, which take the focus when the page opens and when the
-   link past the bar is followed, and are no controls. AccessibilityStyleTests holds the
-   stylesheet to this. See docs/accessibility.md. */
-:focus-visible {
-    outline: 2px solid CanvasText;
-    outline-offset: 2px;
-}
-
-h1:focus {
-    outline: none;
-}
-
-/* What is read out and not shown: the name of a table whose heading above says the same, and
-   what a screen reader is told while a page is on its way. */
-.visually-hidden, .catalog-models caption, .track-records caption, .agents caption, .status-table caption {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-}
-
-/* Forms: one field under another, with its hint and its error below it. */
-.field {
-    margin-bottom: 1rem;
-    max-width: 28rem;
-}
-
-    .field > label {
-        display: block;
-        margin-bottom: 0.25rem;
-    }
-
-    .field > input:not([type=checkbox]) {
-        box-sizing: border-box;
-        width: 100%;
-    }
-
-    .field > input[type=checkbox] + label {
-        display: inline;
-    }
-
-form > button[type=submit] {
-    margin-top: 1rem;
-}
-
-/* One form under another, each with a button of its own, has room between the two: the theme
-   and what moves, on the page of the appearance. */
-form + form {
-    margin-top: 2rem;
-}
-
-.field-hint {
-    margin: 0.25rem 0 0;
-    opacity: 0.75;
-}
-
-.field-error, .form-error {
-    color: var(--danger);
-    margin: 0.25rem 0 0;
-}
-
-/* Two-factor authentication: the QR code for an authenticator app, the key to type in its place,
-   and the recovery codes. The codes are in a typeface that tells its letters and digits apart. */
-.qr-code {
-    display: block;
-    width: 12rem;
-    height: 12rem;
-    margin: 1rem 0;
-}
-
-.setup-key, .recovery-codes code {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: 1.1rem;
-    letter-spacing: 0.05em;
-}
-
-.setup-key {
-    overflow-wrap: anywhere;
-}
-
-.recovery-codes {
-    list-style: none;
-    padding: 0;
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr));
-    gap: 0.5rem 2rem;
-    max-width: 32rem;
-}
-
-/* A key is shown by its last four characters, wherever a page names one, in a typeface that
-   tells letters and digits apart and at the size of the text around it. */
-code {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: 1em;
-}
-
-/* The keys a user stored: one line for each place a key has, with what can be done about it. */
-.keys {
-    list-style: none;
-    padding: 0;
-}
-
-    /* The name in a column of its own, so that what is said about the key stays beside it
-       when it runs over more than one line. */
-    .keys > li {
-        display: grid;
-        grid-template-columns: 5rem 1fr;
-        gap: 0 1rem;
-        align-items: baseline;
-        padding: 0.5rem 0;
-    }
-
-    .keys > li > div {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 0.25rem 1rem;
-    }
-
-    /* The button that checks a key again, in line with the links beside it. */
-    .keys form {
-        margin: 0;
-    }
-
-    .keys form > button[type=submit] {
-        margin-top: 0;
-    }
-
-    /* What is said about a key that works from any address, on a line of its own. */
-    .keys .key-warning {
-        flex-basis: 100%;
-        margin: 0.25rem 0 0;
-    }
-
-/* The addresses that the service calls Binance from, each one whole, to be copied. */
-.outbound-addresses {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-}
-
-/* The catalog of models: a table for each provider. On a wide screen it fits, with what is long
-   in a cell on more than one line. It is not squeezed below a width that still reads well: on
-   a narrow screen it scrolls sideways by itself, and the page around it does not. */
-.catalog-models {
-    overflow-x: auto;
-    margin-bottom: 1.5rem;
-}
-
-    .catalog-models table {
-        border-collapse: collapse;
-        min-width: 60rem;
-    }
-
-    .catalog-models th, .catalog-models td {
-        padding: 0.25rem 1rem 0.25rem 0;
-        text-align: start;
-        vertical-align: baseline;
-    }
-
-    /* An identifier is in one piece, as it is typed. */
-    .catalog-models code {
-        white-space: nowrap;
-    }
-
-    /* The name of a model beside what is said about it, as a row's heading and at its weight. */
-    .catalog-models tbody th {
-        font-weight: 600;
-    }
-
-    .catalog-models tbody tr {
-        border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent);
-    }
-
-/* The track records of the experience screens: a table of records, which scrolls sideways by
-   itself on a narrow screen, as the catalog does. A figure is in one piece, with its unit. */
-.track-records {
-    overflow-x: auto;
-    margin-bottom: 1.5rem;
-}
-
-    .track-records table {
-        border-collapse: collapse;
-        min-width: 60rem;
-    }
-
-    .track-records th, .track-records td {
-        padding: 0.25rem 1rem 0.25rem 0;
-        text-align: start;
-        vertical-align: baseline;
-    }
-
-    .track-records tbody th {
-        font-weight: 600;
-    }
-
-    .track-records tbody tr {
-        border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent);
-    }
-
-/* The readings of the operator status screen: a table for each, as the catalog has one for each
-   provider. One with few columns is as wide as what it holds. One with many is not squeezed
-   below a width that still reads well, and scrolls sideways by itself on a narrow screen. */
-.status-table {
-    overflow-x: auto;
-    margin-bottom: 1.5rem;
-}
-
-    .status-table table {
-        border-collapse: collapse;
-    }
-
-    .status-table.status-wide table {
-        min-width: 60rem;
-    }
-
-    .status-table th, .status-table td {
-        padding: 0.25rem 1rem 0.25rem 0;
-        text-align: start;
-        vertical-align: baseline;
-    }
-
-    /* The name of a job or of a table is in one piece, as it is typed. */
-    .status-table code {
-        white-space: nowrap;
-    }
-
-    .status-table tbody th {
-        font-weight: 600;
-    }
-
-    .status-table tbody tr {
-        border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent);
-    }
-
-/* The filter of a track record: its choices side by side where there is room, and one under
-   another on a narrow screen, with the button that shows what was chosen after them. */
-.experience-filter {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-end;
-    gap: 0 1.5rem;
-}
-
-    .experience-filter > .field {
-        max-width: none;
-    }
-
-    .experience-filter > button[type=submit] {
-        margin: 0 0 1rem;
-    }
-
-/* The agents of a user: one table, which scrolls sideways by itself on a narrow screen, as the
-   catalog does. The last cell of a row holds what can be done with the agent, side by side. */
-.agents {
-    overflow-x: auto;
-    margin-bottom: 1.5rem;
-}
-
-    .agents table {
-        border-collapse: collapse;
-        min-width: 50rem;
-    }
-
-    .agents th, .agents td {
-        padding: 0.25rem 1rem 0.25rem 0;
-        text-align: start;
-        vertical-align: baseline;
-    }
-
-    .agents tbody th {
-        font-weight: 600;
-    }
-
-    .agents tbody tr {
-        border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent);
-    }
-
-    .agents td > form {
-        display: inline;
-        margin-inline-end: 0.75rem;
-    }
-
-        .agents td > form > button[type=submit] {
-            margin-top: 0;
-        }
-
-    /* What leads to another page of the agent, beside the buttons and apart from one another. */
-    .agents td > a {
-        display: inline-block;
-        margin-inline-end: 0.75rem;
-    }
-
-    /* The changes of the state of one agent: three columns, which need less room than the list. */
-    .agent-changes table {
-        min-width: 36rem;
-    }
-
-    /* The rules of one check of the Risk Guard: a name, an outcome, and why, which is a sentence. */
-    .risk-check-rules table {
-        min-width: 40rem;
-    }
-
-/* The outcome of a rule of the Risk Guard, and the verdict of a check (FR-RSK-9). Each is said as
-   words, so neither relies on a colour: what stands in the way of a plan is heavier, and a rule
-   that was not asked is lighter. */
-.rule-outcome {
-    white-space: nowrap;
-}
-
-.rule-failed, .rule-unknown {
-    font-weight: 600;
-}
-
-.rule-notapplied {
-    opacity: 0.75;
-}
-
-/* The cycles of one agent: a close, a kind, a mode, an outcome with what it means, and a link. */
-.agent-cycles table {
-    min-width: 50rem;
-}
-
-/* What started a cycle: the close of a candle, or its user, who ran it as a test (FR-CYC-12).
-   It is said as a word, so it does not rely on its look. A test cycle stands out by its weight. */
-.cycle-kind {
-    white-space: nowrap;
-}
-
-.cycle-kind-test {
-    font-weight: 600;
-}
-
-p.cycle-kind {
-    white-space: normal;
-    font-weight: 400;
-}
-
-/* How a cycle ended, how a call of a role ended, and what became of an order (FR-CYC-10). Each is
-   said as words, so none relies on a colour. */
-.cycle-outcome, .call-outcome, .order-status {
-    white-space: nowrap;
-}
-
-/* The timeline of one cycle: its entries one under another, in the order they happened, along a
-   line at the side. Each entry says its time first, in lighter text, and then what happened. */
-.timeline {
-    list-style: none;
-    margin: 0 0 1.5rem;
-    padding: 0;
-    border-inline-start: 2px solid color-mix(in srgb, currentColor 30%, transparent);
-}
-
-.timeline-entry {
-    padding: 0 0 1.25rem 1rem;
-}
-
-    .timeline-entry h2 {
-        margin: 0 0 0.5rem;
-        font-size: 1.125rem;
-    }
-
-    .timeline-entry .timeline-time {
-        margin: 0;
-        font-size: 0.875em;
-        opacity: 0.8;
-    }
-
-    /* The summary of a data package: a few columns of numbers, which need less room than the list. */
-    .timeline-entry .package-series table {
-        min-width: 30rem;
-    }
-
-/* The structured result of a role, on the timeline of a cycle and among the decisions on the
-   screen of an agent: the name of each field, and its value under it. What a model wrote may be
-   long, and may hold no place to break a line. */
-.role-result dt {
-    font-weight: 600;
-}
-
-.role-result dd {
-    margin: 0 0 0.25rem 1rem;
-    overflow-wrap: anywhere;
-}
-
-/* The parts of a page that are written over its connection as they change (FR-NTF-2): the cycles
-   of an agent that run, each with the steps that it has come to, and the position of an agent
-   with the price that it is valued at. Everything is said as words, so nothing relies on its
-   look: a step that is over is lighter, and the step that a cycle is at says "now". Nothing
-   of them moves, and nothing changes its size when a price changes: a number is as wide as its
-   digits. The team at work, above the steps of a cycle on the screen of an agent, is below. */
-.live-cycle, .live-position {
-    margin: 0 0 1.5rem;
-}
-
-    .live-cycle h2, .live-position h2 {
-        margin: 0 0 0.5rem;
-        font-size: 1.125rem;
-    }
-
-    .live-cycle p, .live-position p {
-        margin: 0 0 0.5rem;
-    }
-
-.cycle-steps {
-    margin: 0 0 0.5rem;
-    padding-inline-start: 1.5rem;
-}
-
-.cycle-step-done {
-    opacity: 0.8;
-}
-
-.live-price, .live-unrealized {
-    font-variant-numeric: tabular-nums;
-}
-
-/* What a part of a page says when it stopped following because of an error: it is no error of
-   a form, and the rest of the page is as it was written. */
-.live-stopped {
-    margin: 0 0 1rem;
-    padding-inline-start: 0.75rem;
-    border-inline-start: 2px solid color-mix(in srgb, currentColor 30%, transparent);
-}
-
-/* The form of an agent: a choice fills its field as an input does, the button that shows the
-   symbols of a market sits under the choice of the market, and the risk settings are one group. */
-.field > select {
-    box-sizing: border-box;
-    width: 100%;
-}
-
-.field > button[type=submit] {
-    margin-top: 0.5rem;
-}
-
-fieldset {
-    margin: 0 0 1rem;
-    max-width: 30rem;
-}
-
-.agent-states dt {
-    font-weight: 600;
-}
-
-.agent-states dd {
-    margin: 0 0 0.5rem;
-}
-
-/* The roles of an agent's team: each role is one field, with the choice of its provider and the
-   choice of its model one under the other, and one button under all four shows the models of
-   the providers that are chosen. */
-.agent-roles h2 {
-    font-size: 1rem;
-    margin: 0;
-}
-
-.agent-roles .field > label {
-    margin-top: 0.5rem;
-}
-
-.agent-role-blocks {
-    margin: 0.25rem 0 1rem;
-}
-
-/* What the service has to tell a user about an agent. It says so in words, under a heading of
-   its own, and is marked by a line at its side, as a warning of a form is. */
-.agent-notifications {
-    border-left: 0.25rem solid;
-    border-left-color: var(--danger);
-    list-style: none;
-    margin: 0 0 1rem;
-    padding-left: 0.75rem;
-}
-
-.agent-notifications > li + li {
-    margin-top: 0.5rem;
-}
-
-    /* The form that marks one as read, under what it says, and close to it. */
-    .agent-notifications > li > form {
-        margin: 0.25rem 0 0;
-    }
-
-        .agent-notifications > li > form > button[type=submit] {
-            margin-top: 0;
-        }
-
-/* The notifications of a user (FR-NTF-1): one under another, each set apart from the one above
-   it by a line. One that is not read says so in words, and is marked by a line at its side, as
-   on the page of its agent. What a notification says wraps, also a word that is longer than a
-   narrow screen is wide. */
-.notifications {
-    list-style: none;
-    margin: 1rem 0;
-    padding: 0;
-    max-width: 48rem;
-}
-
-.notification {
-    border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent);
-    padding: 0.5rem 0 0 0.75rem;
-    border-left: 0.25rem solid transparent;
-    overflow-wrap: anywhere;
-}
-
-    .notification > p {
-        margin: 0 0 0.5rem;
-    }
-
-.notification-unread {
-    border-left-color: var(--danger);
-}
-
-/* What a form warns of, and does not refuse. It says so in words, and is marked by a line at its
-   side, in the colour of a warning, which has a value for a light page and one for a dark one:
-   the text keeps the colour of the text around it. */
-.form-warning {
-    border-left: 0.25rem solid;
-    border-left-color: var(--warning);
-    margin: 0 0 1rem;
-    padding-left: 0.75rem;
-}
-
-/* The text of a prompt, as the service wrote it (FR-PRM-7): the line breaks it has are kept, a
-   long line wraps, and a line at its side sets it apart from what the page says about it. */
-.prompt-text {
-    border-left: 0.25rem solid color-mix(in srgb, currentColor 20%, transparent);
-    margin: 0 0 1.5rem;
-    padding-left: 0.75rem;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-}
-
-/* The lessons of a user (FR-EXP-8): one under another, each set apart from the one above it by
-   a line, with its four parts as a list of names and what each says. What a model wrote wraps,
-   also a word that is longer than a narrow screen is wide. */
-.lesson {
-    border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent);
-    margin: 0 0 1.5rem;
-    padding-top: 0.5rem;
-    max-width: 48rem;
-    overflow-wrap: anywhere;
-}
-
-    .lesson h2 {
-        font-size: 1.125rem;
-        margin: 0.5rem 0;
-    }
-
-    .lesson dt {
-        font-weight: 600;
-    }
-
-    .lesson dd {
-        margin: 0 0 0.5rem;
-    }
-
-/* What can be done with a lesson, side by side, and what leads to the next lessons. */
-.lesson-actions, .lesson-pages {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: 0.25rem 1rem;
-    margin-bottom: 1rem;
-}
-
-    /* A control is named after its lesson, which is long: on a narrow screen its name wraps
-       inside the button, and the page does not scroll sideways for it. */
-    .lesson-actions > form {
-        margin: 0;
-        min-width: 0;
-        max-width: 100%;
-    }
-
-        .lesson-actions > form > button[type=submit] {
-            margin-top: 0;
-            max-width: 100%;
-            white-space: normal;
-            text-align: start;
-        }
-
-/* The badge of the mode of an agent, wherever an agent is shown: Demo or Live (FR-UI-3). It says
-   the mode as a word, so it does not rely on its colour. Demo is an outline in the colour of the
-   text around it. Live is filled, in the red of an error, because real money is at stake: it
-   brings its own background, so it reads the same on a light page and on a dark one. */
-.mode-badge {
-    display: inline-block;
-    padding: 0 0.5em;
-    border: 1px solid currentColor;
-    border-radius: 0.25rem;
-    font-size: 0.875em;
-    font-weight: 600;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-    white-space: nowrap;
-}
-
-.mode-live {
-    background-color: #b3261e;
-    border-color: #b3261e;
-    color: #ffffff;
-}
-
-/* The dashboard (FR-RPT-1): a section for each mode, set apart from the one above it by a line,
-   so that what is of Live and what is of Demo are seen to be apart (FR-BIN-11). Each says its
-   mode with the badge, as a word. The figures of a mode stand side by side, and one under
-   another on a narrow screen. A number is as wide as its digits, so nothing moves when it
-   changes. A profit and a loss are told apart by their sign, and have no colour of their own
-   (FR-THM-5). */
-.dashboard-mode, .dashboard-account, .setup-checklist {
-    border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent);
-    margin: 1.5rem 0 0;
-    padding-top: 0.5rem;
-}
-
-/* The setup checklist of a first-time user, above the sections of the modes (FR-UI-4): its four
-   steps in their order, each with its number, its name, and what it says under it. A step says
-   that it is done as a word, and has no colour and no mark of its own for it (FR-THM-5). */
-.setup-steps {
-    margin: 0 0 1rem;
-    padding-inline-start: 1.5rem;
-}
-
-.setup-step {
-    margin: 0 0 0.75rem;
-}
-
-    /* The name of a step is in line with its number, at the size of the text. */
-    .setup-step h3 {
-        margin: 0 0 0.25rem;
-        font-size: 1rem;
-    }
-
-    .setup-step p, .setup-step form {
-        margin: 0 0 0.25rem;
-    }
-
-.dashboard-figures {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.5rem 2.5rem;
-    margin: 1rem 0 0.5rem;
-}
-
-    .dashboard-figures dt {
-        font-size: 0.875rem;
-    }
-
-    .dashboard-figures dd {
-        margin: 0;
-        font-size: 1.5rem;
-        font-weight: 600;
-        font-variant-numeric: tabular-nums;
-    }
-
-/* The open positions and the recent decisions of a mode: tables as the list of the agents is,
-   which scroll sideways by themselves on a narrow screen. The decisions need less room. */
-.dashboard-positions td {
-    font-variant-numeric: tabular-nums;
-}
-
-.dashboard-decisions table {
-    min-width: 30rem;
-}
-
-/* A card for each agent of a mode: as many side by side as fit, each at least as wide as its
-   longest line needs, and one under another on a narrow screen. A card is an outline in the
-   colour of the text around it, on a light page and on a dark one. */
-.agent-cards {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(18rem, 100%), 1fr));
-    gap: 1rem;
-    list-style: none;
-    margin: 0 0 1.5rem;
-    padding: 0;
-}
-
-.agent-card {
-    border: 1px solid color-mix(in srgb, currentColor 30%, transparent);
-    border-radius: 0.5rem;
-    padding: 0.75rem 1rem;
-    overflow-wrap: anywhere;
-}
-
-    .agent-card h4 {
-        margin: 0 0 0.25rem;
-        font-size: 1.125rem;
-    }
-
-    .agent-card p {
-        margin: 0 0 0.5rem;
-    }
-
-    .agent-card dl {
-        margin: 0 0 0.5rem;
-    }
-
-    /* What a card says of its agent, each on a line: its name, and beside it what it is, which
-       wraps in a column of its own when it is long. */
-    .agent-card dl > div {
-        display: grid;
-        grid-template-columns: 4.5rem 1fr;
-        gap: 0 0.5rem;
-    }
-
-    .agent-card dt {
-        font-weight: 600;
-    }
-
-    .agent-card dd {
-        margin: 0;
-        font-variant-numeric: tabular-nums;
-    }
-
-/* What leads from an alert to its agent, under what the alert says. */
-.agent-notifications > li > a {
-    display: block;
-    margin-top: 0.25rem;
-}
-
-/* The screen of an agent (FR-RPT-2): its performance figures, its equity curve, its trades,
-   and its decisions, each a part of the page of its state, set apart from the part above it
-   by a line. Its team is above them, at work as a pipeline: see below. Everything is said as words and numbers: a profit and a loss are told
-   apart by their sign, and nothing relies on a colour (FR-THM-5). A number is as wide as its
-   digits, so nothing moves when it changes. */
-.agent-performance, .agent-equity, .agent-trades, .agent-decisions {
-    border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent);
-    margin: 1.5rem 0 0;
-    padding-top: 0.5rem;
-}
-
-/* The team at work, as a pipeline (FR-ANI-1): the four roles as cards, in the order that they
-   work in. On a narrow screen the three stages are one under another, and from 48rem on they
-   are side by side: the two analysts, one above the other, then the Strategist, then the Risk
-   Manager. A card is an outline in the colour of the text around it, as the card of an agent
-   on the dashboard is, and says its role, its model with the provider, and what the role does
-   now, as a word. A name that is long wraps inside its card.
-
-   Nothing relies on a colour, or on what moves (FR-THM-5): the word says what a role does, and
-   the marker beside it differs by its shape. It is a faint ring while the role waits, a ring
-   around a dot while it works, a disc when it is done, and a ring around a cross when it has
-   failed. A card whose role works or has failed has a second outline, and the one of a role
-   that has failed is in the colour of what is wrong. No colour is written out here.
-
-   A line leads into the second and the third stage, in the room between the stages: faint
-   until the work is handed to the stage, and drawn through from then on. That is the hand-off.
-
-   What changes between two states is how far something shows and how large it is drawn, and
-   never where anything is or how much room it takes: so nothing around a card moves when its
-   role goes on. What moves by itself is at the end of this part, for a device that does not
-   ask for reduced motion. */
-.team-pipeline {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    gap: 1.5rem;
-    list-style: none;
-    margin: 0 0 1rem;
-    padding: 0;
-    max-width: 64rem;
-}
-
-.pipeline-stage {
-    position: relative;
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    min-width: 0;
-}
-
-/* The two analysts, which work at the same time: one above the other, at every width. */
-.pipeline-parallel {
-    display: grid;
-    gap: 0.5rem;
-    list-style: none;
-    margin: 0;
-    padding: 0;
-}
-
-.pipeline-role {
-    position: relative;
-    display: grid;
-    gap: 0.125rem;
-    padding: 0.5rem 0.75rem;
-    border: 1px solid color-mix(in srgb, currentColor 30%, transparent);
-    border-radius: 0.5rem;
-    overflow-wrap: anywhere;
-}
-
-    /* The second outline, over the first: of a role that works, and of one that has failed. */
-    .pipeline-role::after {
-        content: "";
-        position: absolute;
-        inset: -1px;
-        border: 2px solid currentColor;
-        border-radius: inherit;
-        opacity: 0;
-        pointer-events: none;
-    }
-
-.role-working::after, .role-failed::after {
-    opacity: 1;
-}
-
-.role-failed::after {
-    border-color: var(--danger);
-}
-
-.role-name {
-    font-weight: 600;
-}
-
-.role-model {
-    font-size: 0.875em;
-}
-
-.role-state {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-}
-
-.role-failed .role-state {
-    font-weight: 600;
-}
-
-/* The marker of what a role does: a ring, with a dot in it that is as large as the state says,
-   and a cross over it for a role that has failed. */
-.role-marker {
-    position: relative;
-    flex: none;
-    box-sizing: border-box;
-    width: 0.875em;
-    height: 0.875em;
-    border: 2px solid currentColor;
-    border-radius: 50%;
-}
-
-    .role-marker::before, .role-marker::after {
-        content: "";
-        position: absolute;
-        inset: 0;
-        opacity: 0;
-    }
-
-    .role-marker::before {
-        border-radius: 50%;
-        background: currentColor;
-        transform: scale(0.5);
-    }
-
-    /* Two bars that cross, turned by half a right angle. */
-    .role-marker::after {
-        background:
-            linear-gradient(currentColor, currentColor) center / 100% 2px no-repeat,
-            linear-gradient(currentColor, currentColor) center / 2px 100% no-repeat;
-        transform: rotate(45deg);
-    }
-
-.role-waiting .role-marker {
-    opacity: 0.5;
-}
-
-.role-working .role-marker::before {
-    opacity: 1;
-}
-
-/* As large as the ring, and over it: a disc. */
-.role-done .role-marker::before {
-    opacity: 1;
-    transform: scale(1.4);
-}
-
-.role-failed .role-marker::after {
-    opacity: 1;
-}
-
-/* The line into a stage after the first, in the room above the stage: the faint line that is
-   always there, and over it the line that is drawn through once the work is handed over, from
-   the stage before to this one. */
-.pipeline-stage + .pipeline-stage::before, .pipeline-stage + .pipeline-stage::after {
-    content: "";
-    position: absolute;
-    top: -1.5rem;
-    left: 1.5rem;
-    width: 2px;
-    height: 1.5rem;
-    background: currentColor;
-}
-
-.pipeline-stage + .pipeline-stage::before {
-    opacity: 0.25;
-}
-
-.pipeline-stage + .pipeline-stage::after {
-    transform: scaleY(0);
-    transform-origin: top;
-}
-
-.pipeline-stage + .pipeline-stage.stage-handed::after {
-    transform: none;
-}
-
-/* On a wide screen the stages are side by side, each as wide as the others, with the card of a
-   stage at the middle of its height, and the line into a stage is in the room at its left. */
-@media (min-width: 48rem) {
-    .team-pipeline {
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-        gap: 2.5rem;
-    }
-
-    .pipeline-stage + .pipeline-stage::before, .pipeline-stage + .pipeline-stage::after {
-        top: calc(50% - 1px);
-        left: -2.5rem;
-        width: 2.5rem;
-        height: 2px;
-    }
-
-    .pipeline-stage + .pipeline-stage::after {
-        transform: scaleX(0);
-        transform-origin: left;
-    }
-}
-
-/* What moves (FR-ANI-1), for a device that does not ask for reduced motion and an account that
-   did not reduce it: on any other, nothing here holds, and a role goes from one state to the
-   next at once (FR-ANI-4). Each rule says so of the page before it says what moves. A change
-   takes between 150 and 400 milliseconds. One thing moves for as long as its state lasts, the
-   dot of a role that works, which is a state that is live, and it comes and goes once in a
-   second and a half (FR-ANI-5). Only how far something shows and how large it is drawn are
-   changed, so the browser moves nothing else for it, and the dot stands still while its
-   pipeline is off the screen or its tab is in the background (FR-ANI-6). MotionStyleTests
-   holds the stylesheet to all of this. What moves on the other pages is at the end of this
-   file. See docs/motion.md. */
-@media (prefers-reduced-motion: no-preference) {
-    /* The hand-off: the line is drawn through, from the stage before to this one. */
-    :root:not([data-motion="reduced"]) .pipeline-stage + .pipeline-stage::after {
-        transition: transform 300ms ease-out;
-    }
-
-    :root:not([data-motion="reduced"]) .pipeline-role::after,
-    :root:not([data-motion="reduced"]) .role-marker,
-    :root:not([data-motion="reduced"]) .role-marker::before,
-    :root:not([data-motion="reduced"]) .role-marker::after {
-        transition: opacity 200ms ease-out, transform 200ms ease-out;
-    }
-
-    :root:not([data-motion="reduced"]) .role-working .role-marker::before {
-        animation: role-working 1.5s ease-in-out infinite;
-    }
-
-    /* While nobody sees it, it stands still. The script of the pages says when that is. On a
-       page that its user paused it stands still too: the page shows what was so when it was
-       written, and no state of it lasts (NFR-USA-1). */
-    :root:not([data-motion="reduced"])[data-hidden] .role-working .role-marker::before,
-    :root:not([data-motion="reduced"]) [data-offscreen] .role-working .role-marker::before,
-    :root:not([data-motion="reduced"]) [data-live="paused"] .role-working .role-marker::before {
-        animation-play-state: paused;
-    }
-
-    @keyframes role-working {
-        0%, 100% {
-            opacity: 1;
-            transform: scale(0.5);
-        }
-
-        50% {
-            opacity: 0.5;
-            transform: scale(0.9);
-        }
-    }
-}
-
-/* The team on the start page, as an illustration (FR-ANI-7): the pipeline above as it is once a
-   cycle has gone through it, each role with the provider whose model fills it on a new agent
-   and with its job. Every role is done and the work was handed to each stage, so the rules
-   above draw it: a disc beside each provider, and both lines drawn through. A caption under it
-   says the same in words. A provider is its name, as text: it has no logo and no colour of its
-   own here (NFR-LEG-4), and everything is in the colour of the text around it (FR-THM-5).
-
-   Two things are there for what moves, and neither is seen in the picture that stands still.
-   The marker has the dot of a role that works in place of the cross, over its disc and in the
-   colour of the disc. And a card has the second outline of a role that works as an element of
-   its own, at its start: the outline shows as far as the element and what is drawn in it both
-   show, so it can come once and go once. What moves is below, for a device that does not ask
-   for reduced motion. */
-.team-illustration {
-    margin: 1.5rem 0;
-}
-
-    .team-illustration .team-pipeline {
-        margin-bottom: 0.5rem;
-    }
-
-    .team-illustration figcaption {
-        max-width: 75ch;
-    }
-
-.role-job {
-    font-size: 0.875em;
-}
-
-.team-illustration .role-marker::after {
-    border-radius: 50%;
-    background: currentColor;
-    opacity: 1;
-    transform: scale(0.5);
-}
-
-.role-turn {
-    position: absolute;
-    inset: -1px;
-    border-radius: inherit;
-    pointer-events: none;
-}
-
-    .role-turn::before {
-        content: "";
-        position: absolute;
-        inset: 0;
-        border: 2px solid currentColor;
-        border-radius: inherit;
-        opacity: 0;
-    }
-
-/* What moves of it (FR-ANI-7), for a device that does not ask for reduced motion and an account
-   that did not reduce it: on any other the picture stands still, as it is drawn above
-   (FR-ANI-4). It is played once, as one cycle, and never again by itself: it is of no state
-   that is live (FR-ANI-5). The two analysts take up their work at the same time and are done,
-   the work is handed to the Strategist, who works and is done, and then to the Risk Manager.
-
-   Each step is a change of 150 to 400 milliseconds, and waits until the step before it is
-   over: the first until the page has faded in. A step says what a part comes from and never
-   what it goes to, and holds that until its turn, so the run ends as the picture that stands
-   still. Only how far something shows and how large it is drawn are changed (FR-ANI-6).
-
-   While nobody sees it, it stands still: the script of the pages says when its figure is off
-   the screen and when the tab is in the background, the figure says so to its parts by a
-   property, and each step takes whether it plays from that. A step says so after its
-   animation, which would have it play otherwise. So a figure below the first screen is played
-   when it is scrolled to. MotionStyleTests holds the stylesheet to all of this. See
-   docs/motion.md. */
-@media (prefers-reduced-motion: no-preference) {
-    /* The two analysts take up their work: a dot in the ring, and the second outline of a card. */
-    :root:not([data-motion="reduced"]) .team-illustration .pipeline-stage:nth-child(1) .role-marker::after,
-    :root:not([data-motion="reduced"]) .team-illustration .pipeline-stage:nth-child(1) .role-turn {
-        animation: shows 200ms ease-out 400ms backwards;
-        animation-play-state: var(--team-run, running);
-    }
-
-    /* They are done: the disc grows from under the dot, and the second outline goes. */
-    :root:not([data-motion="reduced"]) .team-illustration .pipeline-stage:nth-child(1) .role-marker::before {
-        animation: grows 200ms ease-out 1200ms backwards;
-        animation-play-state: var(--team-run, running);
-    }
-
-    :root:not([data-motion="reduced"]) .team-illustration .pipeline-stage:nth-child(1) .role-turn::before {
-        animation: rests 200ms ease-out 1200ms backwards;
-        animation-play-state: var(--team-run, running);
-    }
-
-    /* The work is handed to the Strategist: the line is drawn through, from the analysts. */
-    :root:not([data-motion="reduced"]) .team-illustration .pipeline-stage:nth-child(2)::after {
-        animation: grows 300ms ease-out 1400ms backwards;
-        animation-play-state: var(--team-run, running);
-    }
-
-    :root:not([data-motion="reduced"]) .team-illustration .pipeline-stage:nth-child(2) .role-marker::after,
-    :root:not([data-motion="reduced"]) .team-illustration .pipeline-stage:nth-child(2) .role-turn {
-        animation: shows 200ms ease-out 1700ms backwards;
-        animation-play-state: var(--team-run, running);
-    }
-
-    :root:not([data-motion="reduced"]) .team-illustration .pipeline-stage:nth-child(2) .role-marker::before {
-        animation: grows 200ms ease-out 2500ms backwards;
-        animation-play-state: var(--team-run, running);
-    }
-
-    :root:not([data-motion="reduced"]) .team-illustration .pipeline-stage:nth-child(2) .role-turn::before {
-        animation: rests 200ms ease-out 2500ms backwards;
-        animation-play-state: var(--team-run, running);
-    }
-
-    /* And to the Risk Manager. */
-    :root:not([data-motion="reduced"]) .team-illustration .pipeline-stage:nth-child(3)::after {
-        animation: grows 300ms ease-out 2700ms backwards;
-        animation-play-state: var(--team-run, running);
-    }
-
-    :root:not([data-motion="reduced"]) .team-illustration .pipeline-stage:nth-child(3) .role-marker::after,
-    :root:not([data-motion="reduced"]) .team-illustration .pipeline-stage:nth-child(3) .role-turn {
-        animation: shows 200ms ease-out 3000ms backwards;
-        animation-play-state: var(--team-run, running);
-    }
-
-    :root:not([data-motion="reduced"]) .team-illustration .pipeline-stage:nth-child(3) .role-marker::before {
-        animation: grows 200ms ease-out 3800ms backwards;
-        animation-play-state: var(--team-run, running);
-    }
-
-    :root:not([data-motion="reduced"]) .team-illustration .pipeline-stage:nth-child(3) .role-turn::before {
-        animation: rests 200ms ease-out 3800ms backwards;
-        animation-play-state: var(--team-run, running);
-    }
-
-    /* While nobody sees it, it stands still. The script of the pages says when that is. */
-    :root:not([data-motion="reduced"])[data-hidden] .team-illustration,
-    :root:not([data-motion="reduced"]) .team-illustration[data-offscreen] {
-        --team-run: paused;
-    }
-
-    /* A disc, and a line, from nothing. Where it grows from is said with what it is. */
-    @keyframes grows {
-        from {
-            transform: scale(0);
-        }
-    }
-
-    /* The second outline of a card, which showed while its role worked. */
-    @keyframes rests {
-        from {
-            opacity: 1;
-        }
-    }
-}
-
-/* The figures of an agent stand side by side as those of the dashboard do. There are more of
-   them, so each is a little smaller. */
-.agent-figures dd {
-    font-size: 1.25rem;
-}
-
-/* The equity curve: a picture that is drawn on the server, as wide as the page and of one
-   height, with what it shows said in words under it. Its line is in the colour of the text
-   around it, so it reads the same on a light page and on a dark one, and is as thick whatever
-   the width of the page. The dashed line is the capital of the agent, lighter than the curve. */
-.equity-curve {
-    margin: 0 0 1rem;
-}
-
-.equity-chart {
-    display: block;
-    width: 100%;
-    height: 12rem;
-    border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
-    border-radius: 0.25rem;
-}
-
-.equity-line {
-    fill: none;
-    stroke: currentColor;
-    stroke-width: 2;
-    stroke-linejoin: round;
-    vector-effect: non-scaling-stroke;
-}
-
-.equity-capital {
-    stroke: color-mix(in srgb, currentColor 50%, transparent);
-    stroke-width: 1;
-    stroke-dasharray: 6 4;
-    vector-effect: non-scaling-stroke;
-}
-
-.equity-curve figcaption {
-    margin-top: 0.5rem;
-    font-variant-numeric: tabular-nums;
-}
-
-/* The trades of an agent: a table as the list of the agents is, with more columns, which
-   scrolls sideways by itself. */
-.agent-trade-list table {
-    min-width: 90rem;
-}
-
-.agent-trade-list td {
-    font-variant-numeric: tabular-nums;
-}
-
-/* The decisions of an agent: one under another along a line at the side, as the entries of a
-   timeline are. Each says the close of its candle first, and then what each role answered and
-   what the Risk Guard made of the plan. */
-.decision {
-    margin: 0 0 1.5rem;
-    padding: 0 0 0.25rem 1rem;
-    border-inline-start: 2px solid color-mix(in srgb, currentColor 30%, transparent);
-}
-
-    .decision h3 {
-        margin: 0 0 0.5rem;
-        font-size: 1.125rem;
-    }
-
-    .decision h4 {
-        margin: 1rem 0 0.5rem;
-        font-size: 1rem;
-    }
-
-    .decision p {
-        margin: 0 0 0.5rem;
-    }
-
-.decision-orders {
-    margin: 0 0 0.5rem;
-    padding-inline-start: 1.5rem;
-}
-
-/* What happens to an open position when its agent is stopped: one choice under another, each
-   with what it means below it. */
-.choice {
-    margin-bottom: 0.75rem;
-}
-
-    .choice > label {
-        display: inline;
-    }
-
-/* The frame of every page (FR-UI-1, FR-UI-2): the bar at the top, the content, and the foot. It
-   has one width at which it changes, 48rem. Below it the screen is narrow, as of a phone, and
-   from it on the screen is wide. Nothing of it is as wide as a number of pixels says: what does
-   not fit goes to the next line whole, and a table scrolls sideways by itself, so the page
-   itself never does. */
-
-/* The link past the bar, which is the first link of a page. It is out of sight until it has the
-   focus, and then in the corner, over the bar. */
-.skip-link {
-    position: absolute;
-    top: -10rem;
-    left: 0.5rem;
-    z-index: 10;
-    padding: 0.5rem 0.75rem;
-    border: 2px solid currentColor;
-    border-radius: 0.25rem;
-    background: Canvas;
-    color: CanvasText;
-}
-
-    .skip-link:focus {
-        top: 0.5rem;
-    }
-
-/* The bar: the name of the service, which leads to the start page, and beside it what a visitor
-   or a user is led to. Its links are in the colour of the text, because the bar says what they
-   are. The link to the page that is open, or to the screen that the page is a part of, is
-   heavier and underlined: it is told by more than a colour, and a screen reader is told too. */
-.site-bar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.25rem 1rem;
-    padding: 0.5rem 1rem;
-    border-bottom: 1px solid color-mix(in srgb, currentColor 20%, transparent);
-}
-
-    .site-bar a, .settings-nav a {
-        display: block;
-        padding: 0.5rem 0;
-        color: inherit;
-        text-decoration: none;
-    }
-
-        .site-bar a:hover, .settings-nav a:hover {
-            text-decoration: underline;
-        }
-
-        .site-bar a[aria-current], .settings-nav a[aria-current], .site-footer a[aria-current] {
-            font-weight: 600;
-            text-decoration: underline;
-            text-decoration-thickness: 2px;
-            text-underline-offset: 0.3em;
-        }
-
-    .site-bar .site-name {
-        margin-inline-end: auto;
-        font-size: 1.125rem;
-        font-weight: 700;
-    }
-
-/* What opens and closes who is signed in and the navigation on a narrow screen: an element that
-   the browser opens and closes by itself, also by keyboard, and of which it says to a screen
-   reader whether it is open. No script does. What opens it is as tall as a finger needs. In a
-   browser that cannot lay out what such an element holds, it is a line of its own under the bar
-   at every width, and opens there. */
-.site-menu {
-    flex-basis: 100%;
-}
-
-    .site-menu > summary {
-        padding: 0.5rem 0.75rem;
-        /* The line around it is half the colour of the text, which reads on the page of each
-           theme with a contrast of 3 to 1 or more: AccessibilityStyleTests computes it. */
-        border: 1px solid color-mix(in srgb, currentColor 50%, transparent);
-        border-radius: 0.25rem;
-        cursor: pointer;
-        user-select: none;
-    }
-
-/* Who is signed in, with the button that signs them out. An address that is long wraps. */
-.site-user {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.25rem 1rem;
-    min-width: 0;
-}
-
-    .site-user > span {
-        min-width: 0;
-        overflow-wrap: anywhere;
-    }
-
-    .site-user form {
-        margin: 0;
-    }
-
-        .site-user form > button[type=submit] {
-            margin-top: 0;
-        }
-
-/* The navigation of the bar, and that of the settings above a page of the settings: links side
-   by side, which go to the next line whole where they do not fit. */
-.site-nav ul, .settings-nav ul, .site-footer ul {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0 1.25rem;
-    margin: 0;
-    padding: 0;
-    list-style: none;
-}
-
-.settings-nav {
-    margin: 0 0 1rem;
-    border-bottom: 1px solid color-mix(in srgb, currentColor 20%, transparent);
-}
-
-/* The banner that announces maintenance, under the bar of every page (NFR-REL-6). It says so in
-   words, and is marked by a line at its side in the colour of a warning, which has a value for
-   a light page and one for a dark one: the text keeps the colour of the text around it. */
-.site-notice {
-    padding: 0.5rem 1rem;
-    border-bottom: 1px solid color-mix(in srgb, currentColor 20%, transparent);
-    border-inline-start: 0.25rem solid var(--warning);
-    overflow-wrap: break-word;
-}
-
-    .site-notice > p {
-        max-width: 75ch;
-        margin: 0;
-    }
-
-/* The content of a page. A paragraph is no wider than reads well, and a table is as wide as the
-   page lets it be. A word that is longer than a narrow screen is wide breaks. The content takes
-   the focus from the link past the bar, and shows no outline for it: nothing is done there. */
-main {
-    flex: 1 0 auto;
-    padding: 1rem 1rem 2rem;
-    overflow-wrap: break-word;
-}
-
-    main:focus {
-        outline: none;
-    }
-
-    main p {
-        max-width: 75ch;
-    }
-
-/* The foot of every page: the legal documents, in smaller text, each as tall as a finger needs,
-   and under them the sentence that says whose service this is (NFR-LEG-4), in the colour of the
-   text around it and no wider than reads well. */
-.site-footer {
-    padding: 0.5rem 1rem;
-    border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent);
-    font-size: 0.875rem;
-    overflow-wrap: break-word;
-}
-
-    .site-footer a {
-        display: block;
-        padding: 0.5rem 0;
-    }
-
-    .site-independence {
-        max-width: 75ch;
-        margin: 0.5rem 0;
-    }
-
-/* What a page that follows what changes says of itself under its heading, with the link that
-   pauses it, and on a paused page with the link that has it follow again (NFR-USA-1): one line
-   where there is room, in smaller text, set apart from what the page is about. */
-.live-pause {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.25rem 1rem;
-    font-size: 0.875rem;
-}
-
-/* The notice before a session ends (NFR-USA-1): a dialog of the page of a user, which the
-   script of the session shows shortly before, and which no page shows otherwise. It is in the
-   colours of the page, so it is dark on a dark page, with a line around it in the colour of its
-   text. It is as wide as it reads well, and never wider than a narrow screen, so the page does
-   not scroll sideways under it. Its two buttons stand side by side where there is room, and
-   one under the other where there is not. See docs/accounts.md. */
-#session-warning {
-    box-sizing: border-box;
-    width: min(32rem, 100% - 2rem);
-    padding: 1.5rem;
-    border: 2px solid currentColor;
-    border-radius: 0.5rem;
-    background: Canvas;
-    color: CanvasText;
-}
-
-    #session-warning::backdrop {
-        background: color-mix(in srgb, CanvasText 40%, transparent);
-    }
-
-    #session-warning p {
-        margin: 0 0 1rem;
-    }
-
-    #session-warning .session-title {
-        font-size: 1.125rem;
-        font-weight: 700;
-    }
-
-.session-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.5rem 1rem;
-}
-
-/* A browser that can lay out what the menu holds, which every browser of today can. The menu
-   itself takes no room in the bar: what opens it stands in the bar, after the link to the
-   notifications, and what it holds is laid out by the bar. */
-@supports selector(::details-content) {
-    .site-menu {
-        display: contents;
-    }
-
-    /* On a narrow screen the bar of a user is the name of the service, the link to the
-       notifications, and the menu. While the menu is open, who is signed in and the navigation
-       are under the bar, as wide as the screen. Closed, they take no room. A visitor has two
-       links and no menu: they stay in the bar. */
-    .site-menu::details-content {
-        display: block;
-        flex-basis: 100%;
-    }
-
-    .site-menu:not([open])::details-content {
-        display: none;
-    }
-
-    /* On a wide screen there is no menu. What it holds always shows, whether it is open or not,
-       as parts of the bar: who is signed in stands in the bar, and the navigation is a line of
-       its own under it. */
-    @media (min-width: 48rem) {
-        .site-menu > summary {
-            display: none;
-        }
-
-        .site-menu::details-content,
-        .site-menu:not([open])::details-content {
-            display: contents;
-            content-visibility: visible;
-        }
-
-        .site-menu > .site-nav {
-            flex-basis: 100%;
-        }
-    }
-}
-
-/* On a narrow screen, who is signed in is a line with the button that signs out at its end, and
-   the links of the navigation are one under another, each as tall as a finger needs. */
-@media not all and (min-width: 48rem) {
-    .site-menu > .site-user {
-        justify-content: space-between;
-        padding: 0.5rem 0;
-        border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent);
-    }
-
-    .site-menu > .site-nav ul {
-        display: block;
-    }
-
-    .site-menu > .site-nav li {
-        border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent);
-    }
-
-    .site-menu > .site-nav a {
-        padding: 0.625rem 0;
-    }
-}
-
-/* On a wide screen the page has more room at its sides. */
-@media (min-width: 48rem) {
-    .site-bar, .site-notice, .site-footer {
-        padding-inline: 1.5rem;
-    }
-
-    main {
-        padding-inline: 1.5rem;
-    }
-}
-
-/* What moves on every page (FR-ANI-2 to FR-ANI-6): a figure that counts to its new value, the
-   equity curve that unfolds, a page that fades in, a state that changed, an item that entered
-   a list, and the dialog that rejoins the server. The team at work has its own part above.
-
-   The stylesheet says what moves and for how long, and the script of the pages, motion.js,
-   says when: it names a state on an element, and reads the two times that it needs from here.
-   It holds no look and no time of its own. A page without the script shows everything at
-   once, and nothing here waits for the script to be seen. See docs/motion.md. */
-
-/* How long a page that was asked for may be on its way before the content shows its
-   placeholder, and how long the placeholder stays at the most: a page that never comes gives
-   the content back. They are times and nothing that moves, so they hold for every device. */
-:root {
-    --loading-after: 250ms;
-    --loading-longest: 8s;
-}
-
-/* A figure that counts is as wide as its digits at every step, so nothing beside it moves. */
-data.figure {
-    font-variant-numeric: tabular-nums;
-}
-
-/* The placeholder of the content (FR-ANI-3), while a page that was asked for is on its way for
-   longer than that: bars where a heading and its lines will be, in the colour of the text and
-   faint. What the content held keeps its room and is not shown, so nothing shifts when the
-   placeholder comes and when the page does (FR-ANI-6). The bar and the foot stay as they are. */
-main[aria-busy="true"] {
-    position: relative;
-}
-
-    main[aria-busy="true"] > * {
-        visibility: hidden;
-    }
-
-    main[aria-busy="true"]::before {
-        content: "";
-        position: absolute;
-        inset: 1rem 1rem auto;
-        max-width: 75ch;
-        height: 9rem;
-        background:
-            linear-gradient(currentColor, currentColor) 0 0 / 40% 2rem no-repeat,
-            linear-gradient(currentColor, currentColor) 0 3.5rem / 100% 1rem no-repeat,
-            linear-gradient(currentColor, currentColor) 0 5.5rem / 100% 1rem no-repeat,
-            linear-gradient(currentColor, currentColor) 0 7.5rem / 70% 1rem no-repeat;
-        border-radius: 0.25rem;
-        opacity: 0.15;
-    }
-
-/* On a wide screen it is as far from the sides as the content is. */
-@media (min-width: 48rem) {
-    main[aria-busy="true"]::before {
-        inset-inline: 1.5rem;
-    }
-}
-
-/* What moves, for a device that does not ask for reduced motion and an account that did not
-   reduce it (FR-ANI-4): on any other nothing here holds, and every change shows at once. A
-   change takes between 150 and 400 milliseconds, and what moves for as long as its state lasts
-   are the rings of the dialog, while the server is being rejoined (FR-ANI-5). Only how far
-   something shows and how large it is drawn are changed (FR-ANI-6). Nothing that moves takes a
-   click or a key from what is under it. MotionStyleTests holds the stylesheet to all of this. */
-@media (prefers-reduced-motion: no-preference) {
-    /* How long a figure counts from its old value to its new one. The script reads it, and
-       writes the new value at once where it finds none. */
-    :root:not([data-motion="reduced"]) {
-        --figure-change: 300ms;
-    }
-
-    /* A page fades in as it is shown. The script has it do so again when the browser goes to
-       another page without leaving the one that it is. */
-    :root:not([data-motion="reduced"]) main {
-        animation: shows 200ms ease-out;
-    }
-
-    /* What changed, which the script marks for as long as this takes: the state of an agent. */
-    :root:not([data-motion="reduced"]) [data-changed] {
-        animation: shows 200ms ease-out;
-    }
-
-    /* An item that entered a list, which the script marks by the key of the item. */
-    :root:not([data-motion="reduced"]) [data-entered] {
-        animation: enters 200ms ease-out;
-    }
-
-    /* The equity curve unfolds from its first value as it is shown, and again when the script
-       says that a value was recorded. */
-    :root:not([data-motion="reduced"]) .equity-line {
-        animation: unfolds 400ms ease-out;
-    }
-
-    /* The placeholder fades in, and is gone at once when the page is there. */
-    :root:not([data-motion="reduced"]) main[aria-busy="true"]::before {
-        animation: shows 200ms ease-out;
-    }
-
-    /* The dialog that rejoins the server rises as it opens, over a page that dims, and closes
-       at once. It waits for as long again before it rises, as it did before, so a connection
-       that is back at once shows no dialog. Its look is beside its component. */
-    :root:not([data-motion="reduced"]) #components-reconnect-modal[open] {
-        animation: dialog-opens 300ms ease-out 300ms both;
-    }
-
-    :root:not([data-motion="reduced"]) #components-reconnect-modal[open]::backdrop {
-        animation: shows 200ms ease-out;
-    }
-
-    :root:not([data-motion="reduced"]) .components-rejoining-animation div {
-        animation: rejoining 1.5s cubic-bezier(0, 0.2, 0.8, 1) infinite;
-    }
-
-    :root:not([data-motion="reduced"]) .components-rejoining-animation div:nth-child(2) {
-        animation-delay: -0.5s;
-    }
-
-    :root:not([data-motion="reduced"])[data-hidden] .components-rejoining-animation div {
-        animation-play-state: paused;
-    }
-
-    /* How the script has something move again: it stands still for a moment, and then moves
-       as it did when it was first shown. */
-    :root:not([data-motion="reduced"]) main[data-still],
-    :root:not([data-motion="reduced"]) [data-still] .equity-line {
-        animation: none;
-    }
-
-    @keyframes shows {
-        from {
-            opacity: 0;
-        }
-    }
-
-    @keyframes enters {
-        from {
-            opacity: 0;
-            transform: translateY(-0.25rem);
-        }
-    }
-
-    @keyframes unfolds {
-        from {
-            opacity: 0;
-            transform: scaleX(0);
-        }
-    }
-
-    @keyframes dialog-opens {
-        from {
-            opacity: 0;
-            transform: translateY(1rem) scale(0.95);
-        }
-    }
-
-    @keyframes rejoining {
-        0% {
-            opacity: 0;
-            transform: scale(0);
-        }
-
-        5% {
-            opacity: 1;
-            transform: scale(0);
-        }
-
-        100% {
-            opacity: 0;
-            transform: scale(1);
-        }
-    }
-}
+/* The look of every page. See docs/layout.md, docs/themes.md, and docs/motion.md.
+
+   Its first part is the stylesheet of the reference design, as that has it: a top bar, a status
+   strip with the price ticker, then dense panels. The terminal chrome stays quiet; the desk, six
+   stations joined by a wire, is the one loud element. Its second part, from "Beyond the
+   reference" on, is what the pages need besides: what the reference wrote as a style of one
+   element, which a page may not carry (NFR-SEC-4), and the pages that the reference has not. */
+
+/* Barlow and Barlow Semi Condensed, Copyright The Barlow Project Authors; JetBrains Mono, Copyright The JetBrains Mono Project Authors. SIL Open Font License 1.1 (https://openfontlicense.org). Files of this site: see docs/dependencies.md. */
+@font-face{font-family:"Barlow";font-style:normal;font-weight:400;font-display:swap;src:url(fonts/barlow-400.woff2) format("woff2")}
+@font-face{font-family:"Barlow";font-style:normal;font-weight:500;font-display:swap;src:url(fonts/barlow-500.woff2) format("woff2")}
+@font-face{font-family:"Barlow";font-style:normal;font-weight:600;font-display:swap;src:url(fonts/barlow-600.woff2) format("woff2")}
+@font-face{font-family:"Barlow Semi Condensed";font-style:normal;font-weight:600;font-display:swap;src:url(fonts/barlow-semi-condensed-600.woff2) format("woff2")}
+@font-face{font-family:"JetBrains Mono";font-style:normal;font-weight:400;font-display:swap;src:url(fonts/jetbrains-mono-400.woff2) format("woff2")}
+@font-face{font-family:"JetBrains Mono";font-style:normal;font-weight:500;font-display:swap;src:url(fonts/jetbrains-mono-500.woff2) format("woff2")}
+:root{--page:#EDF0F4;--surface:#FBFCFD;--surface-2:#F2F4F8;--surface-3:#E4E8EF;--ink:#0F1A2B;--ink-2:#46526A;--muted:#606B82;--line:#D8DEE8;--line-2:#C2CAD8;
+--accent:#1F55D0;--accent-fill:#1F55D0;--on-accent:#FFFFFF;--accent-soft:#E3EBFB;
+--good:#0CA30C;--good-text:#006300;--good-soft:#E1F3E1;--warn:#FAB219;--warn-text:#7A5200;--warn-soft:#FCEFCB;--serious:#EC835A;--bad:#D03B3B;--bad-text:#B42A2A;--bad-soft:#FAE4E4;
+--s1:#2A78D6;--s2:#EB6834;--p-claude:#EB6834;--p-gemini:#2A78D6;--p-gpt:#1BAF7A;--p-grok:#46526A;
+--paper:#FFFFFF;--paper-ink:#16233A;--stamp:#2B47B8;--grid:rgba(15,26,43,.045);--shadow-c:rgba(15,26,43,.16);--scrim:rgba(15,26,43,.42);--tip-bg:#0F1A2B;--tip-ink:#F4F6FA;}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--page:#0B111C;--surface:#121A29;--surface-2:#172133;--surface-3:#1F2A40;--ink:#E9EEF7;--ink-2:#B4BFD3;--muted:#8492AB;--line:#232F47;--line-2:#34425F;
+--accent:#8AB0FF;--accent-fill:#2F66E0;--on-accent:#FFFFFF;--accent-soft:#1A2B50;
+--good:#0CA30C;--good-text:#35C235;--good-soft:#10301A;--warn:#FAB219;--warn-text:#FAB219;--warn-soft:#3A2C0C;--serious:#EC835A;--bad:#D03B3B;--bad-text:#F07878;--bad-soft:#3A161B;
+--s1:#3987E5;--s2:#D95926;--p-claude:#D95926;--p-gemini:#3987E5;--p-gpt:#199E70;--p-grok:#B4BFD3;
+--paper:#1C2740;--paper-ink:#E9EEF7;--stamp:#8FA6FF;--grid:rgba(233,238,247,.04);--shadow-c:rgba(0,0,0,.5);--scrim:rgba(3,6,12,.62);--tip-bg:#E9EEF7;--tip-ink:#0F1A2B;color-scheme:dark}}
+:root[data-theme="dark"]{--page:#0B111C;--surface:#121A29;--surface-2:#172133;--surface-3:#1F2A40;--ink:#E9EEF7;--ink-2:#B4BFD3;--muted:#8492AB;--line:#232F47;--line-2:#34425F;
+--accent:#8AB0FF;--accent-fill:#2F66E0;--on-accent:#FFFFFF;--accent-soft:#1A2B50;
+--good:#0CA30C;--good-text:#35C235;--good-soft:#10301A;--warn:#FAB219;--warn-text:#FAB219;--warn-soft:#3A2C0C;--serious:#EC835A;--bad:#D03B3B;--bad-text:#F07878;--bad-soft:#3A161B;
+--s1:#3987E5;--s2:#D95926;--p-claude:#D95926;--p-gemini:#3987E5;--p-gpt:#199E70;--p-grok:#B4BFD3;
+--paper:#1C2740;--paper-ink:#E9EEF7;--stamp:#8FA6FF;--grid:rgba(233,238,247,.04);--shadow-c:rgba(0,0,0,.5);--scrim:rgba(3,6,12,.62);--tip-bg:#E9EEF7;--tip-ink:#0F1A2B;color-scheme:dark}
+:root[data-app-theme="light"]{--page:#EDF0F4;--surface:#FBFCFD;--surface-2:#F2F4F8;--surface-3:#E4E8EF;--ink:#0F1A2B;--ink-2:#46526A;--muted:#606B82;--line:#D8DEE8;--line-2:#C2CAD8;
+--accent:#1F55D0;--accent-fill:#1F55D0;--on-accent:#FFFFFF;--accent-soft:#E3EBFB;
+--good:#0CA30C;--good-text:#006300;--good-soft:#E1F3E1;--warn:#FAB219;--warn-text:#7A5200;--warn-soft:#FCEFCB;--serious:#EC835A;--bad:#D03B3B;--bad-text:#B42A2A;--bad-soft:#FAE4E4;
+--s1:#2A78D6;--s2:#EB6834;--p-claude:#EB6834;--p-gemini:#2A78D6;--p-gpt:#1BAF7A;--p-grok:#46526A;
+--paper:#FFFFFF;--paper-ink:#16233A;--stamp:#2B47B8;--grid:rgba(15,26,43,.045);--shadow-c:rgba(15,26,43,.16);--scrim:rgba(15,26,43,.42);--tip-bg:#0F1A2B;--tip-ink:#F4F6FA;color-scheme:light}
+:root[data-app-theme="dark"]{--page:#0B111C;--surface:#121A29;--surface-2:#172133;--surface-3:#1F2A40;--ink:#E9EEF7;--ink-2:#B4BFD3;--muted:#8492AB;--line:#232F47;--line-2:#34425F;
+--accent:#8AB0FF;--accent-fill:#2F66E0;--on-accent:#FFFFFF;--accent-soft:#1A2B50;
+--good:#0CA30C;--good-text:#35C235;--good-soft:#10301A;--warn:#FAB219;--warn-text:#FAB219;--warn-soft:#3A2C0C;--serious:#EC835A;--bad:#D03B3B;--bad-text:#F07878;--bad-soft:#3A161B;
+--s1:#3987E5;--s2:#D95926;--p-claude:#D95926;--p-gemini:#3987E5;--p-gpt:#199E70;--p-grok:#B4BFD3;
+--paper:#1C2740;--paper-ink:#E9EEF7;--stamp:#8FA6FF;--grid:rgba(233,238,247,.04);--shadow-c:rgba(0,0,0,.5);--scrim:rgba(3,6,12,.62);--tip-bg:#E9EEF7;--tip-ink:#0F1A2B;color-scheme:dark}
+:root{--f-display:"Barlow Semi Condensed","Arial Narrow","Helvetica Neue",Arial,sans-serif;--f-text:"Barlow",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--f-mono:"JetBrains Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace}
+
+*,*::before,*::after{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;min-height:100%;background-color:var(--page);color:var(--ink);font:400 14.5px/1.45 var(--f-text);-webkit-font-smoothing:antialiased}
+body::before{content:"";position:fixed;inset:0 0 auto;height:env(safe-area-inset-top,0px);z-index:30;background:var(--page)}
+[hidden]{display:none!important}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+button,input,select,textarea{font:inherit;color:inherit}
+h1,h2,h3,p,dl{margin:0}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
+.mono{font-family:var(--f-mono)}
+.num{font-variant-numeric:tabular-nums}
+.mut{color:var(--ink-2)}
+.fine{font-size:12.5px;color:var(--ink-2)}
+.up{color:var(--good-text)}
+.dn{color:var(--bad-text)}
+.nowrap{white-space:nowrap}
+
+/* ---------- shell: top bar, status strip, working surface ---------- */
+.wrap{max-width:1680px;margin:0 auto;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+.bar{position:sticky;top:env(safe-area-inset-top,0px);z-index:22;background:var(--page);border-bottom:1px solid var(--line)}
+.bar-in{display:flex;align-items:center;gap:8px 22px;height:52px}
+.brand{display:flex;align-items:center;gap:9px;font:600 23px/1 var(--f-display);letter-spacing:.01em;color:var(--ink);flex:none}
+.brand:hover{text-decoration:none}
+.brand svg{width:26px;height:26px;flex:none}
+.nav{display:flex;align-self:stretch;gap:2px;min-width:0}
+.nav a{display:flex;align-items:center;gap:6px;padding:0 10px;color:var(--ink-2);font-weight:500;white-space:nowrap;border-bottom:2px solid transparent;margin-bottom:-1px}
+.nav a:hover{color:var(--ink);text-decoration:none}
+.nav a[aria-current="page"]{color:var(--ink);border-bottom-color:var(--accent)}
+.nav .cnt{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.bnav svg,.menu svg{width:18px;height:18px;flex:none}
+.menu{display:flex;flex-direction:column;gap:2px;padding:8px}
+.menu a{display:flex;align-items:center;gap:10px;height:38px;padding:0 10px;border-radius:8px;color:var(--ink-2);font-weight:500}
+.menu a:hover{background:var(--surface-2);color:var(--ink);text-decoration:none}
+.top-r{display:flex;align-items:center;gap:6px;margin-left:auto;flex:none}
+.tagm{flex:none;font:600 11.5px/1 var(--f-display);letter-spacing:.09em;padding:4px 6px;border:1.5px solid var(--ink-2);border-radius:4px;color:var(--ink-2);white-space:nowrap;margin-right:4px}
+.strip{position:sticky;top:calc(53px + env(safe-area-inset-top,0px));z-index:21;background:var(--surface);border-bottom:1px solid var(--line)}
+.strip-in{display:flex;align-items:center;gap:8px 16px;height:44px}
+.simctl{display:flex;align-items:center;gap:8px;flex:none}
+.simnote{flex:none;font-size:13px;line-height:1.35;color:var(--ink-2)}
+/* the ticker shows as many whole pairs as fit; the rest wrap out of sight */
+.tick{flex:1 1 0;min-width:0;display:flex;flex-wrap:wrap;justify-content:flex-end;gap:0 22px;height:20px;overflow:hidden;font-size:13px;line-height:20px}
+.tick a{display:inline-flex;gap:7px;align-items:baseline;color:var(--ink-2);white-space:nowrap}
+.tick a:hover{text-decoration:none;color:var(--ink)}
+.tick b{font:500 12.5px/20px var(--f-mono);color:var(--ink)}
+.tick i{font-style:normal;font-variant-numeric:tabular-nums}
+.bell{position:relative}
+.bell .dot{position:absolute;top:3px;right:3px;min-width:15px;height:15px;padding:0 4px;border-radius:8px;background:var(--bad);color:var(--on-accent);font:600 10px/15px var(--f-text);text-align:center}
+.bell.ping .dot{animation:pop .35s ease}
+#view{padding-block:18px 8px;outline:none}
+.view-in{animation:viewin .26s cubic-bezier(.2,.7,.2,1) both}
+@keyframes viewin{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.foot{padding-block:18px 30px;font-size:12.5px;line-height:1.5;color:var(--muted);max-width:96ch}
+
+/* ---------- page furniture ---------- */
+.vh{display:flex;justify-content:space-between;align-items:flex-end;gap:12px 20px;flex-wrap:wrap;margin-bottom:16px}
+.vh h1{font:600 28px/1.1 var(--f-display);letter-spacing:.005em;text-wrap:balance}
+.vh .sub{margin-top:6px;color:var(--ink-2);max-width:72ch}
+.crumb{font-size:12.5px;color:var(--muted);margin-bottom:4px}
+.meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;margin-top:8px}
+.acts{display:flex;flex-wrap:wrap;gap:8px}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:8px;min-width:0}
+.panel-h{display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap;padding:11px 14px;border-bottom:1px solid var(--line)}
+.panel-h h2{font:600 15px/1.2 var(--f-text)}
+.panel-b{padding:14px}
+.stack{display:flex;flex-direction:column;gap:16px}
+.row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px}
+.grid-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:14px}
+.d-cards{grid-template-columns:repeat(4,minmax(0,1fr))}
+.d-cards>.empty{grid-column:1/-1}
+@media (max-width:1150px){.d-cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:640px){.d-cards{grid-template-columns:minmax(0,1fr)}}
+.grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start}
+/* agent page, lower half: position / figures / limits, then the tabs; on wide screens the three move to a side column */
+.grid-ag{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
+.ag-side{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+@media (min-width:1100px){
+ .grid-ag{grid-template-columns:minmax(0,1fr) 300px;align-items:start}
+ .ag-tabs{grid-column:1;grid-row:1}
+ .ag-side{grid-column:2;grid-row:1;grid-template-columns:minmax(0,1fr)}
+}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}
+.stat{padding:14px 16px;border-left:1px solid var(--line);min-width:0}
+.stat:first-child{border-left:0}
+.stat-l{font-size:12.5px;color:var(--ink-2)}
+.stat-v{font:600 24px/1.15 var(--f-text);margin-top:4px;white-space:nowrap}
+.stat-d{font-size:12.5px;margin-top:2px;font-variant-numeric:tabular-nums;color:var(--ink-2)}
+
+/* ---------- controls ---------- */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:34px;padding:0 13px;border-radius:8px;border:1px solid var(--line-2);background:var(--surface);color:var(--ink);font-weight:500;cursor:pointer;white-space:nowrap;text-decoration:none}
+.btn:hover{background:var(--surface-2);text-decoration:none}
+.btn:active{transform:translateY(1px)}
+.btn svg{width:16px;height:16px;flex:none}
+.btn-primary{background:var(--accent-fill);border-color:transparent;color:var(--on-accent)}
+.btn-primary:hover{background:var(--accent-fill);filter:brightness(1.08)}
+.btn-danger{color:var(--bad-text)}
+.btn-ghost{border-color:transparent;background:transparent}
+.btn-sm{height:28px;padding:0 10px;font-size:13px}
+.btn-ic{width:34px;padding:0}
+.btn[disabled]{opacity:.5;cursor:not-allowed}
+.seg{display:inline-flex;flex-wrap:wrap;max-width:100%;padding:3px;gap:2px;background:var(--surface-3);border-radius:9px}
+.fld>.seg{align-self:flex-start}
+.seg button{height:28px;padding:0 11px;border:0;background:transparent;border-radius:7px;font-weight:500;color:var(--ink-2);cursor:pointer;white-space:nowrap;transition:background .18s,color .18s}
+.seg button[aria-pressed="true"]{background:var(--surface);color:var(--ink);box-shadow:0 1px 2px var(--shadow-c)}
+.sw{appearance:none;-webkit-appearance:none;flex:none;width:38px;height:22px;margin:0;border-radius:999px;background:var(--surface-3);border:1px solid var(--line-2);position:relative;cursor:pointer;transition:background .2s}
+.sw::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--surface);box-shadow:0 1px 2px var(--shadow-c);transition:transform .2s cubic-bezier(.3,1.3,.6,1)}
+.sw:checked{background:var(--accent-fill);border-color:transparent}
+.sw:checked::after{transform:translateX(16px)}
+.fld{display:flex;flex-direction:column;gap:5px;min-width:0}
+.fld>label,.fld>.lab{font-weight:500;font-size:13px}
+.hint{font-size:12.5px;color:var(--ink-2)}
+.in{height:36px;width:100%;min-width:0;border:1px solid var(--line-2);border-radius:8px;background:var(--surface);padding:0 10px}
+.in:disabled{background:var(--surface-2);color:var(--muted);cursor:not-allowed}
+input[type=range]{width:100%;accent-color:var(--accent-fill)}
+.err{color:var(--bad-text);font-size:12.5px}
+.form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 16px}
+.spin{width:14px;height:14px;border-radius:50%;border:2px solid var(--line-2);border-top-color:var(--accent);animation:spin .7s linear infinite;flex:none}
+
+/* ---------- small parts ---------- */
+.pill{display:inline-flex;align-items:center;gap:6px;height:22px;padding:0 9px;border-radius:999px;font-weight:500;font-size:12px;white-space:nowrap;background:var(--surface-2);color:var(--ink-2)}
+.pill i{width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}
+.pill.s-running{background:var(--good-soft);color:var(--good-text)}
+.pill.s-running i{animation:pulse 1.8s ease-in-out infinite}
+.pill.s-paused,.pill.s-attention{background:var(--warn-soft);color:var(--warn-text)}
+.pill.s-attention i{border-radius:1px;transform:rotate(45deg)}
+.pill.s-halted{background:var(--bad-soft);color:var(--bad-text)}
+.pill.s-halted i{border-radius:1px}
+.mode{display:inline-block;font:600 11px/1 var(--f-display);letter-spacing:.09em;padding:4px 6px 3px;border-radius:4px;border:1.5px solid var(--ink-2);color:var(--ink-2);white-space:nowrap}
+.mode.live{border-color:var(--bad-text);color:var(--bad-text)}
+.chip{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;border-radius:6px;background:var(--surface-2);color:var(--ink-2);font-size:12px;font-weight:500;white-space:nowrap}
+.chip.good{background:var(--good-soft);color:var(--good-text)}
+.chip.bad{background:var(--bad-soft);color:var(--bad-text)}
+.chip.warn{background:var(--warn-soft);color:var(--warn-text)}
+.chip.acc{background:var(--accent-soft);color:var(--accent)}
+.chip svg{width:12px;height:12px}
+.pc{--pc:var(--muted);display:inline-grid;place-items:center;width:24px;height:24px;flex:none;border-radius:7px;font:600 10.5px/1 var(--f-text);color:var(--ink);background:var(--surface-2);background:color-mix(in srgb,var(--pc) 22%,var(--surface));box-shadow:inset 0 0 0 1.5px var(--pc)}
+.pc[data-p="claude"]{--pc:var(--p-claude)}
+.pc[data-p="gemini"]{--pc:var(--p-gemini)}
+.pc[data-p="gpt"]{--pc:var(--p-gpt)}
+.pc[data-p="grok"]{--pc:var(--p-grok)}
+.pc.sm{width:20px;height:20px;border-radius:6px;font-size:9px}
+.tblw{overflow-x:auto}
+.tbl{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+.tbl th{text-align:left;font-weight:500;font-size:12.5px;color:var(--ink-2);padding:8px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
+.tbl td{padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:middle;white-space:nowrap}
+.tbl tr:last-child td{border-bottom:0}
+.tbl .r{text-align:right}
+.tbl td.wrap{white-space:normal;min-width:220px}
+.tabs{display:flex;gap:2px;padding:0 8px;border-bottom:1px solid var(--line);overflow-x:auto}
+.tab{appearance:none;border:0;background:none;padding:11px 10px 9px;color:var(--ink-2);font-weight:500;cursor:pointer;border-bottom:2px solid transparent;white-space:nowrap}
+.tab[aria-selected="true"]{color:var(--ink);border-bottom-color:var(--accent)}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:5px 14px;font-size:13px}
+.kv dt{color:var(--ink-2)}
+.kv dd{margin:0;text-align:right;font-variant-numeric:tabular-nums;border-radius:4px}
+.meter{height:8px;border-radius:99px;background:var(--accent-soft);overflow:hidden}
+.meter>i{display:block;height:100%;border-radius:99px;background:var(--accent-fill);transition:width .4s ease}
+.meter.warn{background:var(--warn-soft)}
+.meter.warn>i{background:var(--warn)}
+.meter.bad{background:var(--bad-soft)}
+.meter.bad>i{background:var(--bad)}
+.ring{width:20px;height:20px;transform:rotate(-90deg);flex:none}
+.ring circle{fill:none;stroke-width:2.5}
+.ring .bg{stroke:var(--surface-3)}
+.ring .fg{stroke:var(--accent);stroke-linecap:round}
+.note{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-radius:10px;background:var(--surface-2);color:var(--ink-2);font-size:13px}
+.note.warn{background:var(--warn-soft);color:var(--warn-text)}
+.note svg{width:16px;height:16px;flex:none;margin-top:2px}
+.empty{padding:22px 14px;text-align:center;color:var(--ink-2)}
+.banner{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:12px;padding:10px 14px;border-radius:10px;background:var(--bad-soft);color:var(--bad-text);font-weight:500;animation:viewin .3s both}
+.fl-up{animation:flup .7s ease}
+.fl-dn{animation:fldn .7s ease}
+@keyframes flup{0%{background:var(--good-soft)}100%{background:transparent}}
+@keyframes fldn{0%{background:var(--bad-soft)}100%{background:transparent}}
+@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.4;transform:scale(.8)}}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes pop{0%{transform:scale(.4)}70%{transform:scale(1.2)}100%{transform:scale(1)}}
+@keyframes shake{20%{transform:translateX(-4px)}40%{transform:translateX(4px)}60%{transform:translateX(-3px)}80%{transform:translateX(2px)}}
+@keyframes fade{from{opacity:0}}
+@keyframes swap{0%{background:var(--accent-soft)}100%{background:transparent}}
+.jolt{animation:shake .38s}
+.sk{display:inline-block;min-width:60px;height:12px;border-radius:6px;background:linear-gradient(90deg,var(--surface-3) 25%,var(--surface-2) 50%,var(--surface-3) 75%);background-size:200% 100%;animation:shimmer 1.1s linear infinite}
+@keyframes shimmer{from{background-position:200% 0}to{background-position:-200% 0}}
+
+/* ---------- agent cards ---------- */
+.acard{display:flex;flex-direction:column;gap:11px;padding:14px;color:inherit;transition:border-color .15s}
+a.acard:hover{text-decoration:none;border-color:var(--line-2)}
+.acard-h{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
+.acard-n{font:600 16px/1.2 var(--f-text)}
+.acard-m{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:-5px;font-size:12.5px;color:var(--ink-2)}
+.acard-f{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.acard .stat-d{margin-top:-6px;border-radius:4px}
+.acard-eq{font:600 20px/1.15 var(--f-text);white-space:nowrap}
+.acard-team{display:flex;gap:4px}
+.acard-pos{display:flex;justify-content:space-between;align-items:center;gap:8px;min-height:33px;border-top:1px solid var(--line);padding-top:10px;font-size:12.5px;color:var(--ink-2)}
+.spark{width:112px;height:36px;flex:none;overflow:visible}
+
+/* ---------- tickets and stamps ---------- */
+.tkw{filter:drop-shadow(0 1px 0 var(--line-2)) drop-shadow(0 8px 10px var(--shadow-c))}
+.ticket{position:relative;background:var(--paper);color:var(--paper-ink);font:400 11.5px/1.5 var(--f-mono);padding:8px 11px 8px 17px;border-radius:3px;-webkit-mask:radial-gradient(circle at 0 6px,transparent 3.5px,#000 4px) 0 0/100% 12px;mask:radial-gradient(circle at 0 6px,transparent 3.5px,#000 4px) 0 0/100% 12px}
+.tk-h{display:flex;justify-content:space-between;align-items:baseline;gap:8px;border-bottom:1px dashed var(--line-2);padding-bottom:3px;margin-bottom:4px}
+.tk-h b{font-weight:500;letter-spacing:.04em;white-space:nowrap}
+.tk-h span{color:var(--muted);font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tk-g{display:grid;grid-template-columns:auto 1fr auto 1fr;gap:0 7px}
+.tk-g span{color:var(--muted)}
+.tk-g b{font-weight:500;white-space:nowrap}
+.stamp{position:absolute;right:6px;bottom:3px;font:600 12.5px/1 var(--f-display);letter-spacing:.13em;text-transform:uppercase;padding:4px 6px 3px;border:2px solid currentColor;border-radius:4px;color:var(--stamp);background:var(--paper);background:color-mix(in srgb,var(--paper) 78%,transparent);transform:rotate(-5deg);opacity:.92;filter:url(#ink);pointer-events:none}
+.stamp.good{color:var(--good-text)}
+.stamp.bad{color:var(--bad-text)}
+.stamp.hit{animation:stamp .42s cubic-bezier(.3,1.4,.5,1) both}
+@keyframes stamp{0%{transform:rotate(-15deg) scale(2.4);opacity:0}55%{transform:rotate(-5deg) scale(.93);opacity:1}100%{transform:rotate(-5deg) scale(1);opacity:.92}}
+
+/* ---------- the desk ---------- */
+.deskw{container-type:inline-size;container-name:desk}
+.desk{position:relative;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));grid-auto-rows:minmax(112px,auto);gap:14px 26px;padding:16px}
+.wires{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible}
+.w{fill:none;stroke:var(--line-2);stroke-width:1.5;transition:stroke .3s}
+.w.on{stroke:var(--accent)}
+.wf{fill:none;stroke:var(--accent);stroke-width:3.5;stroke-linecap:round;stroke-dasharray:16 100;stroke-dashoffset:16;opacity:0}
+.wf.flow{opacity:1;animation:flow .75s linear infinite}
+@keyframes flow{from{stroke-dashoffset:16}to{stroke-dashoffset:-100}}
+.st{position:relative;z-index:1;display:flex;flex-direction:column;gap:6px;min-width:0;padding:10px 11px;background:var(--surface-2);border:1px solid var(--line);border-radius:10px;transition:border-color .25s,background .25s,opacity .25s}
+.st[data-r="MA"]{grid-column:1;grid-row:1}
+.st[data-r="SA"]{grid-column:1;grid-row:2}
+.st[data-r="ST"]{grid-column:2;grid-row:1/3}
+.st[data-r="RM"]{grid-column:3;grid-row:1/3}
+.st[data-r="RG"]{grid-column:4;grid-row:1/3}
+.st[data-r="EX"]{grid-column:5;grid-row:1/3}
+.st-h{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.st-n{font:600 15px/1.1 var(--f-display);letter-spacing:.01em}
+.st-id{display:flex;align-items:center;gap:7px;min-width:0;font-size:12.5px;color:var(--ink-2)}
+.st-id span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.st-out{min-height:3.9em;font-size:12.5px;line-height:1.4;overflow-wrap:anywhere}
+.st[data-r="MA"] .st-out,.st[data-r="SA"] .st-out{min-height:7em}
+.st.is-idle .st-out,.st.is-skip .st-out{color:var(--muted)}
+.st.is-work{border-color:var(--accent);background:var(--surface)}
+.st.is-fail{border-color:var(--bad)}
+.st.is-skip{opacity:.62}
+.tray{margin-top:auto;height:100px;max-width:280px;border:1px dashed var(--line-2);border-radius:6px;display:grid;place-items:center;font-size:11.5px;color:var(--muted);transition:color .2s}
+.tray.has{color:transparent}
+.dock{display:none;grid-column:1/-1;flex-direction:column;align-items:center;gap:6px;position:relative;z-index:1;min-width:0}
+.dock-at{font-size:12.5px;color:var(--ink-2)}
+.dock .tray{width:100%;max-width:300px;margin:0}
+.ticket.hop{animation:hop .45s cubic-bezier(.3,1.4,.5,1)}
+@keyframes hop{35%{transform:translateY(-7px) rotate(-1.2deg)}}
+.sti{display:grid;place-items:center;width:18px;height:18px;flex:none;border-radius:50%;border:1.5px solid var(--line-2);color:var(--on-accent);font:600 13px/1 var(--f-text)}
+.st.is-work .sti{border-color:var(--accent-soft);border-top-color:var(--accent);animation:spin .8s linear infinite}
+.st.is-done .sti{border-color:var(--good);background:var(--good);animation:pop .3s ease}
+.st.is-done .sti::after{content:"";width:8px;height:4.5px;border-left:2px solid currentColor;border-bottom:2px solid currentColor;transform:translateY(-1px) rotate(-45deg)}
+.st.is-fail .sti{border-color:var(--bad);background:var(--bad)}
+.st.is-fail .sti::after{content:"\00d7"}
+.st.is-skip .sti{border-style:dashed}
+.rules{display:flex;flex-wrap:wrap;gap:4px}
+.rule{display:grid;place-items:center;width:15px;height:15px;flex:none;border-radius:4px;background:var(--surface-3);color:var(--on-accent)}
+.rule svg{display:none;width:10px;height:10px}
+.rule.ok{background:var(--good);animation:pop .25s ease}
+.rule.no{background:var(--bad);animation:pop .25s ease}
+.rule.ok .ic-c,.rule.no .ic-x{display:block}
+.desk .tkw{position:absolute;left:0;top:0;z-index:3;transition:transform .6s cubic-bezier(.2,.8,.2,1),opacity .3s ease;will-change:transform}
+.desk .tkw.pre{transition:none;opacity:0}
+.desk .tkw.gone{opacity:0;transition:transform .5s ease-in,opacity .45s ease-in}
+.cyc{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--ink-2);min-width:0}
+@container desk (max-width:1290px){
+ /* four columns: the exchange lies flat on its own row */
+ .desk{grid-template-columns:repeat(4,minmax(0,1fr));gap:14px 22px}
+ .st[data-r="EX"]{grid-column:1/-1;grid-row:3;display:grid;grid-template-columns:minmax(150px,210px) minmax(0,1fr) minmax(200px,264px);grid-template-rows:auto 1fr;gap:6px 18px}
+ .st[data-r="EX"] .st-h{grid-column:1;grid-row:1;justify-content:flex-start;gap:10px}
+ .st[data-r="EX"] .st-id{grid-column:1;grid-row:2;align-self:start}
+ .st[data-r="EX"] .st-out{grid-column:2;grid-row:1/3;min-height:0}
+ .st[data-r="EX"] .tray{grid-column:3;grid-row:1/3;margin-top:0}
+}
+@container desk (max-width:1020px){
+ /* three columns: the Risk Manager sits above the Risk Guard */
+ .desk{grid-template-columns:repeat(3,minmax(0,1fr))}
+ .st[data-r="RM"]{grid-column:3;grid-row:1}
+ .st[data-r="RG"]{grid-column:3;grid-row:2}
+}
+@container desk (max-width:770px){
+ /* narrow: stations in pairs, and one shared tray holds the ticket */
+ .desk{grid-template-columns:repeat(2,minmax(0,1fr));grid-auto-rows:auto;gap:14px;padding:12px}
+ .st[data-r="MA"]{grid-column:1;grid-row:1}
+ .st[data-r="SA"]{grid-column:2;grid-row:1}
+ .st[data-r="ST"]{grid-column:1/3;grid-row:2}
+ .st[data-r="RM"]{grid-column:1;grid-row:3}
+ .st[data-r="RG"]{grid-column:2;grid-row:3}
+ .st[data-r="EX"]{grid-column:1/3;grid-row:4;display:flex}
+ .st[data-r="EX"] .st-h{justify-content:space-between}
+ .st .tray{display:none}
+ .dock{display:flex;grid-row:5}
+ .st-out{min-height:2.8em}
+ .st[data-r="MA"] .st-out,.st[data-r="SA"] .st-out,.st[data-r="RM"] .st-out,.st[data-r="RG"] .st-out{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:5;line-clamp:5;overflow:hidden;min-height:7em}
+ .st[data-r="RG"] .st-out{-webkit-line-clamp:4;line-clamp:4;min-height:5.6em}
+ .st[data-r="EX"] .st-out{min-height:7em}
+}
+
+/* ---------- charts ---------- */
+.chart{position:relative;height:330px;touch-action:pan-y}
+.chart.eq{height:240px}
+.chart svg{display:block;width:100%;height:100%;overflow:visible}
+.chart text{font:400 11px var(--f-text);fill:var(--muted);font-variant-numeric:tabular-nums}
+.chart .ll{fill:var(--ink-2);paint-order:stroke;stroke:var(--surface);stroke-width:4px;stroke-linejoin:round}
+.chart .draw{stroke-dasharray:1;stroke-dashoffset:1;animation:draw 1s ease-out forwards}
+@keyframes draw{to{stroke-dashoffset:0}}
+.tip{position:absolute;z-index:5;pointer-events:none;min-width:150px;background:var(--tip-bg);color:var(--tip-ink);border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.5;white-space:nowrap;box-shadow:0 6px 18px var(--shadow-c)}
+.tip .th{opacity:.75;margin-bottom:2px}
+.tip .tr{display:flex;justify-content:space-between;gap:16px}
+.tip .tr b{font-weight:600;font-variant-numeric:tabular-nums}
+.lg{display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px;font-size:12.5px;color:var(--ink-2)}
+.lk{display:inline-block;width:14px;height:0;border-top:2px solid var(--s1);vertical-align:middle;margin-right:5px}
+.lk.s2{border-color:var(--s2)}
+.cb{display:inline-block;width:8px;height:11px;border:1.5px solid var(--good);border-radius:1px;vertical-align:-1px;margin-right:5px;background:var(--surface)}
+.cb.d{background:var(--bad);border-color:var(--bad)}
+.pxl{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.pxl b{font:600 22px/1.1 var(--f-text)}
+details.tv{border-top:1px solid var(--line)}
+details.tv>summary{padding:9px 14px;cursor:pointer;color:var(--ink-2);font-size:12.5px}
+
+/* ---------- decisions, prompts, lists ---------- */
+.dec{border-bottom:1px solid var(--line)}
+.dec:last-child{border-bottom:0}
+.dec>summary{display:grid;grid-template-columns:auto auto minmax(0,1fr) auto;align-items:center;gap:6px 12px;padding:10px 14px;cursor:pointer;list-style:none}
+.dec>summary::-webkit-details-marker{display:none}
+.dec>summary:hover{background:var(--surface-2)}
+.dec>summary .chip{justify-self:start}
+.dec .t{font-variant-numeric:tabular-nums;color:var(--ink-2);font-size:12.5px;white-space:nowrap}
+.dec .d{color:var(--ink-2);font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dec.fresh>summary{animation:swap 1.6s ease}
+.dec-b{display:flex;flex-direction:column;gap:12px;padding:4px 14px 16px}
+.rcards{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
+.rcard{display:flex;flex-direction:column;gap:6px;min-width:0;padding:10px 11px;background:var(--surface-2);border-radius:8px}
+.rcard h3{display:flex;align-items:center;gap:7px;font:600 14px/1.2 var(--f-display)}
+.rcard pre,.pb pre{margin:0;font:400 11.5px/1.55 var(--f-mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.rcard p{font-size:12.5px;color:var(--ink-2)}
+.gl{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:5px 16px;font-size:12.5px}
+.gl li{display:grid;grid-template-columns:15px minmax(0,1fr);gap:7px;align-items:start}
+.gl .rule{margin-top:2px;animation:none}
+.gl span{color:var(--ink-2)}
+.pb{border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.pb-h{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 10px;background:var(--surface-2);font-size:12.5px;font-weight:500}
+.pb-h code,.mrow code{font:400 11.5px var(--f-mono);color:var(--ink-2)}
+.pb pre{padding:9px 10px}
+.pb.sw-in{animation:swap .9s ease}
+.lesson{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 12px;align-items:start;padding:11px 14px;border-bottom:1px solid var(--line)}
+.lesson:last-child{border-bottom:0}
+.lesson.off p{color:var(--muted);text-decoration:line-through}
+.mrow{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1.2fr) auto;gap:6px 12px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--line)}
+.mrow:last-child{border-bottom:0}
+.mrow.fresh{animation:swap 1.8s ease}
+.mrow .nm{font-weight:500}
+.caps{display:flex;gap:6px;flex-wrap:wrap}
+.kcard{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:6px 12px;align-items:center;padding:12px 14px;border-bottom:1px solid var(--line)}
+.kcard:last-child{border-bottom:0}
+.kcard .km{font:400 12.5px var(--f-mono);color:var(--ink-2)}
+.kic{display:grid;place-items:center;width:32px;height:32px;border-radius:8px;background:var(--surface-2);color:var(--ink-2)}
+.kic svg{width:17px;height:17px}
+.kcard.sealed .kic{animation:pop .35s ease}
+.xbar{display:grid;grid-template-columns:1fr 1fr;align-items:center;min-width:150px;height:22px}
+.xbar .neg{display:flex;justify-content:flex-end;border-right:1px solid var(--line-2);height:100%;align-items:center}
+.xbar .pos{display:flex;height:100%;align-items:center}
+.xbar i{display:block;height:12px;background:var(--s1);transition:width .5s cubic-bezier(.2,.8,.2,1)}
+.xbar .pos i{border-radius:0 4px 4px 0}
+.xbar .neg i{border-radius:4px 0 0 4px}
+.rteam{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px}
+.rslot{display:flex;flex-direction:column;gap:6px;padding:10px 11px;background:var(--surface-2);border-radius:8px;min-width:0}
+.rslot.changed{animation:swap 1.4s ease}
+.rslot .who{display:flex;align-items:center;gap:7px;font-weight:500;min-width:0}
+.rslot .who span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.act{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:4px 10px;align-items:center;padding:9px 14px;border-bottom:1px solid var(--line);font-size:13px}
+.act:last-child{border-bottom:0}
+.act .t{font-size:12.5px;color:var(--ink-2);font-variant-numeric:tabular-nums}
+.act.fresh{animation:swap 1.6s ease}
+.act .ax{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.act .ax b{font-weight:500}
+.act .ax .chip{vertical-align:middle;margin:0 3px}
+.act .t{min-width:80px}
+
+/* ---------- welcome ---------- */
+.hero{display:grid;gap:14px;max-width:780px;padding-block:6px 4px}
+.hero-h{font:600 clamp(34px,5.4vw,54px)/1.02 var(--f-display);letter-spacing:-.005em;text-wrap:balance}
+.lede{font-size:16px;line-height:1.5;color:var(--ink-2);max-width:64ch}
+.tryg{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+.try{display:block;padding:14px;color:inherit;transition:border-color .15s}
+.try:hover{text-decoration:none;border-color:var(--line-2)}
+.try b{display:block;font:600 17px/1.2 var(--f-display);margin-bottom:4px}
+.try span{color:var(--ink-2);font-size:13px}
+
+/* ---------- overlays ---------- */
+.toasts{position:fixed;z-index:60;right:max(16px,env(safe-area-inset-right,0px));bottom:calc(16px + env(safe-area-inset-bottom,0px));display:flex;flex-direction:column;gap:8px;width:min(340px,calc(100% - 32px));pointer-events:none}
+.toast{pointer-events:auto;display:grid;grid-template-columns:auto minmax(0,1fr);gap:1px 10px;background:var(--surface);border:1px solid var(--line-2);border-radius:10px;padding:10px 12px;box-shadow:0 10px 24px -8px var(--shadow-c);animation:toastin .3s cubic-bezier(.2,.8,.2,1) both}
+.toast.out{animation:toastout .25s ease-in both}
+.toast .ti{grid-row:1/3;display:grid;place-items:center;width:20px;height:20px;margin-top:1px;border-radius:50%;background:var(--accent-soft);color:var(--accent)}
+.toast .ti svg{width:12px;height:12px}
+.toast.good .ti{background:var(--good-soft);color:var(--good-text)}
+.toast.bad .ti{background:var(--bad-soft);color:var(--bad-text)}
+.toast.warn .ti{background:var(--warn-soft);color:var(--warn-text)}
+.toast b{font-weight:600}
+.toast span{grid-column:2;color:var(--ink-2);font-size:12.5px}
+@keyframes toastin{from{opacity:0;transform:translateY(10px) scale(.98)}to{opacity:1;transform:none}}
+@keyframes toastout{to{opacity:0;transform:translateX(16px)}}
+.scrim{position:fixed;inset:0;z-index:70;display:grid;place-items:center;padding:16px;background:var(--scrim);animation:fade .18s ease both}
+.modal{width:min(520px,100%);max-height:100%;overflow:auto;background:var(--surface);border:1px solid var(--line);border-radius:14px;box-shadow:0 24px 60px -20px var(--shadow-c);animation:modalin .24s cubic-bezier(.2,.8,.2,1) both}
+.modal-h{padding:16px 18px 0;font:600 21px/1.2 var(--f-display)}
+.modal-b{display:flex;flex-direction:column;gap:10px;padding:10px 18px 4px;color:var(--ink-2)}
+.modal-b strong{color:var(--ink);font-weight:600}
+.modal-f{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;padding:14px 18px 16px}
+@keyframes modalin{from{opacity:0;transform:translateY(10px) scale(.98)}}
+.opt{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border:1px solid var(--line-2);border-radius:10px;background:var(--surface);cursor:pointer;text-align:left;width:100%}
+.opt:hover{background:var(--surface-2)}
+.opt b{display:block;color:var(--ink);font-weight:500}
+.pop{position:fixed;z-index:65;top:calc(58px + env(safe-area-inset-top,0px));right:max(16px,env(safe-area-inset-right,0px));width:min(380px,calc(100% - 32px));max-height:min(520px,70vh);overflow:auto;background:var(--surface);border:1px solid var(--line-2);border-radius:12px;box-shadow:0 20px 50px -18px var(--shadow-c);animation:modalin .2s ease both}
+.bnav{display:none}
+::view-transition-old(root),::view-transition-new(root){animation:none;mix-blend-mode:normal}
+
+/* ---------- narrow screens ---------- */
+@media (max-width:1180px){.simnote{display:none}}
+@media (max-width:1023px){
+ .nav{display:none}
+ .pg{padding-bottom:calc(84px + env(safe-area-inset-bottom,0px))}
+ .bnav{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));position:fixed;z-index:40;left:0;right:0;bottom:0;background:var(--surface);border-top:1px solid var(--line);padding:6px max(16px,env(safe-area-inset-right,0px)) calc(6px + env(safe-area-inset-bottom,0px)) max(16px,env(safe-area-inset-left,0px))}
+ .bnav a,.bnav button{display:flex;flex-direction:column;align-items:center;gap:3px;padding:5px 2px;border:0;background:none;color:var(--ink-2);font-size:11px;font-weight:500;border-radius:8px;cursor:pointer}
+ .bnav a:hover{text-decoration:none}
+ .bnav a[aria-current="page"]{color:var(--accent)}
+ .bnav svg{width:20px;height:20px}
+ .toasts{bottom:calc(84px + env(safe-area-inset-bottom,0px))}
+ .grid-2{grid-template-columns:minmax(0,1fr)}
+}
+@media (max-width:760px){
+ .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .stat:nth-child(3){border-left:0}
+ .stat:nth-child(n+3){border-top:1px solid var(--line)}
+ .form-grid{grid-template-columns:minmax(0,1fr)}
+ .ag-side{grid-template-columns:minmax(0,1fr)}
+ .vh h1{font-size:25px}
+ .strip{position:static}
+ .strip-in{gap:8px 10px}
+ #sim-speed{flex-wrap:nowrap}
+ #sim-speed button{padding:0 9px}
+ .dec>summary{grid-template-columns:auto minmax(0,1fr) auto}
+ .dec .d{grid-column:1/4;grid-row:2;white-space:normal;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-clamp:2}
+ .dec .d:empty{display:none}
+ .mrow,.kcard{grid-template-columns:minmax(0,1fr) auto}
+ .kcard .kic{display:none}
+ .chart{height:280px}
+}
+
+/* ---------- late additions ---------- */
+.cyc span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.st-out{white-space:pre-line}
+.banner svg{width:18px;height:18px;flex:none}
+.trow{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,.8fr) minmax(0,1.2fr) 132px;gap:8px 12px;align-items:center;padding-bottom:12px;border-bottom:1px solid var(--line)}
+.trow:last-of-type{border-bottom:0;padding-bottom:0}
+.trow b{font-weight:500}
+.trow>.chip{justify-self:start}
+.rng{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+.rng output{font-weight:600;font-variant-numeric:tabular-nums}
+.tile{padding:14px;display:flex;flex-direction:column;gap:8px}
+.tile .tv2{font:600 20px/1.15 var(--f-text)}
+.hb{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--good);animation:pulse 1.4s ease-in-out infinite}
+.syncing .mrow{opacity:.5;transition:opacity .2s}
+.demo-tk{width:230px;max-width:100%}
+.seg button:disabled{opacity:.5;cursor:not-allowed}
+.xh{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
+.xh select.in{width:auto}
+@media (max-width:760px){.trow{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.trow>div:first-child{grid-column:1/3}.trow>.chip{justify-self:start}}
+
+/* live figures keep equal-width digits so they do not shiver as they change; names and headings keep the font's own figures */
+.stat-v,.acard-eq,.acard-pos,.cyc,.tv2,.dock-at,.tile,.st-out,.chip,.pill,.note{font-variant-numeric:tabular-nums}
+/* ---------- terminal: pair bar, chart, order book, trade tape ---------- */
+.ah{margin-bottom:10px;align-items:center}
+.ah h1{font-size:25px}
+.pair{display:flex;align-items:stretch;flex-wrap:wrap}
+.pair-sym{display:flex;flex-direction:column;justify-content:center;gap:7px;padding:10px 16px;border-right:1px solid var(--line)}
+.pair-sym b{font:600 22px/1 var(--f-display);letter-spacing:.01em}
+.pair-sym b span{color:var(--muted)}
+.pair-px{display:flex;flex-direction:column;justify-content:center;gap:4px;padding:10px 18px;min-width:206px;border-right:1px solid var(--line)}
+.pair-px b{font:500 22px/1.1 var(--f-mono);letter-spacing:-.01em;transition:color .2s}
+.pair-px span{font-size:13px;white-space:nowrap}
+.pair-cells{flex:1 1 420px;min-width:0;display:flex;flex-wrap:wrap;align-items:center}
+.pcell{flex:1 1 118px;padding:8px 14px;min-width:0}
+.pcell.w{flex-basis:176px}
+.pcell .l{font-size:12.5px;color:var(--muted);white-space:nowrap}
+.pcell .v{font:400 13px/1.35 var(--f-mono);white-space:nowrap;margin-top:1px}
+.term{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;margin-top:10px}
+.t-chart,.t-book,.t-tape{display:flex;flex-direction:column;min-width:0}
+.t-chart-b{flex:1;display:flex;min-height:0;padding:10px 8px 6px}
+.t-chart .chart{flex:1;height:auto;min-height:330px}
+.ohlc{display:flex;flex-wrap:wrap;gap:2px 12px;min-width:0;font:400 12px/1.2 var(--f-mono);color:var(--ink-2);white-space:nowrap}
+@media (min-width:760px){.term{grid-template-columns:repeat(2,minmax(0,1fr))}.t-chart{grid-column:1/-1}}
+@media (min-width:1100px){.term{grid-template-columns:minmax(0,1fr) 284px 250px}.t-chart{grid-column:auto}}
+.ob-h,.tp-h{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;padding:7px 12px 4px;font-size:12.5px;color:var(--muted);white-space:nowrap}
+.ob-h span+span,.tp-h span+span{text-align:right}
+.ob-row,.tp-row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;align-items:center;height:20px;padding:0 12px;font:400 12px/1 var(--f-mono);white-space:nowrap}
+.ob-row span+span,.tp-row span+span{text-align:right}
+.ob-row.a{background:linear-gradient(to left,var(--bad-soft) var(--d,0%),transparent var(--d,0%))}
+.ob-row.b{background:linear-gradient(to left,var(--good-soft) var(--d,0%),transparent var(--d,0%))}
+.ob-row.a span:first-child{color:var(--bad-text)}
+.ob-row.b span:first-child{color:var(--good-text)}
+.ob-mid{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin:4px 0;padding:8px 12px;border-block:1px solid var(--line)}
+.ob-mid b{font:500 17px/1 var(--f-mono);transition:color .2s}
+.ob-mid span{font-size:12.5px;color:var(--ink-2);white-space:nowrap}
+.ob-ratio{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:8px;align-items:center;margin-top:auto;padding:9px 12px 11px;font-size:12.5px;color:var(--ink-2);border-top:1px solid var(--line);font-variant-numeric:tabular-nums}
+.ob-rb{display:flex;gap:2px;height:6px}
+.ob-rb i{display:block;height:100%;border-radius:3px;min-width:0}
+.ob-rb i:first-child{background:var(--good);flex:0 0 50%;transition:flex-basis .25s linear}
+.ob-rb i:last-child{background:var(--bad);flex:1 1 0}
+.tp-list{flex:1 1 0;min-height:0;overflow:hidden}
+.tp-row.buy span:first-child{color:var(--good-text)}
+.tp-row.sell span:first-child{color:var(--bad-text)}
+.tp-row span:last-child{color:var(--muted)}
+.tp-row.own{background:var(--accent-soft);box-shadow:inset 2px 0 0 var(--accent)}
+.tp-row.own span:last-child{color:var(--accent);font-family:var(--f-text);font-weight:500}
+@media (max-width:759px){
+ .pair-sym{flex:1 1 auto}
+ .pair-px{flex:1 1 auto;border-right:0;min-width:0}
+ .pair-cells{border-top:1px solid var(--line);flex-basis:100%}
+ .t-book .ob-a .ob-row:nth-child(-n+3),.t-book .ob-b .ob-row:nth-child(n+7){display:none}
+ .tp-list{flex:none;height:200px}
+ .dec:nth-child(n+11){display:none}
+}
+/* ---------- markets ---------- */
+.mk-tools{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
+.mk-tools .in{width:190px;height:34px}
+.mk-pair{display:flex;align-items:center;gap:10px;min-width:0}
+.mk-pair b{font-weight:600}
+.mk-pair b span{color:var(--muted);font-weight:500}
+.mk-pair small{display:block;font-size:12.5px;color:var(--muted)}
+.mk-ic{display:grid;place-items:center;width:32px;height:32px;border-radius:50%;background:var(--surface-2);box-shadow:inset 0 0 0 1px var(--line-2);font:600 11px/1 var(--f-display);letter-spacing:.02em;color:var(--ink-2);flex:none}
+.tbl td.pxm,.tbl .mono{font-family:var(--f-mono);font-size:12.5px}
+.tbl th button{all:unset;cursor:pointer;display:inline-flex;align-items:center;gap:5px}
+.tbl th button:focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:4px}
+.tbl th[aria-sort]{color:var(--ink)}
+.sortc{font-size:9px;min-width:9px}
+.mk-sp{width:96px;height:28px;display:block}
+.mk-ag{display:flex;flex-wrap:wrap;gap:4px}
+a.chip:hover{text-decoration:none;color:var(--ink);background:var(--surface-3)}
+@media (max-width:1100px){.c-m{display:none}}
+@media (max-width:760px){.c-s,.mk-ic{display:none}.mk-tools .in{width:150px}.tbl th,.tbl td{padding-left:9px;padding-right:9px}}
+
+/* ---------- motion preferences ---------- */
+@media (prefers-reduced-motion:reduce){
+ :root:not([data-motion="full"]) *,:root:not([data-motion="full"]) *::before,:root:not([data-motion="full"]) *::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
+}
+:root[data-motion="reduce"] *,:root[data-motion="reduce"] *::before,:root[data-motion="reduce"] *::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
+
+/* ====================================================================
+   Beyond the reference
+   ==================================================================== */
+
+/* ---------- what the reference wrote as the style of one element ----------
+   A page carries no style of its own (NFR-SEC-4), so each is a class here, with the same
+   declarations. A width that follows a figure is written by the script of the frame, from the
+   figure that the page says: see shell.js. */
+.nw{flex-wrap:nowrap}
+.jc-sb{justify-content:space-between}
+.jc-e{justify-content:flex-end}
+.ai-s{align-items:flex-start}
+.ai-e{align-items:flex-end}
+.g-6{gap:6px}
+.g-6-12{gap:6px 12px}
+.g-10{gap:10px}
+.g-12{gap:12px}
+.g-16{gap:16px}
+.mt-3{margin-top:3px}
+.mt-4{margin-top:4px}
+.mt-6{margin-top:6px}
+.mt-8{margin-top:8px}
+.mt-10{margin-top:10px}
+.mt-12{margin-top:12px}
+.mt-14{margin-top:14px}
+.mt-16{margin-top:16px}
+.mt-18{margin-top:18px}
+.mb-6{margin-bottom:6px}
+.mb-8{margin-bottom:8px}
+.mb-12{margin-bottom:12px}
+.mb-14{margin-bottom:14px}
+.fw-5{font-weight:500}
+.fw-6{font-weight:600}
+.fs-12{font-size:12.5px}
+.fs-15{font-size:15px}
+.ta-r{text-align:right}
+.blk{display:block}
+.w-auto{width:auto}
+.minw-150{min-width:150px}
+.mw-60{max-width:60ch}
+.mw-96{max-width:96ch}
+.span-all{grid-column:1/-1}
+.strong{color:var(--ink);font-weight:600}
+.plain{color:inherit}
+.still{animation:none}
+.bb{border-bottom:1px solid var(--line)}
+.pf{padding:10px 14px;border-top:1px solid var(--line)}
+.explain{margin:10px 2px 22px;max-width:86ch}
+.tiles{grid-template-columns:repeat(auto-fill,minmax(210px,1fr))}
+.kcard.two{grid-template-columns:minmax(0,1fr) auto}
+.gl.one{grid-template-columns:1fr}
+.defs{position:absolute}
+.pop.up{top:auto;bottom:calc(84px + env(safe-area-inset-bottom,0px))}
+.meter>i,.xbar i{width:0}
+
+/* ---------- the frame ---------- */
+.skip-link{position:absolute;left:8px;top:-64px;z-index:80;padding:8px 12px;border-radius:8px;background:var(--surface);border:1px solid var(--line-2);color:var(--ink);font-weight:500}
+.skip-link:focus{top:calc(8px + env(safe-area-inset-top,0px))}
+.visually-hidden{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
+.top-r form,.simctl form{display:contents}
+.nav a[aria-current="true"]{color:var(--ink);border-bottom-color:var(--accent)}
+.bnav a[aria-current="true"]{color:var(--accent)}
+/* The screen that is open is told from the others by more than its colour (FR-THM-5): the bar
+   at the top marks it with a line, and the bar at the foot, which has no room for one, with
+   the weight of its name. */
+.bnav a[aria-current="page"],.bnav a[aria-current="true"]{font-weight:700}
+.foot a{color:inherit;text-decoration:underline}
+.foot nav{display:flex;flex-wrap:wrap;gap:4px 14px;margin-bottom:8px}
+.banner.warn{background:var(--warn-soft);color:var(--warn-text)}
+.banner p{margin:0}
+main:focus,h1:focus{outline:none}
+
+/* A link that leads to another view of its page looks as the button of the reference does. */
+.seg a{display:inline-flex;align-items:center;height:28px;padding:0 11px;border-radius:7px;font-weight:500;color:var(--ink-2);white-space:nowrap;transition:background .18s,color .18s}
+.seg a:hover{text-decoration:none}
+.seg a[aria-current="page"],.seg a[aria-current="true"]{background:var(--surface);color:var(--ink);box-shadow:0 1px 2px var(--shadow-c)}
+a.tab{text-align:center}
+a.tab:hover{text-decoration:none}
+.tab[aria-current="page"]{color:var(--ink);border-bottom-color:var(--accent)}
+.bnav a,.bnav button{text-decoration:none}
+
+/* What opens over a page: a dialog and a part that pops up are the browser's own, so the keyboard
+   stays inside the one and Escape puts both away. They look as the reference has them. */
+dialog.modal{margin:auto;padding:0;color:var(--ink);width:min(520px,calc(100% - 32px));max-height:calc(100% - 32px)}
+dialog.modal::backdrop{background:var(--scrim);animation:fade .18s ease both}
+.pop[popover]{inset:auto;top:calc(58px + env(safe-area-inset-top,0px));right:max(16px,env(safe-area-inset-right,0px));margin:0;padding:0;color:var(--ink)}
+.pop.up[popover]{top:auto;bottom:calc(84px + env(safe-area-inset-bottom,0px))}
+.dialog-page{display:grid;place-items:center;padding-block:28px}
+.modal-b p{margin:0}
+.modal-f form{display:contents}
+
+/* The cell that names a row is a heading of its row for a screen reader (NFR-USA-1), and looks
+   as the other cells of the row do. */
+.tbl tbody th{font-weight:400;font-size:inherit;color:inherit;padding-top:9px;padding-bottom:9px;vertical-align:middle}
+.tbl tbody tr:last-child th{border-bottom:0}
+
+/* ---------- forms beyond the reference ---------- */
+.narrow{max-width:480px}
+.form-error,.form-done,.form-warning{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-radius:10px;font-size:13px;font-weight:500}
+.form-error{background:var(--bad-soft);color:var(--bad-text)}
+.form-done{background:var(--good-soft);color:var(--good-text)}
+.form-warning{background:var(--warn-soft);color:var(--warn-text)}
+.field-error{color:var(--bad-text);font-size:12.5px}
+.field-hint{font-size:12.5px;color:var(--ink-2)}
+.in[aria-invalid="true"]{border-color:var(--bad)}
+textarea.in{height:auto;padding:8px 10px;line-height:1.45}
+.choice{display:flex;gap:10px;align-items:flex-start}
+.choice input{flex:none;margin-top:3px;accent-color:var(--accent-fill)}
+fieldset{margin:0;padding:0;border:0;min-width:0}
+legend{padding:0;font-weight:500;font-size:13px}
+code{font:400 12.5px var(--f-mono)}
+
+/* ---------- pages that are text ---------- */
+.prose{max-width:76ch;line-height:1.55}
+.prose h2{font:600 18px/1.3 var(--f-text);margin:22px 0 8px}
+.prose h3{font:600 15px/1.3 var(--f-text);margin:16px 0 6px}
+.prose p,.prose ul,.prose ol{margin:0 0 10px}
+.prose ul,.prose ol{padding-left:22px}
+
+/* ---------- what moves, and when it rests ----------
+   What moves for as long as a state lasts rests while nobody sees it: in a tab in the
+   background, and in a part that is off the screen (FR-ANI-6). The script of what moves marks
+   both: see motion.js. */
+:root[data-hidden] .pill.s-running i,:root[data-hidden] .spin,:root[data-hidden] .hb,:root[data-hidden] .sk,:root[data-hidden] .wf.flow,:root[data-hidden] .st.is-work .sti,:root[data-hidden] main[aria-busy="true"]::before{animation-play-state:paused}
+[data-offscreen] .pill.s-running i,[data-offscreen] .spin,[data-offscreen] .hb,[data-offscreen] .sk,[data-offscreen] .wf.flow,[data-offscreen] .st.is-work .sti{animation-play-state:paused}
+/* A part of a page whose user paused what follows is written once, and stands as it was
+   written: what moves for as long as a state lasts rests in it, as nothing says when the state
+   ended (NFR-USA-1). */
+[data-live="paused"] .pill.s-running i,[data-live="paused"] .spin,[data-live="paused"] .hb,[data-live="paused"] .sk,[data-live="paused"] .wf.flow,[data-live="paused"] .st.is-work .sti{animation-play-state:paused}
+/* A value that changed: the script names the direction, and the reference's flash plays once. */
+[data-changed="up"]{animation:flup .7s ease}
+[data-changed="down"]{animation:fldn .7s ease}
+[data-changed="swap"],[data-entered]{animation:swap 1.6s ease}
+.ring .fg{transition:stroke-dashoffset 1s linear}
+.view-in[data-still]{animation:none}
+.bell .dot[data-changed]{animation:pop .35s ease}
+/* A label that has a ground of its own, as the state of an agent: a highlight would take its
+   ground away for as long as it fades, so it pops, as the number on the bell does (FR-ANI-3). */
+.pill[data-changed],.chip[data-changed]{animation:pop .35s ease}
+
+/* The times that the script of what moves reads here, and nowhere else: how long a figure
+   counts to its new value (FR-ANI-2), after how long a page that is on its way shows its
+   placeholder, and for how long at the most (FR-ANI-3). A figure counts for no time on pages
+   that their user reduced, and on a device that asks for it. */
+:root{--figure-change:300ms;--loading-after:250ms;--loading-longest:8s;--theme-spread:520ms;--typing-rest:250ms;--notice-stays:4300ms;--notice-leaves:260ms;--candle-slide:340ms;--ticket-leaves:560ms;--typing:900ms;--rule-step:80ms}
+:root[data-motion="reduce"]{--figure-change:0ms}
+@media (prefers-reduced-motion:reduce){:root:not([data-motion="full"]){--figure-change:0ms}}
+
+/* A page that was asked for and is on its way for long: a placeholder in place of what the
+   content showed, in the reference's shimmer. */
+main[aria-busy="true"]>*{visibility:hidden}
+main[aria-busy="true"]::before{content:"";display:block;height:132px;margin-bottom:-132px;border-radius:8px;background:linear-gradient(90deg,var(--surface-3) 25%,var(--surface-2) 50%,var(--surface-3) 75%);background-size:200% 100%;animation:shimmer 1.1s linear infinite}
+
+/* ---------- the frame, further ---------- */
+.live-parts{display:contents}
+.menu form{display:contents}
+.menu button{display:flex;align-items:center;gap:10px;height:38px;padding:0 10px;border:0;border-radius:8px;background:none;color:var(--ink-2);font-weight:500;cursor:pointer;text-align:left}
+.menu button:hover{background:var(--surface-2);color:var(--ink)}
+#blazor-error-ui{display:none;position:fixed;z-index:90;left:0;right:0;bottom:0;padding:10px 44px 10px 16px;background:var(--bad-soft);color:var(--bad-text);font-weight:500;box-shadow:0 -6px 18px -8px var(--shadow-c)}
+#blazor-error-ui .reload{color:inherit;text-decoration:underline;margin-left:8px}
+#blazor-error-ui .dismiss{position:absolute;right:12px;top:8px;border:0;padding:0 4px;background:none;font:inherit;color:inherit;cursor:pointer}
+.btn[aria-disabled="true"]{opacity:.5;pointer-events:none}
+.modal>form{display:contents}
+
+/* ---------- the desk, further ----------
+   The rules of the Risk Guard are all decided at once, and the desk shows them one after the
+   other, as the reference does: each stays as a rule that waits until its turn comes. */
+@keyframes rulein{0%{background:var(--surface-3);color:transparent;transform:scale(1)}1%{transform:scale(.4)}70%{transform:scale(1.2)}100%{transform:scale(1)}}
+.desk .rules .rule.ok,.desk .rules .rule.no{animation:rulein .25s ease backwards}
+.st.is-fail{animation:shake .38s}
+
+/* ---------- the dashboard ---------- */
+/* what the states of the cards mean, under them: closed until it is asked for */
+.states>summary{cursor:pointer;color:var(--ink-2);font-size:12.5px;width:fit-content}
+.states>.kv{margin-top:8px}
+
+/* ---------- the setup checklist of a first-time user ---------- */
+.setup-steps{margin:0;padding-left:20px;display:grid;gap:12px}
+.setup-step h3{font:600 14px/1.3 var(--f-text);margin-bottom:2px}
+.setup-step p{font-size:13px;color:var(--ink-2)}
+.setup-step .row{margin-top:6px}
+.setup-step form{display:contents}
+
+/* ---------- auth and public pages ---------- */
+/* A field of a dialog reads as a field of a page: its label and what is typed are in the ink of the page. */
+.modal-b .fld{color:var(--ink)}
+/* The sheet of a long text is as wide as its lines. */
+.panel.sheet{width:fit-content;max-width:100%}
+/* ---------- operator status ----------
+   A reading of the service is one panel whose heading, sentences, and table are its children,
+   so that the heading names the part. What stands beside the heading (.ops-a) shares its row. */
+.ops{display:grid;grid-template-columns:minmax(0,1fr) auto}
+.ops>*{grid-column:1/-1;min-width:0}
+.ops>h2{grid-column:1;padding:11px 14px;border-bottom:1px solid var(--line);font:600 15px/1.2 var(--f-text)}
+.ops>.ops-a{grid-column:2;display:flex;align-items:center;padding:0 14px;border-bottom:1px solid var(--line)}
+.ops>p{padding:10px 14px 0;max-width:96ch}
+.ops>p:last-child{padding-bottom:12px}
+.ops>p+.tblw{margin-top:10px;border-top:1px solid var(--line)}
+.ops .tbl tbody th{padding-top:9px;padding-bottom:9px;font-weight:400;font-size:inherit;color:inherit}
+.ops .tbl tbody tr:last-child th{border-bottom:0}
+.ops>.tblw.cap{max-height:352px;overflow-y:auto}
+.ops>.tblw.cap thead th{position:sticky;top:0;border-bottom:0;background:var(--surface);box-shadow:inset 0 -1px 0 var(--line)}
+
+/* ---------- agent dialogs and records ---------- */
+/* A list of records whose rows lead to the page of each: the row of a decision, as a link.
+   Every row of it is shown, on every screen: it is the record, and no excerpt of one. */
+.recs{list-style:none;margin:0;padding:0}
+.recs .dec>a{display:grid;grid-template-columns:auto auto minmax(0,1fr) auto;align-items:center;gap:6px 12px;padding:10px 14px;color:inherit}
+.recs .dec>a:hover{background:var(--surface-2);text-decoration:none}
+.recs .dec>a:focus-visible{outline-offset:-2px}
+.recs .dec:nth-child(n+11){display:block}
+@media (max-width:760px){.recs .dec>a{grid-template-columns:auto minmax(0,1fr) auto}}
+/* Names with values that are sentences: a sentence reads from the left, and stands under its
+   name where the list is narrow. */
+.kv.txt dd{text-align:left}
+.kv.wide{grid-template-columns:minmax(0,1fr);gap:2px 0}
+.kv.wide dd{margin-bottom:6px;color:var(--ink)}
+
+/* ---------- preferences ---------- */
+/* A form that stands in a card of the preferences takes no room of its own: what it holds stands
+   where the card has it. */
+.kcard form{display:contents}
+.prefs-list{margin:0;padding-left:20px}
+.outbound-addresses{list-style:none;margin:0;padding:0;font:400 12.5px var(--f-mono);color:var(--ink)}
+/* The QR code is black on white whatever the theme is, as a scanner needs it: the page draws it so. */
+.qr-code{display:block;flex:none;width:192px;height:192px;border-radius:8px}
+.setup-key{font-size:15px;letter-spacing:.05em;overflow-wrap:anywhere;color:var(--ink)}
+.recovery-codes{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px 24px;max-width:520px}
+.recovery-codes code{font-size:15px;letter-spacing:.05em;color:var(--ink)}
+
+/* ---------- markets ---------- */
+/* The search is a form, which works on a browser whose scripts have not run: its field stands
+   among the tools as the reference has it. */
+.mk-tools form{display:contents}
+/* A column that sorts is a link to the page in that order, and looks as the heading that it is. */
+.tbl th a{display:inline-flex;align-items:center;gap:5px;color:inherit}
+.tbl th a:hover{text-decoration:none;color:var(--ink)}
+.tbl th a:focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:4px}
+.tbl th.r a{justify-content:flex-end}
+
+/* ---------- lists and operator pages ---------- */
+/* A list whose items are the rows of a panel has no marks of a list. */
+.notifications{list-style:none;margin:0;padding:0}
+/* The parts of a lesson, each with its name beside it. One that is disabled looks as the text of the reference's does. */
+.parts{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 12px;align-items:baseline}
+.parts dt{font-size:12.5px;color:var(--ink-2)}
+.parts dd{margin:0}
+.lesson.off dd{color:var(--muted);text-decoration:line-through}
+/* The cell that names a row is a cell of its row, and no heading of a column. */
+/* The sentence of a banner takes the room beside its drawing, and wraps there. */
+.banner p{flex:1 1 0;min-width:0}
+
+/* ---------- a cycle as it runs ---------- */
+/* The steps that a cycle has come to, on the list of the cycles of an agent and on the page that
+   runs a test cycle: one under the other, each with a mark that says whether it is done, and the
+   last one, which is what the cycle does now, in the ink of the page. */
+.cycle-steps{list-style:none;margin:0;padding:12px 14px;display:flex;flex-direction:column;gap:8px}
+.cycle-step{position:relative;padding-left:16px;font-size:13px;color:var(--ink-2)}
+.cycle-step::before{content:"";position:absolute;left:0;top:.45em;width:8px;height:8px;border-radius:50%;background:var(--good)}
+.cycle-step-now{color:var(--ink)}
+.cycle-step-now::before{background:var(--accent)}
+
+/* ---------- the terminal of an agent ---------- */
+/* The value of a line of the chart, on its tag: the stylesheet names its ink, since a page may
+   carry no style of its own (NFR-SEC-4). */
+.chart text.tg{fill:var(--on-accent);font-weight:500}
+.chart text.tg.e{fill:var(--surface)}
+/* What the equity is worth now, beside the end of its line. */
+.chart text.nv{fill:var(--ink);font-weight:500}
+/* What stands beside the heading of an agent is its controls: a control is a form or a link. */
+.vh .acts form{display:contents}
+/* The newest of what was not read about the agent, above its market. */
+.notifications .act form{display:contents}
+
+/* ---------- model catalog and notification categories ---------- */
+/* The mark of a model that is active stands still: nothing of a model is live, as an agent that runs is. */
+.pill.s-running i.still{animation:none}
+/* What a sync came to stands in a cell that is as narrow as the reference has it, under the name of its provider. */
+.tbl td.wrap.minw-150{min-width:150px}
+/* A model says more here than in the reference. On a narrow screen its labels stand on a row of their own, under its name, and its status beside the name. */
+@media (max-width:760px){.models .mrow>.caps{grid-column:1/-1;grid-row:2}.models .mrow>.ta-r{grid-column:2;grid-row:1}}
+
+/* ---------- experience ---------- */
+/* A form of the row of the choices, and one beside the heading of the recommended team, takes no
+   room of its own: what it holds stands in the row, as the reference has it. */
+.xh>form,.x-acts>form{display:contents}
+
+/* ---------- agent editor ---------- */
+/* A choice of buttons is a group that its legend names, as a field is named by its label: the
+   legend stands in the column of the field, with the room of a label under it. */
+fieldset.fld>legend{float:left;width:100%}
+/* The cell of a role that holds the strength of its model, with the data that the score is of under it. */
+.trow>.str{display:grid;gap:2px;justify-items:start}
+/* A list in the fine print at the foot of a panel. */
+.pf ul{margin:0;padding-left:20px}
+
+/* ---------- what a keyboard, a narrow screen, and an eye for no colour need (NFR-USA-1) ----------
+   What the run of the browser found in the frame: see docs/accessibility.md. */
+/* A link that stands in a sentence is underlined: its colour alone does not tell it from the
+   words around it (WCAG 2.1, 1.4.1). A link that is a control of its own has a class, and none. */
+p a:not([class]),label a:not([class]),.fine a:not([class]),.hint a:not([class]),.sub a:not([class]),.note a:not([class]),.empty a:not([class]){text-decoration:underline}
+/* What a table says for a screen reader alone stays in the part that scrolls, and does not make
+   the page wider than its screen (WCAG 2.1, 1.4.10). */
+.tblw{position:relative}
+/* A label beside the heading of a panel that says a sentence goes over two lines on a narrow screen. */
+.panel-h>.chip{white-space:normal;height:auto;min-height:22px;padding-block:2px}
+.panel-h>.chip svg{flex:none}
+/* The bar of a visitor on the narrowest screen holds the name, the theme, and the two ways in,
+   with less room between them. */
+@media (max-width:359px){.bar-in{column-gap:8px}.top-r{gap:4px}.top-r .btn-sm{padding:0 8px}}

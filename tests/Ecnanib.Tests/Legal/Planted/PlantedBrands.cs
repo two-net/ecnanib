@@ -5,9 +5,9 @@ namespace Ecnanib.Tests.Legal.Planted;
 
 // What BrandRuleTests plants to show that the rule finds what it looks for: types that hold a
 // text which names a company or has someone stand behind the service, each in another place,
-// components that write a picture, and types that hold nothing of the kind though they hold
-// what looks like it. The components are written as the compiler writes a page. Nothing else
-// uses them.
+// components that write a picture or a drawing that reaches for a file, and types that hold
+// nothing of the kind though they hold what looks like it. The components are written as the
+// compiler writes a page. Nothing else uses them.
 
 /// <summary>Found: the exchange as one that stands behind the service, in a text of a text class.</summary>
 internal static class PlantedPartner
@@ -52,7 +52,10 @@ public sealed class PlantedLogo : ComponentBase
     }
 }
 
-/// <summary>Found: pictures in markup that a page holds as it is, of three kinds.</summary>
+/// <summary>
+/// Found: pictures in markup that a page holds as it is, of two kinds. Not found: the drawing
+/// beside them, which the page writes itself.
+/// </summary>
 public sealed class PlantedMarkup : ComponentBase
 {
     protected override void BuildRenderTree(RenderTreeBuilder builder) =>
@@ -60,7 +63,7 @@ public sealed class PlantedMarkup : ComponentBase
             0, "<p class=\"marks\"><svg class=\"mark\" viewBox=\"0 0 8 8\"></svg>\n<IMG src=\"/mark.png\" alt=\"\"><iframe src=\"/frame\"></iframe></p>");
 }
 
-/// <summary>Not found: a component that is listed to draw, and writes a drawing of its own. Found: the picture that it writes beside it.</summary>
+/// <summary>Not found: a drawing of the page's own. Found: the picture that the component writes beside it.</summary>
 public sealed class PlantedChart : ComponentBase
 {
     protected override void BuildRenderTree(RenderTreeBuilder builder)
@@ -73,6 +76,33 @@ public sealed class PlantedChart : ComponentBase
     }
 }
 
+/// <summary>
+/// Found: a drawing that is not the page's own, in each way that it can reach for a file. A part
+/// that is taken from a file, from an address that the page works out, and from another site, a
+/// part that loads a picture, a link inside the drawing, and a fill that is taken from a file.
+/// </summary>
+public sealed class PlantedDrawing : ComponentBase
+{
+    [Parameter]
+    public string Mark { get; set; } = "/marks.svg#gemini";
+
+    protected override void BuildRenderTree(RenderTreeBuilder builder)
+    {
+        builder.OpenElement(0, "svg");
+        builder.AddAttribute(1, "viewBox", "0 0 8 8");
+        builder.OpenElement(2, "use");
+        builder.AddAttribute(3, "href", "/marks.svg#claude");
+        builder.CloseElement();
+        builder.OpenElement(4, "use");
+        builder.AddAttribute(5, "href", Mark);
+        builder.CloseElement();
+        builder.AddMarkupContent(6, "<image href=\"/claude.png\" width=\"8\" height=\"8\"></image><a href=\"/agents\"><rect width=\"8\" height=\"8\"></rect></a>");
+        builder.CloseElement();
+        builder.AddMarkupContent(
+            7, "<svg viewBox=\"0 0 8 8\"><use xlink:href=\"https://elsewhere.example/marks.svg#gpt\"></use><rect fill=\"url(/marks.svg#fill)\"></rect></svg>");
+    }
+}
+
 /// <summary>Not found: a text that is listed, as a header that an API asks for is.</summary>
 internal static class PlantedListed
 {
@@ -82,7 +112,8 @@ internal static class PlantedListed
 /// <summary>
 /// Not found, though everything in it looks like what the rule looks for to something: the
 /// names of the providers and of the exchange where they say which one is meant, words that
-/// only hold a word of the rule, names of the code, and elements that show no picture.
+/// only hold a word of the rule, names of the code, elements that show no picture, a link
+/// outside a drawing, and two drawings whose parts name parts of the page itself.
 /// </summary>
 public sealed class PlantedClean : ComponentBase
 {
@@ -101,6 +132,18 @@ public sealed class PlantedClean : ComponentBase
         builder.OpenElement(0, "figure");
         builder.AddAttribute(1, "class", "team-illustration");
         builder.AddMarkupContent(2, "<figcaption class=\"imgs\">A model of GPT</figcaption><span class=\"svg-like\"></span>\n");
+        builder.OpenElement(3, "a");
+        builder.AddAttribute(4, "href", "/agents");
+        builder.CloseElement();
+        builder.CloseElement();
+        builder.AddMarkupContent(
+            5,
+            "<svg viewBox=\"0 0 8 8\" aria-hidden=\"true\"><defs><filter id=\"ink\"></filter><path id=\"dot\" d=\"M0 0h8\"></path></defs>" +
+            "<use href=\"#dot\" filter=\"url(#ink)\"></use></svg>");
+        builder.OpenElement(6, "svg");
+        builder.OpenElement(7, "use");
+        builder.AddAttribute(8, "href", "#dot");
+        builder.CloseElement();
         builder.CloseElement();
     }
 }

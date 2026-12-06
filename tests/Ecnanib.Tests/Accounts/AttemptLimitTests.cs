@@ -61,7 +61,7 @@ public class AttemptLimitTests
         Assert.Equal(HttpStatusCode.TooManyRequests, answer.StatusCode);
         Assert.Contains($"{Refused} 15 minutes.", refused);
         Assert.DoesNotContain(NotRight, refused);
-        Assert.Contains("<form method=\"post\"", refused);
+        Assert.Contains("name=\"_handler\" value=\"sign-in\"", refused);
         Assert.Empty(Browser.CookiesSetBy(answer));
         Assert.Empty(StoredSession.All(application.Database));
 
@@ -249,7 +249,7 @@ public class AttemptLimitTests
 
         Assert.Equal(HttpStatusCode.TooManyRequests, answer.StatusCode);
         Assert.Contains($"{Refused} 60 minutes.", page);
-        Assert.Contains("<form method=\"post\"", page);
+        Assert.Contains("name=\"_handler\" value=\"register\"", page);
         Assert.Equal(2, application.Email.Sent.Count);
         Assert.Equal(stored, application.EverythingStored());
         Assert.Equal("for one address", Assert.Single(application.Events(), written => written.Template == RegistrationRefused).Text("Limit"));
@@ -365,7 +365,7 @@ public class AttemptLimitTests
 
         Assert.Equal(HttpStatusCode.TooManyRequests, answer.StatusCode);
         Assert.Contains($"{Refused} 30 minutes.", page);
-        Assert.Contains("<form method=\"post\"", page);
+        Assert.Contains("name=\"_handler\" value=\"forgot-password\"", page);
         Assert.Equal(before + 2, application.Email.Sent.Count);
         Assert.Equal(stored, application.EverythingStored());
         Assert.Equal("for one address", Assert.Single(application.Events(), written => written.Template == ResetRefused).Text("Limit"));

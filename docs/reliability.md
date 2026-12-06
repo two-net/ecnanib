@@ -247,7 +247,7 @@ Maintenance never closes positions, and a banner announces it in advance (NFR-RE
 
 `MaintenanceAnnouncements` is of Accounts, because of what it uses: who is an operator, and the audit trail. The row is of the platform, which may name no component. So the platform writes it through `MaintenanceWindows`, inside the transaction that Accounts opens, as the audit trail writes its event: the row is stored when the event is, and not when it is not.
 
-**The banner** is `MaintenanceNotice`, under the bar of every page, for a visitor as for a user:
+**The banner** is `MaintenanceNotice`, under the bar and the strip of every page, above its content, for a visitor as for a user:
 
 | Rule | Detail |
 |---|---|
@@ -256,7 +256,7 @@ Maintenance never closes positions, and a banner announces it in advance (NFR-RE
 | **It writes its times as the page does.** | In the time zone of the device, or in UTC for a user who chose that, and for a device that has said none. |
 | **It is as it was when the page was written.** | It is read from the database for each request, and nothing is cached: an announcement shows with the next page, on every instance. A page that is open does not change by itself. |
 | **It fails no page.** | The frame is on the page of an error as well. An announcement that cannot be read is a warning in the log, and the page is without the banner. |
-| **It is a part of the page with a name, and nothing to act on.** | A `section` called "Maintenance" between the bar and the content, with one sentence that is a status. It has no link, no form, and takes no focus. Its look is in `app.css`: a line in the colour of a warning at its side, and the text in the colour of the text. |
+| **It is a part of the page with a name, and nothing to act on.** | A `section` called "Maintenance" above the content, with one sentence that is a status. It has no link, no form, and takes no focus. Its look is in `app.css`, the banner of the reference design as one that is to look at: the tint and the text of a warning, with the drawing of a warning beside the sentence. The sentence says what it is, so the drawing says nothing, and is hidden from a screen reader. |
 
 ## The settings
 
@@ -281,7 +281,7 @@ Each is read at startup. See [configuration.md](configuration.md).
 
 ## The operator status screen
 
-Three parts of the screen are of this document: the first shows how available the service was (NFR-REL-1), and the other two what is paused (FR-OPS-2):
+Three parts of the screen are of this document: one shows how available the service was (NFR-REL-1), and the other two what is paused (FR-OPS-2). Each is a reading under a heading of its own, among the others: see "The operator status screen" in [ownership.md](ownership.md) for their order.
 
 | Part | What it shows |
 |---|---|

@@ -272,6 +272,38 @@ public sealed record FuturesData(decimal MarkPrice, decimal FundingRate, DateTim
 | The relative strength is 100 with no loss, 0 with no gain, and 50 when the close did not move. | A loss that has all but faded away divides nothing: the index is worked out as the share of the gain. |
 | The true range of the first candle is its high less its low. | It has no close before it. |
 
+**The screen of an agent draws the same numbers.** `IAgentCharts` of the Decision Engine gives the newest 72 closed candles of an agent's symbol and timeframe, in the environment that the agent trades in, each with `Ema20`, `Ema50`, and `Rsi14`, which the functions of `Indicators` compute, by the rule above: from every closed candle that the exchange gave, through the candle that they are of (FR-RPT-2).
+
+```csharp
+public interface IAgentCharts
+{
+    Task<AgentChart?> OfAgentAsync(Guid userId, Guid agentId, CancellationToken cancellationToken);
+}
+
+public sealed record AgentChart(
+    Market Market, TradingMode Mode, string Symbol, Timeframe Timeframe,
+    ExchangeCallOutcome Outcome, IReadOnlyList<ChartCandle> Candles, DateTimeOffset? ReadAt)
+{
+    public const int Shown = 72;
+
+    public int ComputedFrom { get; }
+
+    public ChartCandle? With(ExchangeCandle inProgress);
+}
+
+public sealed record ChartCandle(ExchangeCandle Candle, decimal? Ema20, decimal? Ema50, decimal? Rsi14, bool Closed = true);
+```
+
+| Rule | Detail |
+|---|---|
+| **The newest closed candle says what the team is told.** | Its indicators are those of the data package of the cycle that starts at its close, to the last digit: both are computed from the same read of the same candles. `AgentChartTests` holds the chart to the package. |
+| **An older candle has the indicators of the candles of the read through it.** | They are fewer than its own cycle had, which had read further back. So an average of an older candle can differ from what its team was told in a late digit, and the first candles of a symbol that is new to the exchange have none. |
+| **The candle in progress is no candle of the chart.** | `With` gives it as a point of its own, which says that it is not closed, with its indicators as they stand now, by the same rule: every closed candle that was read, and it after them. They move with its price. The market watch of the Exchange Gateway says the candle: see "Market streams" in [exchange.md](exchange.md). |
+| **A candle that does not follow the newest closed candle is no point of the chart.** | `With` gives null for a candle that does not begin where the newest closed candle ended: a candle has closed since the chart was read, or the exchange has not given it yet. The chart is read again before anything is drawn after it, which a page does when the market watch says that a candle has closed. |
+| **It is asked for by owner.** | The chart of an agent of another user is not found, and nothing is asked of the exchange for it (NFR-SEC-3). |
+| **It reads the shared candles of the market data.** | The read that the cycles of the symbol and timeframe make as well, which counts until the candle in progress closes, and a minute at most: a chart that many pages show costs one read, of 2 of request weight. Nothing of it is stored (NFR-DAT-6). |
+| **A chart whose candles the exchange did not give says how the read ended,** and has no candle. | So does the chart of an agent whose symbol the configuration file no longer lists, which the market data serves no candles of. |
+
 **`IndicatorTests` holds each to known values.** A short series is worked out in the comment beside it. A long one is the series of a worked example that is widely used to explain the indicator, with prices to two decimal places, and its values were worked out from the definition, apart from the code, in exact decimals. Tables that are published for the same examples differ from them by a few hundredths here and there: they were made from prices with more decimal places than they show.
 
 ### What an agent holds
@@ -462,11 +494,11 @@ public sealed record TestCycleResult(TestCycleOutcome Outcome, Guid? CycleId = n
 
 **The page follows the cycle while it runs** (FR-NTF-2). The form waits for the cycle, and the page that waits says each step that the cycle comes to, under the button, over the connection of the page: see "The progress of a cycle".
 
-**The page.** `/agents/<id>/test-cycle` says what a test cycle is, that it places no order, and that its models are called on the user's own keys, where live search may add provider charges (FR-CYC-3), and has the button. The form waits for the cycle, and leads to its timeline. What kept a cycle from running is said on the page. A test cycle affects no trading, so the page asks nothing once more for an agent in Live (FR-UI-3). The pages of the cycles and of the risk checks tell the record of a test cycle apart: see "The timeline" in [team.md](team.md).
+**The page.** `/agents/<id>/test-cycle` says what a test cycle is, that it places no order, and that its models are called on the user's own keys, where live search may add provider charges (FR-CYC-3), and has the button. It has the head of every page of an agent: where it is among the pages, its heading with the badge of the mode, and the ways to the cycles and to the settings of the agent. A cycle that runs says its steps under the button, each with a mark that tells a step that is done from the one that the cycle is at. The form waits for the cycle, and leads to its timeline. What kept a cycle from running is said on the page. A test cycle affects no trading, so the page asks nothing once more for an agent in Live (FR-UI-3). The pages of the cycles and of the risk checks tell the record of a test cycle apart: see "The timeline" in [team.md](team.md).
 
 ## The progress of a cycle
 
-**Cycle progress updates in the UI within 2 seconds, without a manual refresh** (FR-NTF-2), and each role of the team moves through waiting, working, done, or failed as the cycle progresses (FR-ANI-1). A cycle is recorded once, when it ends, as a complete record: until then nothing of it is in the database. So a cycle that runs says each step that it comes to and what each role of its team does, in memory, and `ICycleProgress` answers with the cycles of an agent that run now, and with those that ended a moment ago:
+**Cycle progress updates in the UI within 2 seconds, without a manual refresh** (FR-NTF-2), and each role of the team moves through waiting, working, done, or failed as the cycle progresses (FR-ANI-1). A cycle is recorded once, when it ends, as a complete record: until then nothing of it is in the database. So a cycle that runs says each step that it comes to, what each role of its team does, and what it has found so far, in memory, and `ICycleProgress` answers with the cycles of an agent that run now, and with those that ended a moment ago:
 
 ```csharp
 public interface ICycleProgress
@@ -476,7 +508,8 @@ public interface ICycleProgress
 
 public sealed record RunningCycle(
     Guid CycleId, CycleKind Kind, DateTimeOffset ClosedAt, DateTimeOffset StartedAt,
-    IReadOnlyList<ReachedStep> Steps, IReadOnlyList<RoleProgress> Roles, DateTimeOffset? EndedAt = null)
+    IReadOnlyList<ReachedStep> Steps, IReadOnlyList<RoleProgress> Roles, DateTimeOffset? EndedAt = null,
+    CycleFindings? Findings = null, CycleOutcome? Outcome = null)
 {
     public static readonly TimeSpan KeptAfterEnd = TimeSpan.FromSeconds(5);
     public bool IsGoneAt(DateTimeOffset now);
@@ -484,9 +517,23 @@ public sealed record RunningCycle(
 
 public sealed record ReachedStep(CycleStep Step, DateTimeOffset At);
 
-public sealed record RoleProgress(Role Role, RoleState State);
+public sealed record RoleProgress(
+    Role Role, RoleState State, int Attempts = 0, RoleCallOutcome? LastOutcome = null, RoleValidation? LastValidation = null);
 
 public enum RoleState { Waiting, Working, Done, Failed }
+
+public sealed record CycleFindings(
+    MarketReport? Market, SentimentFinding? Sentiment, TradePlan? Plan, RiskReview? Review,
+    TradePlan? GoesOn, IReadOnlyList<GuardFinding> Checks, NoEntryReason? NoEntry)
+{
+    public static CycleFindings Of(CycleRecord record);
+}
+
+public sealed record SentimentFinding(SentimentRead Read, bool LiveData);
+
+public sealed record GuardFinding(
+    int Sequence, PlanAction Action, GuardVerdict Verdict, IReadOnlyList<RuleResult> Rules,
+    decimal? Quantity, int? Leverage, decimal? EntryPrice, decimal? StopLoss);
 ```
 
 | Step | When a cycle comes to it |
@@ -507,21 +554,44 @@ public enum RoleState { Waiting, Working, Done, Failed }
 | `Done` | Its run is over, and it gave a valid result. |
 | `Failed` | Its run is over, and it gave no valid result, also when it was called once more (FR-TEAM-9). And a role that still worked as the cycle ended: the cycle was stopped, or ended with an error. |
 
+| What a role says of its calls | What it is |
+|---|---|
+| `Attempts` | How many calls of the role are over in the cycle: 0 while its first is under way, and 2 at the most (FR-TEAM-9). A role that works on after a call that timed out, or whose answer was not valid, is being called once more. A call is said as it is over, a moment before its role is: a role that works with a valid call over is done with the next signal. |
+| `LastOutcome` | How the last of those calls ended, as a `RoleCallOutcome`: `TimedOut` for a call that the provider did not answer in time. Null while none is over. |
+| `LastValidation` | What the validation made of the answer of that call. A call that gave an answer ended as `Succeeded` whether the answer was valid or not, so this tells an answer that was rejected, after which the role is called once more, from a valid one. Null while none is over. |
+
+| What a cycle has found | When it says it |
+|---|---|
+| `Market`, `Sentiment`, `Plan`, `Review` | As the run of its role is over with a valid result: the typed result that the validation made of the answer, which is what the cycle goes on with. Null until then, and for a role that gave none. A plan is as it was planned, whatever becomes of it. |
+| `Sentiment.LiveData` | The mark of the service (FR-CYC-3): the call offered the model a live search, and the provider ran at least one. `Read.LiveDataAvailable` is only what the model says of itself. See "Live search". |
+| `GoesOn`, and `Outcome` for the first time | As the team has decided: what became of the plan, and the plan that goes on to the Risk Guard, which has a lower risk fraction when the Risk Manager reduced it, and is the close alone of a reverse whose decision is stale. Null when nothing goes on. A cycle whose team decides nothing says neither until it ends. |
+| `Checks` | As the Risk Guard has checked what goes on: every check of the cycle at once, each with its verdict, the outcome of every rule, and the size that it computed. Two for a reverse that was rejected: see "A reverse that is rejected" in [risk-guard.md](risk-guard.md). |
+| `NoEntry`, and `Outcome` for good | As the cycle ends, once its record is stored or could not be: how it ended, and why no entry was placed for a plan that the Risk Guard accepted. They are what the record says. |
+
 | Rule | Detail |
 |---|---|
 | **A cycle says the steps that it comes to, and no others.** | Which steps a cycle comes to is its decision: one that a loss limit ends calls no model, a plan that opens no position is not reviewed, and nothing goes on of a plan that was vetoed. So a page lists the steps so far, with the last one as what the cycle does now, and promises none. |
 | **Each role says what it does, as it changes.** | The four roles of the team, always, in the order of `Role`. The two analysts are called at one step and are over each in its own time, so each says so as its run ends, and not when both are over. A Sentiment Analyst that failed stays failed while the cycle goes on with sentiment marked unavailable. |
+| **Each call of a role is said as it is over,** also the one after which the role is called once more. | `CycleCalls` tells the progress each call as it keeps the call for the record, so the two cannot differ. A role whose first call timed out says so while its second is under way: it works, with one call over that ended as `TimedOut`. |
+| **It holds what each role gave as a valid result, and no other answer.** | The typed result of `IRoleResults`, from the moment that the role is over. An answer that was rejected is not among it: the cycle says that the call was made and how it ended, and the record of the cycle has the answer, which its timeline shows: see "The timeline" in [team.md](team.md). Nothing reads a result from here to decide anything: the cycle goes on with what it holds itself (NFR-SEC-6). |
+| **It holds no words.** | The typed values, and the rationale that each role wrote. What a page says of an outcome, a verdict, or a rule is the page's own (NFR-USA-2). What a model wrote is untrusted content wherever it is shown (FR-PRM-8). |
+| **A check says the prices that its size follows from.** | `EntryPrice` is the price that the check took the plan to enter at: its limit price, or the price that the symbol last traded at for an entry at the market. `StopLoss` is that of the plan that was checked, and the close alone of a reverse names none. What the order is worth, its margin, and what is lost at the stop-loss follow from them and from the size. Where the liquidation is near is the estimate of the Risk Guard, and no word of the exchange: see "The liquidation estimate" in [risk-guard.md](risk-guard.md). |
+| **It says nothing of the orders.** | A cycle says that it came to the step of the orders, and as it ends why no entry was placed. Its orders are rows of the database, which change after it has ended. |
 | **It runs from the moment that its turn comes until it is recorded.** | `TeamCycle` begins to say it as it starts, and it has ended once its record is stored, or could not be. A cycle that waits for its turn in the queue of a close says nothing yet. |
-| **A cycle that has ended is kept for 5 seconds,** with how each role ended. | `RunningCycle.KeptAfterEnd`. It says when it ended, `EndedAt`, and each of its roles is as it was then. Without it, what the last role gave would be gone as it is said: a cycle whose Strategist failed is recorded within milliseconds. The screen of an agent shows it, and the other pages show the cycles that run: see "The team at work" in [agent-screen.md](agent-screen.md). |
+| **A cycle that has ended is kept for 5 seconds,** with how each role ended, what it found, and its outcome. | `RunningCycle.KeptAfterEnd`. It says when it ended, `EndedAt`, and everything of it is as it was then. Without it, what the last role gave would be gone as it is said: a cycle whose Strategist failed is recorded within milliseconds. The screen of an agent shows it, and the other pages show the cycles that run: see "The desk" in [agent-screen.md](agent-screen.md). |
 | **No timer takes it away.** | It is left out of what is answered once its 5 seconds are over, by the clock. It is let go of when a cycle begins: every cycle whose seconds are over, of whatever agent, and those of the agent of the cycle that begins, whose team works again. So nothing here runs by itself, and nothing says that the seconds are over: what shows a cycle asks again then. See "The feed of a page" in [live-updates.md](live-updates.md). |
-| **It is asked for by owner.** | The Decision Engine may not use Accounts, so a page hands it the user of its connection. The cycle of an agent of another user is not found (NFR-SEC-3). |
-| **A cycle is kept by its own id.** | A test cycle starts outside the job, so it may run beside the cycle of a close of the same agent. Each says its own steps, and says what started it. |
-| **It holds nothing of what a model answered.** | The steps and their times, and whether each role gave a valid result. The record of the cycle has the rest, and its timeline shows it: see "The timeline" in [team.md](team.md). |
-| **Each step is told to the open pages of its user.** | With a signal that the Decision Engine raises, `LiveSubject.CycleStep`: as the cycle starts, at each step, as each role is over, and as it ends. It names the user and the agent, and nothing else. See "Signals" in [live-updates.md](live-updates.md). |
+| **After that, its record says the same.** | `CycleFindings.Of` makes the same shape from a `CycleRecord`: the results of the calls that were valid, read back by `RecordedResults`, what went on by the outcome of the cycle, as `PlanReview` and `StaleLimit` say it of the plan and the review, and the checks as they are stored. So a cycle is shown in one way while it runs, for its 5 seconds, and from its record. `IRecordedCycles.LatestRecordsAsync` reads the latest records of an agent, with its test cycles where whoever asks says so. |
+| **A result that is read back is made by what validates an answer, and by nothing else.** | `RecordedResults` hands what a call recorded to `RoleResults`, which holds it again to the schema of its role and to the ranges of its values: only the validation makes a result, as `TeamRulesTests` pins (NFR-SEC-7). So whatever holds a result holds an answer that is inside both, read back or not, and what is inside them no longer reads as no result. A review is held again to its plan, which the same record has. A plan is not held again to what a plan may do for its agent (FR-CYC-4 to FR-CYC-7): the market, the position, and the limits of the agent as its prompt stated them are not with the call, and they were asked when the answer was validated. Its risk fraction is held to being a fraction. Nothing is screened again for what a prompt never holds: an answer that held it was not kept, and no prompt is made of what is read back. Nothing that is read back goes on to the Risk Guard: a cycle decides on what it validated as it ran (NFR-SEC-6). |
+| **The outcome that a cycle says may change once, as it ends.** | It is the decision of its team from the moment that there is one, and stays that whatever becomes of its orders. A cycle that an error or a stop ends while the Risk Guard checks what goes on is recorded as `Failed` or `Stopped`, and says so as it ends. The record of such a cycle does not say the decision: `CycleFindings.Of` then takes what went on to be what the plan and the review make. |
+| **A record whose calls are kept no longer has no result.** | The calls of a cycle are deleted before the cycle is (NFR-DAT-5): see [retention.md](retention.md). Its findings are then its checks, without the stop-loss of the plan, and why it placed no entry. |
+| **It is asked for by owner.** | The Decision Engine may not use Accounts, so a page hands it the user of its connection. The cycle of an agent of another user is not found (NFR-SEC-3), and neither is anything that it found. |
+| **A cycle is kept by its own id.** | A test cycle starts outside the job, so it may run beside the cycle of a close of the same agent. Each says its own steps and its own findings, and says what started it. |
+| **A test cycle says the same as any other.** | Its results, its decision, and its checks, by the same path. It comes to no step of the orders, and says no reason for an entry that was not placed: nothing was handed over to be placed (FR-CYC-12). |
+| **Each change is told to the open pages of its user.** | With a signal that the Decision Engine raises, `LiveSubject.CycleStep`: as the cycle starts, at each step, as each call of a role is over, as each role is over, as its team has decided, as the Risk Guard has checked what goes on, and as it ends. It names the user and the agent, and nothing of what was found. See "Signals" in [live-updates.md](live-updates.md). |
 | **What it says is beside what it does.** | Nothing of it fails a cycle, or holds one up. |
-| **It is in memory, for this process.** | The cycles that this instance runs: a cycle of a close runs on the one instance that runs the background work, and a test cycle on the instance that took its request. Nothing of it is stored, so a cycle that is stopped with the application says nothing after the start. |
+| **It is in memory, for this process.** | The cycles that this instance runs: a cycle of a close runs on the one instance that runs the background work, and a test cycle on the instance that took its request. Nothing of it is stored, so a cycle that is stopped with the application says nothing after the start. What it holds of a model's answer is held for as long as the cycle runs and 5 seconds more, and is in the record from then on. |
 
-The pages of the state, the cycles, and the test cycle of an agent show the cycles of the agent that run: see "The pages" in [live-updates.md](live-updates.md). The page of the state, which is the screen of the agent, shows what the roles do as a pipeline, and a cycle that has ended for its 5 seconds. `CycleProgressTests` holds the Decision Engine to the rules above.
+The pages of the state, the cycles, and the test cycle of an agent show the cycles of the agent that run: see "The pages" in [live-updates.md](live-updates.md). The page of the state, which is the screen of the agent, shows what the roles do on the desk of the team, and a cycle that has ended for its 5 seconds. `CycleProgressTests` holds the Decision Engine to the rules above, and `CycleFindingsTests` holds what a cycle says while it runs to what its record reads as.
 
 ## How long a cycle takes
 
@@ -631,6 +701,15 @@ A limit is held to through what the stand-in counted while the cycles were held,
 
 **A test cycle is run through `ITestCycles`,** for agents of the database, each with a whole team that the key of its user can use: `CyclesApplication` with `storedAgents` and `buildsPackages`, on a clock that stands between two closes, so that the job has nothing to do. `TestCycleTests` holds what a test cycle leaves out to what the stand-ins were handed, and to the orders and the loss limits themselves, with `OrdersApplication`. `TestCyclePageTests` runs cycles from the page, through the gateway itself, and reads the pages that show them.
 
+**The progress of a cycle is asked for as a page asks for it,** through `ICycleProgress`, while a test holds the call of a role with `StandInModels.Hold`, and for the 5 seconds after the cycle has ended, on the clock of the test:
+
+| Tests | What they hold the progress to |
+|---|---|
+| `CycleProgressTests` | The steps and what each role does, with the signals that tell them. What each role gave, as the role is over and not before, what the team decided, the checks of the Risk Guard with their sizes, and the outcome, each against the record that `StandInCycleRecords` was handed. A call that timed out and an answer that was rejected, each said while the call after it is held: the first answer of a role re-holds the role as it is given, so the second call does not end until the test lets it. That a cycle is kept with all of it for its 5 seconds, and that another user finds nothing of it. |
+| `CycleFindingsTests` | That what a cycle says while it runs is what `CycleFindings.Of` reads from its record, value by value, for every way that a cycle ends: approved, reduced, vetoed, a hold, a close, an adjustment, a reverse that is rejected, a stale reverse, a role that gives nothing, an entry that is not placed, a report that rests on live data, and a test cycle. Its cycles run the teams of agents of the database behind `StandInModels`, and are recorded by the application itself: the test takes `StandInCycleRecords` away again, and reads each record with `IRecordedCycles.FindAsync`. Its other tests read records that they make themselves, with no database: calls that are kept no longer, answers that read as no result, answers that are outside their schema or their ranges though their row says that they were valid, a plan that is not held again to its agent, and what went on for each outcome. |
+| `TestCycleTests` | That a test cycle says what it finds as any cycle does, by its kind, and comes to no step of the orders. |
+| `CycleRecordTests` | The latest records of an agent with its test cycles and without, and why each of the latest cycles of a user ended as it did: see "The timeline" in [team.md](team.md). |
+
 ## Not built yet
 
 - The orders that only one market has: see "Not built yet" in [orders.md](orders.md).
@@ -642,6 +721,12 @@ A limit is held to through what the stand-in counted while the cycles were held,
 - A place in the queue of a close for a test cycle. It starts outside a run of the job, and is bounded by one for a user at a time.
 - Running a test cycle without a page that waits. The page waits for the cycle, and says its steps meanwhile: a browser that goes away finds it on the list of the cycles.
 - The progress of a cycle that waits for its turn in the queue of a close, and of a cycle that another instance runs: see "The progress of a cycle".
+- An answer that was rejected, while its cycle runs. A cycle says that the call was made, how it ended, and that its answer was rejected, and its timeline shows the answer once the cycle is recorded.
+- The orders of a cycle in what it says while it runs. It says that it came to the step of the orders, and why no entry was placed: the orders are rows of their own, which change after the cycle has ended.
+- What the team had decided, in the record of a cycle that an error or a stop ended while the Risk Guard checked what went on. Its outcome says the error or the stop, so what went on of its plan is read from the plan and the review: for a reverse whose decision was stale that is the whole reverse, and not its close alone.
+- The stop-loss of a plan in the stored check. A check says it from the plan of its cycle, whose call is kept for fewer days than the check.
+- The typed results of a cycle that is recorded, without reading what its roles answered once more. They are read from the JSON of the valid calls each time, and nothing stores them apart.
+- Holding a plan that is read back to what its agent held then. The summary of the data package of its cycle says the agent as its prompt stated it, and nothing reads it for that: a plan is read back by its schema and its ranges.
 - A limit on how many test cycles a user runs in a day. Its models are called on the user's own keys, and one runs at a time.
 - Settling the orders of an agent before its test cycle, by reading the exchange alone. The team of a test cycle decides on the records as the job that settles the orders left them, which runs every minute for the agents that have something to settle.
 - Limits on calls. The places are of cycles: a cycle is two calls with one key while the two analysts work.

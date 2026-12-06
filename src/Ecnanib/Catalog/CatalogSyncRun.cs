@@ -76,6 +76,12 @@ public enum CatalogSyncFailure
 /// A row names no user and no key. A sync that a user's key was used for is told apart by its
 /// cause alone.
 /// </para>
+/// <para>
+/// The providers that are synced together are one batch: the rows of one run of the schedule,
+/// or of one sync on demand, carry the same <c>batch_id</c>. A sync that the key of a user was
+/// used for is of one provider, and is a batch of its own. A row from before the column has
+/// none, and is read as a batch of its own as well: see <see cref="ICatalogSync.HistoryAsync"/>.
+/// </para>
 /// </remarks>
 /// <param name="id">Assigned by the application.</param>
 /// <param name="provider">The provider whose catalog was synced.</param>
@@ -90,6 +96,10 @@ public enum CatalogSyncFailure
 /// else about, and one that was unavailable and is listed again.
 /// </param>
 /// <param name="unavailable">How many models the sync marked unavailable.</param>
+/// <param name="batchId">
+/// The batch that the sync is of: the providers that were synced together carry the same id.
+/// Null for a row from before the column.
+/// </param>
 public sealed class CatalogSyncRun(
     Guid id,
     AiProviderCode provider,
@@ -100,7 +110,8 @@ public sealed class CatalogSyncRun(
     CatalogSyncFailure? failure,
     int added,
     int changed,
-    int unavailable)
+    int unavailable,
+    Guid? batchId = null)
 {
     public Guid Id { get; } = id;
 
@@ -121,6 +132,8 @@ public sealed class CatalogSyncRun(
     public int Changed { get; } = changed;
 
     public int Unavailable { get; } = unavailable;
+
+    public Guid? BatchId { get; } = batchId;
 }
 
 internal sealed class CatalogSyncRunConfiguration : IEntityTypeConfiguration<CatalogSyncRun>
@@ -142,8 +155,14 @@ internal sealed class CatalogSyncRunConfiguration : IEntityTypeConfiguration<Cat
         builder.Property(run => run.Changed);
         builder.Property(run => run.Unavailable);
 
+        // Empty in a row from before the column: nothing says which syncs it was made with.
+        builder.Property(run => run.BatchId);
+
         // The latest sync of a provider, and its syncs in order.
         builder.HasIndex(run => new { run.Provider, run.StartedAt });
+
+        // The syncs of a batch, for the history of the syncs.
+        builder.HasIndex(run => run.BatchId);
 
         // A provider is a seeded row, which is never deleted while a sync points at it.
         builder.HasOne<AiProvider>()

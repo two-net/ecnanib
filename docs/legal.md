@@ -58,7 +58,7 @@ Restrictions by country are applied at registration (NFR-LEG-3). **None is set.*
 | Rule | Detail |
 |---|---|
 | **The configuration file names the countries that the service is not offered in.** | `Application:RestrictedCountries`: each by its code, the two capital letters of ISO 3166-1, and `XK` for Kosovo. The tracked file names none. See [configuration.md](configuration.md). |
-| **A code that names no country stops the application from starting.** | `UK` is none: the United Kingdom is `GB`. Neither is a code in small letters. A restriction that restricted nobody would look like one, so the file is refused, and the report names the key. `SettingsFileTests`. |
+| **A code that names no country stops the application from starting.** | `UK` is none: the United Kingdom is `GB`. Neither is a code in small letters. A restriction that restricted nobody would look like one, so the file is refused, and the report names the key. `SettingsValidationTests`. |
 | **While the file names a country, the form that registers asks which country the visitor lives in,** | and nobody who says one of those is registered. With an empty list the form does not ask. See "The country a visitor lives in" in [accounts.md](accounts.md). |
 | **The answer is not kept.** | It is held against the list and then it is gone: no column, no log event, no email, and no audit event holds it. Personal data stays the email address, the password hash, and preferences (NFR-SEC-9). |
 | **A change to the list takes effect at the next start.** | As every key of the file but the log levels. |
@@ -137,7 +137,7 @@ If counsel asks for more than this, it is built then: see "Not built yet".
 
 ## Names and logos
 
-The names of the AI providers and of the exchange are used only to identify them, with no suggestion of endorsement, and an official logo is used only where the terms of its brand allow it (NFR-LEG-4). No logo is used anywhere.
+The names of the AI providers and of the exchange are used only to identify them, with no suggestion of endorsement, and an official logo is used only where the terms of its brand allow it (NFR-LEG-4). No logo of anyone is used anywhere. The pages draw, as the reference design does: icons, charts, the mark of the service, and the mark of a model, each a drawing of the application's own.
 
 | Rule | Detail |
 |---|---|
@@ -145,11 +145,15 @@ The names of the AI providers and of the exchange are used only to identify them
 | **No text names a company behind a provider.** | Not Anthropic, Google, OpenAI, or xAI. A company that is named reads as one that has a part in the service. |
 | **No text has anyone stand behind the service.** | None says partner, endorsed, sponsored, affiliated, official, certified, powered by, approved by, trusted by, or in association with. `BrandRules.Says` is the list. |
 | **Every page says whose service this is.** | At its foot, as a sentence with no link: "Ecnanib is an independent service. It is not affiliated with, endorsed by, or sponsored by Binance or by the providers of Claude, Gemini, GPT, and Grok. Those names say which services it works with, and are trademarks of their owners." It is `Screens.Independence`, and `LayoutPageTests` holds its words and that every page ends its foot with it. |
-| **No page shows a picture of anyone.** | No page writes `img`, `picture`, `object`, `embed`, `canvas`, `video`, `audio`, or `iframe`. Two components draw with `svg`, and what they draw is the application's own: the QR code of an authenticator key, and the equity of an agent as a line. |
-| **The application serves no picture and no font.** | It serves stylesheets and scripts, and no stylesheet loads anything from an address. So the service has no logo of its own either, and no icon in the tab of a browser. |
-| **A provider has no colour of its own.** | See "The illustration of the start page" in [motion.md](motion.md). |
+| **No page shows a picture that is loaded from an address.** | No page writes `img`, `picture`, `object`, `embed`, `canvas`, `video`, `audio`, or `iframe`. A logo of someone is such a picture, so a page that writes none of these shows none. |
+| **What a page draws is the application's own, written into the page.** | With `svg`: the icons beside the words of a control, the charts and the wires of the desk, the QR code of an authenticator key, and the mark of the service. A drawing holds no `<image>`, and what a part of it names with `href` or `xlink:href`, or is filled and filtered with by `url( )`, is a part of the page itself, `#name`, and never a file. So no drawing is the mark of someone that was taken from somewhere. |
+| **The mark of the service is the service's own.** | `Brand.razor`: a ticket with four dots beside the name, one dot in the colour that the pages give each provider. It is no mark of a provider, and says nothing: the name beside it is the text of the link. |
+| **A model is marked by two letters and a colour, which are the pages' own.** | `ProviderChip.razor`: two letters of the name of its provider, "Cl", "Ge", "Gp", and "Gk", on the colour that the stylesheet gives that provider, `--p-claude`, `--p-gemini`, `--p-gpt`, and `--p-grok`. It says the model by its name, to a pointer and to a screen reader, and the model is named in words wherever the page has room. It is no logo of anyone. |
+| **The application serves its stylesheets, its scripts, and six fonts, and nothing else.** | `BrandRules.ServedFiles` and `BrandRules.Fonts`. No picture is served, so the service has no icon in the tab of a browser. A stylesheet loads the six fonts where it declares them, and nothing else from an address. The fonts are the reference design's, and the work of others under the SIL Open Font License 1.1: whose they are, and where that is said, is in "The fonts" in [dependencies.md](dependencies.md). |
 
 The sentence at the foot was written from the specification and from what the brand guidelines ask. **It has not been reviewed by counsel.** How the providers are to be named is finding T6, and whether the name of the product itself suggests what the sentence denies is finding B5.
+
+**The colours of the providers have not been reviewed by counsel either.** They are the reference design's: an orange for Claude, a blue for Gemini, a green for GPT, and a grey for Grok, of which the orange and the green at the least are close to a colour that the provider uses for itself. The pages use them for the mark of a model and for the four dots of the mark of the service, beside the name of the model or of the service, and for nothing else. Whether a colour of that kind, with two letters of a name, goes beyond naming a provider is a question for counsel, with T6.
 
 ### What the rule holds
 
@@ -158,19 +162,22 @@ The sentence at the foot was written from the specification and from what the br
 | What | How it is found |
 |---|---|
 | A word of the rule | In every text that a type holds. A word counts where it begins, so "unofficial" and "certificate" are left alone, and "logo" and "xAI" count only as whole words: they are in "logout" and in names of the code. |
-| A picture | The name of an element that a component opens, and a tag in markup that a page holds as it is, in any letter case. |
-| A file that is served | The addresses that the build wrote down beside what it built: the files of `wwwroot`, the styles that are written beside a component, and the scripts of the framework. A compressed copy is of the kind of what it copies. |
+| A picture | The name of an element that a component opens, and a tag in markup that a page holds as it is, in any letter case. A part of a drawing that loads a picture, `<image>`, is one. |
+| A drawing that reaches for a file | What a part of a drawing names with `href` or `xlink:href`, and what an attribute takes with `url( )`: in markup that a page holds as it is, and where a component gives an attribute its value. A value that the page works out, and not a text, is found too: nothing says where it leads. |
+| A file that is served | The addresses that the build wrote down beside what it built: the files of `wwwroot`, the styles that are written beside a component, and the scripts of the framework. A compressed copy is of the kind of what it copies, and a font is told by the name of its file, without the fingerprint that the build puts into it. |
+| What a stylesheet loads | Every `url( )` and every `@import` of both stylesheets, as the application serves them. A listed font where a font is declared, and a part of the page itself, as the filter of a stamp is, are what it may name. |
 
 | Rule | Detail |
 |---|---|
 | **A text is found until it is listed.** | `BrandRules.TextsThatAreListed` has three, each with why: the header `anthropic-version` and the name `googleSearch`, which the APIs of two providers ask for and no page shows, and the sentence at the foot, which uses the words to say that there is nothing of the kind. |
-| **A component draws only when it is listed.** | `BrandRules.ComponentsThatDraw`, each with what it draws. What such a component writes beside its `svg` is found all the same. |
-| **What is listed is there.** | A text or a component that is listed and that the application does not have fails `BrandRuleTests`: a hole that nothing uses is closed. |
-| **The start page is read as it is sent, too.** | `TeamIllustrationPageTests` looks for the same words in the content of the page, which holds the names that the database has for the providers. |
+| **Any component may draw, and none may reach for a file.** | A drawing is no picture element: the reference design draws on every page. What holds a drawing is what it is made of. What a component writes beside its `svg` is found all the same. |
+| **A font is served only when it is listed.** | `BrandRules.Fonts`, each by its address, with its family and its weight. `BrandRuleTests` holds that the application serves these six and no other, that the stylesheet of the pages declares each once as the list says, and that the notice above them and [dependencies.md](dependencies.md) name each with whose work it is. |
+| **What is listed is there.** | A text that is listed and that the application does not have fails `BrandRuleTests`: a hole that nothing uses is closed. So does a font that is listed and not served, or served and not declared. |
+| **The start page is read as it is sent, too.** | `StartPageDeskTests` looks for the same words in the content of the page, which holds the names that the catalog has for the providers, and holds that the page shows no picture and marks each model with the two letters of the pages. |
 
-**What the rule does not read:** what the database holds, what the configuration file holds, such as `Application:Name` and the addresses of the APIs, and a sentence that says the same in other words. It looks for words. A person reads the texts.
+**What the rule does not read:** what the database holds, what the configuration file holds, such as `Application:Name` and the addresses of the APIs, a sentence that says the same in other words, and what a drawing looks like. It looks for words, and for a drawing that reaches for a file: it cannot tell a drawing that was made to look like the mark of someone. A person reads the texts and looks at the drawings.
 
-**Before a logo is used,** the terms of its brand are read, and what they allow is written into "The terms of the APIs". Then its component is listed in `BrandRules`, with what it shows, and the kind of its file in `BrandRules.ServedFiles`.
+**Before a logo is used,** the terms of its brand are read, and what they allow is written into "The terms of the APIs". Then it is decided in `BrandRules`, where it shows: the kind of its file in `BrandRules.ServedFiles`, and what may show it.
 
 ## The product name
 
@@ -207,7 +214,7 @@ The tests that hold these words say which they are when they fail: `ScreenRules`
 | `SettingsValidationTests`, `TrackedFileTests` | That the list is read, that it may be empty, that the tracked file names none, and that a code that is none, a code twice, and a list that is no list are each reported by their key. |
 | `AccessibilityRules` | The states of the form with the list, as it opens, with every field refused, and with a country refused, held to the rules of the markup as every state is: see [accessibility.md](accessibility.md). |
 | `LayoutPageTests` | That every page ends its foot with the sentence, once, word for word. |
-| `BrandRuleTests` | That no text of the application names a company or has anyone stand behind the service, that no page shows a picture but the two drawings, that nothing but stylesheets and scripts is served and no stylesheet loads anything, that what is listed is there, and, with the planted types of `Planted/PlantedBrands.cs`, that the rule finds each kind of text and of picture and leaves alone what only looks like one. |
+| `BrandRuleTests` | That no text of the application names a company or has anyone stand behind the service, that no page shows a picture which is loaded from an address, that what a page draws reaches for no file, that nothing but stylesheets, scripts, and the six fonts is served, that a stylesheet loads those fonts and nothing else, that each font is named with whose work it is in the stylesheet and in [dependencies.md](dependencies.md), that what is listed is there, and, with the planted types of `Planted/PlantedBrands.cs`, that the rule finds each kind of text, of picture, and of drawing that reaches for a file, and leaves alone what only looks like one. |
 
 Nothing tests the reading of the terms, the review of counsel, or the clearance of the name. They are in the record above.
 
@@ -219,5 +226,7 @@ Nothing tests the reading of the terms, the review of counsel, or the clearance 
 - A record of what a visitor declared, and a way to find the accounts of a country that is restricted later.
 - The countries that are restricted named to a visitor before they answer, in the Terms of Service or beside the form.
 - A check that holds a deployment to the record: nothing keeps registration closed while the legal work is open.
-- A logo, of a provider, of the exchange, or of the service itself, and an icon for the tab of a browser.
+- A logo of a provider or of the exchange, and an icon for the tab of a browser. The service has a mark of its own, which the pages draw.
+- A review of the colours and the letters by which the pages mark the model of a provider: see "Names and logos".
+- The text of the licence of the fonts as a file of the application: see "The fonts" in [dependencies.md](dependencies.md).
 - The name of the product from one place. The pages write it, and the emails take it from the configuration file: see "The product name".

@@ -1,5 +1,6 @@
 using Ecnanib.Accounts;
 using Ecnanib.ExchangeGateway;
+using Ecnanib.Experience;
 using Ecnanib.Platform.Persistence;
 using Ecnanib.Platform.Settings;
 using Ecnanib.Shared;
@@ -91,8 +92,171 @@ internal sealed class StoredAgents(
     public Task<RoleChoices> RoleChoicesAsync(HttpContext request) =>
         roles.ChoicesAsync(SignedInUser.RequiredIdOf(request), request.RequestAborted);
 
-    public Task<RoleRecommendations> RoleRecommendationsAsync(HttpContext request, Market market, Timeframe timeframe) =>
-        roles.RecommendationsAsync(SignedInUser.RequiredIdOf(request), market, timeframe, request.RequestAborted);
+    public Task<RoleRecommendations> RoleRecommendationsAsync(
+        HttpContext request, Market market, Timeframe timeframe, StrengthScope scope = StrengthScope.Own) =>
+        roles.RecommendationsAsync(SignedInUser.RequiredIdOf(request), market, timeframe, scope, request.RequestAborted);
+
+    public async Task<ApplyTeamResult> ApplyRecommendedTeamAsync(
+        HttpContext request,
+        Guid agentId,
+        StrengthScope scope,
+        bool confirmedForLive,
+        IReadOnlyDictionary<Role, Guid>? shown = null)
+    {
+        var userId = SignedInUser.RequiredIdOf(request);
+        var cancellationToken = request.RequestAborted;
+
+        Agent? seen;
+        IReadOnlyList<AgentRoleView> givenBefore = [];
+        await using (var asking = await contexts.CreateDbContextAsync(cancellationToken))
+        {
+            // Asked for by owner: an agent of another user is not found, like one that does not exist.
+            seen = await asking.Set<Agent>()
+                .AsNoTracking()
+                .OwnedBy(userId)
+                .SingleOrDefaultAsync(agent => agent.Id == agentId, cancellationToken);
+
+            if (seen is not null)
+            {
+                givenBefore = await AgentRoles.OfAgentAsync(asking, userId, agentId, cancellationToken);
+            }
+        }
+
+        if (seen is null)
+        {
+            return new ApplyTeamResult(ApplyTeamOutcome.NotFound);
+        }
+
+        // The scores are worked out before the transaction, and never inside it: those of the
+        // platform are read across every contributor, and would hold the lock for as long.
+        var recommendations = await roles.RecommendationsAsync(userId, seen.Market, seen.Timeframe, scope, cancellationToken);
+
+        var problems = new Dictionary<Role, RoleProblem>();
+
+        // Asked before the transaction as well, as a form is: what is wrong is said without a lock.
+        var before = recommendations.RecommendedTeam(givenBefore);
+
+        if (!AsShown(before))
+        {
+            return new ApplyTeamResult(ApplyTeamOutcome.RecommendationChanged);
+        }
+
+        if (before.Count == 0)
+        {
+            return new ApplyTeamResult(ApplyTeamOutcome.NothingToChange);
+        }
+
+        await roles.ReadAsync(userId, EntriesOf(before), givenBefore, problems, cancellationToken);
+
+        if (problems.Count > 0)
+        {
+            return Refused(problems);
+        }
+
+        await using var context = await contexts.CreateDbContextAsync(cancellationToken);
+        await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
+
+        if (!await LockAccountAsync(context, userId, cancellationToken))
+        {
+            // The account was deleted, on another browser, and its agents with it.
+            return new ApplyTeamResult(ApplyTeamOutcome.NotFound);
+        }
+
+        // Read again under the lock: this is the agent until the transaction ends.
+        var agent = await context.Set<Agent>()
+            .AsNoTracking()
+            .OwnedBy(userId)
+            .SingleOrDefaultAsync(agent => agent.Id == agentId, cancellationToken);
+
+        if (agent is null)
+        {
+            return new ApplyTeamResult(ApplyTeamOutcome.NotFound);
+        }
+
+        if (agent.Market != seen.Market || agent.Timeframe != seen.Timeframe)
+        {
+            // The agent was given another market or timeframe meanwhile, which the scores were
+            // not worked out for: a recommendation is of one market and one timeframe.
+            return new ApplyTeamResult(ApplyTeamOutcome.RecommendationChanged);
+        }
+
+        // The models that the roles have under the lock, which may have changed a moment ago:
+        // what is recommended is recommended against these.
+        var given = await AgentRoles.OfAgentAsync(context, userId, agentId, cancellationToken);
+        var team = recommendations.RecommendedTeam(given);
+
+        if (!AsShown(team))
+        {
+            return new ApplyTeamResult(ApplyTeamOutcome.RecommendationChanged);
+        }
+
+        if (team.Count == 0)
+        {
+            return new ApplyTeamResult(ApplyTeamOutcome.NothingToChange);
+        }
+
+        // Held to what its user can select now, by what holds a form to it, under the lock that
+        // a change to a key takes too: a key may have gone, or have stopped listing a model,
+        // since the scores were worked out (FR-CAT-6, FR-CAT-9). All of the team is stored, or
+        // nothing of it.
+        var chosen = await roles.ReadAsync(userId, EntriesOf(team), given, problems, cancellationToken);
+
+        if (problems.Count > 0)
+        {
+            return Refused(problems);
+        }
+
+        // The model of a role of an agent in Live is a change to what it does with real money,
+        // and is asked about once more, as it is where the form is saved (FR-UI-3). Decided
+        // under the lock, of the mode that the agent is in now, whatever the page showed.
+        if (agent.Mode == TradingMode.Live && !confirmedForLive && chosen.Count > 0)
+        {
+            return new ApplyTeamResult(ApplyTeamOutcome.NotConfirmedForLive);
+        }
+
+        // Nothing else of the agent is written: not its settings, not its state, and not when
+        // the service last reassigned a role of it, which counts the changes of the service alone.
+        await AgentRoles.StoreAsync(context, userId, agentId, chosen, cancellationToken);
+
+        await transaction.CommitAsync(cancellationToken);
+
+        // By ids, as a change to the settings of an agent is said. The model of a role is no
+        // event of the audit trail (NFR-LOG-7 names none): the form records none for it either.
+        logger.LogInformation(
+            "User {UserId} gave {RoleCount} roles of agent {AgentId} the models that they are recommended, by the strength scores of {StrengthScope}",
+            userId,
+            chosen.Count,
+            agentId,
+            scope);
+
+        return new ApplyTeamResult(ApplyTeamOutcome.Applied, [.. chosen.Select(choice => choice.Role).Order()]);
+
+        // A button stores the team that its page showed, and nothing that its user did not see:
+        // the same roles, each with the same model. A page that said none is held to nothing.
+        bool AsShown(IReadOnlyDictionary<Role, ScoredModel> recommended) =>
+            shown is null
+            || (shown.Count == recommended.Count
+                && recommended.All(role => shown.TryGetValue(role.Key, out var model) && model == role.Value.ModelId));
+
+        // The recommended model of each role as a form brings a choice: with its provider.
+        static IReadOnlyList<RoleEntry> EntriesOf(IReadOnlyDictionary<Role, ScoredModel> team) =>
+            [.. team.Select(role => new RoleEntry(role.Key, role.Value.Slice.Model.Provider.Value, role.Value.ModelId.ToString()))];
+
+        ApplyTeamResult Refused(Dictionary<Role, RoleProblem> wrong)
+        {
+            foreach (var (role, problem) in wrong)
+            {
+                logger.LogInformation(
+                    "The role {Role} of agent {AgentId} of user {UserId} was not given the model that it is recommended: {RoleProblem}",
+                    role,
+                    agentId,
+                    userId,
+                    problem);
+            }
+
+            return new ApplyTeamResult(ApplyTeamOutcome.Invalid, Problems: new Dictionary<Role, RoleProblem>(wrong));
+        }
+    }
 
     public async Task<SaveAgentResult> CreateAsync(HttpContext request, AgentEntry entry)
     {

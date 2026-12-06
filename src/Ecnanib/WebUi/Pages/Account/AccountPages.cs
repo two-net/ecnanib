@@ -19,6 +19,15 @@ public static class AccountPages
     /// <summary>Whose account it is, by the email address of the user who is signed in.</summary>
     public static string SignedInAs(string? emailAddress) => $"You are signed in as {emailAddress}.";
 
+    /// <summary>The label under it for an address that its user verified.</summary>
+    public static string AddressVerified => "Email verified";
+
+    /// <summary>The label under it for an address that is not verified yet.</summary>
+    public static string AddressNotVerified => "Email not verified";
+
+    /// <summary>What a user whose address is not verified does about it, beside that label.</summary>
+    public static string VerifyAddress => "Open the link in the email you were sent when you registered.";
+
     /// <summary>The heading of what the page says of two-factor authentication.</summary>
     public static string TwoFactorHeading => "Two-factor authentication";
 

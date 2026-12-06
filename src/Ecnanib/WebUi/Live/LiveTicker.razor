@@ -1,0 +1,19 @@
+@*
+    The prices of the strip, as a part of the frame that follows them (FR-NTF-2): what stands
+    around TickerPrices and takes an error of it, as LiveIsland does for the parts of a page.
+    The frame writes it through StripPrices, which says when it is given a connection.
+*@
+
+<LiveErrors>
+    <TickerPrices TimeZone="@TimeZone" Paused="@Paused" />
+</LiveErrors>
+
+@code {
+    /// <summary>The name of the time zone of the page, which travels with the part to its connection (NFR-USA-3).</summary>
+    [Parameter]
+    public string? TimeZone { get; set; }
+
+    /// <summary>Whether the pages of this device are paused, so the part says since when it is as it is.</summary>
+    [Parameter]
+    public bool Paused { get; set; }
+}

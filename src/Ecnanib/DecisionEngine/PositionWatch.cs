@@ -21,6 +21,11 @@ namespace Ecnanib.DecisionEngine;
 /// liquidation closes or reduces it, or adds margin at the exchange.
 /// </para>
 /// <para>
+/// <b>What the exchange said of the margin is stored with the position:</b> the price that it
+/// liquidates the position at, and when it was read. The page of the agent says it from there,
+/// with its age, and never waits for the exchange: see <see cref="PositionDetail"/>.
+/// </para>
+/// <para>
 /// <b>The funding of a position is read when it is due,</b> and not with every run: the read is
 /// the heaviest call that the service makes. It is due a while after the position was opened,
 /// then a while after each funding time, which the exchange says with the mark price, and once
@@ -128,10 +133,11 @@ internal sealed class PositionWatch(
     }
 
     /// <summary>
-    /// Checks the margin of an open position, and tells its user when it approaches liquidation
-    /// (FR-BIN-F5). Nothing is corrected here: a position that the account does not hold as the
-    /// records say is said, and left to what reconciles the agent, which corrects the records
-    /// (FR-BIN-7): see <see cref="IPlanOrders.ReconcileAsync"/>.
+    /// Checks the margin of an open position, stores the price that the exchange liquidates it
+    /// at, and tells its user when it approaches liquidation (FR-BIN-F5). Nothing is corrected
+    /// here: a position that the account does not hold as the records say is said, and left to
+    /// what reconciles the agent, which corrects the records (FR-BIN-7): see
+    /// <see cref="IPlanOrders.ReconcileAsync"/>.
     /// </summary>
     /// <returns>
     /// Whether the position is one to go on with: the exchange took the key, and the account
@@ -172,6 +178,11 @@ internal sealed class PositionWatch(
 
             return false;
         }
+
+        // What the exchange said of the position that the account holds is kept for the page of
+        // the agent, also where it names no liquidation price: the page then says that there is
+        // none, as of when this was read.
+        await KeepMarginAsync(position, read.LiquidationPrice);
 
         // The prices of a position that the account holds are there. A liquidation price is not
         // when the exchange names none: there is nothing to approach.
@@ -226,6 +237,28 @@ internal sealed class PositionWatch(
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Stores the price that the exchange liquidates a position at, as it was read a moment ago,
+    /// with when that was. That it could not be stored is said, and stops nothing: the margin is
+    /// checked all the same, and the next run stores what it reads.
+    /// </summary>
+    private async Task KeepMarginAsync(Position position, decimal? liquidationPrice)
+    {
+        try
+        {
+            // What was read is stored, also when the run is being stopped.
+            await stored.MarginReadAsync(position.Id, liquidationPrice, CancellationToken.None);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            logger.LogError(
+                error,
+                "What the exchange said of the margin of the position of agent {AgentId} in {Symbol} could not be stored",
+                position.AgentId,
+                position.Symbol);
+        }
     }
 
     /// <summary>

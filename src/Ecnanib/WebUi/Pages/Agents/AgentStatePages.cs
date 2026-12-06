@@ -79,16 +79,51 @@ public static class AgentStatePages
     public static string WhyHeading => "Why";
 
     /// <summary>
-    /// The link back to the page of the state, from a page that asks once more before the
-    /// state of an agent is changed: following it changes nothing.
+    /// What a page that asks once more says of the mode of an agent, beside its badge, where
+    /// its heading does not name the agent: the agent by its name, and where it trades.
     /// </summary>
-    public static string KeepAsItIs => "Keep the agent as it is";
+    public static string TradesIn(string agentName, TradingMode mode) => $"{agentName} trades in {KeyPages.Describe(mode)}.";
+
+    /// <summary>
+    /// The link back to the screen of the agent, from a page that asks once more before
+    /// something is done to the agent: following it changes nothing.
+    /// </summary>
+    public static string Cancel => "Cancel";
+
+    /// <summary>
+    /// The link back to the screen of the agent, from a page that asked once more and has
+    /// nothing left to ask: what it asked is done, or cannot be done now.
+    /// </summary>
+    public static string BackToAgent => "Back to the agent";
+
+    /// <summary>
+    /// The title of the page that asks once more before an agent is started, paused, or
+    /// resumed, with the name of the agent: the controls of an agent in Live lead there (FR-UI-3).
+    /// </summary>
+    public static string ConfirmTitle(AgentControl control, string agentName) => control switch
+    {
+        AgentControl.Start => $"Start {agentName}?",
+        AgentControl.Pause => $"Pause {agentName}?",
+        AgentControl.Resume => $"Resume {agentName}?",
+        _ => throw new ArgumentOutOfRangeException(nameof(control), control, "The control has no page that asks once more."),
+    };
+
+    /// <summary>What the button of a page that asks once more says: the control that it answers with, in a word.</summary>
+    public static string Confirm(AgentControl control) => control switch
+    {
+        AgentControl.Start => "Start",
+        AgentControl.Pause => "Pause",
+        AgentControl.Resume => "Resume",
+        AgentControl.Stop => "Stop",
+        _ => throw new ArgumentOutOfRangeException(nameof(control), control, "The control has no button."),
+    };
 
     /// <summary>The title of the page that stops an agent, with the name of the agent.</summary>
-    public static string StopTitle(string agentName) => $"Stop the agent {agentName}";
+    public static string StopTitle(string agentName) => $"Stop {agentName}?";
 
     /// <summary>What the choices of what happens to the open position of an agent that is stopped are a choice of (FR-AGT-11).</summary>
-    public static string PositionLegend => "The agent has an open position. What happens to it?";
+    public static string PositionLegend =>
+        "This agent has an open position. Close it at market now, or keep it with its protective orders resting on the exchange.";
 
     /// <summary>The label of the choice that closes the position.</summary>
     public static string CloseAtMarketLabel => "Close the position at market";
@@ -137,8 +172,8 @@ public static class AgentStatePages
     /// <summary>What the page says when the agent is not deleted because it holds a position or orders.</summary>
     public static string CloseFirst => "This agent has an open position or open orders. Close them before you delete it.";
 
-    /// <summary>The title of the page that closes the open position of an agent, with the name of the agent.</summary>
-    public static string ClosePositionTitle(string agentName) => $"Close the position of the agent {agentName}";
+    /// <summary>The title of the page that closes the open position of an agent.</summary>
+    public static string ClosePositionTitle => "Close the position now?";
 
     /// <summary>
     /// What that page says when the position was closed, with the state of the agent, which is
@@ -147,14 +182,19 @@ public static class AgentStatePages
     public static string Closed(AgentState state) =>
         $"The position was closed at market. The agent is {AgentPages.Describe(state)}, as it was. {AgentPages.Explain(state)}";
 
-    /// <summary>What that page says before it asks once more: what closing the position does.</summary>
-    public static string CloseExplained =>
-        "This closes the agent's open position now, at the market price, and takes its stop-loss and take-profit orders " +
-        "off Binance. A profit or a loss is final, and it cannot be undone.";
+    /// <summary>
+    /// What that page says before it asks once more, before the name of the agent, which it
+    /// writes in bold: what closing the position does.
+    /// </summary>
+    public static string CloseExplainedBefore => "This sends a market order for the full position of";
+
+    /// <summary>What follows the name of the agent there.</summary>
+    public static string CloseExplainedAfter =>
+        "and cancels its protective orders. A profit or a loss is final, and it cannot be undone.";
+
+    /// <summary>The button of that page, which closes the position.</summary>
+    public static string ClosePosition => "Close position";
 
     /// <summary>What stands before the state of the agent there, which closing the position does not change.</summary>
     public static string StateStays => "The state of the agent stays as it is:";
-
-    /// <summary>The link back to the page of the state, which closes nothing.</summary>
-    public static string KeepPositionLink => "Keep the position";
 }

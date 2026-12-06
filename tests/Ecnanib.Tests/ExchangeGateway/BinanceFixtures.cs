@@ -90,6 +90,29 @@ internal static class BinanceCalls
     /// <summary>The same on the Futures market, which says when as well.</summary>
     public const string FuturesPrice = """{ "symbol": "BTCUSDT", "price": "104251.70", "time": 1794735000113 }""";
 
+    /// <summary>
+    /// The statistics of a symbol of the Spot market over the last 24 hours, in which its price
+    /// fell: the price that it last traded at is that of <see cref="SpotPrice"/>.
+    /// </summary>
+    public const string SpotTicker =
+        """
+        { "symbol": "BTCUSDT", "priceChange": "-1250.99000000", "priceChangePercent": "-1.186", "weightedAvgPrice": "104880.25114211",
+          "prevClosePrice": "105501.00000000", "lastPrice": "104250.01000000", "lastQty": "0.00420000", "bidPrice": "104250.00000000",
+          "bidQty": "1.52410000", "askPrice": "104250.01000000", "askQty": "0.73150000", "openPrice": "105501.00000000",
+          "highPrice": "106012.34000000", "lowPrice": "103800.10000000", "volume": "15012.80199000",
+          "quoteVolume": "1574543210.47110630", "openTime": 1794648600250, "closeTime": 1794735000250, "firstId": 6924996598,
+          "lastId": 6928130988, "count": 3134391 }
+        """;
+
+    /// <summary>The same of the Futures market, in which its price rose: the price that it last traded at is that of <see cref="FuturesPrice"/>.</summary>
+    public const string FuturesTicker =
+        """
+        { "symbol": "BTCUSDT", "priceChange": "1112.70", "priceChangePercent": "1.079", "weightedAvgPrice": "103433.28",
+          "lastPrice": "104251.70", "lastQty": "0.041", "openPrice": "103139.00", "highPrice": "104985.00", "lowPrice": "102200.10",
+          "volume": "139557.816", "quoteVolume": "14434878756.24", "openTime": 1794648600000, "closeTime": 1794735000113,
+          "firstId": 8353489934, "lastId": 8356667124, "count": 3176272 }
+        """;
+
     /// <summary>The mark price of a symbol of the Futures market, with a funding rate at which shorts pay longs.</summary>
     public const string MarkPrice =
         """
@@ -324,6 +347,8 @@ internal static class BinanceCalls
         "/api/v3/klines" or "/fapi/v1/klines" => CandlesAt(Now, CandleInterval.FifteenMinutes),
         "/api/v3/ticker/price" => SpotPrice,
         "/fapi/v2/ticker/price" => FuturesPrice,
+        "/api/v3/ticker/24hr" => SpotTicker,
+        "/fapi/v1/ticker/24hr" => FuturesTicker,
         "/api/v3/exchangeInfo" => SpotSymbols,
         "/fapi/v1/exchangeInfo" => FuturesSymbols,
         "/fapi/v1/premiumIndex" => MarkPrice,

@@ -1,8 +1,10 @@
 @using Ecnanib.Experience
+@using Ecnanib.Platform.Settings
 @using Ecnanib.Shared
 @using Ecnanib.WebUi.Pages.Agents
 @using Ecnanib.WebUi.Pages.Catalog
 @using Ecnanib.WebUi.Pages.Dashboard
+@inject ExperienceSettings Settings
 
 @*
     The strength scores of an experience screen: for each model, role, market, and timeframe the
@@ -13,41 +15,34 @@
     the one mode that the page shows (FR-EXP-9, FR-BIN-11), and it has no badge of its own. A
     measure and a score say their sign, so a gain is told from a loss without a colour
     (FR-THM-5). The rows are in the order of the providers and the models, and never of a score:
-    the screen ranks nothing. Its texts are in ExperiencePages.
+    the screen ranks nothing.
+
+    The scores are a user's own, or those of the platform-wide board (FR-EXP-10). A slice of the
+    board is one that enough users and samples contribute to: one that fewer contribute to is
+    not handed over, and nothing here says that there is one, or how many samples are left out.
+    A model of the board leads nowhere: the page of a model is of the reader's own trades.
+
+    It is one panel: the formula beside its heading, the table, and under it what the scores
+    leave out and how they are worked out, as the fine print of the panel. Its texts are in
+    ExperiencePages, and those of the board in BoardPages.
 *@
 
-<section class="role-strengths" aria-labelledby="@HeadingId">
-    <h2 id="@HeadingId">@ExperiencePages.StrengthHeading</h2>
-
-    <p>@ExperiencePages.StrengthExplained(View.Mode)</p>
-
-    <p><strong>@ExperiencePages.StrengthFormula(View.Damping)</strong> @ExperiencePages.EnoughExplained(View.MinSamples)</p>
-
-    <p>@ExperiencePages.MeasuresIntro</p>
-
-    <ul>
-        <li>@ExperiencePages.AnalystMeasure</li>
-        <li>@ExperiencePages.StrategistMeasure</li>
-        <li>@ExperiencePages.RiskManagerMeasure</li>
-    </ul>
-
-    <p>@ExperiencePages.ShadowTradesExplained</p>
-
-    @foreach (var leftOut in LeftOut())
-    {
-        <p role="note">@leftOut</p>
-    }
+<section class="panel">
+    <div class="panel-h">
+        <h2 id="@HeadingId">@(Heading ?? ExperiencePages.StrengthHeading)</h2>
+        <span class="fine mono">@ExperiencePages.StrengthFormula(View.Damping)</span>
+    </div>
 
     @if (View.Slices.Count == 0)
     {
-        <p>@ExperiencePages.NoStrengths(View.Mode)</p>
+        <div class="empty">@(OfBoard ? BoardPages.NoStrengths(View.Mode, Settings.Board) : ExperiencePages.NoStrengths(View.Mode))</div>
     }
     else
     {
         @* The table is wider than a narrow screen, so it scrolls by itself, also by keyboard. *@
-        <div class="track-records" role="region" aria-labelledby="@HeadingId" tabindex="0">
-            <table>
-                <caption>@Caption</caption>
+        <div class="tblw" role="region" aria-labelledby="@HeadingId" tabindex="0">
+            <table class="tbl">
+                <caption class="visually-hidden">@Caption</caption>
                 <thead>
                     <tr>
                         @if (WithModel)
@@ -59,9 +54,9 @@
                         <th scope="col">@ExperiencePages.RoleHeading</th>
                         <th scope="col">@DashboardPages.MarketHeading</th>
                         <th scope="col">@ExperiencePages.TimeframeHeading</th>
-                        <th scope="col">@ExperiencePages.SamplesHeading</th>
-                        <th scope="col">@ExperiencePages.MeasureHeading</th>
-                        <th scope="col">@ExperiencePages.ScoreHeading</th>
+                        <th scope="col" class="r">@ExperiencePages.SamplesHeading</th>
+                        <th scope="col" class="r">@ExperiencePages.MeasureHeading</th>
+                        <th scope="col" class="r">@ExperiencePages.ScoreHeading</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -70,8 +65,16 @@
                         <tr>
                             @if (WithModel)
                             {
-                                @* The page of the model says its slices alone, with the same filter. *@
-                                <th scope="row"><a href="@ExperiencePages.ModelPath(slice.Model.Id, Filter)">@CatalogPages.NameOf(slice.Model)</a></th>
+                                @if (OfBoard)
+                                {
+                                    <th scope="row">@CatalogPages.NameOf(slice.Model)</th>
+                                }
+                                else
+                                {
+                                    @* The page of the model says its slices alone, with the same filter. *@
+                                    <th scope="row"><a href="@ExperiencePages.ModelPath(slice.Model.Id, Filter)">@CatalogPages.NameOf(slice.Model)</a></th>
+                                }
+
                                 <td>@slice.Model.ProviderName</td>
                                 <td>@ExperiencePages.NameOf(slice.Role)</td>
                             }
@@ -82,16 +85,16 @@
 
                             <td>@AgentPages.NameOf(slice.Market)</td>
                             <td>@slice.Timeframe.Code()</td>
-                            <td>@ExperiencePages.Samples(slice)</td>
+                            <td class="r">@ExperiencePages.Samples(slice)</td>
 
                             @if (slice.Enough)
                             {
-                                <td>@ExperiencePages.Measure(slice)</td>
-                                <td>@ExperiencePages.Score(slice)</td>
+                                <td class="@ExperiencePages.FigureClassOf(ExperiencePages.Measure(slice))">@ExperiencePages.Measure(slice)</td>
+                                <td class="@ExperiencePages.FigureClassOf(ExperiencePages.Score(slice))">@ExperiencePages.Score(slice)</td>
                             }
                             else
                             {
-                                <td colspan="2">@ExperiencePages.NotEnoughData</td>
+                                <td colspan="2" class="r"><span class="fine">@ExperiencePages.NotEnoughData</span></td>
                             }
                         </tr>
                     }
@@ -100,7 +103,29 @@
         </div>
     }
 
-    <p>@ExperiencePages.StrengthsFollow</p>
+    @foreach (var leftOut in LeftOut())
+    {
+        <p class="fine pf" role="note">@leftOut</p>
+    }
+
+    @* How the scores are worked out, as text that is no wider than reads well. *@
+    <div class="pf">
+        <div class="fine prose">
+            <p>@ExperiencePages.StrengthExplained(View.Mode) @ExperiencePages.EnoughExplained(View.MinSamples)</p>
+
+            <p>@ExperiencePages.MeasuresIntro</p>
+
+            <ul>
+                <li>@ExperiencePages.AnalystMeasure</li>
+                <li>@ExperiencePages.StrategistMeasure</li>
+                <li>@ExperiencePages.RiskManagerMeasure</li>
+            </ul>
+
+            <p>@ExperiencePages.ShadowTradesExplained</p>
+
+            <p>@(OfBoard ? BoardPages.StrengthsFollow : ExperiencePages.StrengthsFollow)</p>
+        </div>
+    </div>
 </section>
 
 @code {
@@ -120,8 +145,20 @@
     [Parameter]
     public bool WithModel { get; set; } = true;
 
+    /// <summary>Whose samples the scores are of: the user's own, unless the page shows the platform-wide board.</summary>
+    [Parameter]
+    public StrengthScope Scope { get; set; } = StrengthScope.Own;
+
+    /// <summary>The heading of the section, where a page has another than "Strength by role" for it.</summary>
+    [Parameter]
+    public string? Heading { get; set; }
+
+    private bool OfBoard => Scope == StrengthScope.Platform;
+
     /// <summary>The name of the table, which says whose slices it holds and in which mode.</summary>
-    private string Caption => WithModel ? ExperiencePages.StrengthsCaption(View.Mode) : ExperiencePages.ModelStrengthsCaption(View.Mode);
+    private string Caption => OfBoard
+        ? BoardPages.SlicesCaption(View.Mode)
+        : WithModel ? ExperiencePages.StrengthsCaption(View.Mode) : ExperiencePages.ModelStrengthsCaption(View.Mode);
 
     /// <summary>What the scores leave out, each as a note: nothing is left out without a word.</summary>
     private IEnumerable<string> LeftOut() =>

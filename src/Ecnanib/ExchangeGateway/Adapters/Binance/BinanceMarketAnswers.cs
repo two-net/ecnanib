@@ -68,10 +68,35 @@ internal static class BinanceMarketAnswers
         Text(answer, "price") is { } price && Amount(price) is { } amount && amount > 0 ? amount : null;
 
     /// <summary>
-    /// The mark price of an answer, with the funding rate and the time of the next funding, or
-    /// null when the answer lacks one of them. A funding rate can be below zero.
+    /// The statistics of a symbol over the last 24 hours, or null when the answer lacks one of
+    /// them, or has no price that the symbol last traded at. The change of the price can be
+    /// below zero.
     /// </summary>
-    public static (decimal MarkPrice, decimal FundingRate, DateTimeOffset NextFundingAt)? MarkPrice(JsonElement answer) =>
+    public static BinanceTicker? Ticker(JsonElement answer) =>
+        Text(answer, "lastPrice") is { } last
+            && Amount(last) is { } lastPrice
+            && lastPrice > 0
+            && Text(answer, "priceChange") is { } moved
+            && Amount(moved, signed: true) is { } change
+            && Text(answer, "priceChangePercent") is { } share
+            && Amount(share, signed: true) is { } changePercent
+            && Text(answer, "highPrice") is { } highest
+            && Amount(highest) is { } high
+            && Text(answer, "lowPrice") is { } lowest
+            && Amount(lowest) is { } low
+            && Text(answer, "volume") is { } traded
+            && Amount(traded) is { } baseVolume
+            && Text(answer, "quoteVolume") is { } worth
+            && Amount(worth) is { } quoteVolume
+                ? new BinanceTicker(lastPrice, change, changePercent, high, low, baseVolume, quoteVolume)
+                : null;
+
+    /// <summary>
+    /// The mark price of an answer, with the funding rate and the time of the next funding, or
+    /// null when the answer lacks one of them. A funding rate can be below zero. The index price
+    /// is with them when the answer has one: an answer without it is a mark price all the same.
+    /// </summary>
+    public static (decimal MarkPrice, decimal FundingRate, DateTimeOffset NextFundingAt, decimal? IndexPrice)? MarkPrice(JsonElement answer) =>
         Text(answer, "markPrice") is { } price
             && Amount(price) is { } markPrice
             && markPrice > 0
@@ -79,8 +104,12 @@ internal static class BinanceMarketAnswers
             && Amount(rate, signed: true) is { } fundingRate
             && answer.TryGetProperty("nextFundingTime", out var next)
             && Moment(next) is { } nextFundingAt
-                ? (markPrice, fundingRate, nextFundingAt)
+                ? (markPrice, fundingRate, nextFundingAt, IndexPrice(answer))
                 : null;
+
+    /// <summary>The index price of an answer, or null when the answer has none.</summary>
+    private static decimal? IndexPrice(JsonElement answer) =>
+        Text(answer, "indexPrice") is { } index && Amount(index) is { } indexPrice && indexPrice > 0 ? indexPrice : null;
 
     /// <summary>The open interest of an answer, or null when the answer has none.</summary>
     public static decimal? OpenInterest(JsonElement answer) =>
@@ -234,7 +263,7 @@ internal static class BinanceMarketAnswers
             : null;
 
     /// <summary>An amount, which Binance writes as text so that no digit is lost, or null when it is none.</summary>
-    private static decimal? Amount(JsonElement value, bool signed = false) =>
+    public static decimal? Amount(JsonElement value, bool signed = false) =>
         value.ValueKind == JsonValueKind.String
             && decimal.TryParse(
                 value.GetString(),
@@ -245,7 +274,7 @@ internal static class BinanceMarketAnswers
                 : null;
 
     /// <summary>The time that a count of milliseconds names, or null when it is none.</summary>
-    private static DateTimeOffset? Moment(JsonElement value) =>
+    public static DateTimeOffset? Moment(JsonElement value) =>
         value.ValueKind == JsonValueKind.Number
             && value.TryGetInt64(out var milliseconds)
             && milliseconds >= EarliestTime
@@ -253,3 +282,17 @@ internal static class BinanceMarketAnswers
                 ? DateTimeOffset.FromUnixTimeMilliseconds(milliseconds)
                 : null;
 }
+
+/// <summary>
+/// The statistics of a symbol over the last 24 hours, as Binance says them: with the answer to a
+/// call, and on a stream.
+/// </summary>
+/// <param name="LastPrice">The price that the symbol last traded at.</param>
+/// <param name="Change">How far that is from the price of 24 hours before.</param>
+/// <param name="ChangePercent">The same in percent of that price.</param>
+/// <param name="High">The highest price of the 24 hours.</param>
+/// <param name="Low">The lowest price of the 24 hours.</param>
+/// <param name="BaseVolume">How much was traded, in the asset that is traded.</param>
+/// <param name="QuoteVolume">The same in the asset that the symbol is priced in.</param>
+internal readonly record struct BinanceTicker(
+    decimal LastPrice, decimal Change, decimal ChangePercent, decimal High, decimal Low, decimal BaseVolume, decimal QuoteVolume);

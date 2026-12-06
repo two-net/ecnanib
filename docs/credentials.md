@@ -21,14 +21,14 @@ How a stored secret is encrypted is in [security.md](security.md). The proof bef
 
 ## The pages
 
-All are for signed-in users, and rendered on the server for each request.
+All are for signed-in users, and rendered on the server for each request. The list is the section "API keys" of the preferences: see "The head of a page" in [layout.md](layout.md). The pages that take a key and that delete one each ask once more and are written as dialogs: where scripts run, each opens over the list, and without them the browser goes to the page. See "What opens over a page" in [layout.md](layout.md).
 
 | Path | What it does |
 |---|---|
-| `/account/keys` | Lists every provider and both environments, each with the key that is stored or with none, and leads to the pages below. Above the keys of the AI providers it says what a provider is sent, under whose key, and under whose terms (NFR-SEC-8). A stored key is shown with what its last check found and when, and a Binance credential with what it may trade on and, where it works from any address, the warning about that. Each stored key has a button that checks it again. A stored key for an AI provider says its usage as well: see below. The account page leads here. |
+| `/account/keys` | Lists every provider and both environments, each as a card with the key that is stored or with none, and leads to the pages below. Under the cards it says what a provider is sent, under whose key, and under whose terms (NFR-SEC-8). A stored key is shown with what its last check found and when, and a Binance credential with what it may trade on and, where it works from any address, the warning about that. Each stored key has a button that checks it again, and what the provider said is told on the list. A stored key for an AI provider says its usage as well: see below. The profile leads here too. |
 | `/account/keys/ai/<provider>` | Stores the key for a provider, as a new one or in place of the stored one. The provider is its code, such as `claude`. It says so when the provider did not take the key. With the form, so before a key is saved, it says what that provider is sent under the key, and that the provider handles it under its own terms (NFR-SEC-8). |
 | `/account/keys/binance/<environment>` | Stores the API key and the secret key for an environment: `demo` or `live`. It says that no key may withdraw, shows the addresses that the service calls Binance from, and says so when Binance did not take the keys. |
-| `/account/keys/ai/<provider>/delete`, `/account/keys/binance/<environment>/delete` | Says which key goes, and deletes it when the button is pressed. |
+| `/account/keys/ai/<provider>/delete`, `/account/keys/binance/<environment>/delete` | Says which key goes, and deletes it when the button is pressed. "Cancel" leads back to the list, and keeps the key. |
 
 A path that names no provider or no environment is answered with "not found". Whose keys a page shows is never in the path: it is the user of the session.
 
@@ -65,7 +65,7 @@ A key comes in with a form, is shown to its provider, is encrypted, and is store
 | Where | How a key stays out of it |
 |---|---|
 | The database | It holds the key only encrypted: AES-256-GCM under the active master key, with the id of that key beside it, bound to the row and to its owner, as `ai-key:<user id>:<id>` and `exchange-key:<user id>:<id>`. A value that is copied to another row, or a row that is handed to another user, does not decrypt there. Both columns are declared with `AddStoredSecret`, so the values follow the active master key (FR-KEY-6, FR-KEY-7). See "Stored secrets" in [security.md](security.md). |
-| A page | What a page shows is read from the columns beside the key: `masked_suffix`, which is its last four characters, `saved_at`, and what the last check found. The encrypted key is not read for a page at all. A key is shown as `••••` and those four characters. Of a Binance credential they are the last four of the API key, and nothing of the secret key is stored readable or shown. |
+| A page | What a page shows is read from the columns beside the key: `masked_suffix`, which is its last four characters, `saved_at`, and what the last check found. The encrypted key is not read for a page at all. A key is shown as eight dots and those four characters: `KeyPages.Masked`. Of a Binance credential they are the last four of the API key, and nothing of the secret key is stored readable or shown. |
 | A form | A field that takes a key is never written back into the page, also when what was entered is refused or the provider did not take it, and the message that says why does not repeat it. The fields ask the browser not to keep what is typed. |
 | A provider | A key is sent to its own provider and to nothing else, in a header of the call: never in an address, which is logged. The secret key of a Binance credential is not sent at all: it signs the call. |
 | The catalog | The Catalog hands a key that it is given to the gateway for one list of models, and keeps it nowhere. Its rows name no user and no key. See "The key" in [catalog.md](catalog.md). |

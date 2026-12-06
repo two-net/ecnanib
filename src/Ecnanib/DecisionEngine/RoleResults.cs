@@ -13,8 +13,18 @@ namespace Ecnanib.DecisionEngine;
 /// it, when it holds nothing that a prompt never holds. See "Validating a result" in
 /// docs/team.md.
 /// </summary>
+/// <remarks>
+/// It is the one type that makes a result, also where a result is read back from the record of
+/// a call whose answer was valid, for a page that shows a recorded cycle: what is read back is
+/// held again to its schema and its ranges here, so whatever holds a result holds an answer
+/// that is inside both. See <see cref="RecordedResults"/>.
+/// </remarks>
 internal sealed class RoleResults(PromptScreen screen) : IRoleResults
 {
+    // The most that a fraction of an equity is: all of it. A plan that is read back from the
+    // record of its call, with no agent to say a risk per trade, risks at most this.
+    private const decimal WholeFraction = 1m;
+
     // Every character as it is, but those that JSON itself escapes: a line break inside a text
     // is written as two characters, so an answer is one line whatever a model wrote. It is how
     // the report of the Sentiment Analyst is written.
@@ -55,6 +65,78 @@ internal sealed class RoleResults(PromptScreen screen) : IRoleResults
 
         // No prompt reads a review, so what it holds refuses none. It is not kept all the same.
         return Read(Schemas[Role.RiskManager], answered, placed: false, review => ReviewOf(review, plan));
+    }
+
+    /// <summary>
+    /// The report of the Market Analyst that the record of a valid call keeps, held again to
+    /// its schema and its ranges, or null when it is inside them no longer. See
+    /// <see cref="RecordedResults"/>.
+    /// </summary>
+    /// <param name="recorded">What the call recorded: the answer on one line of JSON.</param>
+    public static MarketReport? RecordedMarketReport(string? recorded) =>
+        Recorded(Schemas[Role.MarketAnalyst], recorded, MarketReportOf);
+
+    /// <summary>What the Sentiment Analyst answered, as the record of a valid call keeps it, held again to its schema and its ranges.</summary>
+    /// <param name="recorded">What the call recorded: the answer on one line of JSON.</param>
+    public static SentimentRead? RecordedSentiment(string? recorded) =>
+        Recorded(Schemas[Role.SentimentAnalyst], recorded, SentimentOf);
+
+    /// <summary>
+    /// The plan of the Strategist that the record of a valid call keeps, held again to its
+    /// schema, to the ranges of a price and of a fraction, and to the fields that its action
+    /// needs. It is not held again to what a plan may do for its agent: the market, the
+    /// position, and the limits of the agent as its prompt stated them are not with the call,
+    /// and they were asked when the answer was validated.
+    /// </summary>
+    /// <param name="recorded">What the call recorded: the answer on one line of JSON.</param>
+    public static TradePlan? RecordedPlan(string? recorded) =>
+        Recorded(Schemas[Role.Strategist], recorded, plan => PlanOf(plan, agent: null));
+
+    /// <summary>
+    /// The review of the Risk Manager that the record of a valid call keeps, held again to its
+    /// schema and to the plan that it reviewed: a review reduces the risk fraction of its plan
+    /// only to less than it is, when it is read back as when it was made (FR-TEAM-7).
+    /// </summary>
+    /// <param name="recorded">What the call recorded: the answer on one line of JSON.</param>
+    /// <param name="plan">The plan that was reviewed, as the record of its call reads.</param>
+    public static RiskReview? RecordedReview(string? recorded, TradePlan plan)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+
+        return Recorded(Schemas[Role.RiskManager], recorded, review => ReviewOf(review, plan));
+    }
+
+    /// <summary>
+    /// Reads back what a call recorded as its valid answer: the schema first, then the values,
+    /// as an answer is read. What is no JSON, too long, or outside either is no result, and
+    /// nothing throws. It is not screened again for what a prompt never holds: an answer that
+    /// held it was not kept, and no prompt is made of what is read here.
+    /// </summary>
+    private static T? Recorded<T>(JsonElement schema, string? recorded, Func<JsonElement, Values<T>> typed)
+        where T : class
+    {
+        if (string.IsNullOrEmpty(recorded) || recorded.Length > RoleRanges.AnswerCharacters)
+        {
+            return null;
+        }
+
+        JsonDocument document;
+
+        try
+        {
+            document = JsonDocument.Parse(recorded);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        using (document)
+        {
+            var answer = document.RootElement;
+
+            return SchemaCheck.Violation(schema, answer) is null ? typed(answer).Value : null;
+        }
     }
 
     /// <summary>
@@ -201,33 +283,46 @@ internal sealed class RoleResults(PromptScreen screen) : IRoleResults
     /// not asked here: the Risk Guard asks, with the price (FR-RSK-4).
     /// </summary>
     /// <remarks>
+    /// <para>
     /// The agent is as the prompt of the Strategist stated it, so a plan is held to what its
     /// model was told. What the agent holds when an order is due is the Risk Guard's to ask.
+    /// </para>
+    /// <para>
+    /// A plan that is read back from the record of its call has no agent with it. It is held
+    /// to everything that needs none, and its risk fraction to being a fraction: what it may
+    /// do for its agent was asked when it was validated. An answer of a model is never read
+    /// so: <see cref="ReadPlan"/> takes no plan without its agent.
+    /// </para>
     /// </remarks>
-    private static Values<TradePlan> PlanOf(JsonElement answer, AgentContext agent)
+    private static Values<TradePlan> PlanOf(JsonElement answer, AgentContext? agent)
     {
         var action = Named<PlanAction>(answer.GetProperty("action"));
-        var position = agent.Position;
+        var position = agent?.Position;
 
-        // The action is one that the market allows: Spot has no short, and so no reverse (FR-CYC-4).
-        if (!PlanActions.AllowedOn(agent.Market).Contains(action))
+        if (agent is not null)
         {
-            return Broke(RejectionRule.NotOnMarket, "action");
+            // The action is one that the market allows: Spot has no short, and so no reverse (FR-CYC-4).
+            if (!PlanActions.AllowedOn(agent.Market).Contains(action))
+            {
+                return Broke(RejectionRule.NotOnMarket, "action");
+            }
+
+            // An agent holds one position at most, and adds to none (FR-CYC-5). So a plan opens one
+            // only for an agent that has none, and what closes, reverses, or adjusts needs one.
+            if (position is not null && action is PlanAction.OpenLong or PlanAction.OpenShort)
+            {
+                return Broke(RejectionRule.PositionOpen, "action");
+            }
+
+            if (position is null && action is PlanAction.Close or PlanAction.Reverse or PlanAction.AdjustProtection)
+            {
+                return Broke(RejectionRule.NoPosition, "action");
+            }
         }
 
-        // An agent holds one position at most, and adds to none (FR-CYC-5). So a plan opens one
-        // only for an agent that has none, and what closes, reverses, or adjusts needs one.
-        if (position is not null && action is PlanAction.OpenLong or PlanAction.OpenShort)
-        {
-            return Broke(RejectionRule.PositionOpen, "action");
-        }
-
-        if (position is null && action is PlanAction.Close or PlanAction.Reverse or PlanAction.AdjustProtection)
-        {
-            return Broke(RejectionRule.NoPosition, "action");
-        }
-
-        var highestRiskFraction = RoleRanges.HighestRiskFraction(agent.Limits);
+        // At most the risk per trade of the agent, and for a plan that is read back with no
+        // agent at most the whole of an equity, which is the most that a fraction is.
+        var highestRiskFraction = agent is null ? WholeFraction : RoleRanges.HighestRiskFraction(agent.Limits);
         var entry = answer.GetProperty("entryType");
         EntryType? entryType = entry.ValueKind == JsonValueKind.Null ? null : Named<EntryType>(entry);
 

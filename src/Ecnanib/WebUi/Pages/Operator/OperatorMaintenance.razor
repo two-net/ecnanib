@@ -16,135 +16,144 @@
 
     It says what announcing maintenance does and what it does not, shows the maintenance that is
     announced and not over, and has two forms (NFR-REL-6). One announces maintenance, from a
-    start to an end that are typed in UTC, each as a date and a time of day in a field of text. The other is around the table, and each of its rows
-    has one button: it cancels maintenance that has not started, and ends maintenance that is
-    under way. Each is recorded in the audit trail by what does it (FR-OPS-5). The page shows
-    nothing of any user: not who announced what, and no agent, position, or key.
+    start to an end that are typed in UTC, each as a date and a time of day in a field of text.
+    The other is around the table, and each of its rows has one button: it cancels maintenance
+    that has not started, and ends maintenance that is under way. Each is recorded in the audit
+    trail by what does it (FR-OPS-5). The page shows nothing of any user: not who announced
+    what, and no agent, position, or key.
 
     Both forms are on the page while a form is answered, whatever is announced by then: a form
     that is not there cannot be answered, and one that is sent twice, or after another operator
-    was first, changes nothing and leads back here. Its texts are in OperatorMaintenancePages.
+    was first, changes nothing and leads back here. What is announced stands in one panel, and
+    the form that announces in a second one, each with what is to be known about it as the fine
+    print under it. Its texts are in OperatorMaintenancePages.
 *@
 
 @if (_announced is not null)
 {
     <PageTitle>@OperatorMaintenancePages.Title</PageTitle>
 
-    <h1>@OperatorMaintenancePages.Title</h1>
+    <PageHead Title="@OperatorMaintenancePages.Title" Sub="@OperatorMaintenancePages.Explained">
+        <Crumb>
+            <a href="@WebUiModule.OperatorStatusPath">@Screens.OperatorStatus.Name</a>
+        </Crumb>
+    </PageHead>
 
-    @* What was announced last is what was just announced, where the page was asked for after the form. *@
-    @if (Announced && !_answers && _announced.MaxBy(maintenance => maintenance.AnnouncedAt) is { } done)
-    {
-        <p class="form-done" role="status">@(done.InAdvance ? OperatorMaintenancePages.Done : OperatorMaintenancePages.DoneLate(Settings.MaintenanceNoticeHours))</p>
-    }
-
-    <p>@OperatorMaintenancePages.Explained</p>
-
-    <p>@OperatorMaintenancePages.ActsOnNoAgent</p>
-
-    <p>@OperatorMaintenancePages.LeftOutWhen(Settings.MaintenanceNoticeHours)</p>
-
-    <section>
-        <h2 id="@OperatorMaintenancePages.AnnouncedId">@OperatorMaintenancePages.AnnouncedHeading</h2>
-
-        @if (_announced.Count == 0)
+    <div class="stack">
+        @* What was announced last is what was just announced, where the page was asked for after the form. *@
+        @if (Announced && !_answers && _announced.MaxBy(maintenance => maintenance.AnnouncedAt) is { } done)
         {
-            <p>@OperatorMaintenancePages.NoneAnnounced</p>
+            <p class="form-done" role="status">@(done.InAdvance ? OperatorMaintenancePages.Done : OperatorMaintenancePages.DoneLate(Settings.MaintenanceNoticeHours))</p>
         }
 
-        @if (_answers || _announced.Count > 0)
-        {
-            <form method="post" @formname="@OperatorMaintenancePages.ChangeForm" @onsubmit="ChangeAsync">
+        <section class="panel">
+            <div class="panel-h">
+                <h2 id="@OperatorMaintenancePages.AnnouncedId">@OperatorMaintenancePages.AnnouncedHeading</h2>
+            </div>
+
+            @if (_announced.Count == 0)
+            {
+                <div class="empty">@OperatorMaintenancePages.NoneAnnounced</div>
+            }
+
+            @if (_answers || _announced.Count > 0)
+            {
+                <form method="post" @formname="@OperatorMaintenancePages.ChangeForm" @onsubmit="ChangeAsync">
+                    <AntiforgeryToken />
+
+                    @if (_announced.Count > 0)
+                    {
+                        <div class="tblw" role="region" aria-labelledby="@OperatorMaintenancePages.AnnouncedId" tabindex="0">
+                            <table class="tbl">
+                                <caption class="visually-hidden">@OperatorMaintenancePages.AnnouncedCaption</caption>
+                                <thead>
+                                    <tr>
+                                        <th scope="col">@OperatorMaintenancePages.StartsHeading</th>
+                                        <th scope="col">@OperatorMaintenancePages.EndsHeading</th>
+                                        <th scope="col">@OperatorMaintenancePages.StateHeading</th>
+                                        <th scope="col">@OperatorMaintenancePages.LeftOutHeading</th>
+                                        <th scope="col" class="r">@OperatorMaintenancePages.ChangeHeading</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    @foreach (var (maintenance, row) in _announced.Select((maintenance, index) => (maintenance, index + 1)))
+                                    {
+                                        <tr>
+                                            <th scope="row" id="@OperatorMaintenancePages.RowId(row)">@Times.At(maintenance.StartsAt)</th>
+                                            <td>@Times.At(maintenance.EndsAt)</td>
+                                            <td><span class="@OperatorMaintenancePages.StateClassOf(maintenance)">@OperatorMaintenancePages.StateOf(maintenance)</span></td>
+                                            <td>@OperatorMaintenancePages.LeftOut(maintenance)</td>
+                                            <td class="r">
+                                                @* The button names what it does, and the start of its row says to what. *@
+                                                @if (maintenance.UnderWay)
+                                                {
+                                                    <button class="btn btn-sm" type="submit" name="End" value="@maintenance.Id" aria-describedby="@OperatorMaintenancePages.RowId(row)">@OperatorMaintenancePages.EndNow</button>
+                                                }
+                                                else
+                                                {
+                                                    <button class="btn btn-sm" type="submit" name="Cancel" value="@maintenance.Id" aria-describedby="@OperatorMaintenancePages.RowId(row)">@OperatorMaintenancePages.Cancel</button>
+                                                }
+                                            </td>
+                                        </tr>
+                                    }
+                                </tbody>
+                            </table>
+                        </div>
+                    }
+                </form>
+            }
+
+            @if (_announced.Count > 0)
+            {
+                <p class="fine pf">@OperatorMaintenancePages.ChangeMeans</p>
+            }
+        </section>
+
+        <section class="panel">
+            <div class="panel-h">
+                <h2>@OperatorMaintenancePages.AnnounceHeading</h2>
+            </div>
+
+            <form class="panel-b stack" method="post" @formname="@OperatorMaintenancePages.AnnounceForm" @onsubmit="AnnounceAsync">
                 <AntiforgeryToken />
 
-                @if (_announced.Count > 0)
-                {
-                    <div class="status-table" role="region" aria-labelledby="@OperatorMaintenancePages.AnnouncedId" tabindex="0">
-                        <table>
-                            <caption>@OperatorMaintenancePages.AnnouncedCaption</caption>
-                            <thead>
-                                <tr>
-                                    <th scope="col">@OperatorMaintenancePages.StartsHeading</th>
-                                    <th scope="col">@OperatorMaintenancePages.EndsHeading</th>
-                                    <th scope="col">@OperatorMaintenancePages.StateHeading</th>
-                                    <th scope="col">@OperatorMaintenancePages.LeftOutHeading</th>
-                                    <th scope="col">@OperatorMaintenancePages.ChangeHeading</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                @foreach (var (maintenance, row) in _announced.Select((maintenance, index) => (maintenance, index + 1)))
-                                {
-                                    <tr>
-                                        <th scope="row" id="@OperatorMaintenancePages.RowId(row)">@Times.At(maintenance.StartsAt)</th>
-                                        <td>@Times.At(maintenance.EndsAt)</td>
-                                        <td>@OperatorMaintenancePages.StateOf(maintenance)</td>
-                                        <td>@OperatorMaintenancePages.LeftOut(maintenance)</td>
-                                        <td>
-                                            @* The button names what it does, and the start of its row says to what. *@
-                                            @if (maintenance.UnderWay)
-                                            {
-                                                <button type="submit" name="End" value="@maintenance.Id" aria-describedby="@OperatorMaintenancePages.RowId(row)">@OperatorMaintenancePages.EndNow</button>
-                                            }
-                                            else
-                                            {
-                                                <button type="submit" name="Cancel" value="@maintenance.Id" aria-describedby="@OperatorMaintenancePages.RowId(row)">@OperatorMaintenancePages.Cancel</button>
-                                            }
-                                        </td>
-                                    </tr>
-                                }
-                            </tbody>
-                        </table>
+                <div class="form-grid">
+                    <div class="fld">
+                        <label for="@OperatorMaintenancePages.StartsId">@OperatorMaintenancePages.StartsLabel</label>
+                        @* A field of text, in a form that its hint says: one stop of the keyboard, and the same in every browser. *@
+                        <input class="in" id="@OperatorMaintenancePages.StartsId" name="Starts" type="text" autocomplete="off" spellcheck="false" required value="@Starts"
+                               aria-invalid="@PageFields.Invalid(_startsProblem is not null)"
+                               aria-describedby="@PageFields.DescribedBy(PageFields.ErrorOf(OperatorMaintenancePages.StartsId, _startsProblem is not null), StartsHintId)"
+                               autofocus="@(_startsProblem is not null)" />
+                        <span class="hint" id="@StartsHintId">@OperatorMaintenancePages.StartsHint</span>
+                        @if (_startsProblem is { } startsProblem)
+                        {
+                            <p id="@PageFields.ErrorOf(OperatorMaintenancePages.StartsId, true)" class="field-error">@OperatorMaintenancePages.Says(startsProblem, Settings.LongestMaintenanceHours)</p>
+                        }
                     </div>
-                }
+
+                    <div class="fld">
+                        <label for="@OperatorMaintenancePages.EndsId">@OperatorMaintenancePages.EndsLabel</label>
+                        <input class="in" id="@OperatorMaintenancePages.EndsId" name="Ends" type="text" autocomplete="off" spellcheck="false" required value="@Ends"
+                               aria-invalid="@PageFields.Invalid(_endsProblem is not null)"
+                               aria-describedby="@PageFields.DescribedBy(PageFields.ErrorOf(OperatorMaintenancePages.EndsId, _endsProblem is not null), EndsHintId)"
+                               autofocus="@(_startsProblem is null && _endsProblem is not null)" />
+                        <span class="hint" id="@EndsHintId">@OperatorMaintenancePages.EndsHint(Settings.LongestMaintenanceHours)</span>
+                        @if (_endsProblem is { } endsProblem)
+                        {
+                            <p id="@PageFields.ErrorOf(OperatorMaintenancePages.EndsId, true)" class="field-error">@OperatorMaintenancePages.Says(endsProblem, Settings.LongestMaintenanceHours)</p>
+                        }
+                    </div>
+                </div>
+
+                <div class="row jc-e">
+                    <button class="btn btn-primary" type="submit">@OperatorMaintenancePages.Announce</button>
+                </div>
             </form>
-        }
 
-        @if (_announced.Count > 0)
-        {
-            <p>@OperatorMaintenancePages.ChangeMeans</p>
-        }
-    </section>
-
-    <section>
-        <h2>@OperatorMaintenancePages.AnnounceHeading</h2>
-
-        <form method="post" @formname="@OperatorMaintenancePages.AnnounceForm" @onsubmit="AnnounceAsync">
-            <AntiforgeryToken />
-
-            <div class="field">
-                <label for="@OperatorMaintenancePages.StartsId">@OperatorMaintenancePages.StartsLabel</label>
-                @* A field of text, in a form that its hint says: one stop of the keyboard, and the same in every browser. *@
-                <input id="@OperatorMaintenancePages.StartsId" name="Starts" type="text" autocomplete="off" spellcheck="false" required value="@Starts"
-                       aria-invalid="@PageFields.Invalid(_startsProblem is not null)"
-                       aria-describedby="@PageFields.DescribedBy(PageFields.ErrorOf(OperatorMaintenancePages.StartsId, _startsProblem is not null), StartsHintId)"
-                       autofocus="@(_startsProblem is not null)" />
-                <p id="@StartsHintId" class="field-hint">@OperatorMaintenancePages.StartsHint</p>
-                @if (_startsProblem is { } startsProblem)
-                {
-                    <p id="@PageFields.ErrorOf(OperatorMaintenancePages.StartsId, true)" class="field-error">@OperatorMaintenancePages.Says(startsProblem, Settings.LongestMaintenanceHours)</p>
-                }
-            </div>
-
-            <div class="field">
-                <label for="@OperatorMaintenancePages.EndsId">@OperatorMaintenancePages.EndsLabel</label>
-                <input id="@OperatorMaintenancePages.EndsId" name="Ends" type="text" autocomplete="off" spellcheck="false" required value="@Ends"
-                       aria-invalid="@PageFields.Invalid(_endsProblem is not null)"
-                       aria-describedby="@PageFields.DescribedBy(PageFields.ErrorOf(OperatorMaintenancePages.EndsId, _endsProblem is not null), EndsHintId)"
-                       autofocus="@(_startsProblem is null && _endsProblem is not null)" />
-                <p id="@EndsHintId" class="field-hint">@OperatorMaintenancePages.EndsHint(Settings.LongestMaintenanceHours)</p>
-                @if (_endsProblem is { } endsProblem)
-                {
-                    <p id="@PageFields.ErrorOf(OperatorMaintenancePages.EndsId, true)" class="field-error">@OperatorMaintenancePages.Says(endsProblem, Settings.LongestMaintenanceHours)</p>
-                }
-            </div>
-
-            <button type="submit">@OperatorMaintenancePages.Announce</button>
-        </form>
-    </section>
-
-    <p>@OperatorMaintenancePages.Recorded</p>
-
-    <p><a href="@WebUiModule.OperatorStatusPath">@OperatorPages.BackToStatus</a></p>
+            <p class="fine pf">@OperatorMaintenancePages.ActsOnNoAgent @OperatorMaintenancePages.LeftOutWhen(Settings.MaintenanceNoticeHours) @OperatorMaintenancePages.Recorded</p>
+        </section>
+    </div>
 }
 
 @code {

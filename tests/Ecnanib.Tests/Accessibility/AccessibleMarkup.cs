@@ -16,7 +16,9 @@ namespace Ecnanib.Tests.Accessibility;
 /// that these pages keep to: what <c>aria-labelledby</c> names, then <c>aria-label</c>, then
 /// the label of a field, then what the element says itself, without what is hidden from a
 /// screen reader, and the <c>alt</c> of a picture. A <c>title</c> and a <c>placeholder</c>
-/// never count: neither is shown to everyone.
+/// never count: neither is shown to everyone. A header and a footer are landmarks of the page
+/// where no part of the page holds them, whatever lays them out. And what opens over a page,
+/// a part that pops up or a dialog, is read by itself: its headings are an order of their own.
 /// </remarks>
 internal static partial class AccessibleMarkup
 {
@@ -35,6 +37,13 @@ internal static partial class AccessibleMarkup
     };
 
     private static readonly string[] Counted = ["two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
+
+    // What opens over a page: a part that pops up, and a dialog. It is read by itself while it is open.
+    private const string Over = "[popover], dialog";
+
+    // What makes a part of a page of its own: a header or a footer inside one is of that part,
+    // and no landmark of the page.
+    private const string Parts = "article, aside, main, nav, section";
 
     private static readonly IReadOnlyDictionary<string, Func<IDocument, IEnumerable<string>>> Checks =
         new Dictionary<string, Func<IDocument, IEnumerable<string>>>
@@ -57,7 +66,7 @@ internal static partial class AccessibleMarkup
             ["focus on load"] = FocusOnLoad,
             ["messages"] = Messages,
             ["new tabs"] = NewTabs,
-            ["no title attribute"] = NoTitleAttribute,
+            ["no title attribute"] = TitleAttributes,
             ["input purpose"] = InputPurpose,
             ["dialogs"] = Dialogs,
             ["details"] = Details,
@@ -132,20 +141,32 @@ internal static partial class AccessibleMarkup
 
     private static IEnumerable<string> HeadingOrder(IDocument page)
     {
-        var level = 0;
-
-        foreach (var heading in page.QuerySelectorAll("h1, h2, h3, h4, h5, h6"))
+        // What pops up over a page is read by itself, while it is open: its headings are an
+        // order of their own, which starts at the level that its first heading has.
+        foreach (var part in page.QuerySelectorAll("h1, h2, h3, h4, h5, h6").GroupBy(heading => heading.Closest(Over)))
         {
-            var next = heading.LocalName[1] - '0';
+            var level = 0;
 
-            if (next > level + 1)
+            foreach (var heading in part)
             {
-                yield return level == 0
-                    ? $"starts with \"{Short(Said(heading))}\" of level {next}. The first heading of a page is its h1."
-                    : $"goes from level {level} to \"{Short(Said(heading))}\" of level {next}. Give it level {level + 1}.";
-            }
+                var next = heading.LocalName[1] - '0';
 
-            level = next;
+                if (level == 0 && part.Key is not null)
+                {
+                    level = next;
+
+                    continue;
+                }
+
+                if (next > level + 1)
+                {
+                    yield return level == 0
+                        ? $"starts with \"{Short(Said(heading))}\" of level {next}. The first heading of a page is its h1."
+                        : $"goes from level {level} to \"{Short(Said(heading))}\" of level {next}. Give it level {level + 1}.";
+                }
+
+                level = next;
+            }
         }
     }
 
@@ -165,6 +186,7 @@ internal static partial class AccessibleMarkup
             ("aria-labelledby", "[aria-labelledby]"),
             ("aria-describedby", "[aria-describedby]"),
             ("aria-controls", "[aria-controls]"),
+            ("popovertarget", "[popovertarget]"),
             ("form", "button[form], input[form]"),
         ];
 
@@ -215,14 +237,17 @@ internal static partial class AccessibleMarkup
     {
         foreach (var element in page.QuerySelectorAll("[aria-label]"))
         {
-            // What is shown of a control: what it says itself, or the label of a field.
+            // What is shown of a control: the words and the numbers that stand on it, also where
+            // a screen reader is led past them, as past a number on a button whose name says
+            // the same. Or the label of a field. A sign is no word: "9+" shows a nine.
             var shown = IsField(element) ? LabelOf(element)
-                : IsControl(element) || HasControlRole(element) ? Said(element)
+                : IsControl(element) || HasControlRole(element) ? Spaced(Shows(element))
                 : string.Empty;
 
             var label = Spaced(element.GetAttribute("aria-label"));
 
-            if (shown.Length > 0 && !label.Contains(shown, StringComparison.OrdinalIgnoreCase))
+            // Word for word: a name that says 12 does not hold a 2.
+            if (Bare(shown).Length > 0 && !$" {Bare(label)} ".Contains($" {Bare(shown)} ", StringComparison.OrdinalIgnoreCase))
             {
                 yield return $"calls {Tag(element)} \"{label}\" and shows \"{Short(shown)}\".";
             }
@@ -297,13 +322,15 @@ internal static partial class AccessibleMarkup
 
     private static IEnumerable<string> RegionsAndLandmarks(IDocument page)
     {
-        var top = page.Body?.Children.ToList() ?? [];
+        // A header and a footer are landmarks of the page where they are of the page itself,
+        // and of no part of it: what only lays the page out, such as a div, makes no part.
+        static bool OfThePage(IElement element) => element.ParentElement?.Closest($"{Parts}, {Over}") is null;
 
         (string Parts, int Count)[] parts =
         [
             ("main elements", page.QuerySelectorAll("main").Length),
-            ("header elements at its top level", top.Count(element => element.LocalName == "header")),
-            ("footer elements at its top level", top.Count(element => element.LocalName == "footer")),
+            ("header elements of its own", page.QuerySelectorAll("header").Count(OfThePage)),
+            ("footer elements of its own", page.QuerySelectorAll("footer").Count(OfThePage)),
         ];
 
         foreach (var (what, count) in parts.Where(part => part.Count != 1))
@@ -428,9 +455,31 @@ internal static partial class AccessibleMarkup
             .Where(link => !Said(link).Contains(AccessibilityRules.NewTab, StringComparison.OrdinalIgnoreCase))
             .Select(link => $"opens {Tag(link)} in a new tab and does not say so. Say \"({AccessibilityRules.NewTab})\" in the text of the link.");
 
-    private static IEnumerable<string> NoTitleAttribute(IDocument page) =>
-        page.QuerySelectorAll("[title]")
-            .Select(element => $"says something in a title, which a keyboard does not show. It is on {Tag(element)}: say it in the text.");
+    private static IEnumerable<string> TitleAttributes(IDocument page)
+    {
+        foreach (var element in page.QuerySelectorAll("[title]"))
+        {
+            var title = Spaced(element.GetAttribute("title"));
+
+            // A title that says again what its element is called says nothing that a keyboard
+            // misses: the name is what a screen reader says, and the page says it in words.
+            if (title.Length > 0 && NameOf(element).Equals(title, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            // A mark that is listed, and that a screen reader passes by: what it says to a
+            // pointer, the page says in words elsewhere.
+            if (IsHidden(element) && AccessibilityRules.TitlesForAPointer.Keys.Any(element.Matches))
+            {
+                continue;
+            }
+
+            yield return
+                $"says something in a title, which a keyboard does not show. It is on {Tag(element)}: say it in the text, " +
+                "or as the name of what carries the title.";
+        }
+    }
 
     private static IEnumerable<string> InputPurpose(IDocument page)
     {
@@ -456,7 +505,7 @@ internal static partial class AccessibleMarkup
     }
 
     private static IEnumerable<string> Dialogs(IDocument page) =>
-        page.QuerySelectorAll("dialog")
+        page.QuerySelectorAll("dialog, [role='dialog'], [role='alertdialog']")
             .Where(dialog => NameOf(dialog).Length == 0)
             .Select(dialog => $"has a dialog without a name: {Tag(dialog)}. Name it with aria-label or aria-labelledby.");
 
@@ -612,6 +661,35 @@ internal static partial class AccessibleMarkup
 
         return InLine.Contains(element.LocalName) ? said : $" {said} ";
     }
+
+    /// <summary>
+    /// What an element shows as text, to whoever looks at it: its text, with what is hidden
+    /// from a screen reader and still shown, and without what is written for a screen reader
+    /// alone, what is not shown at all, and what a drawing or a field holds.
+    /// </summary>
+    private static string Shows(INode node)
+    {
+        if (node is IText text)
+        {
+            return text.Data;
+        }
+
+        if (node is not IElement element
+            || element.HasAttribute("hidden")
+            || element.ClassList.Contains("visually-hidden")
+            || element.LocalName is "script" or "style" or "template" or "input" or "select" or "textarea" or "img" or "svg")
+        {
+            return string.Empty;
+        }
+
+        var shown = string.Concat(element.ChildNodes.Select(Shows));
+
+        return InLine.Contains(element.LocalName) ? shown : $" {shown} ";
+    }
+
+    /// <summary>A text as its letters and digits alone, with one space between its words: signs are no words.</summary>
+    private static string Bare(string text) =>
+        Spaced(string.Concat(text.Select(letter => char.IsLetterOrDigit(letter) ? letter : ' ')));
 
     /// <summary>How a failure names a field: by the name that its form brings it under, by its id, or as it is written.</summary>
     private static string Called(IElement field) =>

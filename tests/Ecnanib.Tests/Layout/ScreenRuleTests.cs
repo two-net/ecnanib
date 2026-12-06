@@ -1,5 +1,5 @@
-using System.Net;
 using System.Text.RegularExpressions;
+using AngleSharp.Html.Parser;
 using Ecnanib.Accounts;
 using Ecnanib.Tests.Accounts;
 using Ecnanib.Tests.Agents;
@@ -12,11 +12,11 @@ namespace Ecnanib.Tests.Layout;
 
 /// <summary>
 /// There is a route and navigation for each screen: landing, registration and sign-in, dashboard,
-/// agent list, agent editor, agent detail, experience, model catalog, settings (profile,
-/// security, API keys, appearance, notifications), and operator status (FR-UI-2). These tests
-/// hold the application to <see cref="ScreenRules"/>. See docs/layout.md.
+/// markets, agent list, agent editor, agent detail, experience, model catalog, settings
+/// (profile, security, API keys, appearance, notifications), and operator status (FR-UI-2).
+/// These tests hold the application to <see cref="ScreenRules"/>. See docs/layout.md.
 /// </summary>
-public class ScreenRuleTests(EcnanibApplicationFactory application) : IClassFixture<EcnanibApplicationFactory>
+public partial class ScreenRuleTests(EcnanibApplicationFactory application) : IClassFixture<EcnanibApplicationFactory>
 {
     private const string Ada = "ada@example.com";
     private const string Olive = "olive@example.com";
@@ -33,6 +33,7 @@ public class ScreenRuleTests(EcnanibApplicationFactory application) : IClassFixt
                 "landing",
                 "registration and sign-in",
                 "dashboard",
+                "markets",
                 "agent list",
                 "agent editor",
                 "agent detail",
@@ -109,7 +110,7 @@ public class ScreenRuleTests(EcnanibApplicationFactory application) : IClassFixt
 
             // A link on the page that the map names leads to it.
             Assert.True(
-                Regex.IsMatch(await client.PageAsync(screen.From), LinkTo(path, screen.Link)),
+                LeadsTo(await client.PageAsync(screen.From), path, screen.Link),
                 $"The page {screen.From} has no link \"{screen.Link}\" to {path}, which is how the {screen.Screen} screen is reached.");
 
             // And the screen is there, at that address, with a heading.
@@ -139,16 +140,16 @@ public class ScreenRuleTests(EcnanibApplicationFactory application) : IClassFixt
         // to, it shows neither.
         foreach (var screen in ScreenRules.Screens.Where(screen => screen.From == WebUiModule.HomePath))
         {
-            var link = LinkTo(screen.Route, screen.Link);
-
+            // Looked for in the navigation of the frame: the start page itself says in words
+            // what the service holds, and its cards lead a visitor through the page that signs in.
             if (screen.For != ScreenFor.Visitor)
             {
-                Assert.DoesNotMatch(link, asVisitor);
+                Assert.False(LeadsTo(asVisitor, screen.Route, screen.Link, Frame), $"A visitor is led to {screen.Route}.");
             }
 
             if (screen.For == ScreenFor.Operator)
             {
-                Assert.DoesNotMatch(link, asUser);
+                Assert.False(LeadsTo(asUser, screen.Route, screen.Link), $"A user who is no operator is led to {screen.Route}.");
             }
         }
 
@@ -167,10 +168,22 @@ public class ScreenRuleTests(EcnanibApplicationFactory application) : IClassFixt
             new TestClock(Morning),
             settings: file => file.WithJson("Application:Operators", $"[ \"{Olive}\" ]"));
 
+    // The navigations of the frame: the bar, the foot of a narrow screen, and what pops up from them.
+    private const string Frame = "header a, nav a, .pop a";
+
     /// <summary>
-    /// A link to a path that says a text. The layout marks its elements for its own styles, and
-    /// a link says whether its page is open, so a link carries more than its address.
+    /// Whether a page has a link to a path that is called a name: by its text, or by the name
+    /// that it says to a screen reader. A link of the bar may say a count after its name, and
+    /// the name of the service says where it leads after a comma: both begin with the name.
     /// </summary>
-    private static string LinkTo(string path, string text) =>
-        $"<a [^>]*href=\"{Regex.Escape(path)}\"[^>]*>{Regex.Escape(WebUtility.HtmlEncode(text))}</a>";
+    private static bool LeadsTo(string page, string path, string name, string within = "a") =>
+        new HtmlParser().ParseDocument(page)
+            .QuerySelectorAll(within)
+            .Where(link => link.GetAttribute("href") == path)
+            .SelectMany(link => new[] { link.GetAttribute("aria-label"), Spaces().Replace(link.TextContent, " ").Trim() })
+            .OfType<string>()
+            .Any(said => said == name || said.StartsWith(name + " ", StringComparison.Ordinal) || said.StartsWith(name + ",", StringComparison.Ordinal));
+
+    [GeneratedRegex(@"\s+")]
+    private static partial Regex Spaces();
 }

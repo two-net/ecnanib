@@ -51,13 +51,21 @@ internal static class AgentsRules
             "Reads the models that a user can give the roles of an agent, and the provider that each role has by default.",
         ["IStoredAgents.RoleRecommendationsAsync"] =
             "Reads the models that have a strength score in each role on a market and a timeframe, strongest first, from " +
-            "what the user's own agents did: what a role is recommended from (FR-TEAM-4). It changes no agent.",
+            "what the user's own agents did, or from the platform-wide board: what a role is recommended from (FR-TEAM-4). " +
+            "It changes no agent.",
+        ["IStoredAgents.ApplyRecommendedTeamAsync"] =
+            "Gives the roles of an agent the models that they are recommended, in one action (FR-TEAM-4), as saving the " +
+            "form of the agent with those models does: under the lock of the account, held to what the user's key can use, " +
+            "and asked about once more in Live. It changes neither the state of the agent nor its mode, and no other setting.",
         ["IStoredAgents.CreateAsync"] = "Creates an agent, which is a draft in Demo, with the models that were chosen for its roles.",
         ["IStoredAgents.SaveAsync"] =
             "Changes the settings of an agent, the models of its roles among them, and neither its state nor its mode.",
         ["IStoredAgents.CloneAsync"] = "Creates a copy of an agent, which is a draft in Demo, with the models of its roles.",
         ["IStoredAgents.DeleteAsync"] = "Deletes an agent that is a draft, or is stopped with nothing open.",
         ["IAgentControls.HistoryAsync"] = "Reads the changes of the state of one agent.",
+        ["IAgentNames.OfUserAsync"] =
+            "Reads the names of the agents of a user, by their ids, asked for by owner: what the bar of a page shows of what " +
+            "its user was told names the agent that each notification is about (FR-NTF-1). It changes no agent.",
         ["IGlobalHaltSwitch.StateAsync"] =
             "Reads whether the global halt is on, and since when (FR-OPS-3). It is the same for every user, and says nothing of one.",
         ["IAgentModes.BlockOfAsync"] = "Reads what stands in the way of switching the mode of an agent. It switches nothing.",
@@ -72,6 +80,10 @@ internal static class AgentsRules
             "Reads the agents of all users that run cycles, for what starts a cycle when a candle closes. It changes no agent.",
         ["IRunningAgents.FindAsync"] =
             "Reads one agent when it runs cycles, for what starts its cycle when the turn of the cycle comes. It changes no agent.",
+        ["IRunningAgents.CountAsync"] =
+            "Counts the agents of all users that run cycles, for the operator status screen (FR-OPS-2). It is not asked for " +
+            "by owner, because it answers with a number alone, which says nothing of any user or agent (FR-OPS-5). It " +
+            "changes no agent.",
         ["IAgentTrading.StateUnderLockAsync"] =
             "Reads the state of one agent under the lock of its account, for what writes an order of the agent. It changes no agent.",
         ["IAgentHalts.FindAsync"] =

@@ -14,83 +14,112 @@
 
 @*
     Rendered on the server for each request, and never interactive. The page switches an agent of
-    the user from Demo to Live, where it trades with real money (FR-AGT-7). It says first what
-    stands in the way, and asks for nothing then: an agent that is neither a draft nor stopped
-    with nothing open, a Live key that is missing, is not valid, or lacks the permission of the
-    agent's market, and a symbol that the market lacks in Live. Otherwise it is shown to a user
-    who has just proved again who they are, and to nobody else, and its form takes the
-    confirmation of the risk. The form is on the page whenever one is posted, whatever was proved
-    by then: a form that is not there cannot be answered. Whether the agent is switched is for
-    SwitchToLiveAsync to say, which asks all of it again under the lock. Its texts are in
-    AgentModePages and AgentPages.
+    the user from Demo to Live, where it trades with real money (FR-AGT-7). It asks once more, as
+    a dialog: see DialogPage. It says first what stands in the way, as a note, and asks for
+    nothing then: an agent that is neither a draft nor stopped with nothing open, a Live key that
+    is missing, is not valid, or lacks the permission of the agent's market, and a symbol that
+    the market lacks in Live. Otherwise it is shown to a user who has just proved again who they
+    are, and to nobody else, and its form takes the confirmation of the risk. The form is on the
+    page whenever one is posted, whatever was proved by then: a form that is not there cannot be
+    answered. Whether the agent is switched is for SwitchToLiveAsync to say, which asks all of it
+    again under the lock. Its texts are in AgentModePages and AgentPages.
 *@
 
 @if (_agent is not null)
 {
-    <PageTitle>@AgentModePages.ToLiveTitle(_agent.Name)</PageTitle>
+    <PageTitle>@AgentModePages.ToLiveTitle</PageTitle>
 
-    <h1>@AgentModePages.ToLiveTitle(_agent.Name)</h1>
-
-    <p>@AgentPages.ModeLabel <ModeBadge Mode="@_agent.Mode" /> @AgentPages.TradesIn(_agent.Mode)</p>
-
-    @if (_notSwitched is not null)
-    {
-        <p class="form-error" role="alert">@_notSwitched</p>
-
-        @if (_keyBlocks)
-        {
-            <p><a href="@WebUiModule.KeysPath">@AgentPages.KeysLink</a></p>
-        }
-        else if (_symbolBlocks)
-        {
-            <p><a href="@WebUiModule.AgentPath(_agent.Id)">@AgentPages.SettingsLink</a></p>
-        }
-    }
-
-    @if (_showForm)
-    {
-        <p>@AgentModePages.LiveExplained <strong>@AgentPages.Describe(_agent.State)</strong>. @AgentPages.Explain(_agent.State) @AgentModePages.NothingUntilStarted</p>
-
-        <ul>
-            @foreach (var risk in AgentPages.LiveRisks)
-            {
-                <li>@risk</li>
-            }
-        </ul>
-
-        <p>@AgentModePages.RiskInFullBefore <a href="@LegalPages.RiskDisclosurePath" target="_blank" rel="noopener">@LegalPages.NameOf(LegalDocument.RiskDisclosure) (@LegalPages.OpensInNewTab)</a> @AgentModePages.RiskInFull</p>
-
-        @if (_agent.ReassignsRoles)
-        {
-            @* Said where the switch is confirmed: in Live the service changes the models that trade with real money, and asks nobody (FR-TEAM-10, FR-UI-3). *@
-            <p role="note">@AgentPages.ReassignsRolesInLive(Trading.RoleReassignmentDays) <a href="@WebUiModule.AgentPath(_agent.Id)">@AgentPages.SettingsLink</a></p>
-        }
-
+    <DialogPage Title="@AgentModePages.ToLiveTitle">
         <form method="post" @formname="@AgentPages.SwitchToLiveForm" @onsubmit="SwitchAsync">
             <AntiforgeryToken />
 
-            <div class="field">
-                @* Not ticked for its user: the confirmation is theirs to give, each time. *@
-                <input id="live-risk" name="Risk" type="checkbox" required value="@AgentPages.RiskConfirmed"
-                       aria-invalid="@PageFields.Invalid(_riskNotConfirmed)"
-                       aria-describedby="@PageFields.ErrorOf("live-risk", _riskNotConfirmed)"
-                       autofocus="@(_riskNotConfirmed && _notSwitched is null)" />
-                <label for="live-risk">@AgentModePages.ConfirmRiskLabel</label>
-                @if (_riskNotConfirmed)
+            <div class="modal-b">
+                @* The heading does not name the agent, so the line of its mode does, whatever else the page says. *@
+                <p>@AgentPages.ModeLabel <ModeBadge Mode="@_agent.Mode" /> @AgentStatePages.TradesIn(_agent.Name, _agent.Mode)</p>
+
+                @if (_notSwitched is not null && _refused)
                 {
-                    <p id="live-risk-error" class="field-error">@AgentPages.ConfirmRiskFirst</p>
+                    @* A form was sent, and nothing was switched. *@
+                    <p class="form-error" role="alert">@_notSwitched</p>
+                }
+                else if (_notSwitched is not null)
+                {
+                    @* What stands in the way as the page is opened: there is nothing to answer yet. *@
+                    <div class="note warn" role="alert">
+                        <Icon Of="IconName.Warning" />
+                        <span>@_notSwitched</span>
+                    </div>
+                }
+
+                @if (_showForm)
+                {
+                    <p>
+                        <strong>@AgentModePages.LiveIsReal</strong> @AgentModePages.LiveExplained(_agent.Name)
+                        <strong>@AgentPages.Describe(_agent.State)</strong>. @AgentPages.Explain(_agent.State) @AgentModePages.NothingUntilStarted
+                    </p>
+
+                    @foreach (var risk in AgentPages.LiveRisks)
+                    {
+                        <p>@risk</p>
+                    }
+
+                    <p>@AgentModePages.RiskInFullBefore <a href="@LegalPages.RiskDisclosurePath" target="_blank" rel="noopener">@LegalPages.NameOf(LegalDocument.RiskDisclosure) (@LegalPages.OpensInNewTab)</a> @AgentModePages.RiskInFull</p>
+
+                    @if (_agent.ReassignsRoles)
+                    {
+                        @* Said where the switch is confirmed: in Live the service changes the models that trade with real money, and asks nobody (FR-TEAM-10, FR-UI-3). *@
+                        <div class="note" role="note">
+                            <Icon Of="IconName.Info" />
+                            <span>@AgentPages.ReassignsRolesInLive(Trading.RoleReassignmentDays) <a href="@WebUiModule.AgentPath(_agent.Id)">@AgentPages.SettingsLink</a></span>
+                        </div>
+                    }
+
+                    <div class="choice">
+                        @* Not ticked for its user: the confirmation is theirs to give, each time. *@
+                        <input id="live-risk" name="Risk" type="checkbox" required value="@AgentPages.RiskConfirmed"
+                               aria-invalid="@PageFields.Invalid(_riskNotConfirmed)"
+                               aria-describedby="@PageFields.ErrorOf("live-risk", _riskNotConfirmed)"
+                               autofocus="@(_riskNotConfirmed && _notSwitched is null)" />
+                        <div>
+                            <label class="strong" for="live-risk">@AgentModePages.ConfirmRiskLabel</label>
+                            @if (_riskNotConfirmed)
+                            {
+                                <p id="live-risk-error" class="field-error">@AgentPages.ConfirmRiskFirst</p>
+                            }
+                        </div>
+                    </div>
+
+                    <p class="fine">@AgentModePages.SwitchRecorded</p>
+                }
+                else if (_notSwitched is null)
+                {
+                    <p role="status">@AgentModePages.AlreadyLive</p>
                 }
             </div>
 
-            <button type="submit">@AgentPages.SwitchToLive</button>
-        </form>
-    }
-    else if (_notSwitched is null)
-    {
-        <p role="status">@AgentModePages.AlreadyLive</p>
-    }
+            <div class="modal-f">
+                @if (_showForm)
+                {
+                    <a class="btn" href="@WebUiModule.AgentStatePath(_agent.Id)" data-close>@AgentModePages.KeepInDemo</a>
+                    <button class="btn btn-primary" type="submit">@AgentModePages.SwitchToLive</button>
+                }
+                else
+                {
+                    <a class="btn" href="@WebUiModule.AgentStatePath(_agent.Id)" data-close>@AgentStatePages.BackToAgent</a>
 
-    <p><a href="@WebUiModule.AgentStatePath(_agent.Id)">@(_showForm ? AgentModePages.KeepInDemo : AgentPages.StateLink)</a></p>
+                    @* Where what stands in the way is changed. *@
+                    @if (_keyBlocks)
+                    {
+                        <a class="btn btn-primary" href="@WebUiModule.KeysPath">@AgentModePages.OpenKeys</a>
+                    }
+                    else if (_symbolBlocks)
+                    {
+                        <a class="btn btn-primary" href="@WebUiModule.AgentPath(_agent.Id)">@AgentPages.SettingsLink</a>
+                    }
+                }
+            </div>
+        </form>
+    </DialogPage>
 }
 
 @code {
@@ -100,6 +129,9 @@
     private bool _keyBlocks;
     private bool _symbolBlocks;
     private bool _riskNotConfirmed;
+
+    // Whether what stands in the way is said to a form that was sent, and not to a page that was opened.
+    private bool _refused;
 
     [Parameter]
     public Guid Id { get; set; }
@@ -194,6 +226,7 @@
                 // Nothing was switched. The page says why, and has no form: what stands in the
                 // way is not changed here.
                 _showForm = false;
+                _refused = true;
                 Say(result);
                 break;
         }

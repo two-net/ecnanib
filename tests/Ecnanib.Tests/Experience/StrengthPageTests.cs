@@ -11,7 +11,9 @@ namespace Ecnanib.Tests.Experience;
 /// The experience screens show a strength score per model, role, market, and timeframe: the
 /// role's measure damped toward zero for small samples, measure × n ÷ (n + damping). Slices
 /// with fewer samples than the minimum show "not enough data", and the formula is shown in the
-/// UI (FR-EXP-3, FR-EXP-4). See "The screens" in docs/experience.md.
+/// UI (FR-EXP-3, FR-EXP-4). The experience screen shows the strength of every model in one role
+/// as a table of bars as well, with a row for each model, which adds up every market and every
+/// timeframe that is left open. See "The screens" in docs/experience.md.
 /// </summary>
 /// <remarks>
 /// The file of these tests takes 3 samples as the minimum, and damps by 25, which is not what the
@@ -31,13 +33,175 @@ public class StrengthPageTests
 
     private const string Formula = "Strength score = measure × n ÷ (n + 25), where n is the sample size.";
 
+    // What stands for the sign of a loss in a figure of the table of strength: the minus of a
+    // figure, and not the hyphen of a word.
+    private const string Minus = "−";
+
     private static readonly string[] Columns = ["Role", "Market", "Timeframe", "Samples", "Measure", "Strength score"];
 
     // Between two hours, so that the job that checks the stored keys is not due at the start.
     private static readonly DateTimeOffset Morning = new(2026, 11, 17, 9, 20, 0, TimeSpan.Zero);
 
     [Fact]
-    public async Task The_screen_shows_the_strength_score_of_each_model_in_each_role_with_its_formula()
+    public async Task The_screen_shows_the_strength_of_each_model_in_one_role_as_a_bar_and_a_figure_with_its_formula()
+    {
+        using var application = Application();
+        using var client = application.CreateClient();
+        var user = await application.RegisterVerifiedAsync(Ada);
+        await client.SignInAsync(Ada);
+
+        var (agent, claude, gemini) = await TeamAsync(application, user.Id);
+
+        // The model of Gemini made calls as the Market Analyst too, all four of them right.
+        await application.GiveCallsAsync(user.Id, agent, Role.MarketAnalyst, gemini, Morning.AddHours(-30), matched: 4);
+
+        var page = await client.PageAsync($"{ExperienceBrowser.Screen}?role=market-analyst");
+        var screen = ExperienceBrowser.Open(page);
+
+        Assert.Equal("Strength as Market Analyst", ExperienceBrowser.Said(screen.QuerySelector("main h2#x-h")));
+
+        // The formula is beside the heading, with the damping of the configuration file.
+        Assert.Equal("strength = measure × n ÷ (n + 25)", ExperienceBrowser.Said(screen.QuerySelector("main #x-h + .mono")));
+
+        // A table with a name, which says the role and the mode, and a heading for every column:
+        // the bar and the figure of a strength stand under one.
+        Assert.True(ExperienceBrowser.HasTable(page, "The strength of each model as Market Analyst in Demo"));
+        Assert.Equal(
+            ["Model", "Samples", "Direction hit rate", "Strength", "Trades on its teams", "Win rate", "Average result"],
+            ExperienceBrowser.StrengthColumnsOn(screen));
+
+        // The model of Claude was right 3 times of 4: 25 points above a half, of which 4 samples
+        // of 29 leave 3.4. The model of Gemini was right 4 times of 4: 50 points, which leave 6.9.
+        // The teams with the model of Claude closed four trades, and so did those with the model
+        // of Gemini: 2 R, -1 R, 1 R, and nothing, of which two were won.
+        Assert.Equal(
+            [
+                ["Claude Test", "4", "75.0% hit rate", string.Empty, "+3.4", "4", "50%", "+0.50R"],
+                [Gemini, "4", "100.0% hit rate", string.Empty, "+6.9", "4", "50%", "+0.50R"],
+            ],
+            ExperienceBrowser.StrengthsOn(screen));
+
+        // The rows are in the order of the providers and the models, and never of a strength:
+        // the screen ranks nothing. The bar says the strength: the one that is furthest from
+        // zero fills its side, and the other stands to it as its strength does. It says the same
+        // in words, to a pointer that rests on it and to a screen reader.
+        Assert.Equal(
+            [
+                ("0", "50", "Strength +3.4 percentage points from 4 samples"),
+                ("0", "100", "Strength +6.9 percentage points from 4 samples"),
+            ],
+            ExperienceBrowser.BarsOn(screen));
+        Assert.All(
+            screen.QuerySelectorAll("main .xbar"),
+            bar => Assert.Equal(("img", bar.GetAttribute("aria-label")), (bar.GetAttribute("role"), bar.GetAttribute("title"))));
+
+        // Each row names its model with its mark, and is named by it for a screen reader.
+        Assert.Equal(
+            [("claude", "Claude Test"), ("gemini", Gemini)],
+            screen.QuerySelectorAll("main [aria-labelledby='x-h'] tbody th[scope='row'] .pc")
+                .Select(mark => (mark.GetAttribute("data-p")!, mark.GetAttribute("aria-label")!)));
+
+        // Under the table: whose samples these are, what a row adds up, the unit of a strength,
+        // and what the last three columns count.
+        var read = AgentBrowser.Read(page);
+
+        Assert.Contains("Only your own agents’ results. Rows show “Not enough data” until 3 samples build up.", read);
+        Assert.Contains("Each row adds up every market and every timeframe, and every sample, however old.", read);
+        Assert.Contains("The strength of an analyst is in percentage points: how far its hit rate is above or below 50%, damped.", read);
+        Assert.Contains("The last three columns are of the closed trades of every team that the model was on, in any role, of all time", read);
+
+        // The Strategist is measured by its plans, in R: four that made 0.5 R on average, of
+        // which 4 of 29 leave 0.07. And the Risk Manager by what it approved less what it
+        // vetoed: 0.5 R less -1 R, of which 6 samples of 31 leave 0.29.
+        var ofStrategist = ExperienceBrowser.Open(await client.PageAsync(ExperienceBrowser.Screen));
+
+        Assert.Equal("Average result of plans", ExperienceBrowser.StrengthColumnsOn(ofStrategist)[2]);
+        Assert.Equal([[Gemini, "4", "+0.50R average", string.Empty, "+0.07", "4", "50%", "+0.50R"]], ExperienceBrowser.StrengthsOn(ofStrategist));
+        Assert.Equal([("0", "100", "Strength +0.07 R from 4 samples")], ExperienceBrowser.BarsOn(ofStrategist));
+        Assert.Contains("The strength is in R, as its measure is.", ExperienceBrowser.Said(ofStrategist.QuerySelector("main")));
+
+        var ofRiskManager = ExperienceBrowser.Open(await client.PageAsync($"{ExperienceBrowser.Screen}?role=risk-manager"));
+
+        Assert.Equal("Value of its vetoes", ExperienceBrowser.StrengthColumnsOn(ofRiskManager)[2]);
+        Assert.Equal(
+            [["Claude Test", "6 (4 approved, 2 vetoed)", "+1.50R veto value", string.Empty, "+0.29", "4", "50%", "+0.50R"]],
+            ExperienceBrowser.StrengthsOn(ofRiskManager));
+
+        // A model leads to its page, in the mode of the screen.
+        Assert.Equal(
+            $"{ExperienceBrowser.ModelPage(claude)}?mode=demo",
+            ofRiskManager.QuerySelector("main [aria-labelledby='x-h'] tbody th a")!.GetAttribute("href"));
+    }
+
+    [Fact]
+    public async Task A_row_adds_up_every_market_and_timeframe_that_is_left_open_from_the_samples_themselves_and_says_so()
+    {
+        using var application = Application();
+        using var client = application.CreateClient();
+        var user = await application.RegisterVerifiedAsync(Ada);
+        await client.SignInAsync(Ada);
+
+        var (_, claude, _) = await TeamAsync(application, user.Id);
+        var futures = await application.GiveAgentAsync(
+            user.Id, Morning.AddDays(-2), name: "Futures", market: Market.Futures, timeframe: Timeframe.FourHours);
+
+        // The same model was right 3 times of 4 on Spot on the hour, and wrong 4 times of 4 on
+        // Futures on 4 hours.
+        await application.GiveCallsAsync(user.Id, futures, Role.MarketAnalyst, claude, Morning.AddHours(-5), missed: 4);
+
+        async Task<(string[] Row, (string Loss, string Gain, string Says) Bar, string Read)> ShownAsync(string choices)
+        {
+            var page = await client.PageAsync($"{ExperienceBrowser.Screen}?role=market-analyst{choices}");
+            var screen = ExperienceBrowser.Open(page);
+
+            return (Assert.Single(ExperienceBrowser.StrengthsOn(screen)), Assert.Single(ExperienceBrowser.BarsOn(screen)), AgentBrowser.Read(page));
+        }
+
+        // With nothing chosen, a row is of all eight calls: right 3 times of 8, which is 12.5
+        // points below a half, and not the mean of +25 and -50. 8 samples of 33 leave 3 of them.
+        var all = await ShownAsync(string.Empty);
+
+        Assert.Equal(["Claude Test", "8", "37.5% hit rate", string.Empty, $"{Minus}3.0", "4", "50%", "+0.50R"], all.Row);
+        Assert.Equal(("100", "0", "Strength -3 percentage points from 8 samples"), all.Bar);
+
+        // It says that such a row goes beyond a strength score, and that nothing is recommended from it.
+        Assert.Contains(
+            "Each row adds up every market and every timeframe, and every sample, however old. A strength score is of one market and one "
+            + "timeframe, so such a row goes beyond one: nothing is recommended from it, and the scores themselves are under “By market and timeframe” below.",
+            all.Read);
+
+        // With a market chosen, a row is of that market over every timeframe, and with a
+        // timeframe chosen the other way: here each leaves one slice.
+        var onFutures = await ShownAsync("&market=futures");
+
+        Assert.Equal(["Claude Test", "4", "0.0% hit rate", string.Empty, $"{Minus}6.9"], onFutures.Row[..5]);
+        Assert.Contains("Each row adds up every timeframe on Futures, and every sample, however old.", onFutures.Read);
+
+        var onTheHour = await ShownAsync("&tf=1H");
+
+        Assert.Equal(["Claude Test", "4", "75.0% hit rate", string.Empty, "+3.4"], onTheHour.Row[..5]);
+        Assert.Contains("Each row adds up every market on 1H, and every sample, however old.", onTheHour.Read);
+
+        // With both chosen, a row is the slice: the same sample, the same measure, and the same
+        // score as the table of the strength scores has for it, and the screen says that it is one.
+        var slice = await ShownAsync("&market=spot&tf=1H");
+
+        Assert.Equal(["Claude Test", "4", "75.0% hit rate", string.Empty, "+3.4", "4", "50%", "+0.50R"], slice.Row);
+        Assert.Equal(("0", "100", "Strength +3.4 percentage points from 4 samples"), slice.Bar);
+        Assert.Contains("Each row is the strength score of its model on Spot on 1H, from every sample, however old.", slice.Read);
+        Assert.DoesNotContain("goes beyond one", slice.Read);
+
+        // The trades of the teams of a model are of the market and the timeframe of the screen
+        // too: no team of the model closed a trade on Futures.
+        Assert.Equal(["0", "n/a", "n/a"], onFutures.Row[5..]);
+
+        // A period is of the track records under the table, and of the strength scores: a row
+        // of the table counts every sample, however old.
+        Assert.Equal(all.Row, (await ShownAsync("&period=7")).Row);
+    }
+
+    [Fact]
+    public async Task The_screen_shows_the_strength_score_of_each_model_on_each_market_and_timeframe_with_its_formula()
     {
         using var application = Application();
         using var client = application.CreateClient();
@@ -46,10 +210,10 @@ public class StrengthPageTests
 
         var (_, claude, gemini) = await TeamAsync(application, user.Id);
 
-        var page = await client.PageAsync(ExperienceBrowser.Screen);
+        var page = await client.PageAsync($"{ExperienceBrowser.Screen}?role=market-analyst");
         var read = AgentBrowser.Read(page);
 
-        Assert.Contains("<h2 id=\"experience-strengths\">Strength by role</h2>", page);
+        Assert.Contains("<h2 id=\"experience-strengths\">By market and timeframe</h2>", page);
 
         // The formula is shown, with the damping of the configuration file, and from how many
         // samples on a slice has a score.
@@ -63,25 +227,30 @@ public class StrengthPageTests
         Assert.Contains("with the stop-loss taken to be hit first when both fall inside one candle. A shadow trade never places an order.", read);
 
         // The Market Analyst was right 3 times of 4, which is 25 points above a half, and 4
-        // samples of 29 leave 3.4 of them. The Risk Manager approved plans that made 0.5 R on
-        // average and vetoed plans that would have lost 1 R: 1.5 R, of which 6 samples of 31
-        // leave 0.29. The Strategist made 0.5 R on average, of which 4 of 29 leave 0.07.
+        // samples of 29 leave 3.4 of them.
         Assert.Equal(["Model", "Provider", .. Columns], ExperienceBrowser.ColumnsOf(page, ByModel));
         Assert.Equal(
-            [
-                ["Claude Test", "Claude", "Market Analyst", "Spot", "1H", "4", "+25 percentage points", "+3.4 percentage points"],
-                ["Claude Test", "Claude", "Risk Manager", "Spot", "1H", "6 (4 approved, 2 vetoed)", "+1.5 R", "+0.29 R"],
-                [Gemini, "Gemini", "Strategist", "Spot", "1H", "4", "+0.5 R", "+0.07 R"],
-            ],
+            [["Claude Test", "Claude", "Market Analyst", "Spot", "1H", "4", "+25 percentage points", "+3.4 percentage points"]],
             ExperienceBrowser.RowsOf(page, ByModel));
 
-        // The scores are of the mode that the page shows, and the section has no badge of its own.
-        Assert.Contains("A strength score says how well a model did one role, on one market and one timeframe, in Demo.", read);
-        Assert.Single(Regex.Matches(page, Regex.Escape(AgentBrowser.Badge(TradingMode.Demo))));
+        // The Risk Manager approved plans that made 0.5 R on average and vetoed plans that would
+        // have lost 1 R: 1.5 R, of which 6 samples of 31 leave 0.29. The Strategist made 0.5 R
+        // on average, of which 4 of 29 leave 0.07.
+        Assert.Equal(
+            [["Claude Test", "Claude", "Risk Manager", "Spot", "1H", "6 (4 approved, 2 vetoed)", "+1.5 R", "+0.29 R"]],
+            ExperienceBrowser.RowsOf(await client.PageAsync($"{ExperienceBrowser.Screen}?role=risk-manager"), ByModel));
+        Assert.Equal(
+            [[Gemini, "Gemini", "Strategist", "Spot", "1H", "4", "+0.5 R", "+0.07 R"]],
+            ExperienceBrowser.RowsOf(await client.PageAsync(ExperienceBrowser.Screen), ByModel));
 
-        // Each model leads to its page, and it says what the scores follow.
-        Assert.Contains($"<a href=\"{ExperienceBrowser.ModelPage(claude)}\">Claude Test</a>", page);
-        Assert.Contains($"<a href=\"{ExperienceBrowser.ModelPage(gemini)}\">{Gemini}</a>", page);
+        // The scores are of the mode that the screen shows, which the section says in words:
+        // the screen has no badge, which is of an agent.
+        Assert.Contains("A strength score says how well a model did one role, on one market and one timeframe, in Demo.", read);
+        Assert.DoesNotContain(AgentBrowser.Badge(TradingMode.Demo), page);
+
+        // Each model leads to its page, in the mode of the screen, and it says what the scores follow.
+        Assert.Contains($"<a href=\"{ExperienceBrowser.ModelPage(claude)}?mode=demo\">Claude Test</a>", page);
+        Assert.Contains($"<a href=\"{ExperienceBrowser.ModelPage(gemini)}?mode=demo\">{Gemini}</a>", await client.PageAsync(ExperienceBrowser.Screen));
         Assert.Contains("When you delete an agent, they are deleted with it, and its calls, its trades, and its shadow trades leave the scores.", read);
 
         // Nothing is left out, so nothing is noted.
@@ -103,18 +272,31 @@ public class StrengthPageTests
         // and nothing to go by.
         await application.GiveCallsAsync(user.Id, agent, Role.MarketAnalyst, claude, Morning.AddHours(-5), matched: 2);
 
-        var page = await client.PageAsync(ExperienceBrowser.Screen);
+        const string ofAnalyst = $"{ExperienceBrowser.Screen}?role=market-analyst";
 
-        // It says its sample, and neither a measure nor a score.
+        var page = await client.PageAsync(ofAnalyst);
+        var screen = ExperienceBrowser.Open(page);
+
+        // It says its sample, and neither a measure nor a score: in the table of the strength
+        // scores, and in the table of strength, which has no bar and no figure for it. No team
+        // of the model has closed a trade.
         Assert.Equal([[Claude, "Claude", "Market Analyst", "Spot", "1H", "2", "Not enough data"]], ExperienceBrowser.RowsOf(page, ByModel));
+        Assert.Equal([[Claude, "2", "Not enough data", "0", "n/a", "n/a"]], ExperienceBrowser.StrengthsOn(screen));
+        Assert.Empty(ExperienceBrowser.BarsOn(screen));
         Assert.DoesNotContain("percentage points</td>", page);
+        Assert.DoesNotContain("% hit rate", page);
 
         // One more call is the minimum sample, and the slice has its measure and its score.
         await application.GiveCallsAsync(user.Id, agent, Role.MarketAnalyst, claude, Morning.AddDays(-1), matched: 1);
 
+        page = await client.PageAsync(ofAnalyst);
+        screen = ExperienceBrowser.Open(page);
+
         Assert.Equal(
             [[Claude, "Claude", "Market Analyst", "Spot", "1H", "3", "+50 percentage points", "+5.4 percentage points"]],
-            ExperienceBrowser.RowsOf(await client.PageAsync(ExperienceBrowser.Screen), ByModel));
+            ExperienceBrowser.RowsOf(page, ByModel));
+        Assert.Equal([[Claude, "3", "100.0% hit rate", string.Empty, "+5.4", "0", "n/a", "n/a"]], ExperienceBrowser.StrengthsOn(screen));
+        Assert.Equal([("0", "100", "Strength +5.4 percentage points from 3 samples")], ExperienceBrowser.BarsOn(screen));
     }
 
     [Fact]
@@ -136,10 +318,17 @@ public class StrengthPageTests
         }
 
         var page = await client.PageAsync($"{ExperienceBrowser.Screen}?role=risk-manager");
+        var screen = ExperienceBrowser.Open(page);
 
         Assert.Equal(
             [[Claude, "Claude", "Risk Manager", "Spot", "1H", "3 (3 approved, 0 vetoed)", "Not available", "Not available"]],
             ExperienceBrowser.RowsOf(page, ByModel));
+
+        // The table of strength says the same, with no bar: there is no strength to draw.
+        Assert.Equal(
+            [[Claude, "3 (3 approved, 0 vetoed)", "Not available", "Not available", "3", "100%", "+1.00R"]],
+            ExperienceBrowser.StrengthsOn(screen));
+        Assert.Empty(ExperienceBrowser.BarsOn(screen));
     }
 
     [Fact]
@@ -156,8 +345,12 @@ public class StrengthPageTests
             var read = AgentBrowser.Read(page);
             var mode = path.Contains("live", StringComparison.Ordinal) ? "Live" : "Demo";
 
-            Assert.Contains($"Nothing is measured here in {mode} yet: no call of an analyst is scored, no plan is executed, and no vetoed plan has a result.", read);
+            // In place of the table of strength, and in place of the table of the strength scores.
+            Assert.Equal(
+                2,
+                Regex.Count(read, $"Nothing is measured here in {mode} yet: no call of an analyst is scored, no plan is executed, and no vetoed plan has a result\\."));
             Assert.Contains(Formula, read);
+            Assert.Contains("strength = measure × n ÷ (n + 25)", read);
             Assert.DoesNotContain("<table", page);
         }
     }
@@ -181,33 +374,39 @@ public class StrengthPageTests
         async Task<IReadOnlyList<string>> SlicesOf(string query, string caption = ByModel) =>
             [.. ExperienceBrowser.RowsOf(await client.PageAsync(ExperienceBrowser.Screen + query), caption).Select(row => string.Join(" | ", row[2..6]))];
 
-        // With nothing chosen, every slice of Demo is there, each market and timeframe as a slice of its own.
-        Assert.Equal(
-            [
-                "Market Analyst | Spot | 1H | 4",
-                "Market Analyst | Futures | 4H | 4",
-                "Risk Manager | Spot | 1H | 6 (4 approved, 2 vetoed)",
-                "Strategist | Spot | 1H | 4",
-            ],
-            await SlicesOf(string.Empty));
-
-        // A role, a market, and a timeframe each leave the other slices out.
+        // The screen is of one role, and of the Strategist when it is told none. Each market
+        // and timeframe of the role is a slice of its own.
+        Assert.Equal(["Strategist | Spot | 1H | 4"], await SlicesOf(string.Empty));
         Assert.Equal(["Strategist | Spot | 1H | 4"], await SlicesOf("?role=strategist"));
-        Assert.Equal(["Market Analyst | Futures | 4H | 4"], await SlicesOf("?market=futures"));
-        Assert.Equal(["Market Analyst | Futures | 4H | 4"], await SlicesOf("?timeframe=4H"));
-        Assert.Equal(["Market Analyst | Spot | 1H | 4", "Market Analyst | Futures | 4H | 4"], await SlicesOf("?role=market-analyst"));
+        Assert.Equal(["Risk Manager | Spot | 1H | 6 (4 approved, 2 vetoed)"], await SlicesOf("?role=risk-manager"));
+        Assert.Equal(
+            ["Market Analyst | Spot | 1H | 4", "Market Analyst | Futures | 4H | 4"],
+            await SlicesOf("?role=market-analyst"));
+
+        // A market and a timeframe each leave the other slices out.
+        Assert.Equal(["Market Analyst | Futures | 4H | 4"], await SlicesOf("?role=market-analyst&market=futures"));
+        Assert.Equal(["Market Analyst | Futures | 4H | 4"], await SlicesOf("?role=market-analyst&tf=4H"));
+        Assert.Equal(["Market Analyst | Spot | 1H | 4"], await SlicesOf("?role=market-analyst&market=spot&tf=1H"));
 
         // A period counts a call by the close of its candle: these were all made in the last 7 days.
-        Assert.Equal(4, (await SlicesOf("?period=7")).Count);
+        Assert.Equal(2, (await SlicesOf("?role=market-analyst&period=7")).Count);
 
         // In Live there is what happened in Live, and nothing of Demo: the table says its mode.
-        var live = await client.PageAsync($"{ExperienceBrowser.Screen}?mode=live");
+        var live = await client.PageAsync($"{ExperienceBrowser.Screen}?role=market-analyst&mode=live");
 
         Assert.False(ExperienceBrowser.HasTable(live, ByModel));
         Assert.Equal(
             [["Claude Test", "Claude", "Market Analyst", "Spot", "1H", "3", "-50 percentage points", "-5.4 percentage points"]],
             ExperienceBrowser.RowsOf(live, "The strength score of each model in each role in Live"));
         Assert.Contains("in Live.", AgentBrowser.Read(live));
+
+        // And so does the table of strength: wrong 3 times of 3 in Live, of which 3 samples of
+        // 28 leave 5.4 points. No team of the model closed a trade in Live.
+        var ofLive = ExperienceBrowser.Open(live);
+
+        Assert.True(ExperienceBrowser.HasTable(live, "The strength of each model as Market Analyst in Live"));
+        Assert.Equal([["Claude Test", "3", "0.0% hit rate", string.Empty, $"{Minus}5.4", "0", "n/a", "n/a"]], ExperienceBrowser.StrengthsOn(ofLive));
+        Assert.Equal([("100", "0", "Strength -5.4 percentage points from 3 samples")], ExperienceBrowser.BarsOn(ofLive));
     }
 
     [Fact]
@@ -266,22 +465,36 @@ public class StrengthPageTests
         await application.GiveShadowTradeAsync(user.Id, agent, claude, Morning.AddHours(-2), open: true);
         await application.GiveShadowTradeAsync(user.Id, agent, claude, Morning.AddHours(-4), resultInR: null, outcome: ShadowOutcome.NotEntered);
 
-        var page = await client.PageAsync(ExperienceBrowser.Screen);
+        static IEnumerable<string> NotesOn(string page) =>
+            Regex.Matches(page, "<p [^>]*role=\"note\"[^>]*>(.*?)</p>").Select(note => AgentBrowser.Read(note.Groups[1].Value));
+
+        // The screen is of one role, and says what is left out of the scores of that role: the
+        // calls where it is of an analyst.
+        var ofAnalyst = await client.PageAsync($"{ExperienceBrowser.Screen}?role=market-analyst");
 
         Assert.Equal(
             [
                 "1 call of an analyst is not counted yet: it is scored once 4 candles have closed after it.",
                 "2 calls of analysts are not counted: the candles after them could no longer be had from Binance.",
-                "2 vetoed plans are not counted yet: their shadow trades have reached neither their stop-loss nor their take-profit.",
-                "1 vetoed plan is not counted, because its shadow trade has no result: its entry was not reached, its stop-loss or take-profit "
-                    + "was on the wrong side of its entry, or the candles after it could no longer be had from Binance.",
             ],
-            Regex.Matches(page, "<p role=\"note\">(.*?)</p>").Select(note => AgentBrowser.Read(note.Groups[1].Value)));
+            NotesOn(ofAnalyst));
 
         // Only what has an outcome is a sample.
         Assert.Equal(
             [[Claude, "Claude", "Market Analyst", "Spot", "1H", "3", "+50 percentage points", "+5.4 percentage points"]],
-            ExperienceBrowser.RowsOf(page, ByModel));
+            ExperienceBrowser.RowsOf(ofAnalyst, ByModel));
+
+        // And the vetoed plans where it is of the Risk Manager.
+        Assert.Equal(
+            [
+                "2 vetoed plans are not counted yet: their shadow trades have reached neither their stop-loss nor their take-profit.",
+                "1 vetoed plan is not counted, because its shadow trade has no result: its entry was not reached, its stop-loss or take-profit "
+                    + "was on the wrong side of its entry, or the candles after it could no longer be had from Binance.",
+            ],
+            NotesOn(await client.PageAsync($"{ExperienceBrowser.Screen}?role=risk-manager")));
+
+        // The Strategist is measured by neither, and nothing is left out of its scores.
+        Assert.Empty(NotesOn(await client.PageAsync(ExperienceBrowser.Screen)));
     }
 
     [Fact]
@@ -305,10 +518,23 @@ public class StrengthPageTests
         string[] adas = ["Market Analyst", "Spot", "1H", "4", "+50 percentage points", "+6.9 percentage points"];
         string[] graces = ["Market Analyst", "Spot", "1H", "8", "-50 percentage points", "-12.1 percentage points"];
 
+        const string ofAnalyst = $"{ExperienceBrowser.Screen}?role=market-analyst";
+
+        var adasScreen = await adasBrowser.PageAsync(ofAnalyst);
+        var gracesScreen = await gracesBrowser.PageAsync(ofAnalyst);
+
         Assert.Equal([adas], ExperienceBrowser.RowsOf(await adasBrowser.PageAsync(ExperienceBrowser.ModelPage(model)), OfModel));
         Assert.Equal([graces], ExperienceBrowser.RowsOf(await gracesBrowser.PageAsync(ExperienceBrowser.ModelPage(model)), OfModel));
-        Assert.Equal([[Claude, "Claude", .. adas]], ExperienceBrowser.RowsOf(await adasBrowser.PageAsync(ExperienceBrowser.Screen), ByModel));
-        Assert.Equal([[Claude, "Claude", .. graces]], ExperienceBrowser.RowsOf(await gracesBrowser.PageAsync(ExperienceBrowser.Screen), ByModel));
+        Assert.Equal([[Claude, "Claude", .. adas]], ExperienceBrowser.RowsOf(adasScreen, ByModel));
+        Assert.Equal([[Claude, "Claude", .. graces]], ExperienceBrowser.RowsOf(gracesScreen, ByModel));
+
+        // The table of strength is of each user's own calls as well.
+        Assert.Equal(
+            [[Claude, "4", "100.0% hit rate", string.Empty, "+6.9", "0", "n/a", "n/a"]],
+            ExperienceBrowser.StrengthsOn(ExperienceBrowser.Open(adasScreen)));
+        Assert.Equal(
+            [[Claude, "8", "0.0% hit rate", string.Empty, $"{Minus}12.1", "0", "n/a", "n/a"]],
+            ExperienceBrowser.StrengthsOn(ExperienceBrowser.Open(gracesScreen)));
     }
 
     /// <summary>

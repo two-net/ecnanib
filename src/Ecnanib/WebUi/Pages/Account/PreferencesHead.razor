@@ -1,0 +1,29 @@
+@inject NavigationManager Navigation
+
+@*
+    The head of every section of the preferences, which are the settings of FR-UI-2: the heading
+    that the sections share, what they are in a sentence, and the sections themselves, side by
+    side, each a link to its page. A section is a page of its own, with its own address, so the
+    link works on a browser whose scripts have not run, and the one that is open is marked in a
+    way that a screen reader says too. A page under a section, such as the page of one key,
+    marks its section as well: see Screens.CurrentOf.
+
+    Every section writes this first. The heading is the one first heading of the page, so the
+    title of the page in the browser is what tells the sections apart: each says its own.
+*@
+
+<PageHead Title="@Screens.Settings.Name" Sub="@PreferencePages.Explained" />
+
+<div class="mb-14">
+    <nav class="seg" aria-label="@Screens.SettingsNavigation">
+        @foreach (var section in Screens.OfSettings)
+        {
+            <a href="@section.Path" aria-current="@Screens.CurrentOf(section, Path)">@section.Name</a>
+        }
+    </nav>
+</div>
+
+@code {
+    /// <summary>The path of the page that is open.</summary>
+    private string Path => Screens.PathOf(Navigation.Uri);
+}

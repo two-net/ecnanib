@@ -5,6 +5,7 @@ using Ecnanib.Shared;
 using Ecnanib.Tests.Accounts;
 using Ecnanib.Tests.Agents;
 using Ecnanib.Tests.BackgroundWork;
+using Ecnanib.Tests.Logging;
 using Ecnanib.Tests.Persistence;
 using Ecnanib.WebUi.Pages;
 using Microsoft.EntityFrameworkCore;
@@ -17,7 +18,9 @@ namespace Ecnanib.Tests.Notifications;
 /// In-app notifications cover an order or protection failure (FR-NTF-1): the user of an agent is
 /// alerted when the stop-loss of its position could not be placed (FR-RSK-7), and notified when
 /// an entry is skipped because the quote balance is below what the plan needs (FR-BIN-S3). A
-/// notification belongs to one user, and holds no secret. See docs/notifications.md.
+/// notification belongs to one user, and holds no secret. A user can mute a category of them:
+/// one of a muted category is still stored, as one that is read, and is announced nowhere. See
+/// docs/notifications.md.
 /// </summary>
 public class NotificationTests
 {
@@ -248,24 +251,35 @@ public class NotificationTests
     [Fact]
     public async Task The_page_says_what_each_kind_of_notification_is_about()
     {
-        using var application = new AccountsApplication(clock: new TestClock(Morning));
+        var clock = new TestClock(Morning);
+        using var application = new AccountsApplication(clock: clock);
         var ada = await application.RegisterVerifiedAsync(Ada);
         var agent = await application.GiveAgentAsync(ada.Id, Morning, name: "Swing");
         using var client = application.CreateClient();
         await client.SignInAsync(Ada);
 
-        // One of every kind: a kind that the page has no words for would fail the page.
+        // One of every kind, a minute apart: a kind that the screen has no words for would
+        // fail the screen. The screen of the agent says the newest of what was not read first,
+        // so each kind is read as it is raised.
+        var said = new List<(string About, string Says)>();
+
         foreach (var type in Enum.GetValues<NotificationType>())
         {
+            clock.Set(clock.GetUtcNow().AddMinutes(1));
+
             await application.Notifications.RaiseAsync(
                 ada.Id, type, agent, TradingMode.Demo, $"Something of the kind {type}.", TestContext.Current.CancellationToken);
+
+            var newest = TerminalMarkup.ToldOn(TerminalMarkup.Open(await client.PageAsync(AgentBrowser.AgentStatePage(agent))))[0];
+
+            Assert.Equal($"{PageTimes.Utc.At(clock.GetUtcNow())}. Something of the kind {type}.", newest.Says);
+            said.Add(newest);
         }
 
-        var page = AgentBrowser.Read(await client.PageAsync(AgentBrowser.AgentStatePage(agent)));
-
-        Assert.Contains("<strong>Order or protection failure</strong>", page);
-        Assert.Contains("<strong>Entry skipped</strong>", page);
-        Assert.All(Enum.GetValues<NotificationType>(), type => Assert.Contains($"Something of the kind {type}.", page));
+        // Each kind in words of its own, and none by the name that the code has for it.
+        Assert.Equal(Enum.GetValues<NotificationType>().Length, said.Select(told => told.About).Distinct().Count());
+        Assert.Contains("Order or protection failure", said.Select(told => told.About));
+        Assert.Contains("Entry skipped", said.Select(told => told.About));
     }
 
     [Fact]
@@ -296,21 +310,293 @@ public class NotificationTests
         }
 
         var markup = await client.PageAsync(AgentBrowser.AgentStatePage(agent));
-        var page = AgentBrowser.Read(markup);
+        var page = TerminalMarkup.Open(markup);
 
         // What is about this agent and is not read, with what it is about and when, the
-        // latest first. What it says is written as text, and never as markup.
-        Assert.Contains("<h2 id=\"notifications-heading\">Notifications</h2>", markup);
-        Assert.Contains(
-            $"<strong>Order or protection failure</strong>, {PageTimes.Utc.At(Morning.AddMinutes(2))}. What happened <after> that & more.", page);
-        Assert.Contains($"<strong>Order or protection failure</strong>, {PageTimes.Utc.At(Morning.AddMinutes(1))}. The first thing that happened.", page);
-        Assert.True(page.IndexOf("What happened", StringComparison.Ordinal) < page.IndexOf("The first thing", StringComparison.Ordinal));
-        Assert.Contains("What happened &lt;after&gt; that &amp; more.", markup);
-        Assert.DoesNotContain("About the other agent.", page);
-        Assert.DoesNotContain("Read already.", page);
+        // latest first, and nothing else: neither what is about another agent, nor what was
+        // read. What it says is written as text, and never as markup.
+        Assert.Equal("Notifications", TerminalMarkup.Said(page.QuerySelector("main h2#notifications-heading")));
+        Assert.Equal(
+            [
+                ("Order or protection failure", $"{PageTimes.Utc.At(Morning.AddMinutes(2))}. What happened <after> that & more."),
+                ("Order or protection failure", $"{PageTimes.Utc.At(Morning.AddMinutes(1))}. The first thing that happened."),
+            ],
+            TerminalMarkup.ToldOn(page));
+        Assert.Contains("What happened &lt;after&gt; that &amp; more.", DialogMarkup.ContentOf(markup));
+        Assert.DoesNotContain("About the other agent.", DialogMarkup.ContentOf(markup));
+        Assert.DoesNotContain("Read already.", DialogMarkup.ContentOf(markup));
 
         // The other agent has its own.
-        Assert.Contains("About the other agent.", AgentBrowser.Read(await client.PageAsync(AgentBrowser.AgentStatePage(other))));
+        Assert.Equal(
+            ["About the other agent."],
+            TerminalMarkup.ToldOn(TerminalMarkup.Open(await client.PageAsync(AgentBrowser.AgentStatePage(other))))
+                .Select(told => told.Says[(told.Says.IndexOf(". ", StringComparison.Ordinal) + 2)..]));
+    }
+
+    [Theory]
+    [InlineData(NotificationType.PositionOpened, NotificationCategory.Positions)]
+    [InlineData(NotificationType.PositionClosed, NotificationCategory.Positions)]
+    [InlineData(NotificationType.AgentHalted, NotificationCategory.AgentState)]
+    [InlineData(NotificationType.AttentionRequired, NotificationCategory.AgentState)]
+    [InlineData(NotificationType.AgentResumed, NotificationCategory.AgentState)]
+    [InlineData(NotificationType.ModelUnavailable, NotificationCategory.Catalog)]
+    [InlineData(NotificationType.ProtectionFailure, null)]
+    [InlineData(NotificationType.EntrySkipped, null)]
+    [InlineData(NotificationType.LiquidationWarning, null)]
+    [InlineData(NotificationType.ReconciliationMismatch, null)]
+    [InlineData(NotificationType.RolesReassigned, null)]
+    [InlineData(NotificationType.KeyInvalid, null)]
+    [InlineData(NotificationType.ExchangeOutage, null)]
+    public void A_kind_of_notification_is_of_the_category_that_its_user_can_mute_it_by_or_of_none(
+        NotificationType type, NotificationCategory? category)
+    {
+        Assert.Equal(category, NotificationTypes.CategoryOf(type));
+    }
+
+    [Fact]
+    public void Every_kind_of_notification_is_of_a_category_or_of_none_and_every_category_has_a_kind()
+    {
+        // A kind that says neither would fail what raises it.
+        var categories = Enum.GetValues<NotificationType>().Select(NotificationTypes.CategoryOf).ToList();
+
+        // And a category that no kind is of would be a switch that mutes nothing.
+        Assert.All(Enum.GetValues<NotificationCategory>(), category => Assert.Contains(category, categories));
+
+        // What puts money at risk is of no category, so nobody mutes it.
+        Assert.Null(NotificationTypes.CategoryOf(NotificationType.ProtectionFailure));
+        Assert.Null(NotificationTypes.CategoryOf(NotificationType.LiquidationWarning));
+    }
+
+    [Fact]
+    public async Task A_notification_of_a_category_that_its_user_muted_is_written_as_one_that_is_read_and_the_others_are_not()
+    {
+        var clock = new TestClock(Morning);
+        using var application = new AccountsApplication(clock: clock, host: host => host.HandleAtTheEnd(DirectMutes.HandleAsync));
+        var ada = await application.RegisterVerifiedAsync(Ada);
+        var agent = await application.GiveAgentAsync(ada.Id, Morning);
+        using var client = application.CreateClient();
+        await client.SignInAsync(Ada);
+
+        // No user has muted anything until they choose so.
+        Assert.Equal(string.Empty, await client.MutedAsync());
+        Assert.Equal(0, application.Database.Scalar<long>("SELECT count(*) FROM notification_mutes"));
+
+        // She mutes what is said of positions, and nothing else.
+        Assert.Equal("Positions", await client.MuteAsync(NotificationCategory.Positions));
+        Assert.Equal(
+            $"{ada.Id} Positions",
+            application.Database.Scalar<string>("SELECT user_id::text || ' ' || category FROM notification_mutes"));
+
+        // One of each: of the category that she muted, of another category, and of none.
+        await RaiseAsync(NotificationType.PositionOpened, 1);
+        await RaiseAsync(NotificationType.AgentHalted, 2);
+        await RaiseAsync(NotificationType.ProtectionFailure, 3);
+
+        // The one of the muted category is written all the same, as one that is read: it is
+        // among her notifications, and is not counted as one that she has not read. The others
+        // are as they ever were.
+        Assert.Equal("2 unread of 3: PositionOpened read, AgentHalted unread, ProtectionFailure unread", await client.ToldAsync());
+        Assert.Equal(2, application.Database.Scalar<long>("SELECT count(*) FROM notifications WHERE NOT is_read"));
+
+        // It says what the others say, about the same agent and the same mode, and the log
+        // says it as it says the others.
+        Assert.Equal(
+            [
+                (NotificationType.PositionOpened, (Guid?)agent, "Something of the kind PositionOpened."),
+                (NotificationType.AgentHalted, agent, "Something of the kind AgentHalted."),
+                (NotificationType.ProtectionFailure, agent, "Something of the kind ProtectionFailure."),
+            ],
+            await application.ToldAsync(ada.Id));
+        Assert.Equal(3, application.Events().Count(said => said.Area == "Ecnanib.Notifications.StoredNotifications"));
+
+        // What is raised inside a transaction is held to the same.
+        clock.Set(Morning.AddMinutes(4));
+
+        await using (var context = await application.Contexts.CreateDbContextAsync(TestContext.Current.CancellationToken))
+        await using (var transaction = await context.Database.BeginTransactionAsync(TestContext.Current.CancellationToken))
+        {
+            await application.Notifications.RaiseInAsync(
+                context,
+                ada.Id,
+                NotificationType.PositionClosed,
+                agent,
+                TradingMode.Demo,
+                "Something of the kind PositionClosed.",
+                TestContext.Current.CancellationToken);
+            await transaction.CommitAsync(TestContext.Current.CancellationToken);
+        }
+
+        Assert.Equal(
+            "2 unread of 4: PositionOpened read, AgentHalted unread, ProtectionFailure unread, PositionClosed read", await client.ToldAsync());
+
+        // She turns it on again. What is raised from then on is not read, and what was written
+        // as read stays so.
+        Assert.Equal(string.Empty, await client.MuteAsync(NotificationCategory.Positions, muted: false));
+        Assert.Equal(0, application.Database.Scalar<long>("SELECT count(*) FROM notification_mutes"));
+
+        await RaiseAsync(NotificationType.PositionOpened, 5);
+
+        Assert.Equal(
+            "3 unread of 5: PositionOpened read, AgentHalted unread, ProtectionFailure unread, PositionClosed read, PositionOpened unread",
+            await client.ToldAsync());
+
+        // Each category is muted on its own: with two of them muted, what is of the third is
+        // announced, and so is what is of none.
+        Assert.Equal("AgentState", await client.MuteAsync(NotificationCategory.AgentState));
+        Assert.Equal("AgentState, Catalog", await client.MuteAsync(NotificationCategory.Catalog));
+
+        await RaiseAsync(NotificationType.AttentionRequired, 6);
+        await RaiseAsync(NotificationType.AgentResumed, 7);
+        await RaiseAsync(NotificationType.ModelUnavailable, 8);
+        await RaiseAsync(NotificationType.PositionClosed, 9);
+        await RaiseAsync(NotificationType.KeyInvalid, 10);
+
+        Assert.EndsWith(
+            "AttentionRequired read, AgentResumed read, ModelUnavailable read, PositionClosed unread, KeyInvalid unread", await client.ToldAsync());
+        Assert.StartsWith("5 unread of 10: ", await client.ToldAsync());
+
+        Task RaiseAsync(NotificationType type, int minutes)
+        {
+            // A minute apart, so that they are listed in the order that they were raised in.
+            clock.Set(Morning.AddMinutes(minutes));
+
+            return application.Notifications.RaiseAsync(
+                ada.Id, type, agent, TradingMode.Demo, $"Something of the kind {type}.", TestContext.Current.CancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task What_is_said_once_in_a_time_is_said_once_also_where_its_category_is_muted()
+    {
+        var clock = new TestClock(Morning);
+        using var application = new AccountsApplication(clock: clock, host: host => host.HandleAtTheEnd(DirectMutes.HandleAsync));
+        var ada = await application.RegisterVerifiedAsync(Ada);
+        var agent = await application.GiveAgentAsync(ada.Id, Morning);
+        using var client = application.CreateClient();
+        await client.SignInAsync(Ada);
+        await client.MuteAsync(NotificationCategory.AgentState);
+
+        // Once in half an hour, which is within what a session of the file of the tests may idle.
+        Task<bool> RaiseOnceAsync() => application.Notifications.RaiseOnceAsync(
+            ada.Id,
+            NotificationType.AttentionRequired,
+            agent,
+            TradingMode.Demo,
+            "The agent stays halted.",
+            TimeSpan.FromMinutes(30),
+            TestContext.Current.CancellationToken);
+
+        // The first is raised, and written as read. The one that is written stands for the
+        // time all the same: nothing is raised again within it.
+        Assert.True(await RaiseOnceAsync());
+
+        clock.Set(Morning.AddMinutes(20));
+        Assert.False(await RaiseOnceAsync());
+        Assert.Equal("0 unread of 1: AttentionRequired read", await client.ToldAsync());
+
+        // She turns the category on again within the time. What was said is still said: it is
+        // not raised a second time for being announced now.
+        await client.MuteAsync(NotificationCategory.AgentState, muted: false);
+        Assert.False(await RaiseOnceAsync());
+
+        // And once the time has passed, it is raised again, as one that is not read.
+        clock.Set(Morning.AddMinutes(30));
+        Assert.True(await RaiseOnceAsync());
+        Assert.Equal("1 unread of 2: AttentionRequired read, AttentionRequired unread", await client.ToldAsync());
+    }
+
+    [Fact]
+    public async Task Muting_a_category_twice_changes_nothing_the_second_time_and_what_names_no_category_is_refused()
+    {
+        var clock = new TestClock(Morning);
+        using var application = new AccountsApplication(clock: clock, host: host => host.HandleAtTheEnd(DirectMutes.HandleAsync));
+        var ada = await application.RegisterVerifiedAsync(Ada);
+        using var client = application.CreateClient();
+        await client.SignInAsync(Ada);
+
+        Assert.Equal("Catalog", await client.MuteAsync(NotificationCategory.Catalog));
+
+        // Half an hour later the same choice again: the row is the one of the first time.
+        clock.Set(Morning.AddMinutes(30));
+        Assert.Equal("Catalog", await client.MuteAsync(NotificationCategory.Catalog));
+
+        var muted = Assert.Single(application.RowsOf(ada.Id)["notification_mutes"]);
+
+        Assert.Contains("\"category\":\"Catalog\"", muted);
+        Assert.Contains("\"muted_at\":\"2026-11-17T09:00:00+00:00\"", muted);
+
+        // The log says each change once, by the id of the account and the name of the category.
+        var said = Assert.Single(application.Events(), written => written.Area == "Ecnanib.Notifications.StoredNotificationMutes");
+
+        Assert.Equal((ada.Id.ToString(), "Catalog"), (said.Text("UserId"), said.Text("NotificationCategory")));
+
+        // Turning on what is not muted changes nothing either, and what is muted stays.
+        Assert.Equal("Catalog", await client.MuteAsync(NotificationCategory.Positions, muted: false));
+        Assert.Equal(string.Empty, await client.MuteAsync(NotificationCategory.Catalog, muted: false));
+        Assert.Equal(string.Empty, await client.MuteAsync(NotificationCategory.Catalog, muted: false));
+        Assert.Equal(2, application.Events().Count(written => written.Area == "Ecnanib.Notifications.StoredNotificationMutes"));
+
+        // A number that names no category is the mistake of whoever sent it, and is stored for nobody.
+        Assert.Equal(DirectMutes.NoSuchCategory, await client.MuteAsync((NotificationCategory)99));
+        Assert.Empty(application.RowsOf(ada.Id)["notification_mutes"]);
+    }
+
+    [Fact]
+    [ProvesOwnershipOf("notification_mutes")]
+    public async Task What_a_user_muted_is_theirs_alone()
+    {
+        var clock = new TestClock(Morning);
+        using var application = new AccountsApplication(clock: clock, host: host => host.HandleAtTheEnd(DirectMutes.HandleAsync));
+        var grace = await application.RegisterVerifiedAsync(Grace);
+        using var graces = application.CreateClient();
+        await graces.SignInAsync(Grace);
+        await graces.MuteAsync(NotificationCategory.Positions);
+        await graces.MuteAsync(NotificationCategory.AgentState);
+        var before = application.RowsOf(grace.Id);
+
+        Assert.Equal(2, before["notification_mutes"].Count);
+
+        // Ada has muted nothing: what Grace muted says nothing of her, and her export names none.
+        clock.Set(Morning.AddMinutes(30));
+        var ada = await application.RegisterVerifiedAsync(Ada);
+        using var client = application.CreateClient();
+        await client.SignInAsync(Ada);
+
+        Assert.Equal(string.Empty, await client.MutedAsync());
+        Assert.Equal(0, ExportOf(await client.PageAsync("/account/export")).GetArrayLength());
+
+        // What is said of a position is announced to Ada, and is written as read for Grace.
+        await application.Notifications.RaiseAsync(
+            ada.Id, NotificationType.PositionOpened, agentId: null, TradingMode.Demo, "A position of Ada.", TestContext.Current.CancellationToken);
+        await application.Notifications.RaiseAsync(
+            grace.Id, NotificationType.PositionOpened, agentId: null, TradingMode.Demo, "A position of Grace.", TestContext.Current.CancellationToken);
+
+        Assert.Equal("1 unread of 1: PositionOpened unread", await client.ToldAsync());
+        Assert.Equal("0 unread of 1: PositionOpened read", await graces.ToldAsync());
+
+        // She mutes one category, and turns on one that Grace muted and she did not: nothing of
+        // Grace's changes, because no request names a user.
+        Assert.Equal("Catalog", await client.MuteAsync(NotificationCategory.Catalog));
+        Assert.Equal("Catalog", await client.MuteAsync(NotificationCategory.Positions, muted: false));
+
+        Assert.Equal("AgentState, Positions", string.Join(", ", (await graces.MutedAsync()).Split(", ").Order()));
+        Assert.Equal(2, application.RowsOf(grace.Id)["notification_mutes"].Count);
+
+        // Her export holds her own choice, by the name of the category and with when she made
+        // it, and not Grace's.
+        var exported = Assert.Single(ExportOf(await client.PageAsync("/account/export")).EnumerateArray());
+
+        Assert.Equal(["category", "mutedAt"], exported.EnumerateObject().Select(member => member.Name));
+        Assert.Equal("Catalog", exported.GetProperty("category").GetString());
+        Assert.Equal(Morning.AddMinutes(30), exported.GetProperty("mutedAt").GetDateTimeOffset());
+
+        // Grace's export holds both of hers, in the order of the categories.
+        Assert.Equal(
+            ["Positions", "AgentState"],
+            ExportOf(await graces.PageAsync("/account/export")).EnumerateArray().Select(mute => mute.GetProperty("category").GetString()));
+
+        static System.Text.Json.JsonElement ExportOf(string export) =>
+            System.Text.Json.JsonDocument.Parse(export).RootElement.GetProperty("notificationMutes");
     }
 
     [Fact]

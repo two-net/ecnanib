@@ -30,6 +30,7 @@ public class MarketDataSharingTests
     {
         { "Candles", "/api/v3/klines" },
         { "Price", "/fapi/v2/ticker/price" },
+        { "Ticker", "/api/v3/ticker/24hr" },
         { "Symbols", "/api/v3/exchangeInfo" },
         { "MarkPrice", "/fapi/v1/premiumIndex" },
         { "OpenInterest", "/fapi/v1/openInterest" },
@@ -39,6 +40,7 @@ public class MarketDataSharingTests
     public static TheoryData<string, string> Moments => new()
     {
         { "Price", "/fapi/v2/ticker/price" },
+        { "Ticker", "/api/v3/ticker/24hr" },
         { "MarkPrice", "/fapi/v1/premiumIndex" },
         { "OpenInterest", "/fapi/v1/openInterest" },
     };
@@ -135,6 +137,7 @@ public class MarketDataSharingTests
             foreach (var (market, mode) in BinanceCalls.Pairs)
             {
                 await service.Data.GetPriceAsync(market, mode, Symbol, cancellationToken);
+                await service.Data.GetTickerAsync(market, mode, Symbol, cancellationToken);
                 await service.Data.GetSymbolsAsync(market, mode, cancellationToken);
             }
 
@@ -145,10 +148,10 @@ public class MarketDataSharingTests
             }
         }
 
-        // A price and the symbols on each of the four, and the two figures of the Futures
-        // market in each environment: twelve reads, and not thirty-six.
-        Assert.Equal(12, service.Binance.Calls.Count);
-        Assert.Equal(12, service.Binance.Calls.Select(call => call.Address.ToString()).Distinct().Count());
+        // A price, the statistics of a day, and the symbols on each of the four, and the two
+        // figures of the Futures market in each environment: sixteen reads, and not forty-eight.
+        Assert.Equal(16, service.Binance.Calls.Count);
+        Assert.Equal(16, service.Binance.Calls.Select(call => call.Address.ToString()).Distinct().Count());
     }
 
     [Fact]
@@ -326,6 +329,11 @@ public class MarketDataSharingTests
                 var price = await service.Data.GetPriceAsync(Market.Futures, TradingMode.Live, Symbol, cancellationToken);
 
                 return (price.Outcome, price.Outcome == ExchangeCallOutcome.Succeeded ? price : null, price.ReadAt);
+
+            case "Ticker":
+                var ticker = await service.Data.GetTickerAsync(Market.Spot, TradingMode.Live, Symbol, cancellationToken);
+
+                return (ticker.Outcome, ticker.Outcome == ExchangeCallOutcome.Succeeded ? ticker : null, ticker.ReadAt);
 
             case "Symbols":
                 var symbols = await service.Data.GetSymbolsAsync(Market.Spot, TradingMode.Demo, cancellationToken);

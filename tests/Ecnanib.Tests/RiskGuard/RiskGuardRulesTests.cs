@@ -20,6 +20,12 @@ public class RiskGuardRulesTests(EcnanibApplicationFactory application) : IClass
     /// <summary>What gathers the facts of a check, and asks the Risk Guard with them.</summary>
     private const string GathersTheFacts = "Ecnanib.DecisionEngine.PlanChecks";
 
+    /// <summary>
+    /// What has the Risk Guard size an example entry for the form of an agent (FR-RSK-5). It
+    /// makes a case too, and what comes of it is numbers on a page, and never an order.
+    /// </summary>
+    private const string EstimatesASize = "Ecnanib.DecisionEngine.SizingEstimates";
+
     private static readonly Assembly Application = typeof(Program).Assembly;
 
     [Fact]
@@ -49,7 +55,7 @@ public class RiskGuardRulesTests(EcnanibApplicationFactory application) : IClass
     }
 
     [Fact]
-    public void Only_what_checks_the_plan_of_a_cycle_says_the_facts_of_a_check()
+    public void Only_what_checks_the_plan_of_a_cycle_says_the_facts_of_a_check_that_an_order_can_come_of()
     {
         // The facts of a check are read by the service, from the exchange, from what the agent
         // holds, and from the settings as they are stored: no page, no endpoint, and nothing
@@ -62,12 +68,58 @@ public class RiskGuardRulesTests(EcnanibApplicationFactory application) : IClass
         // The rule finds what checks a plan, so it would find another that makes a case.
         Assert.Contains(makers, maker => maker.StartsWith(GathersTheFacts, StringComparison.Ordinal));
 
-        var others = makers.Where(maker => !maker.StartsWith(GathersTheFacts, StringComparison.Ordinal)).ToList();
+        // One other makes a case: what estimates a size for the form of an agent, from an
+        // example of the service's own. Nothing that it makes can lead to an order: the test
+        // below holds it to that.
+        Assert.Contains(makers, maker => maker.StartsWith(EstimatesASize, StringComparison.Ordinal));
+
+        var others = makers
+            .Where(maker => !maker.StartsWith(GathersTheFacts, StringComparison.Ordinal)
+                && !maker.StartsWith(EstimatesASize, StringComparison.Ordinal))
+            .ToList();
 
         Assert.True(
             others.Count == 0,
-            $"These make a {nameof(GuardCase)}, and are not what checks the plan of a cycle: {string.Join(", ", others)}. The " +
-            "facts of a check are gathered in one place, by the service (FR-RSK-3). See docs/risk-guard.md.");
+            $"These make a {nameof(GuardCase)}, and are neither what checks the plan of a cycle nor what estimates a size for " +
+            $"the form of an agent: {string.Join(", ", others)}. The facts of a check are gathered in one place, by the " +
+            "service (FR-RSK-3). See docs/risk-guard.md.");
+    }
+
+    [Fact]
+    public void What_estimates_a_size_asks_the_check_itself_and_what_it_answers_can_lead_to_no_order()
+    {
+        // The form of an agent shows what the Risk Guard would size for its settings, on an
+        // example entry (FR-RSK-5). The example is a case, with a capital and risk settings as
+        // a user entered them. So it is held to this: the size is the one that the check
+        // computed, and what leaves it is numbers, which nothing makes an order from.
+        var used = DependencyChecker.FindDependenciesOf(Application, EstimatesASize);
+
+        Assert.Contains(typeof(GuardCheck).FullName, used);
+
+        // It reaches nothing that places an order, nothing that records a check with a cycle,
+        // and no key: it reads the market data that everyone shares.
+        var reaches = used
+            .Where(type => type.StartsWith("Ecnanib.ExchangeGateway.Trading.", StringComparison.Ordinal)
+                || type.StartsWith("Ecnanib.Credentials.", StringComparison.Ordinal)
+                || type == typeof(IPlanOrders).FullName
+                || type == typeof(ICycleRecords).FullName
+                || type == typeof(RiskCheckRecord).FullName)
+            .ToList();
+
+        Assert.True(
+            reaches.Count == 0,
+            $"What estimates a size uses {string.Join(", ", reaches)}. An estimate is for the form of an agent: it places no " +
+            "order, holds no key, and is recorded with no cycle (FR-RSK-3). See docs/risk-guard.md.");
+
+        // What it answers holds no result of a check, no case, and no size as an order takes
+        // one: IPlanOrders.PlaceAsync takes a result, and an estimate has none to hand on.
+        var answer = Assert.Single(typeof(ISizingEstimates).GetMethods()).ReturnType;
+
+        Assert.Equal(typeof(Task<SizingEstimate>), answer);
+        Assert.DoesNotContain(
+            typeof(SizingEstimate).GetProperties(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static),
+            property => new[] { typeof(GuardResult), typeof(GuardCase), typeof(OrderSize) }
+                .Contains(Nullable.GetUnderlyingType(property.PropertyType) ?? property.PropertyType));
     }
 
     [Fact]
@@ -132,14 +184,16 @@ public class RiskGuardRulesTests(EcnanibApplicationFactory application) : IClass
     [Fact]
     public void The_Risk_Guard_makes_no_model_call()
     {
-        // The rules, and what gathers their facts: neither uses anything of the AI Provider
-        // Gateway, so no model is asked whether a plan may go on.
+        // The rules, what gathers their facts, and what has an example sized: none uses anything
+        // of the AI Provider Gateway, so no model is asked whether a plan may go on, or what an
+        // order comes to.
         string[] checksAPlan =
         [
             .. Application.GetTypes()
                 .Where(type => type.Namespace == "Ecnanib.RiskGuard" && !type.IsNested)
                 .Select(type => type.FullName!),
             GathersTheFacts,
+            EstimatesASize,
         ];
 
         Assert.Contains(typeof(GuardCheck).FullName, checksAPlan);

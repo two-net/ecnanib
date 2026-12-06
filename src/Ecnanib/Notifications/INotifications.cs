@@ -98,8 +98,12 @@ public interface INotifications
         TimeSpan within,
         CancellationToken cancellationToken);
 
+    /// <summary>The most notifications about one agent that <see cref="UnreadOfAgentAsync"/> hands over.</summary>
+    public const int MostOfAgent = 20;
+
     /// <summary>
-    /// The notifications about one agent that the signed-in user has not read, newest first.
+    /// The notifications about one agent that the signed-in user has not read, newest first:
+    /// <see cref="MostOfAgent"/> at the most. A list of that many may not be all of them.
     /// </summary>
     /// <param name="request">The request, which says who is signed in.</param>
     /// <param name="agentId">The agent. One of another user has no notifications here.</param>
@@ -125,6 +129,28 @@ public interface INotifications
     /// <summary>How many notifications the signed-in user has not read.</summary>
     /// <param name="request">The request, which says who is signed in.</param>
     Task<int> UnreadCountAsync(HttpContext request);
+
+    /// <summary>
+    /// The newest notifications of a user, read and not read, newest first, with how many of
+    /// all of them the user has not read: what the bar of every page shows of them (FR-NTF-1).
+    /// The bar is written over the connection of its page as well, where no request says who is
+    /// signed in, so whoever asks hands over the user (FR-NTF-2).
+    /// </summary>
+    /// <param name="userId">The user, who is the one that is signed in. What another user was told is not found.</param>
+    /// <param name="cancellationToken">Ends the read.</param>
+    Task<NotificationGlance> GlanceOfUserAsync(Guid userId, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// The newest critical events that the signed-in user was told of in one mode, read and not
+    /// read, newest first: an agent that is halted or waits for its user, a key that is invalid,
+    /// a model that is unavailable, a failure of an order or of a protection, a liquidation
+    /// warning, and an outage of the exchange. The dashboard lists them as its alerts
+    /// (FR-RPT-1). One that is about no mode, as a key of an AI provider is, is among those of
+    /// either mode, and nothing of one mode is among those of the other (FR-BIN-11).
+    /// </summary>
+    /// <param name="request">The request, which says who is signed in.</param>
+    /// <param name="mode">The mode.</param>
+    Task<IReadOnlyList<NotificationView>> AlertsAsync(HttpContext request, TradingMode mode);
 
     /// <summary>
     /// Marks a notification of the signed-in user as read. One that is read already stays so,
@@ -173,6 +199,21 @@ public sealed record UnreadByMode(UnreadOfMode Live, UnreadOfMode Demo, UnreadOf
 
     /// <summary>Those that are about a mode.</summary>
     public UnreadOfMode Of(TradingMode mode) => mode == TradingMode.Live ? Live : Demo;
+}
+
+/// <summary>What the bar of a page shows of the notifications of a user.</summary>
+/// <param name="Latest">The newest of them, read and not read, newest first: <see cref="Shown"/> at the most.</param>
+/// <param name="Unread">How many of all the notifications of the user are not read.</param>
+public sealed record NotificationGlance(IReadOnlyList<NotificationView> Latest, int Unread)
+{
+    /// <summary>The most notifications that the bar lists.</summary>
+    public const int Shown = 14;
+
+    /// <summary>The most critical events that a dashboard lists as its alerts.</summary>
+    public const int Alerts = 6;
+
+    /// <summary>What the bar shows of a user who was told nothing.</summary>
+    public static NotificationGlance Nothing { get; } = new([], 0);
 }
 
 /// <summary>The notifications about one mode that a user has not read.</summary>

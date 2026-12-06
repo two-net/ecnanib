@@ -1,125 +1,205 @@
 @attribute [Route(WebUiModule.AgentsPath)]
 @attribute [Authorize]
+@using Ecnanib.Accounts
 @using Ecnanib.Agents
+@using Ecnanib.DecisionEngine
 @using Ecnanib.Platform.LiveUpdates
 @using Ecnanib.Shared
 @inject IStoredAgents Agents
+@inject IAgentControls Controls
+@inject IAgentEquities Equities
 @inject ILiveSignals Live
 @inject NavigationManager Navigation
 
 @*
-    Rendered on the server for each request. The page lists the agents of
-    the user who is signed in, and no others (FR-AGT-1). A form of the page makes a copy of an
-    agent: the forms are on the page whenever one is posted, for the agents that are stored then.
-    Each agent leads to the page of its state, where it is started, paused, resumed, and stopped,
-    and an agent that has an open position leads to the page that closes it (FR-AGT-12). The
-    states are explained under the table (NFR-USA-2). Each agent has the badge of its mode
-    (FR-UI-3). What a user named an agent is written as text, like everything else on a page.
-    The page follows what changes: when an agent of its user, what one holds, or a notification
-    of theirs changes, it asks for itself again, so the states and the way to close a position
-    are those of now without a manual refresh (FR-NTF-2). See docs/live-updates.md. Its texts
-    are in AgentPages.
+    Rendered on the server for each request. The page lists the agents of the user who is signed
+    in, and no others (FR-AGT-1): each with its mode, what it trades, its team, its state, what
+    it is worth, what it made of its capital, and how many trades it closed. What a user named
+    an agent is written as text, like everything else on a page. Each agent has the badge of
+    its mode (FR-UI-3), and its name leads to its screen.
+
+    The forms of a row start, pause, or resume its agent, and make a copy of it: the forms are
+    on the page whenever one is posted, for the agents that are stored then. What a form asks
+    for is decided again on the server, under the lock, by IAgentControls. An agent in Live is
+    asked about once more, on the page that the control leads to (FR-UI-3), and so is deleting
+    an agent: both open over this page where its scripts run. A form answers with this page
+    again, by a request that changes nothing, and with a notice of what it did or why it did
+    nothing (NFR-USA-2).
+
+    The equity is worked out as the dashboard works it out, with the open position at the price
+    that the watch has: a figure that is not known says so. The page follows what changes
+    (FR-NTF-2): when an agent of its user, what one holds, or its equity changes, the page asks
+    for itself again. What the states mean is said under the table (NFR-USA-2). See
+    docs/agents.md and docs/live-updates.md. Its texts are in AgentListPages and AgentPages.
 *@
 
-<PageTitle>@AgentPages.ListTitle</PageTitle>
+<PageTitle>@AgentListPages.Title</PageTitle>
 
-<h1 id="agents-heading">@AgentPages.ListTitle</h1>
+<PageHead Title="@AgentListPages.Title" Sub="@AgentListPages.Explained">
+    @if (_list is not null && AgentPages.Says(_list.Creation, _list.MaxAgents) is null)
+    {
+        <a class="btn btn-primary" href="@WebUiModule.NewAgentPath"><Icon Of="IconName.Plus" />@AgentListPages.NewAgent</a>
+    }
+</PageHead>
 
-<p>@AgentPages.ListExplained</p>
-
-@* That the page follows what changes, with what pauses it: see LivePause (NFR-USA-1). *@
-<LivePause />
-
-@if (_notCopied is not null)
+@if (_said is not null)
 {
-    <p class="form-error" role="alert">@_notCopied</p>
+    <p class="form-error mb-12" role="alert">@_said</p>
 }
 
 @if (_list is not null)
 {
-    @if (_list.Agents.Count == 0)
-    {
-        <p>@AgentPages.NoAgentYet</p>
-    }
-    else
-    {
-        @* The table is wider than a narrow screen, so it scrolls by itself, also by keyboard. *@
-        <div class="agents" role="region" aria-labelledby="agents-heading" tabindex="0">
-            <table>
-                <caption>@AgentPages.ListTitle</caption>
-                <thead>
-                    <tr>
-                        <th scope="col">@AgentPages.Label(AgentField.Name)</th>
-                        <th scope="col">@AgentPages.ModeHeading</th>
-                        <th scope="col">@AgentPages.Label(AgentField.Market)</th>
-                        <th scope="col">@AgentPages.Label(AgentField.Symbol)</th>
-                        <th scope="col">@AgentPages.Label(AgentField.Timeframe)</th>
-                        <th scope="col">@AgentPages.CapitalHeading</th>
-                        <th scope="col">@AgentPages.StateHeading</th>
-                        <th scope="col">@AgentPages.ActionsHeading</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    @foreach (var agent in _list.Agents)
-                    {
-                        @* Its key and its state by name, for what moves: a row that enters, and a state that changed. See docs/motion.md. *@
-                        <tr data-key="@agent.Id" data-change="@agent.State">
-                            <th scope="row"><a href="@WebUiModule.AgentPath(agent.Id)">@agent.Name</a></th>
-                            <td><ModeBadge Mode="@agent.Mode" /></td>
-                            <td>@AgentPages.NameOf(agent.Market)</td>
-                            <td><code>@agent.Symbol</code></td>
-                            <td>@agent.Timeframe.Code()</td>
-                            <td>@AgentPages.Capital(agent)</td>
-                            <td>@AgentPages.Describe(agent.State)</td>
-                            <td>
-                                @* Named after the agent, so that each control says what it is for by itself. *@
-                                <a href="@WebUiModule.AgentStatePath(agent.Id)">@AgentPages.StateOf(agent.Name)</a>
-                                @if (agent.HasOpenPosition)
-                                {
-                                    <a href="@WebUiModule.CloseAgentPositionPath(agent.Id)">@AgentPages.ClosePositionNowFor(agent.Name)</a>
-                                }
-                                <form method="post" @formname="@AgentPages.CloneForm(agent.Id)" @onsubmit="() => CloneAsync(agent)">
-                                    <AntiforgeryToken />
-
-                                    <button type="submit">@AgentPages.CopyOf(agent.Name)</button>
-                                </form>
-                                <a href="@WebUiModule.DeleteAgentPath(agent.Id)">@AgentPages.DeleteOf(agent.Name)</a>
-                            </td>
-                        </tr>
-                    }
-                </tbody>
-            </table>
-        </div>
-
-        <h2>@AgentPages.StatesHeading</h2>
-
-        <AgentStateMeanings />
-    }
-
-    <p>@AgentPages.Counted(_list.Agents.Count, _list.MaxAgents)</p>
-
     @if (AgentPages.Says(_list.Creation, _list.MaxAgents) is { } notNow)
     {
-        <p role="status">@notNow</p>
-    }
-    else
-    {
-        <p><a href="@WebUiModule.NewAgentPath">@AgentPages.CreateLink</a></p>
+        <div class="note mb-12" role="status"><Icon Of="IconName.Info" /><span>@notNow</span></div>
     }
 
-    <LiveUpdates Follows="@Followed" Since="@_since" />
+    <section class="panel">
+        @if (_list.Agents.Count == 0)
+        {
+            <div class="empty">
+                @if (AgentPages.Says(_list.Creation, _list.MaxAgents) is null)
+                {
+                    <text>@AgentListPages.None <a href="@WebUiModule.NewAgentPath">@AgentListPages.CreateOne</a>@AgentListPages.Stop</text>
+                }
+                else
+                {
+                    @AgentListPages.None
+                }
+            </div>
+        }
+        else
+        {
+            @* The table is wider than a narrow screen, so it scrolls by itself, also by keyboard. *@
+            <div class="tblw" role="region" aria-labelledby="agents-caption" tabindex="0">
+                <table class="tbl">
+                    <caption class="visually-hidden" id="agents-caption">@AgentListPages.Title</caption>
+                    <thead>
+                        <tr>
+                            <th scope="col">@AgentListPages.AgentHeading</th>
+                            <th scope="col">@AgentListPages.MarketHeading</th>
+                            <th scope="col">@AgentListPages.TimeframeHeading</th>
+                            <th scope="col">@AgentListPages.TeamHeading</th>
+                            <th scope="col">@AgentListPages.StateHeading</th>
+                            <th scope="col" class="r">@AgentListPages.EquityHeading</th>
+                            <th scope="col" class="r">@AgentListPages.SinceStartHeading</th>
+                            <th scope="col" class="r">@AgentListPages.ClosedHeading</th>
+                            <th scope="col"><span class="visually-hidden">@AgentListPages.ControlsHeading</span></th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var agent in _list.Agents)
+                        {
+                            var summary = _summaries.GetValueOrDefault(agent.Id);
+                            var equity = summary?.Equity.Equity;
+                            var made = equity is { } worth && agent.AllocatedCapital > 0m ? (worth - agent.AllocatedCapital) / agent.AllocatedCapital * 100m : (decimal?)null;
+                            var control = AgentListPages.ControlFor(agent.State);
+
+                            @* Its key, for what moves: a row that enters. See docs/motion.md. *@
+                            <tr data-key="@agent.Id">
+                                <th scope="row"><a class="fw-5" href="@WebUiModule.AgentStatePath(agent.Id)">@agent.Name</a> <ModeBadge Mode="@agent.Mode" /></th>
+                                <td>@AgentListPages.Trades(agent)</td>
+                                <td>@agent.Timeframe.Code()</td>
+                                <td>
+                                    <span class="acard-team">
+                                        @foreach (var role in agent.Roles.OrderBy(given => given.Role))
+                                        {
+                                            <ProviderChip Provider="@role.Provider" Model="@AgentPages.NameOf(role.Identifier, role.DisplayName)" Small="true" />
+                                        }
+                                    </span>
+                                </td>
+                                <td><StatePill State="@agent.State" /></td>
+
+                                @if (equity is { } known)
+                                {
+                                    <td class="r" data-change="@Amounts.Plain(known)" data-flash><FigureText Of="@Amounts.MoneyFigure(known, agent.QuoteAsset)" /></td>
+                                }
+                                else
+                                {
+                                    <td class="r mut">@AgentListPages.NotKnown</td>
+                                }
+
+                                @if (made is { } share)
+                                {
+                                    <td class="r @Amounts.ClassOf(share)">@Amounts.Percent(share, 1)</td>
+                                }
+                                else
+                                {
+                                    <td class="r mut">@AgentListPages.NotKnown</td>
+                                }
+
+                                <td class="r">@AgentListPages.Closed(summary?.Closed ?? 0, summary?.WinRate)</td>
+                                <td>
+                                    <div class="row nw jc-e">
+                                        @if (agent.Mode == TradingMode.Live)
+                                        {
+                                            @* In Live: the control leads to the page that asks once more (FR-UI-3). *@
+                                            <a class="btn btn-sm" href="@WebUiModule.ConfirmAgentControlPath(agent.Id, control)" data-modal
+                                               aria-label="@AgentListPages.Describe(control, agent.Name)">@AgentListPages.Describe(control)</a>
+                                        }
+                                        else
+                                        {
+                                            <form method="post" @formname="@AgentListPages.ControlForm(agent.Id)" @onsubmit="() => ControlAsync(agent)">
+                                                <AntiforgeryToken />
+
+                                                <button class="btn btn-sm" type="submit" name="@AgentListPages.ControlField" value="@AgentListPages.WordOf(control)"
+                                                        aria-label="@AgentListPages.Describe(control, agent.Name)">@AgentListPages.Describe(control)</button>
+                                            </form>
+                                        }
+
+                                        <a class="btn btn-sm" href="@WebUiModule.AgentPath(agent.Id)" aria-label="@AgentListPages.EditOf(agent.Name)">@AgentListPages.Edit</a>
+
+                                        <form method="post" @formname="@AgentPages.CloneForm(agent.Id)" @onsubmit="() => CloneAsync(agent)">
+                                            <AntiforgeryToken />
+
+                                            <button class="btn btn-sm btn-ghost" type="submit" aria-label="@AgentListPages.CloneOf(agent.Name)">@AgentListPages.Clone</button>
+                                        </form>
+
+                                        <a class="btn btn-sm btn-ghost btn-danger" href="@WebUiModule.DeleteAgentPath(agent.Id)" data-modal
+                                           aria-label="@AgentListPages.DeleteOf(agent.Name)">@AgentListPages.Delete</a>
+                                    </div>
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+
+            @* What each state means, where the states appear (NFR-USA-2): open to whoever asks. *@
+            <details class="tv">
+                <summary>@AgentPages.StatesHeading</summary>
+
+                <div class="panel-b">
+                    <AgentStateMeanings />
+                </div>
+            </details>
+        }
+    </section>
+
+    <p class="fine mt-10">@AgentListPages.Limits(_list.MaxAgents)</p>
+
+    <LiveUpdates Follows="@Followed" Values="true" Since="@_since" />
 }
 
 @code {
-    // What the page asks for itself again on: an agent, what one holds, and the count in the bar.
-    private static readonly LiveSubject[] Followed = [LiveSubject.Agent, LiveSubject.Holdings, LiveSubject.Notification];
+    // What the page asks for itself again on: an agent, what one holds, and what one is worth.
+    private static readonly LiveSubject[] Followed = [LiveSubject.Agent, LiveSubject.Holdings, LiveSubject.Equity];
+
+    /// <summary>The times of the page: every time is written in its time zone (NFR-USA-3). See docs/times.md.</summary>
+    [CascadingParameter]
+    private PageTimes Times { get; set; } = PageTimes.Utc;
 
     private StoredAgentList? _list;
-    private string? _notCopied;
+    private IReadOnlyDictionary<Guid, AgentSummary> _summaries = new Dictionary<Guid, AgentSummary>();
+    private string? _said;
     private long _since;
 
     [CascadingParameter]
     private HttpContext? HttpContext { get; set; }
+
+    /// <summary>The control that a form of a row names, as the value of its button.</summary>
+    [SupplyParameterFromForm(Name = AgentListPages.ControlField)]
+    private string? ControlEntry { get; set; }
 
     protected override async Task OnInitializedAsync()
     {
@@ -128,19 +208,83 @@
             return;
         }
 
-        // An address that makes a choice of following which there is not has no page, as one
-        // with a page number that is none has not: see LivePause.
-        if (LivePages.PausedOf(request.Request.Query) is null)
-        {
-            Navigation.NotFound();
-
-            return;
-        }
-
         // Before the page reads: what changes from here on is what the page may not show.
         _since = Live.Mark();
 
+        await ReadAsync(request);
+    }
+
+    /// <summary>Reads the agents of the user of the session, and what each is worth.</summary>
+    private async Task ReadAsync(HttpContext request)
+    {
         _list = await Agents.ListAsync(request);
+
+        // The Decision Engine may not use Accounts, so it is handed the user who is signed in,
+        // and answers with what is of that user alone.
+        var summaries = await Equities.SummariesOfUserAsync(SignedInUser.RequiredIdOf(request), request.RequestAborted);
+
+        // Of the mode that each agent is in now: nothing of the other mode is in a row (FR-BIN-11).
+        _summaries = _list.Agents
+            .Select(agent => summaries.FirstOrDefault(summary => summary.Equity.AgentId == agent.Id && summary.Equity.Mode == agent.Mode))
+            .Where(summary => summary is not null)
+            .ToDictionary(summary => summary!.Equity.AgentId, summary => summary!);
+    }
+
+    private async Task ControlAsync(AgentView agent)
+    {
+        if (HttpContext is not { } request || AgentListPages.ControlOf(ControlEntry) is not { } control)
+        {
+            return;
+        }
+
+        // A form of this page is one press: nobody was asked once more. So it changes nothing
+        // of an agent in Live, whatever mode the page showed the agent in.
+        var result = control switch
+        {
+            AgentControl.Start => await Controls.StartAsync(request, agent.Id, confirmedForLive: false),
+            AgentControl.Pause => await Controls.PauseAsync(request, agent.Id, confirmedForLive: false),
+            _ => await Controls.ResumeAsync(request, agent.Id, confirmedForLive: false),
+        };
+
+        switch (result.Outcome)
+        {
+            case AgentControlOutcome.Done:
+                if (control == AgentControl.Pause)
+                {
+                    Flash.Say(request, Tone.Info, AgentListPages.Paused(agent.Name), AgentListPages.PausedSays);
+                }
+                else
+                {
+                    Flash.Say(request, Tone.Good, AgentListPages.Runs(agent.Name), AgentListPages.RunsSays);
+                }
+
+                break;
+
+            case AgentControlOutcome.NotFound:
+                // The agent was deleted, on another browser, since the page was shown.
+                break;
+
+            case AgentControlOutcome.NotConfirmedForLive:
+                // The agent is in Live, and nothing was done: the page that asks once more.
+                Navigation.NavigateTo(WebUiModule.ConfirmAgentControlPath(agent.Id, control));
+
+                return;
+
+            default:
+                // Nothing changed: the list says why, as the agent is now.
+                var now = await Agents.FindAsync(request, agent.Id) ?? agent;
+
+                Flash.Say(
+                    request,
+                    Tone.Warning,
+                    AgentListPages.Cannot(control, agent.Name),
+                    AgentControlAnswers.WhyNot(result, control, now, Times));
+
+                break;
+        }
+
+        // The list as it is now, by a request that changes nothing: a reload of it sends no form again.
+        Navigation.NavigateTo(WebUiModule.AgentsPath);
     }
 
     private async Task CloneAsync(AgentView agent)
@@ -162,7 +306,7 @@
         }
 
         // Nothing was copied. The list is shown as it is now, with why.
-        _notCopied = AgentPages.SaysOfCopy(result.Outcome, _list.MaxAgents);
-        _list = await Agents.ListAsync(request);
+        _said = AgentPages.SaysOfCopy(result.Outcome, _list.MaxAgents);
+        await ReadAsync(request);
     }
 }

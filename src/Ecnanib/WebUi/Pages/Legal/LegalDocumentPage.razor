@@ -1,14 +1,19 @@
 @using Ecnanib.Accounts
 
-@* The frame of a legal document: its title and the version that a registration accepts. *@
+@*
+    The frame of a legal document: its title, under it the version that a registration accepts,
+    and its text on a sheet of its own, in lines that are short enough to read.
+*@
 
 <PageTitle>@LegalPages.TitleOf(Document)</PageTitle>
 
-<h1>@LegalPages.TitleOf(Document)</h1>
+<PageHead Title="@LegalPages.TitleOf(Document)" Sub="@LegalPages.Version(Document)" />
 
-<p>@LegalPages.Version(Document)</p>
-
-@ChildContent
+<section class="panel sheet">
+    <div class="panel-b prose">
+        @ChildContent
+    </div>
+</section>
 
 @code {
     [Parameter, EditorRequired]

@@ -92,11 +92,11 @@ public class AgentModeBadgeTests
 
                 var page = await client.PageAsync(path);
 
-                // Under the heading, where it is seen before anything else of the page, and in
-                // the mode of this agent alone.
+                // Beside the heading or first under it, where it is seen before anything else
+                // of the page, and in the mode of this agent alone.
                 Assert.True(
-                    Regex.IsMatch(page, $@"</h1>\s*<p>Mode: {Regex.Escape(AgentBrowser.Badge(mode))} "),
-                    $"The page {path} does not show the badge of {mode} under its heading:{Environment.NewLine}{page}");
+                    Regex.IsMatch(page, DialogMarkup.BadgeAfterHeading(AgentBrowser.Badge(mode))),
+                    $"The page {path} does not show the badge of {mode} at its heading:{Environment.NewLine}{page}");
                 Assert.DoesNotContain(AgentBrowser.Badge(other), page);
             }
         }
@@ -105,14 +105,14 @@ public class AgentModeBadgeTests
         // the form that creates an agent, which is in Demo.
         Assert.Equal(["/agents", "/agents/new"], ofNoAgent);
 
-        var list = await client.PageAsync("/agents");
+        var list = TerminalMarkup.Open(await client.PageAsync("/agents"));
 
-        Assert.Contains($"<td>{AgentBrowser.Badge(TradingMode.Demo)}</td>", list);
-        Assert.Contains($"<td>{AgentBrowser.Badge(TradingMode.Live)}</td>", list);
+        Assert.Equal("DEMO", TerminalMarkup.Said(list.QuerySelector($"main tr[data-key='{inDemo}'] th[scope='row'] .mode")));
+        Assert.Equal("LIVE", TerminalMarkup.Said(list.QuerySelector($"main tr[data-key='{inLive}'] th[scope='row'] .mode.live")));
 
         var form = await client.PageAsync("/agents/new");
 
-        Assert.Matches($@"</h1>\s*<p>Mode: {Regex.Escape(AgentBrowser.Badge(TradingMode.Demo))} ", form);
+        Assert.Matches(DialogMarkup.BadgeAfterHeading(AgentBrowser.Badge(TradingMode.Demo)), form);
         Assert.DoesNotContain(AgentBrowser.Badge(TradingMode.Live), form);
     }
 
@@ -147,16 +147,16 @@ public class AgentModeBadgeTests
             ["Demo Draft", "Demo Running", "Demo Stopped", "Live Running"],
             StoredAgentStateChange.Of(application.Database, agent).Select(change => $"{change.Mode} {change.State}"));
 
-        // The page of its state says the mode of each change, latest first, beside the badge of
-        // the mode that the agent is in now.
-        var page = await client.PageAsync(AgentBrowser.AgentStatePage(agent));
+        // The changes of its state, among its records, say the mode of each, latest first, as
+        // a badge, under the badge of the mode that the agent is in now.
+        var page = TerminalMarkup.Open(await client.PageAsync(TerminalMarkup.Tab(agent, "changes")));
 
-        Assert.Matches($@"</h1>\s*<p>Mode: {Regex.Escape(AgentBrowser.Badge(TradingMode.Live))} ", page);
-        Assert.Contains("<th scope=\"col\">Mode</th>", page);
-        Assert.Equal(["Live", "Demo", "Demo", "Demo"], AgentControlTests.ModesOfChangesOn(page));
+        Assert.Equal("LIVE", TerminalMarkup.ModeOn(page));
+        Assert.Equal(["When", "Mode", "State", "Why"], TerminalMarkup.ColumnsOf(page));
+        Assert.Equal(["LIVE", "DEMO", "DEMO", "DEMO"], TerminalMarkup.ChangesOn(page).Select(change => change.Mode));
         Assert.Equal(
             ["Running", "Stopped", "Running", "Draft"],
-            AgentControlTests.ChangesOn(page).Select(change => change.State));
+            TerminalMarkup.ChangesOn(page).Select(change => change.State));
 
         // So does the export of the user's data.
         Assert.Equal(["Demo Draft", "Demo Running", "Demo Stopped", "Live Running"], await ExportedChangesAsync(client));
@@ -171,9 +171,10 @@ public class AgentModeBadgeTests
         Assert.Equal(
             ["Demo Draft", "Demo Running", "Demo Stopped", "Live Running", "Live Stopped"],
             StoredAgentStateChange.Of(application.Database, agent).Select(change => $"{change.Mode} {change.State}"));
-        Assert.Equal(
-            ["Live", "Live", "Demo", "Demo", "Demo"],
-            AgentControlTests.ModesOfChangesOn(await client.PageAsync(AgentBrowser.AgentStatePage(agent))));
+        var back = TerminalMarkup.Open(await client.PageAsync(TerminalMarkup.Tab(agent, "changes")));
+
+        Assert.Equal("DEMO", TerminalMarkup.ModeOn(back));
+        Assert.Equal(["LIVE", "LIVE", "DEMO", "DEMO", "DEMO"], TerminalMarkup.ChangesOn(back).Select(change => change.Mode));
         Assert.Equal(
             ["Demo Draft", "Demo Running", "Demo Stopped", "Live Running", "Live Stopped"], await ExportedChangesAsync(client));
     }

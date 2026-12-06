@@ -8,68 +8,79 @@
 @inject NavigationManager Navigation
 
 @*
-    Rendered on the server for each request, and never interactive. The page asks once more
-    before an agent of the user is started, paused, or resumed: the path names which. The
-    controls of an agent in Live lead here, because each acts on trading with real money
-    (FR-UI-3), as stopping an agent and closing its position lead to pages of their own. The
-    form of this page is the answer to the question, so it tells StartAsync, PauseAsync, and
-    ResumeAsync that its user confirmed. The form is on the page whenever one is posted, whatever
-    state the agent is in by then: a form that is sent twice finds the agent where the first one
-    left it, and is answered as the first one was. Its texts are in AgentStatePages and AgentPages.
+    Rendered on the server for each request, and never interactive. The page asks once more, as
+    a dialog, before an agent of the user is started, paused, or resumed: the path names which.
+    See DialogPage. The controls of an agent in Live lead here, because each acts on trading
+    with real money (FR-UI-3), as stopping an agent and closing its position lead to pages of
+    their own. The form of this page is the answer to the question, so it tells StartAsync,
+    PauseAsync, and ResumeAsync that its user confirmed. The form is on the page whenever one is
+    posted, whatever state the agent is in by then: a form that is sent twice finds the agent
+    where the first one left it, and is answered as the first one was. Its texts are in
+    AgentStatePages and AgentPages.
 *@
 
 @if (_agent is not null && _control is { } control)
 {
-    <PageTitle>@AgentPages.Describe(control) @_agent.Name</PageTitle>
+    <PageTitle>@AgentStatePages.ConfirmTitle(control, _agent.Name)</PageTitle>
 
-    <h1>@AgentPages.Describe(control) @_agent.Name</h1>
-
-    <p>@AgentPages.ModeLabel <ModeBadge Mode="@_agent.Mode" /> @AgentPages.TradesIn(_agent.Mode)</p>
-
-    @if (_refused is not null)
-    {
-        <p class="form-error" role="alert">@_refused</p>
-
-        @if (_roles is not null)
-        {
-            @* Each role that keeps the agent from running, with what to do about it (FR-TEAM-1). *@
-            <ul class="agent-role-blocks">
-                @foreach (var role in _roles)
-                {
-                    <li>@AgentPages.Says(role)</li>
-                }
-            </ul>
-
-            <p><a href="@WebUiModule.AgentPath(_agent.Id)">@AgentPages.SettingsLink</a></p>
-        }
-
-        @if (_keyBlocks || (_roles?.Any(role => AgentPages.IsAboutAKey(role.Problem)) ?? false))
-        {
-            <p><a href="@WebUiModule.KeysPath">@AgentPages.KeysLink</a></p>
-        }
-    }
-
-    @if (_showForm)
-    {
-        <p>@AgentPages.Explain(control)</p>
-
-        @if (_agent.Mode == TradingMode.Live)
-        {
-            <p><strong>@AgentPages.ActsOnLive</strong></p>
-        }
-
+    <DialogPage Title="@AgentStatePages.ConfirmTitle(control, _agent.Name)">
         <form method="post" @formname="@AgentPages.FormOf(control)" @onsubmit="AnswerAsync">
             <AntiforgeryToken />
 
-            <button type="submit">@AgentPages.Describe(control)</button>
-        </form>
-    }
-    else if (_refused is null)
-    {
-        <p role="status">@AgentPages.NotOffered(control, _agent.State)</p>
-    }
+            <div class="modal-b">
+                <p>@AgentPages.ModeLabel <ModeBadge Mode="@_agent.Mode" /> @AgentPages.TradesIn(_agent.Mode)</p>
 
-    <p><a href="@WebUiModule.AgentStatePath(_agent.Id)">@(_showForm ? AgentStatePages.KeepAsItIs : AgentPages.StateLink)</a></p>
+                @if (_refused is not null)
+                {
+                    <p class="form-error" role="alert">@_refused</p>
+
+                    @if (_roles is not null)
+                    {
+                        @* Each role that keeps the agent from running, with what to do about it (FR-TEAM-1). *@
+                        <ul class="gl one">
+                            @foreach (var role in _roles)
+                            {
+                                <li><RuleMark Holds="false" /><div>@AgentPages.Says(role)</div></li>
+                            }
+                        </ul>
+
+                        <p><a href="@WebUiModule.AgentPath(_agent.Id)">@AgentPages.SettingsLink</a></p>
+                    }
+
+                    @if (_keyBlocks || (_roles?.Any(role => AgentPages.IsAboutAKey(role.Problem)) ?? false))
+                    {
+                        <p><a href="@WebUiModule.KeysPath">@AgentPages.KeysLink</a></p>
+                    }
+                }
+
+                @if (_showForm)
+                {
+                    <p>@AgentPages.Explain(control)</p>
+
+                    @if (_agent.Mode == TradingMode.Live)
+                    {
+                        <p><strong>@AgentPages.ActsOnLive</strong></p>
+                    }
+                }
+                else if (_refused is null)
+                {
+                    <p role="status">@AgentPages.NotOffered(control, _agent.State)</p>
+                }
+            </div>
+
+            <div class="modal-f">
+                @if (_showForm)
+                {
+                    <a class="btn" href="@WebUiModule.AgentStatePath(_agent.Id)" data-close>@AgentStatePages.Cancel</a>
+                    <button class="btn btn-primary" type="submit">@AgentStatePages.Confirm(control)</button>
+                }
+                else
+                {
+                    <a class="btn" href="@WebUiModule.AgentStatePath(_agent.Id)" data-close>@AgentStatePages.BackToAgent</a>
+                }
+            </div>
+        </form>
+    </DialogPage>
 }
 
 @code {

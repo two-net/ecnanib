@@ -3,7 +3,6 @@
 @using Ecnanib.Accounts
 @using Ecnanib.WebUi.Animation
 @using Ecnanib.WebUi.Themes
-@inject IThemeChoice Choice
 @inject IMotionChoice MotionChoice
 @inject ITimeDisplayChoice TimeChoice
 @inject TimeProvider Clock
@@ -11,64 +10,79 @@
 
 @*
     Rendered on the server for each request, and never interactive. The appearance among the
-    settings (FR-UI-2): the user who is signed in chooses Dark, Light, or System here, and the
-    choice is saved to their account, so it holds on every device that they sign in on
-    (FR-THM-1, FR-THM-3). The page that comes back is written in the theme that was chosen, as
-    every page is from then on (FR-THM-4). The choice exposes no key and moves no money, so the
-    page asks for no proof of identity. Its texts are in AppearancePages. A visitor chooses for
-    their device on a page of their own: DeviceAppearance.
+    preferences (FR-UI-2), in three parts.
 
-    Under the theme, in a form of its own, the user chooses how much of the pages moves: as
-    their device asks, or reduced (FR-ANI-4). That choice is saved to the account too, and each
-    of the two is saved by itself. Nothing is stored for a visitor: their pages move as their
-    device asks. See docs/motion.md.
+    The theme: the user who is signed in chooses System, Light, or Dark, and the choice is saved
+    to their account, so it holds on every device that they sign in on (FR-THM-1, FR-THM-3). The
+    choice is sent to the address of the theme, as the button of the bar is, and the page that
+    comes back is written in the theme that was chosen, as every page is from then on
+    (FR-THM-4): see ThemeChoices. A visitor chooses for their device on a page of their own:
+    DeviceAppearance.
 
-    Under that, in a third form, the user chooses the time zone that the pages write a time in:
+    Under it, in a form of this page, the user chooses how much of the pages moves: as their
+    device asks, reduced, or in full (FR-ANI-4). That choice is saved to the account too, and
+    each is saved by itself. Nothing is stored for a visitor: their pages move as their device
+    asks. See docs/motion.md.
+
+    Under that, in another form, the user chooses the time zone that the pages write a time in:
     the one of their device, or UTC (NFR-USA-3). The choice is saved to the account. Which time
     zone a device is in is the device's to say: the form carries it, as the form of the sign-in
-    does, and saving "This device" keeps it on the device, so a device that changed its time
+    does, and choosing "This device" keeps it on the device, so a device that changed its time
     zone need not be signed in on again. The page says which time zone the device has said. See
     docs/times.md.
+
+    None of the choices exposes a key or moves money, so the page asks for no proof of identity.
+    Its texts are in AppearancePages.
 *@
 
 <PageTitle>@Screens.Appearance.Name</PageTitle>
 
-<h1>@Screens.Appearance.Name</h1>
+<PreferencesHead />
 
-<p>@AppearancePages.SavedToAccount</p>
+<div class="stack">
+    <ThemeChoices Chosen="@_chosen" OfAccount="true" />
 
-@if (_said is not null)
-{
-    <p class="form-error" role="alert">@_said</p>
-}
+    <section class="panel">
+        <div class="panel-h">
+            <h2>@AppearancePages.MotionLegend</h2>
+        </div>
 
-<form method="post" @formname="@AppearancePages.Form" @onsubmit="SaveAsync">
-    <AntiforgeryToken />
+        <form class="panel-b stack g-12" method="post" @formname="@AppearancePages.MotionForm" @onsubmit="SaveMotionAsync">
+            <AntiforgeryToken />
 
-    <ThemeChoices Chosen="@_chosen" />
+            @if (_motionSaid is not null)
+            {
+                <p class="form-error" role="alert">@_motionSaid</p>
+            }
 
-    <button type="submit">@AppearancePages.Save</button>
-</form>
+            <MotionChoices Chosen="@_moves" />
+        </form>
+    </section>
 
-<form method="post" @formname="@AppearancePages.MotionForm" @onsubmit="SaveMotionAsync">
-    <AntiforgeryToken />
+    <section class="panel">
+        <div class="panel-h">
+            <h2>@AppearancePages.TimeLegend</h2>
+        </div>
 
-    <MotionChoices Chosen="@_moves" />
+        <form class="panel-b stack g-10" method="post" @formname="@AppearancePages.TimeForm" @onsubmit="SaveTimeAsync">
+            <AntiforgeryToken />
+            <DeviceTimeZoneField />
 
-    <button type="submit">@AppearancePages.SaveMotion</button>
-</form>
+            @if (_timeSaid is not null)
+            {
+                <p class="form-error" role="alert">@_timeSaid</p>
+            }
 
-<form method="post" @formname="@AppearancePages.TimeForm" @onsubmit="SaveTimeAsync">
-    <AntiforgeryToken />
-    <DeviceTimeZoneField />
+            <TimeChoices Chosen="@_display" />
 
-    <TimeChoices Chosen="@_display" />
+            @* What the device has said, which is what "This device" goes by. *@
+            <p class="fine">@(_deviceZone is null ? AppearancePages.DeviceSaysNone : AppearancePages.DeviceSays(_deviceZone, _deviceOffset))</p>
+        </form>
+    </section>
 
-    @* What the device has said, which is what "This device" goes by. *@
-    <p>@(_deviceZone is null ? AppearancePages.DeviceSaysNone : AppearancePages.DeviceSays(_deviceZone, _deviceOffset))</p>
-
-    <button type="submit">@AppearancePages.SaveTime</button>
-</form>
+    @* Where the three choices hold: with the account, on every device. *@
+    <p class="fine">@AppearancePages.SavedToAccount</p>
+</div>
 
 @code {
     private Theme _chosen;
@@ -76,20 +90,17 @@
     private TimeDisplay _display;
     private string? _deviceZone;
     private string _deviceOffset = string.Empty;
-    private string? _said;
+    private string? _motionSaid;
+    private string? _timeSaid;
 
     [CascadingParameter]
     private HttpContext? HttpContext { get; set; }
 
-    /// <summary>The theme that was chosen, as the form spells it.</summary>
-    [SupplyParameterFromForm(Name = AppearancePages.Field, FormName = AppearancePages.Form)]
-    private string? ThemeEntry { get; set; }
-
-    /// <summary>How much moves, as the other form spells what was chosen.</summary>
+    /// <summary>How much moves, as the form of it spells what was chosen.</summary>
     [SupplyParameterFromForm(Name = AppearancePages.MotionField, FormName = AppearancePages.MotionForm)]
     private string? MotionEntry { get; set; }
 
-    /// <summary>Which time zone the pages write a time in, as the third form spells what was chosen.</summary>
+    /// <summary>Which time zone the pages write a time in, as the form of it spells what was chosen.</summary>
     [SupplyParameterFromForm(Name = AppearancePages.TimeField, FormName = AppearancePages.TimeForm)]
     private string? TimeEntry { get; set; }
 
@@ -113,29 +124,6 @@
         }
     }
 
-    private async Task SaveAsync()
-    {
-        if (HttpContext is not { } request)
-        {
-            return;
-        }
-
-        if (PageTheme.OfWord(ThemeEntry) is not { } theme)
-        {
-            // A form that names no theme stores nothing, and comes back as it was.
-            _said = AppearancePages.ChooseOne;
-
-            return;
-        }
-
-        // The choice of the user of the session, and of no other: no form names a user.
-        await Choice.SetAsync(request, theme);
-
-        // The page as it is now, by a request that changes nothing, and in the theme that was
-        // chosen: a reload of it sends no form again.
-        Navigation.NavigateTo(WebUiModule.AppearancePath);
-    }
-
     private async Task SaveMotionAsync()
     {
         if (HttpContext is not { } request)
@@ -146,7 +134,7 @@
         if (PageMotion.OfWord(MotionEntry) is not { } motion)
         {
             // A form that names no choice stores nothing, and comes back as it was.
-            _said = AppearancePages.ChooseMotion;
+            _motionSaid = AppearancePages.ChooseMotion;
 
             return;
         }
@@ -169,7 +157,7 @@
         if (PageTimeZone.OfWord(TimeEntry) is not { } display)
         {
             // A form that names no choice stores nothing, and comes back as it was.
-            _said = AppearancePages.ChooseTime;
+            _timeSaid = AppearancePages.ChooseTime;
 
             return;
         }

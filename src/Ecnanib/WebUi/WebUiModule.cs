@@ -10,6 +10,9 @@ using Ecnanib.WebUi.Exports;
 using Ecnanib.WebUi.Layout;
 using Ecnanib.WebUi.Live;
 using Ecnanib.WebUi.Pages;
+using Ecnanib.WebUi.Pages.Account;
+using Ecnanib.WebUi.Pages.Notifications;
+using Ecnanib.WebUi.Themes;
 using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Components.Server.Circuits;
 
@@ -29,6 +32,22 @@ public static class WebUiModule
 
     /// <summary>The path that the sign-out button posts to.</summary>
     public const string SignOutPath = "/sign-out";
+
+    /// <summary>
+    /// The path that the button of the bar which changes the theme posts to (FR-THM-1): the
+    /// theme of the account of a user, and the theme of the device of a visitor (FR-THM-3). It
+    /// is no page, and the button is on every page. See docs/themes.md.
+    /// </summary>
+    public const string ThemePath = "/theme";
+
+    /// <summary>
+    /// The path that the button of the strip which pauses the pages, and has them follow again,
+    /// posts to (NFR-USA-1). It is no page. See "Pausing" in docs/live-updates.md.
+    /// </summary>
+    public const string LivePath = "/live";
+
+    /// <summary>The name of the field of those two forms that says which page the browser comes back to.</summary>
+    public const string ReturnField = "ReturnTo";
 
     /// <summary>
     /// The path that the notice before a session ends sends "Stay signed in" to (NFR-USA-1).
@@ -159,6 +178,12 @@ public static class WebUiModule
     /// </summary>
     public const string DashboardPath = "/dashboard";
 
+    /// <summary>
+    /// The path of the markets: every pair that an agent can trade, on the Spot and on the
+    /// Futures market, with its price and its figures of the last 24 hours (FR-UI-2, FR-BIN-3).
+    /// </summary>
+    public const string MarketsPath = "/markets";
+
     /// <summary>The path of the page that lists the catalog of models by provider (FR-CAT-10).</summary>
     public const string CatalogPath = "/catalog";
 
@@ -181,8 +206,9 @@ public static class WebUiModule
     public const string LessonsPath = "/experience/lessons";
 
     /// <summary>
-    /// The path of the platform-wide board: the same track record, aggregated across all users,
-    /// which names none of them (FR-EXP-10). A user leaves the board there, and comes back to it.
+    /// The path that the platform-wide board had as a page of its own (FR-EXP-10). The board is
+    /// the experience screen at its scope of the platform now, where a user leaves the board and
+    /// comes back to it: this path leads there for good, so that a link which was kept still works.
     /// </summary>
     public const string BoardPath = "/experience/board";
 
@@ -233,6 +259,12 @@ public static class WebUiModule
     /// </summary>
     public const string NotificationsPath = NotificationPaths.List;
 
+    /// <summary>
+    /// The path that the bar of a page posts to when its user opens the notifications in it:
+    /// those that were listed are read then (FR-NTF-1). It is no page. See shell.js.
+    /// </summary>
+    public const string NotificationsSeenPath = NotificationPaths.List + "/seen";
+
     /// <summary>The name of the choice of a page in the address of the page of the notifications.</summary>
     public const string NotificationsPageKey = "page";
 
@@ -267,12 +299,6 @@ public static class WebUiModule
 
     /// <summary>The name of the choice of a page of the trades of an agent in the address of the page of its state.</summary>
     public const string AgentTradesPageKey = "trades";
-
-    /// <summary>The path of the page of the state of an agent, with a page of its closed trades (FR-RPT-2).</summary>
-    public static string AgentStatePath(Guid agentId, int tradesPage) =>
-        tradesPage > 1
-            ? $"{AgentStatePath(agentId)}?{AgentTradesPageKey}={tradesPage.ToString(CultureInfo.InvariantCulture)}"
-            : AgentStatePath(agentId);
 
     /// <summary>
     /// The path of the page of the prompts of an agent: the templates that it uses now, which
@@ -373,6 +399,14 @@ public static class WebUiModule
         endpoints.MapGet(SessionAuthentication.SessionLeftPath, SessionLeft);
         endpoints.MapPost(StaySignedInPath, StaySignedInAsync);
 
+        // No pages either: the two buttons of the frame, which are on every page. Each answers
+        // with the page that it was pressed on.
+        endpoints.MapPost(ThemePath, ChooseThemeAsync);
+        endpoints.MapPost(LivePath, PauseOrFollowAsync);
+
+        // No page either: what the bar sends when its user opens the notifications in it.
+        endpoints.MapPost(NotificationsSeenPath, SeenAsync);
+
         // Not a page either: the answer is a file. A visitor is sent to sign in, as on a page.
         endpoints.MapGet(ExportPath, ExportAsync).RequireAuthorization();
 
@@ -403,6 +437,105 @@ public static class WebUiModule
         await signIn.SignOutAsync(request);
 
         return Results.LocalRedirect("/");
+    }
+
+    /// <summary>
+    /// What the button of the bar that changes the theme does: it saves the theme that its form
+    /// names, to the account of a user and on the device of a visitor (FR-THM-3), and answers
+    /// with the page that it was pressed on, which is in that theme then.
+    /// </summary>
+    private static async Task<IResult> ChooseThemeAsync(HttpContext request, IAntiforgery antiforgery, IThemeChoice choice)
+    {
+        // Every form of a page carries the token against request forgery, a visitor's too.
+        if (!await antiforgery.IsRequestValidAsync(request))
+        {
+            return Results.BadRequest();
+        }
+
+        var form = await request.Request.ReadFormAsync(request.RequestAborted);
+
+        // A form that names no theme saves nothing.
+        if (PageTheme.OfWord(form[AppearancePages.Field]) is { } theme)
+        {
+            if (request.User.Identity is { IsAuthenticated: true })
+            {
+                await choice.SetAsync(request, theme);
+            }
+            else
+            {
+                DeviceTheme.Set(request.Response, theme);
+            }
+        }
+
+        return Back(request, form[ReturnField]);
+    }
+
+    /// <summary>
+    /// What the button of the strip does: it pauses the pages of the device, or has them follow
+    /// again (NFR-USA-1), and answers with the page that it was pressed on.
+    /// </summary>
+    private static async Task<IResult> PauseOrFollowAsync(HttpContext request, IAntiforgery antiforgery)
+    {
+        if (!await antiforgery.IsRequestValidAsync(request))
+        {
+            return Results.BadRequest();
+        }
+
+        var form = await request.Request.ReadFormAsync(request.RequestAborted);
+
+        // A form that says neither changes nothing.
+        if (DeviceLive.OfWord(form[DeviceLive.Field]) is { } paused)
+        {
+            DeviceLive.Set(request.Response, paused);
+        }
+
+        return Back(request, form[ReturnField]);
+    }
+
+    /// <summary>
+    /// Marks the notifications of the signed-in user as read that the bar listed, through the
+    /// newest of them: one that was raised since is not marked by a user who has not seen it.
+    /// The answer says nothing: the bar is written again by itself when they are read.
+    /// </summary>
+    private static async Task<IResult> SeenAsync(HttpContext request, IAntiforgery antiforgery, INotifications notifications)
+    {
+        // A request whose session has ended has nothing to mark.
+        if (request.User.Identity is not { IsAuthenticated: true })
+        {
+            return Results.NoContent();
+        }
+
+        if (!await antiforgery.IsRequestValidAsync(request))
+        {
+            return Results.BadRequest();
+        }
+
+        var form = await request.Request.ReadFormAsync(request.RequestAborted);
+
+        if (Guid.TryParse(form[NotificationPages.ThroughField], out var through))
+        {
+            await notifications.MarkAllReadAsync(request, through);
+        }
+
+        return Results.NoContent();
+    }
+
+    /// <summary>
+    /// The page that a button of the frame was pressed on, by a request that changes nothing: a
+    /// reload of it sends no form again. Only a page of this application is led to, whatever
+    /// the form says: anything else leads to the start page. A script that sent the form
+    /// without leaving its page is shown no page, and is answered with nothing.
+    /// </summary>
+    private static IResult Back(HttpContext request, string? address)
+    {
+        if (request.Request.Headers.ContainsKey(Flash.PartHeader))
+        {
+            return Results.NoContent();
+        }
+
+        return address is { Length: > 1 } && address[0] == '/' && address[1] != '/' && address[1] != '\\'
+            ? Results.LocalRedirect(address)
+            : Results.LocalRedirect(HomePath);
     }
 
     /// <summary>

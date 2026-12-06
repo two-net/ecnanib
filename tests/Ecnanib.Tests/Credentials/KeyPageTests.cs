@@ -33,7 +33,7 @@ public class KeyPageTests
     private const string KeysPage = KeyBrowser.KeysPage;
     private const string ConfirmPage = SessionAuthentication.ReauthenticationPath;
 
-    private const string NothingStored = "No key stored.";
+    private const string NothingStored = "No key stored";
     private const string AskedTemplate = "User {UserId} is asked to confirm who they are before {Action}";
     private const string NotVerifiedTemplate = "User {UserId} was refused storing a key: their email address is not verified";
 
@@ -56,16 +56,18 @@ public class KeyPageTests
         // The page has a place for each provider and for each environment, and all are empty.
         var empty = KeyBrowser.Read(await client.PageAsync(KeysPage));
 
-        Assert.Contains("<h1>Your API keys</h1>", empty);
-        Assert.All(
-            new[] { "Claude", "Gemini", "GPT", "Grok", "Demo", "Live" },
-            place => Assert.Contains($"<strong>{place}</strong>", empty));
+        Assert.Contains("<title>Your API keys</title>", empty);
+        Assert.Equal(
+            ["Claude key", "Gemini key", "GPT key", "Grok key", "Binance Demo key", "Binance Live key"],
+            KeyBrowser.Cards(empty).Select(card => card.Name));
         Assert.Equal(6, Regex.Count(empty, Regex.Escape(NothingStored)));
-        Assert.Contains("<a href=\"/account/keys/ai/claude\">Add a Claude key</a>", empty);
-        Assert.Contains("<a href=\"/account/keys/binance/demo\">Add a Demo key</a>", empty);
+        Assert.All(KeyBrowser.Cards(empty), card => Assert.Equal(["Not added"], KeyBrowser.LabelsOn(card.Markup)));
+        Assert.Matches(KeyBrowser.Link("/account/keys/ai/claude", "Add key for Claude", "Add key"), empty);
+        Assert.Matches(KeyBrowser.Link("/account/keys/binance/demo", "Add key for Binance Demo", "Add key"), empty);
 
-        // The account page leads there.
-        Assert.Contains("<a href=\"/account/keys\">Manage your API keys</a>", await client.PageAsync("/account"));
+        // The profile leads there, and so do the sections of the preferences.
+        Assert.Matches("<a [^>]*href=\"/account/keys\"[^>]*>Manage your API keys</a>", await client.PageAsync("/account"));
+        Assert.Contains("<a href=\"/account/keys\" aria-current=\"page\">API keys</a>", empty);
 
         await client.ConfirmIdentityAsync();
 
@@ -94,13 +96,24 @@ public class KeyPageTests
         var full = KeyBrowser.Read(await client.PageAsync(KeysPage));
 
         Assert.DoesNotContain(NothingStored, full);
-        Assert.All(Providers, provider => Assert.Contains($"<code>{KeyBrowser.Masked(Keys.Of("ada", provider))}</code>", full));
-        Assert.All(Environments, environment => Assert.Contains($"<code>{KeyBrowser.Masked(Keys.Of("ada", environment))}</code>", full));
-        Assert.Contains("saved 12 November 2026, 09:00 UTC", full);
-        Assert.Contains("<a href=\"/account/keys/ai/claude\">Replace the Claude key</a>", full);
-        Assert.Contains("<a href=\"/account/keys/ai/claude/delete\">Delete the Claude key</a>", full);
-        Assert.Contains("<a href=\"/account/keys/binance/live\">Replace the Live key</a>", full);
-        Assert.Contains("<a href=\"/account/keys/binance/live/delete\">Delete the Live key</a>", full);
+        Assert.All(Providers, provider => Assert.Contains($"<div class=\"km\">{KeyBrowser.Masked(Keys.Of("ada", provider))}</div>", full));
+        Assert.All(Environments, environment => Assert.Contains($"<div class=\"km\">{KeyBrowser.Masked(Keys.Of("ada", environment))}</div>", full));
+        Assert.Equal(6, Regex.Count(full, "Saved 12 November 2026, 09:00 UTC\\."));
+        Assert.Matches(KeyBrowser.Link("/account/keys/ai/claude", "Replace the Claude key", "Replace"), full);
+        Assert.Matches(KeyBrowser.Link("/account/keys/ai/claude/delete", "Delete the Claude key", "Delete"), full);
+        Assert.Matches(KeyBrowser.Link("/account/keys/binance/live", "Replace the Binance Live key", "Replace"), full);
+        Assert.Matches(KeyBrowser.Link("/account/keys/binance/live/delete", "Delete the Binance Live key", "Delete"), full);
+
+        // Each says that its provider took it, how it is kept, and when it was checked. Binance
+        // was asked what its keys may do: none of them can withdraw.
+        Assert.Equal(["Valid", "Encrypted at rest"], KeyBrowser.LabelsOn(KeyBrowser.CardOf(full, "Claude key")));
+        Assert.Equal(["Valid", "Encrypted at rest", "Withdrawals off"], KeyBrowser.LabelsOn(KeyBrowser.CardOf(full, "Binance Demo key")));
+        Assert.Equal(6, Regex.Count(full, "checked 12 November 2026, 09:00 UTC"));
+
+        // The links that take and delete a key open as a dialog over the page, where its scripts have run.
+        Assert.All(
+            KeyBrowser.Cards(full),
+            card => Assert.Equal(2, Regex.Count(card.Markup, "<a [^>]*href=\"/account/keys/[^\"]+\"[^>]* data-modal>")));
 
         // A second key for a provider or an environment takes the place of the first: there is
         // still one for each.
@@ -125,7 +138,7 @@ public class KeyPageTests
         await application.RegisterVerifiedAsync(Ada);
         await client.SignInAsync(Ada);
 
-        // The page of the keys says it of the providers that the user configures, above their
+        // The page of the keys says it of the providers that the user configures, under their
         // keys: the data goes to them, under the user's own keys and the providers' terms.
         var keys = KeyBrowser.Read(await client.PageAsync(KeysPage));
 
@@ -134,7 +147,6 @@ public class KeyPageTests
         Assert.Contains(Limited, keys);
         Assert.Contains(Never, keys);
         Assert.Contains("Each provider handles what it is sent under its own terms, which apply to your account with it.", keys);
-        Assert.True(keys.IndexOf(Limited, StringComparison.Ordinal) < keys.IndexOf("<strong>Claude</strong>", StringComparison.Ordinal));
 
         await client.ConfirmIdentityAsync();
 
@@ -182,7 +194,7 @@ public class KeyPageTests
             var read = KeyBrowser.Read(page);
 
             // Dots and four characters, which is all of a key that a page ever holds.
-            Assert.Matches("<code>••••(Wx7Z|Lm3N)</code>", read);
+            Assert.Matches(">••••••••(Wx7Z|Lm3N)<", read);
 
             // Not the keys, and not a part of one that is longer than its end.
             Assert.DoesNotContain(Keys.Claude, read);
@@ -360,7 +372,7 @@ public class KeyPageTests
             var (asked, shown) = await client.OpenAsync(page);
 
             Assert.Equal($"{ConfirmPage}?returnUrl={Uri.EscapeDataString(page)}", asked);
-            Assert.Contains("<h1>Confirm that it is you</h1>", shown);
+            Assert.Matches("<h1[^>]*>Confirm that it is you</h1>", shown);
             Assert.DoesNotContain("name=\"ApiKey\"", shown);
         }
 
@@ -394,7 +406,7 @@ public class KeyPageTests
             page: $"{ConfirmPage}?returnUrl={Uri.EscapeDataString(pages[0])}");
 
         Assert.Equal(pages[0], back);
-        Assert.Contains("<h1>Add your Claude key</h1>", form);
+        Assert.Contains("Add a Claude key</h1>", form);
         Assert.Contains("name=\"ApiKey\"", form);
         Assert.Empty(StoredAiCredential.All(application.Database));
 
@@ -467,9 +479,9 @@ public class KeyPageTests
         // The list says why, and leads to no form.
         var list = await client.PageAsync(KeysPage);
 
-        Assert.Contains($"<p role=\"status\">{KeyPages.VerifyFirst}</p>", list);
+        Assert.Matches($"<p class=\"note warn\" role=\"status\">[\\s\\S]*?<span>{Regex.Escape(KeyPages.VerifyFirst)}</span></p>", list);
         Assert.Equal(6, Regex.Count(list, Regex.Escape(NothingStored)));
-        Assert.DoesNotContain("Add a ", list);
+        Assert.DoesNotContain("Add key", list);
 
         // The pages that take a key say the same, and have no form either.
         string[] pages = [KeyBrowser.AiKeyPage("claude"), KeyBrowser.ExchangeKeyPage("demo")];
@@ -479,7 +491,7 @@ public class KeyPageTests
             var (address, shown) = await client.OpenAsync(page);
 
             Assert.Equal(page, address);
-            Assert.Contains($"<p role=\"status\">{KeyPages.VerifyFirst}</p>", shown);
+            Assert.Matches($"<p class=\"note warn\" role=\"status\">[\\s\\S]*?<span>{Regex.Escape(KeyPages.VerifyFirst)}</span></p>", shown);
             Assert.DoesNotContain("name=\"ApiKey\"", shown);
         }
 
@@ -510,7 +522,7 @@ public class KeyPageTests
         // Once the address is verified, with the link it was sent, the key is stored.
         Assert.True(await application.VerifyAsync(AccountsApplication.TokenIn(application.Email.Sent[^1])));
 
-        Assert.Contains("<a href=\"/account/keys/ai/claude\">Add a Claude key</a>", await client.PageAsync(KeysPage));
+        Assert.Matches(KeyBrowser.Link("/account/keys/ai/claude", "Add key for Claude", "Add key"), await client.PageAsync(KeysPage));
         Assert.Equal(KeysPage, (await client.StoreAiKeyAsync("claude", Keys.Claude)).Path);
         Assert.Equal(KeysPage, (await client.StoreExchangeKeyAsync("demo", Keys.BinanceApi, Keys.BinanceSecret)).Path);
         Assert.Single(StoredAiCredential.All(application.Database));
@@ -611,16 +623,21 @@ public class KeyPageTests
         // The page that replaces a key says which one is stored, by its end, and that it goes.
         var page = KeyBrowser.Read(await client.PageAsync(KeyBrowser.AiKeyPage("claude")));
 
-        Assert.Contains("<h1>Replace your Claude key</h1>", page);
-        Assert.Contains("The key that is stored now is <code>••••Wx7Z</code>.", page);
+        Assert.Contains("Replace the Claude key</h1>", page);
+        Assert.Contains("The key that is stored now is <code>••••••••Wx7Z</code>.", page);
 
         clock.Set(Morning.AddMinutes(5));
         var (path, list) = await client.StoreAiKeyAsync("claude", Keys.AnotherClaude);
         await client.StoreExchangeKeyAsync("demo", Keys.Of("ada", "demo"), Keys.Of("ada-sealed", "demo"));
 
         Assert.Equal(KeysPage, path);
-        Assert.Contains("<code>••••Qr5T</code>", KeyBrowser.Read(list));
+        Assert.Contains("<div class=\"km\">••••••••Qr5T</div>", KeyBrowser.Read(list));
         Assert.DoesNotContain("Wx7Z", list);
+
+        // The page that the browser is led to says once that the key was saved, in a notice that pops up.
+        Assert.Contains("<b>Claude key saved</b>", list);
+        Assert.Contains("<span>It is encrypted at rest. Only the last four characters are ever shown.</span>", list);
+        Assert.DoesNotContain("key saved", await client.PageAsync(KeysPage));
 
         // The row is the same one, so that what points at the key still does, and it holds the
         // new key from the moment it was saved.
@@ -662,17 +679,19 @@ public class KeyPageTests
         var (address, page) = await client.OpenAsync(KeyBrowser.DeleteAiKeyPage("claude"));
 
         Assert.Equal(KeyBrowser.DeleteAiKeyPage("claude"), address);
-        Assert.Contains("<h1>Delete your Claude key</h1>", page);
-        Assert.Contains("This deletes the key <code>••••Wx7Z</code>, at once and for good.", KeyBrowser.Read(page));
-        Assert.Contains("<button type=\"submit\">Delete the key</button>", page);
-        Assert.Contains("<a href=\"/account/keys\">Keep the key</a>", page);
+        Assert.Contains("Delete the Claude key?</h1>", page);
+        Assert.Contains("The key <code>••••••••Wx7Z</code> is removed for good.", KeyBrowser.Read(page));
+        Assert.Contains("Agents that depend on it stop opening positions and ask for attention.", page);
+        Assert.Contains("<button class=\"btn btn-danger\" type=\"submit\">Delete key</button>", page);
+        Assert.Contains("<a class=\"btn\" href=\"/account/keys\" data-enhance-nav=\"false\" data-close>Cancel</a>", page);
         Assert.Equal(2, StoredAiCredential.All(application.Database).Count);
 
         var exchangePage = KeyBrowser.Read(await client.PageAsync(KeyBrowser.DeleteExchangeKeyPage("demo")));
 
-        Assert.Contains("<h1>Delete your Binance keys for Demo</h1>", exchangePage);
-        Assert.Contains("This deletes the API key <code>••••Lm3N</code> and its secret key", exchangePage);
-        Assert.Contains("<a href=\"/account/keys\">Keep the keys</a>", exchangePage);
+        Assert.Contains("Delete the Binance Demo key?</h1>", exchangePage);
+        Assert.Contains("The API key <code>••••••••Lm3N</code> and its secret key are removed for good.", exchangePage);
+        Assert.Contains("A position that is open on Binance stays as it is there, with its protective orders.", exchangePage);
+        Assert.Contains("<a class=\"btn\" href=\"/account/keys\" data-enhance-nav=\"false\" data-close>Cancel</a>", exchangePage);
 
         // The button deletes the key, and leads back to the page that says what is stored.
         var (path, list) = await client.DeleteAiKeyAsync("claude");
@@ -680,7 +699,8 @@ public class KeyPageTests
 
         Assert.Equal(KeysPage, path);
         Assert.DoesNotContain("Wx7Z", list);
-        Assert.Contains("<a href=\"/account/keys/ai/claude\">Add a Claude key</a>", list);
+        Assert.Matches(KeyBrowser.Link("/account/keys/ai/claude", "Add key for Claude", "Add key"), list);
+        Assert.Contains("<b>Claude key deleted</b>", list);
 
         // The rows are gone, and with them the encrypted keys: nothing of either is anywhere.
         // The other keys of the user are as they were.
@@ -737,9 +757,9 @@ public class KeyPageTests
         var list = await client.PageAsync(KeysPage);
 
         Assert.Equal(6, Regex.Count(list, Regex.Escape(NothingStored)));
-        Assert.DoesNotContain("<code>", list);
-        Assert.Contains("<h1>Add your Claude key</h1>", await client.PageAsync(KeyBrowser.AiKeyPage("claude")));
-        Assert.Contains("<h1>Add your Binance keys for Live</h1>", await client.PageAsync(KeyBrowser.ExchangeKeyPage("live")));
+        Assert.DoesNotContain("••••", KeyBrowser.Read(list));
+        Assert.Contains("Add a Claude key</h1>", await client.PageAsync(KeyBrowser.AiKeyPage("claude")));
+        Assert.Contains("Add a Binance Live key</h1>", await client.PageAsync(KeyBrowser.ExchangeKeyPage("live")));
 
         // Where she has no key there is nothing for her to delete, whoever else has one: the
         // page leads back, and a form that is posted all the same deletes nothing.
@@ -764,13 +784,16 @@ public class KeyPageTests
         Assert.All(pages, page =>
         {
             Assert.Contains("Qr5T", page);
-            Assert.DoesNotContain("grok", page.Replace("/account/keys/ai/grok", string.Empty));
+
+            // But for the address of the page that adds a key, and the colour that the mark of
+            // the service in the bar is drawn in, which every page names.
+            Assert.DoesNotContain("grok", page.Replace("/account/keys/ai/grok", string.Empty).Replace("var(--p-grok)", string.Empty));
             Assert.DoesNotContain(grace.Id.ToString(), page);
         });
 
         // And every row of Grace is as it was, to the last column.
         Assert.Equal(TextOf(before), TextOf(application.RowsOf(grace.Id)));
-        Assert.Contains("<code>••••grok</code>", KeyBrowser.Read(await gracesBrowser.PageAsync(KeysPage)));
+        Assert.Contains("<div class=\"km\">••••••••grok</div>", KeyBrowser.Read(await gracesBrowser.PageAsync(KeysPage)));
 
         static string TextOf(IReadOnlyDictionary<string, IReadOnlyList<string>> rows) =>
             string.Join(
@@ -1003,13 +1026,14 @@ public class KeyPageTests
         // Each stored key says its own usage. What is not known is said to be unknown, and no
         // zero stands for it.
         Assert.Contains(
-            "<span>Usage since this key was saved: 2 calls, of which 1 was not counted by the provider: "
-            + "1000000 tokens in and 100000 tokens out. Estimated cost 4.50 USD.</span>",
-            page);
+            ">Usage since this key was saved: 2 calls, of which 1 was not counted by the provider: "
+            + "1000000 tokens in and 100000 tokens out. Estimated cost 4.50 USD.</div>",
+            KeyBrowser.CardOf(page, "Claude key"));
         Assert.Contains(
-            "<span>Usage in the last 30 days: 1 call: 2000 tokens in and 300 tokens out. 2 live searches. Estimated cost unknown.</span>", page);
-        Assert.Contains("<span>Usage in the last 30 days: No call was made.</span>", page);
-        Assert.Equal(3, Regex.Count(page, "<span>Usage "));
+            ">Usage in the last 30 days: 1 call: 2000 tokens in and 300 tokens out. 2 live searches. Estimated cost unknown.</div>",
+            KeyBrowser.CardOf(page, "Grok key"));
+        Assert.Contains(">Usage in the last 30 days: No call was made.</div>", KeyBrowser.CardOf(page, "Gemini key"));
+        Assert.Equal(3, Regex.Count(page, ">Usage "));
 
         // The page says what the usage is, and leads to the usage by day.
         Assert.Contains("What you are charged is on your account with the provider.", page);
@@ -1018,7 +1042,43 @@ public class KeyPageTests
         // The page that answers a check of a key says the usage as well.
         var (_, afterCheck) = await client.CheckAiKeyAsync("claude");
 
-        Assert.Equal(3, Regex.Count(KeyBrowser.Read(afterCheck), "<span>Usage "));
+        Assert.Equal(3, Regex.Count(KeyBrowser.Read(afterCheck), ">Usage "));
+    }
+
+    [Fact]
+    public async Task A_card_says_how_many_agents_of_its_user_depend_on_its_key()
+    {
+        using var application = new AccountsApplication(clock: new TestClock(Morning));
+        using var client = application.CreateClient();
+        var user = await application.RegisterVerifiedAsync(Ada);
+        var grace = await application.RegisterVerifiedAsync(Grace);
+        await client.SignInAsync(Ada);
+
+        // Without an agent no key is in use, whether one is stored or not.
+        Assert.All(KeyBrowser.Cards(await client.PageAsync(KeysPage)), card => Assert.Contains(">Not in use</div>", card.Markup));
+
+        // Two agents in Demo whose roles have a model of Claude, and one in Live whose roles
+        // have a model of Grok. The agent of another user counts for nobody else.
+        await application.GiveAgentAsync(user.Id, Morning, name: "One");
+        await application.GiveAgentAsync(user.Id, Morning, name: "Two");
+        var third = await application.GiveAgentAsync(user.Id, Morning, name: "Three", mode: TradingMode.Live, team: false);
+        await application.GiveTeamAsync(user.Id, third, Morning, provider: "grok", model: "grok-test-model");
+        await application.GiveAgentAsync(grace.Id, Morning, name: "Hers");
+
+        var page = await client.PageAsync(KeysPage);
+
+        // An AI key is used by the agents with a role of its provider, and a Binance credential
+        // by the agents that trade in its environment.
+        Assert.Equal(
+            [
+                ("Claude key", "Used by 2 agents"),
+                ("Gemini key", "Not in use"),
+                ("GPT key", "Not in use"),
+                ("Grok key", "Used by 1 agent"),
+                ("Binance Demo key", "Used by 2 agents"),
+                ("Binance Live key", "Used by 1 agent"),
+            ],
+            KeyBrowser.Cards(page).Select(card => (card.Name, Regex.Match(card.Markup, ">(Used by [^<]+|Not in use)</div>").Groups[1].Value)));
     }
 
     [Fact]

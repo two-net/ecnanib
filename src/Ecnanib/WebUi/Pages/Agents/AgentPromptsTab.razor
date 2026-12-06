@@ -1,0 +1,59 @@
+@using Ecnanib.Agents
+@using Ecnanib.DecisionEngine
+@using Ecnanib.Shared
+
+@*
+    The prompts of an agent on its screen (FR-PRM-7): the templates that its roles are called
+    with now, which its user reads and cannot edit. One role at a time, as its address says:
+    the instructions of the role, the module of the market, the module of the timeframe, and
+    the module of the profile, each with its version; and for the Risk Manager the prompt that
+    a lesson is written with. They are chosen by the market and the timeframe of the agent
+    (FR-PRM-2). A prompt is written as text. Its texts are in TerminalPages.
+*@
+
+<div class="panel-b stack g-12">
+    <div class="row jc-sb">
+        <nav class="seg" id="a-prole" aria-label="@TerminalPages.RoleChoice">
+            @foreach (var role in AgentRoleRules.All)
+            {
+                <a href="@PathOf(role)" aria-current="@(role == Role ? "true" : null)">@AgentPages.Describe(role).Name</a>
+            }
+        </nav>
+
+        <span class="fine">@TerminalPages.ChosenFor(Market, Timeframe)</span>
+    </div>
+
+    <PromptText Name="@TerminalPages.RoleInstructions" Template="@Templates.Roles[Role]" />
+    <PromptText Name="@TerminalPages.MarketModule" Template="@Templates.Market" />
+    <PromptText Name="@TerminalPages.TimeframeModule" Template="@Templates.Timeframe" />
+    <PromptText Name="@TerminalPages.ProfileModule" Template="@Templates.Profile" />
+
+    @if (Role == Role.RiskManager)
+    {
+        <PromptText Name="@TerminalPages.LessonPrompt" Template="@Templates.Lesson" />
+    }
+</div>
+
+@code {
+    /// <summary>The agent.</summary>
+    [Parameter, EditorRequired]
+    public Guid AgentId { get; set; }
+
+    /// <summary>Its market.</summary>
+    [Parameter]
+    public Market Market { get; set; }
+
+    /// <summary>Its timeframe.</summary>
+    [Parameter]
+    public Timeframe Timeframe { get; set; }
+
+    /// <summary>The role whose prompts are shown.</summary>
+    [Parameter]
+    public Role Role { get; set; } = Role.Strategist;
+
+    /// <summary>The templates that the agent uses now.</summary>
+    [Parameter, EditorRequired]
+    public TemplatesInUse Templates { get; set; } = default!;
+
+    private string PathOf(Role role) => $"{TerminalPages.PathOf(AgentId, AgentTab.Prompts)}&{TerminalPages.RoleKey}={AgentPages.IdOf(role)}";
+}

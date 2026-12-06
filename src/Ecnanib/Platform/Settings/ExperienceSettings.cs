@@ -64,9 +64,12 @@ public sealed record ShadowFeeSettings(decimal Spot, decimal Futures)
 
 /// <summary>
 /// The fewest users and trades that must contribute to a slice of the board for it to be shown
-/// (FR-EXP-10). A slice is the record of one provider or of one model. See "The platform-wide
-/// board" in docs/experience.md.
+/// (FR-EXP-10). A slice is the record of one provider or of one model, or the strength score of
+/// one model in one role. See "The platform-wide board" in docs/experience.md.
 /// </summary>
 /// <param name="MinUsers">The fewest users, each counted once.</param>
-/// <param name="MinTrades">The fewest closed trades with a result in R.</param>
+/// <param name="MinTrades">
+/// The fewest closed trades with a result in R. For a strength score, the fewest samples of the
+/// measure of its role: scored calls, executed plans, and vetoed plans with a result.
+/// </param>
 public sealed record ExperienceBoardSettings(int MinUsers, int MinTrades);

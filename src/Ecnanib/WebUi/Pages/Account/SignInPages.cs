@@ -66,4 +66,7 @@ public static class SignInPages
 
     /// <summary>The button that confirms that it is the user.</summary>
     public static string Confirm => "Confirm";
+
+    /// <summary>The text of the link beside that button, which leads away from the page and confirms nothing.</summary>
+    public static string Cancel => "Cancel";
 }

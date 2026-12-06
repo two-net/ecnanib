@@ -6,8 +6,8 @@ using Microsoft.EntityFrameworkCore;
 namespace Ecnanib.Agents;
 
 /// <summary>
-/// Reads the agents whose cycles run, of every user, for what starts a cycle (FR-CYC-1). It
-/// changes nothing. See docs/agents.md.
+/// Reads the agents whose cycles run, of every user, for what starts a cycle (FR-CYC-1), and
+/// counts them for the operator status screen (FR-OPS-2). It changes nothing. See docs/agents.md.
 /// </summary>
 internal sealed class RunningAgents(IDbContextFactory<EcnanibDbContext> contexts) : IRunningAgents
 {
@@ -47,6 +47,14 @@ internal sealed class RunningAgents(IDbContextFactory<EcnanibDbContext> contexts
             .ToListAsync(cancellationToken);
 
         return (await WithRolesAsync(context, agents, cancellationToken)).SingleOrDefault();
+    }
+
+    public async Task<int> CountAsync(CancellationToken cancellationToken)
+    {
+        await using var context = await contexts.CreateDbContextAsync(cancellationToken);
+
+        // Across users, and counted by the database: no agent is read, so nothing of one is said.
+        return await context.Set<Agent>().AsNoTracking().CountAsync(agent => States.Contains(agent.State), cancellationToken);
     }
 
     /// <summary>

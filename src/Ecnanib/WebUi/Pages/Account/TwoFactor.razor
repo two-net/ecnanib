@@ -8,113 +8,137 @@
 @*
     Rendered on the server for each request, and never interactive: the password and the code
     travel in a form post. The page has one form, and it is on the page whenever a form is posted,
-    whatever the account says by then: a form that is not there cannot be answered. Its texts are
-    in TwoFactorPages.
+    whatever the account says by then: a form that is not there cannot be answered. It is the
+    security among the preferences (FR-UI-2). Its texts are in TwoFactorPages.
 *@
 
 <PageTitle>@TwoFactorPages.Title</PageTitle>
 
-<h1>@TwoFactorPages.Title</h1>
+<PreferencesHead />
 
 @switch (_view)
 {
     case View.TurnedOn:
-        <p class="form-done" role="status">@TwoFactorPages.TurnedOn</p>
+        <div class="stack">
+            <p class="form-done" role="status">@TwoFactorPages.TurnedOn</p>
 
-        <RecoveryCodeList Codes="_recoveryCodes" />
-
-        <p><a href="/account">@AccountPages.BackToAccount</a></p>
+            <RecoveryCodeList Codes="_recoveryCodes" />
+        </div>
         break;
 
     case View.On:
-        @if (_outcome is TwoFactorTurnOnOutcome.AlreadyOn)
-        {
-            @* The form was sent twice, and the answer to the first, which showed the recovery codes, may never have been seen. *@
-            <p class="form-done" role="status">@TwoFactorPages.AlreadyOn</p>
-        }
+        <div class="stack">
+            @if (_outcome is TwoFactorTurnOnOutcome.AlreadyOn)
+            {
+                @* The form was sent twice, and the answer to the first, which showed the recovery codes, may never have been seen. *@
+                <p class="form-done" role="status">@TwoFactorPages.AlreadyOn</p>
+            }
 
-        <p>@TwoFactorPages.IsOn(_state?.Since, Times)</p>
+            <section class="panel">
+                <div class="panel-h">
+                    <h2>@TwoFactorPages.Title</h2>
+                    <span class="chip good"><Icon Of="IconName.Check" />@TwoFactorPages.On</span>
+                </div>
 
-        <p>@TwoFactorPages.CodesLeft(_state?.RecoveryCodesLeft ?? 0, TwoFactorRules.RecoveryCodeCount)</p>
+                <div class="kcard">
+                    <div class="kic"><Icon Of="IconName.Lock" /></div>
 
-        <ul>
-            <li><a href="/account/two-factor/recovery-codes">@TwoFactorPages.NewCodesLink</a></li>
-            <li><a href="/account/two-factor/turn-off">@TwoFactorPages.TurnOffTitle</a></li>
-        </ul>
+                    <div>
+                        <div class="fw-5">@TwoFactorPages.IsOn(_state?.Since, Times)</div>
+                        <div class="fine mt-4">@TwoFactorPages.CodesLeft(_state?.RecoveryCodesLeft ?? 0, TwoFactorRules.RecoveryCodeCount)</div>
+
+                        <div class="row mt-8">
+                            <a class="btn btn-sm" href="/account/two-factor/recovery-codes">@TwoFactorPages.NewCodesLink</a>
+                            @* Left to the script of what opens over a page, and to the browser where no script runs: the navigation of the framework would take the link first, and open the page in place of the dialog. *@
+                            <a class="btn btn-sm btn-ghost btn-danger" href="/account/two-factor/turn-off" data-enhance-nav="false" data-modal>@TwoFactorPages.TurnOffTitle</a>
+                        </div>
+                    </div>
+                </div>
+            </section>
+        </div>
         break;
 
     case View.VerifyFirst:
-        <p role="status">@TwoFactorPages.VerifyFirst</p>
-
-        <p><a href="/account">@AccountPages.BackToAccount</a></p>
+        <p class="note warn" role="status">
+            <Icon Of="IconName.Warning" />
+            <span>@TwoFactorPages.VerifyFirst</span>
+        </p>
         break;
 
     default:
-        <p>@TwoFactorPages.Explained</p>
+        <section class="panel">
+            <div class="panel-h">
+                <h2>@TwoFactorPages.Title</h2>
+                <span class="chip">@TwoFactorPages.Off</span>
+            </div>
 
-        @if (_outcome is TwoFactorTurnOnOutcome.KeyNotValid)
-        {
-            <p class="form-error" role="alert">@TwoFactorPages.KeyNotValid</p>
-        }
+            @if (_setup is not null)
+            {
+                <form class="panel-b stack" method="post" @formname="turn-on" @onsubmit="TurnOnAsync">
+                    <AntiforgeryToken />
 
-        @if (_outcome is TwoFactorTurnOnOutcome.TooManyAttempts)
-        {
-            <p class="form-error" role="alert">@AccountPages.TooManyAttempts(Limits.SignIn.Minutes)</p>
-        }
+                    @* The key of this page, encrypted for this account. Nothing is kept until the code is accepted. *@
+                    <input type="hidden" name="SealedKey" value="@_setup.SealedKey" />
 
-        @if (_setup is not null)
-        {
-            <ol>
-                <li>
-                    <p>@TwoFactorPages.Scan</p>
+                    <p class="mw-96">@TwoFactorPages.Explained</p>
 
-                    <AuthenticatorQrCode Text="@_setup.AuthenticatorUri" />
-
-                    <p>@TwoFactorPages.TypeKey</p>
-                    <p><code class="setup-key">@_setup.Key</code></p>
-                </li>
-                <li>
-                    <p>@TwoFactorPages.EnterCode</p>
-                </li>
-            </ol>
-
-            <form method="post" @formname="turn-on" @onsubmit="TurnOnAsync">
-                <AntiforgeryToken />
-
-                @* The key of this page, encrypted for this account. Nothing is kept until the code is accepted. *@
-                <input type="hidden" name="SealedKey" value="@_setup.SealedKey" />
-
-                <div class="field">
-                    <label for="code">@AccountPages.CodeLabel</label>
-                    @* A code is never written back into the page. *@
-                    <input id="code" name="Code" type="text" inputmode="numeric" autocomplete="one-time-code" required
-                           aria-invalid="@PageFields.Invalid(_outcome is TwoFactorTurnOnOutcome.WrongCode)"
-                           aria-describedby="@PageFields.ErrorOf("code", _outcome is TwoFactorTurnOnOutcome.WrongCode)"
-                           autofocus="@(_outcome is TwoFactorTurnOnOutcome.WrongCode)" />
-                    @if (_outcome is TwoFactorTurnOnOutcome.WrongCode)
+                    @if (_outcome is TwoFactorTurnOnOutcome.KeyNotValid)
                     {
-                        <p id="code-error" class="field-error">@TwoFactorPages.WrongCode</p>
+                        <p class="form-error" role="alert">@TwoFactorPages.KeyNotValid</p>
                     }
-                </div>
 
-                <div class="field">
-                    <label for="password">@AccountPages.YourPasswordLabel</label>
-                    @* The password is never written back into the page. *@
-                    <input id="password" name="Password" type="password" autocomplete="current-password" required
-                           aria-invalid="@PageFields.Invalid(_outcome is TwoFactorTurnOnOutcome.WrongPassword)"
-                           aria-describedby="@PageFields.ErrorOf("password", _outcome is TwoFactorTurnOnOutcome.WrongPassword)"
-                           autofocus="@(_outcome is TwoFactorTurnOnOutcome.WrongPassword)" />
-                    @if (_outcome is TwoFactorTurnOnOutcome.WrongPassword)
+                    @if (_outcome is TwoFactorTurnOnOutcome.TooManyAttempts)
                     {
-                        <p id="password-error" class="field-error">@AccountPages.NotYourPassword</p>
+                        <p class="form-error" role="alert">@AccountPages.TooManyAttempts(Limits.SignIn.Minutes)</p>
                     }
-                </div>
 
-                <p>@TwoFactorPages.SignsOut</p>
+                    <div class="row ai-s g-16">
+                        <AuthenticatorQrCode Text="@_setup.AuthenticatorUri" />
 
-                <button type="submit">@TwoFactorPages.TurnOn</button>
-            </form>
-        }
+                        <div class="stack g-10 mw-60">
+                            <p>@TwoFactorPages.Scan</p>
+                            <p>@TwoFactorPages.TypeKey</p>
+                            <p><code class="setup-key">@_setup.Key</code></p>
+                            <p>@TwoFactorPages.EnterCode</p>
+                        </div>
+                    </div>
+
+                    <div class="form-grid narrow">
+                        <div class="fld">
+                            <label for="code">@AccountPages.CodeLabel</label>
+                            @* A code is never written back into the page. *@
+                            <input class="in" id="code" name="Code" type="text" inputmode="numeric" autocomplete="one-time-code" required
+                                   aria-invalid="@PageFields.Invalid(_outcome is TwoFactorTurnOnOutcome.WrongCode)"
+                                   aria-describedby="@PageFields.ErrorOf("code", _outcome is TwoFactorTurnOnOutcome.WrongCode)"
+                                   autofocus="@(_outcome is TwoFactorTurnOnOutcome.WrongCode)" />
+                            @if (_outcome is TwoFactorTurnOnOutcome.WrongCode)
+                            {
+                                <p id="code-error" class="field-error">@TwoFactorPages.WrongCode</p>
+                            }
+                        </div>
+
+                        <div class="fld">
+                            <label for="password">@AccountPages.YourPasswordLabel</label>
+                            @* The password is never written back into the page. *@
+                            <input class="in" id="password" name="Password" type="password" autocomplete="current-password" required
+                                   aria-invalid="@PageFields.Invalid(_outcome is TwoFactorTurnOnOutcome.WrongPassword)"
+                                   aria-describedby="@PageFields.ErrorOf("password", _outcome is TwoFactorTurnOnOutcome.WrongPassword)"
+                                   autofocus="@(_outcome is TwoFactorTurnOnOutcome.WrongPassword)" />
+                            @if (_outcome is TwoFactorTurnOnOutcome.WrongPassword)
+                            {
+                                <p id="password-error" class="field-error">@AccountPages.NotYourPassword</p>
+                            }
+                        </div>
+                    </div>
+
+                    <p class="fine">@TwoFactorPages.SignsOut</p>
+
+                    <div class="row">
+                        <button class="btn btn-primary" type="submit">@TwoFactorPages.TurnOn</button>
+                    </div>
+                </form>
+            }
+        </section>
         break;
 }
 

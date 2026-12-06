@@ -1,0 +1,63 @@
+@using Ecnanib.Accounts
+@using Ecnanib.WebUi.Pages.Account
+@using Ecnanib.WebUi.Themes
+
+@*
+    The button of the bar that changes the theme (FR-THM-1): from as the device is set, to
+    light, to dark, and round again. It shows the theme that the pages are in now, and its name
+    says it in words. It is a form with one button, posted to an address of its own, so it works
+    on every page and on a page whose scripts have not run: the theme is saved to the account of
+    a user, and on the device of a visitor (FR-THM-3), and the page comes back in it.
+
+    The script of the frame does the same without leaving the page, and has the new theme
+    spread from the button: see shell.js. For that the button holds the drawing of each theme,
+    of which the stylesheet shows the one that is not hidden, and the name that it has in each.
+    The choice among the preferences does the same, with all three to choose from.
+*@
+
+<form method="post" action="@WebUiModule.ThemePath" data-theme-form>
+    <AntiforgeryToken />
+    <input type="hidden" name="@WebUiModule.ReturnField" value="@Here" />
+
+    <button class="btn btn-ic btn-ghost" id="@ButtonId" type="submit" name="@AppearancePages.Field" value="@PageTheme.WordOf(After(_now))"
+            aria-label="@Screens.ThemeButton(_now)" data-now="@PageTheme.WordOf(_now)">
+        @foreach (var theme in Round)
+        {
+            <span data-of="@PageTheme.WordOf(theme)" data-name="@Screens.ThemeButton(theme)" hidden="@(theme != _now)"><Icon Of="@IconOf(theme)" /></span>
+        }
+    </button>
+</form>
+
+@code {
+    /// <summary>The id of the button, which the script of the frame knows it by.</summary>
+    public const string ButtonId = "theme-btn";
+
+    // The themes in the order that the button goes through them.
+    private static readonly Theme[] Round = [Theme.System, Theme.Light, Theme.Dark];
+
+    private Theme _now;
+
+    /// <summary>The address of the page that is open, which the browser comes back to.</summary>
+    [Parameter, EditorRequired]
+    public string Here { get; set; } = WebUiModule.HomePath;
+
+    [CascadingParameter]
+    private HttpContext? HttpContext { get; set; }
+
+    protected override void OnInitialized()
+    {
+        if (HttpContext is { } request)
+        {
+            _now = PageTheme.Of(request);
+        }
+    }
+
+    private static Theme After(Theme theme) => Round[(Array.IndexOf(Round, theme) + 1) % Round.Length];
+
+    private static IconName IconOf(Theme theme) => theme switch
+    {
+        Theme.Light => IconName.Sun,
+        Theme.Dark => IconName.Moon,
+        _ => IconName.Device,
+    };
+}

@@ -33,7 +33,22 @@ public static class BoardSlice
 
         var counted = trades.Where(trade => trade.Trade.Result?.ResultInR is not null).ToList();
 
-        return counted.Count >= board.MinTrades
-            && counted.Select(trade => trade.UserId).Distinct().Count() >= board.MinUsers;
+        return IsShown(counted.Select(trade => trade.UserId).Distinct().Count(), counted.Count, board);
+    }
+
+    /// <summary>
+    /// Whether what contributes to a slice is enough for it to be shown, by how many users and
+    /// how many samples that is. A record counts trades, and a strength score of the board counts
+    /// the samples of its role's measure: scored calls, executed plans, and vetoed plans with a
+    /// result. Both are held to the same two numbers.
+    /// </summary>
+    /// <param name="users">How many users a sample of the slice is of, each counted once.</param>
+    /// <param name="samples">How many samples the slice has.</param>
+    /// <param name="board">The fewest users and samples that must contribute: <c>Experience:Board</c>.</param>
+    public static bool IsShown(int users, int samples, ExperienceBoardSettings board)
+    {
+        ArgumentNullException.ThrowIfNull(board);
+
+        return samples >= board.MinTrades && users >= board.MinUsers;
     }
 }

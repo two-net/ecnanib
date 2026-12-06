@@ -4,7 +4,7 @@ namespace Ecnanib.WebUi.Pages.Account;
 
 /// <summary>
 /// The texts of the two pages of the appearance, in one place (NFR-USA-4): the one among the
-/// settings, where a user chooses the theme of their account, and the one of a visitor, who
+/// preferences, where a user chooses the theme of their account, and the one of a visitor, who
 /// chooses the theme of their device (FR-THM-1, FR-THM-3, FR-UI-2). See docs/themes.md. The page
 /// of a user also takes how much of the pages moves (FR-ANI-4), see docs/motion.md, and the time
 /// zone that the pages write a time in (NFR-USA-3), see docs/times.md.
@@ -14,25 +14,16 @@ public static class AppearancePages
     /// <summary>The heading of the page of a visitor. The page of a user is named by its screen.</summary>
     public static string Title => "Appearance";
 
-    /// <summary>The name of the form that saves the choice, on either page.</summary>
-    public const string Form = "theme";
-
-    /// <summary>The name of the field of that form that says which theme was chosen.</summary>
+    /// <summary>
+    /// The name of the field that says which theme was chosen: of the choice on either page, and
+    /// of the button of the bar. The three are sent to one address: see <c>WebUiModule.ThemePath</c>.
+    /// </summary>
     public const string Field = "Theme";
 
-    /// <summary>What the choices are a choice of.</summary>
+    /// <summary>What the choices are a choice of: the heading over them, and their name as a screen reader says it.</summary>
     public static string Legend => "Theme";
 
-    /// <summary>The button that saves the theme. Each of the two buttons of the page says what it saves (NFR-USA-1).</summary>
-    public static string Save => "Save the theme";
-
-    /// <summary>The button that saves how much of the pages moves.</summary>
-    public static string SaveMotion => "Save the animation";
-
-    /// <summary>What a form is told that names no theme.</summary>
-    public static string ChooseOne => "Choose System, Dark, or Light.";
-
-    /// <summary>What a user is told about where their choice holds.</summary>
+    /// <summary>What a user is told about where their choices hold.</summary>
     public static string SavedToAccount =>
         "Your choice is saved to your account, and the pages look that way on every device you sign in on.";
 
@@ -42,7 +33,7 @@ public static class AppearancePages
         "which the pages then follow on every device you sign in on.";
 
     /// <summary>The themes, in the order that a page offers them: the one of a new user first.</summary>
-    public static readonly IReadOnlyList<Theme> Choices = [Theme.System, Theme.Dark, Theme.Light];
+    public static readonly IReadOnlyList<Theme> Choices = [Theme.System, Theme.Light, Theme.Dark];
 
     /// <summary>What a theme is called.</summary>
     public static string NameOf(Theme theme) => theme switch
@@ -52,12 +43,28 @@ public static class AppearancePages
         _ => "System",
     };
 
-    /// <summary>What choosing a theme means.</summary>
-    public static string Explain(Theme theme) => theme switch
+    /// <summary>
+    /// What the page says under the choice while the pages are as the device is set, before a
+    /// script has said which of the two that is: the server is never told it.
+    /// </summary>
+    public static string FollowsDevice => "System follows your device and switches with it.";
+
+    /// <summary>The same, with which of the two the device is set to now. The script of the frame shows the one that holds.</summary>
+    /// <param name="dark">Whether the device is set to dark.</param>
+    public static string FollowsDeviceNow(bool dark) =>
+        dark
+            ? "System follows your device and switches with it. Right now that is dark."
+            : "System follows your device and switches with it. Right now that is light.";
+
+    /// <summary>What the page says under the choice while a theme is chosen whatever the device is set to, with where that holds.</summary>
+    /// <param name="theme">The theme that is chosen: dark or light.</param>
+    /// <param name="ofAccount">Whether the choice is of an account, which holds on every device, and not of the device of a visitor.</param>
+    public static string Always(Theme theme, bool ofAccount) => (theme, ofAccount) switch
     {
-        Theme.Dark => "The pages are dark, whatever your device is set to.",
-        Theme.Light => "The pages are light, whatever your device is set to.",
-        _ => "The pages are light or dark as your device is set, and change when its setting does.",
+        (Theme.Dark, true) => "Always dark on every device you sign in on. Your choice is saved.",
+        (Theme.Dark, false) => "Always dark in this browser. Your choice is saved.",
+        (_, true) => "Always light on every device you sign in on. Your choice is saved.",
+        _ => "Always light in this browser. Your choice is saved.",
     };
 
     /// <summary>What the page of the account says of the theme that is stored with it.</summary>
@@ -70,32 +77,78 @@ public static class AppearancePages
     /// <summary>The name of the field of that form that says what was chosen.</summary>
     public const string MotionField = "Motion";
 
-    /// <summary>What those choices are a choice of.</summary>
-    public static string MotionLegend => "Animation";
+    /// <summary>What those choices are a choice of: the heading over them, and their name as a screen reader says it.</summary>
+    public static string MotionLegend => "Motion";
 
     /// <summary>What a form is told that names no such choice.</summary>
-    public static string ChooseMotion => "Choose System or Reduced.";
+    public static string ChooseMotion => "Choose System, Reduced, or Full.";
 
     /// <summary>The choices, in the order that the page offers them: the one of a new user first.</summary>
-    public static readonly IReadOnlyList<Motion> MotionChoices = [Motion.System, Motion.Reduced];
+    public static readonly IReadOnlyList<Motion> MotionChoices = [Motion.System, Motion.Reduced, Motion.Full];
 
     /// <summary>What a choice of how much moves is called.</summary>
     public static string NameOf(Motion motion) => motion switch
     {
         Motion.Reduced => "Reduced",
+        Motion.Full => "Full",
         _ => "System",
     };
 
-    /// <summary>What choosing it means.</summary>
+    /// <summary>
+    /// What the page says under the choice while the pages move as the device asks, before a
+    /// script has said what the device asks: the server is never told it.
+    /// </summary>
+    public static string MotionFollowsDevice => "System follows your device.";
+
+    /// <summary>The same, with what the device asks now. The script of the frame shows the one that holds.</summary>
+    /// <param name="reduced">Whether the device asks for reduced motion.</param>
+    public static string MotionFollowsDeviceNow(bool reduced) =>
+        reduced
+            ? "System follows your device, which asks for reduced motion."
+            : "System follows your device, which allows motion.";
+
+    /// <summary>What the page says under the choice while its user chose how much moves, whatever the device asks.</summary>
+    /// <param name="motion">What is chosen: reduced, or in full.</param>
     public static string Explain(Motion motion) => motion switch
     {
-        Motion.Reduced => "A change shows at once and nothing moves by itself, whatever your device asks for.",
-        _ => "The pages move as they change, unless your device asks for reduced motion.",
+        Motion.Full => "Animation plays in full, even if the device asks for less.",
+        _ => "Non-essential animation is replaced by instant changes.",
     };
 
     /// <summary>What the page of the account says of the choice that is stored with it.</summary>
     public static string Stored(Motion motion) =>
-        $"Animation: {NameOf(motion)}. Your choice is stored with your account, and is in a download.";
+        $"Motion: {NameOf(motion)}. Your choice is stored with your account, and is in a download.";
+
+    /// <summary>
+    /// What the ticket under that choice is: an example, which shows how a stamp lands with what
+    /// is chosen. It is of no agent, and its figures are of no market.
+    /// </summary>
+    public static string SampleTicket => "Sample ticket";
+
+    /// <summary>What the example ticket is for, as a ticket of an agent says it: to open a long position.</summary>
+    public static string SampleSide => "OPEN LONG";
+
+    /// <summary>
+    /// The figures of the example ticket, each after what a ticket calls it: the entry, the stop
+    /// loss, the take profit, and the share of the capital that is at risk.
+    /// </summary>
+    public static IReadOnlyList<(string Label, string Figure)> SampleFigures =>
+        [("ENT", "64,210.5"), ("SL", "63,880.0"), ("TP", "64,870.0"), ("RISK", "2.0%")];
+
+    /// <summary>The button that stamps the example ticket, once for each press.</summary>
+    public static string StampIt => "Stamp it";
+
+    /// <summary>The first stamp that the button sets on the example ticket: what the risk checks say of a plan that passes.</summary>
+    public static string StampApproved => "Approved";
+
+    /// <summary>The second: what they say of a plan whose size was reduced.</summary>
+    public static string StampReduced => "Reduced";
+
+    /// <summary>The third: what they say of a plan that was refused.</summary>
+    public static string StampVetoed => "Vetoed";
+
+    /// <summary>The fourth: what is said of an order that the exchange filled.</summary>
+    public static string StampFilled => "Filled";
 
     /// <summary>The name of the form that saves the time zone that the pages write a time in.</summary>
     public const string TimeForm = "times";
@@ -103,11 +156,8 @@ public static class AppearancePages
     /// <summary>The name of the field of that form that says what was chosen.</summary>
     public const string TimeField = "Times";
 
-    /// <summary>What those choices are a choice of.</summary>
+    /// <summary>What those choices are a choice of: the heading over them, and their name as a screen reader says it.</summary>
     public static string TimeLegend => "Time zone";
-
-    /// <summary>The button that saves the time zone.</summary>
-    public static string SaveTime => "Save the time zone";
 
     /// <summary>What a form is told that names no such choice.</summary>
     public static string ChooseTime => "Choose This device or UTC.";
@@ -122,7 +172,7 @@ public static class AppearancePages
         _ => "This device",
     };
 
-    /// <summary>What choosing it means.</summary>
+    /// <summary>What choosing it means, which the page says under the choice of the one that is chosen.</summary>
     public static string Explain(TimeDisplay display) => display switch
     {
         TimeDisplay.Utc =>
@@ -146,7 +196,7 @@ public static class AppearancePages
     /// for a user who chose the device, and how the device comes to say one.
     /// </summary>
     public static string DeviceSaysNone =>
-        "This device has said no time zone yet, so its times are in UTC. It says one when you save this choice here, or " +
+        "This device has said no time zone yet, so its times are in UTC. It says one when you choose This device here, or " +
         "sign in again.";
 
     /// <summary>What the page of the account says of the choice that is stored with it.</summary>

@@ -6,6 +6,7 @@ using Ecnanib.Platform.Availability;
 using Ecnanib.Platform.BackgroundWork;
 using Ecnanib.Platform.Performance;
 using Ecnanib.Platform.Persistence;
+using Ecnanib.Platform.Settings;
 
 namespace Ecnanib.WebUi.Pages.Operator;
 
@@ -15,7 +16,9 @@ namespace Ecnanib.WebUi.Pages.Operator;
 /// the use of the request limits of Binance, the drift of the clock, the sizes of the tables,
 /// and the rates of errors (FR-OPS-2), and with them where the calls to the AI providers are
 /// paused and where Binance is out (NFR-REL-4), how available the service was (NFR-REL-1), and
-/// how long its screens took to answer (NFR-PRF-1). What frames the screen, and the pages that it leads to, have their texts in
+/// how long its screens took to answer (NFR-PRF-1). Before them the screen says whether the
+/// global halt is on (FR-OPS-3), and the readings that matter first, each as a tile. What
+/// frames the screen, and the pages that it leads to, have their texts in
 /// <see cref="OperatorPages"/>.
 /// </summary>
 /// <remarks>
@@ -24,6 +27,21 @@ namespace Ecnanib.WebUi.Pages.Operator;
 /// </remarks>
 public static class OperatorStatusPages
 {
+    /// <summary>The id of the switch of the global halt, which its label names.</summary>
+    public const string HaltSwitchId = "o-halt";
+
+    /// <summary>The id of the heading of the global halt, which names its switch.</summary>
+    public const string HaltHeadingId = "o-halt-h";
+
+    /// <summary>The id of the word that says whether the global halt is on, which names its switch with the heading.</summary>
+    public const string HaltStateId = "o-halt-t";
+
+    /// <summary>The id of what the global halt does, which describes its switch.</summary>
+    public const string HaltExplainedId = "o-halt-x";
+
+    /// <summary>What names the switch of the global halt: its heading, and the word of its state.</summary>
+    public const string HaltNamedBy = HaltHeadingId + " " + HaltStateId;
+
     /// <summary>The id of the heading of the availability, which names its table.</summary>
     public const string AvailabilityId = "status-availability";
 
@@ -79,6 +97,172 @@ public static class OperatorStatusPages
 
     /// <summary>A count, with its thousands apart.</summary>
     public static string Count(long count) => count.ToString("N0", CultureInfo.InvariantCulture);
+
+    /// <summary>What the global halt does, and that a switch of it is recorded, beside its switch.</summary>
+    public static string HaltExplained =>
+        "While it is on, no agent opens a new position. Open positions stay managed and protected. " +
+        "Every change is recorded in the audit trail.";
+
+    /// <summary>Whether the global halt is on, as the word beside its switch.</summary>
+    public static string HaltState(bool on) => on ? "On" : "Off";
+
+    /// <summary>
+    /// The text of the link to the page that switches the global halt, for a browser that runs
+    /// no script: where scripts run, the switch opens that page itself.
+    /// </summary>
+    public static string ChangeHalt => "Change the global halt";
+
+    /// <summary>
+    /// Whether the scheduler is healthy, as its tile says it: no job is overdue, and the latest
+    /// run of no job of this version failed.
+    /// </summary>
+    public static bool IsHealthy(IReadOnlyList<BackgroundJobStatus> jobs)
+    {
+        ArgumentNullException.ThrowIfNull(jobs);
+
+        return Overdue(jobs) == 0 && Failed(jobs) == 0;
+    }
+
+    /// <summary>The health of the scheduler in a few words, on its tile: that it is healthy, or what is wrong.</summary>
+    public static string SchedulerState(IReadOnlyList<BackgroundJobStatus> jobs)
+    {
+        ArgumentNullException.ThrowIfNull(jobs);
+
+        return (Overdue(jobs), Failed(jobs)) switch
+        {
+            (0, 0) => "Healthy",
+            (1, 0) => "1 job overdue",
+            (var overdue, 0) => $"{Count(overdue)} jobs overdue",
+            (0, 1) => "1 job failed",
+            (0, var failed) => $"{Count(failed)} jobs failed",
+            var (overdue, failed) => $"{Count(overdue)} overdue, {Count(failed)} failed",
+        };
+    }
+
+    /// <summary>Where the scheduler runs, under its health.</summary>
+    public static string SchedulerInOneProcess => "Candle closes and cycles run in one process";
+
+    /// <summary>The label of the tile of the cycles that run now.</summary>
+    public static string CyclesTile => "Cycles in progress";
+
+    /// <summary>
+    /// Under the cycles that run: how many agents run cycles, of every user, and how many cycles
+    /// of the close that is under way still wait for their candles or for a place.
+    /// </summary>
+    /// <param name="agents">The agents that run cycles now, as a number alone.</param>
+    /// <param name="load">The cycles of the close that the instance runs now, or null when it runs none.</param>
+    public static string CyclesExplained(int agents, CycleLoad? load)
+    {
+        var running = agents switch
+        {
+            0 => "No agent running",
+            1 => "1 agent running",
+            _ => $"{Count(agents)} agents running",
+        };
+
+        return (load?.AwaitingCandles + load?.Queued) switch
+        {
+            null or 0 => running,
+            1 => $"{running}, 1 cycle queued",
+            var queued => $"{running}, {Count(queued.Value)} cycles queued",
+        };
+    }
+
+    /// <summary>The label of the tile of the request limits of Binance.</summary>
+    public static string BudgetTile => "Binance request budget";
+
+    /// <summary>
+    /// The largest share that the service has used of what it allows itself of a request limit of
+    /// Binance, in percent: the limit that is nearest to being used up. Nothing, where no limit is counted.
+    /// </summary>
+    public static decimal BudgetPercent(IReadOnlyList<ExchangeLimitUsage> limits)
+    {
+        ArgumentNullException.ThrowIfNull(limits);
+
+        return limits.Where(limit => limit.Allowed > 0).Select(limit => limit.Used * 100m / limit.Allowed).DefaultIfEmpty(0m).Max();
+    }
+
+    /// <summary>How much of the request limit that is nearest to being used up is used, on its tile.</summary>
+    public static string Budget(IReadOnlyList<ExchangeLimitUsage> limits) =>
+        $"{BudgetPercent(limits).ToString("0", CultureInfo.InvariantCulture)}% of the limit";
+
+    /// <summary>Whose the request limits are, under their use.</summary>
+    public static string BudgetExplained => "Limits are per IP address, shared by all users";
+
+    /// <summary>The label of the tile of the drift of the clock.</summary>
+    public static string DriftTile => "Clock drift";
+
+    /// <summary>
+    /// How far the clock of the service is from the clock of Binance that it is furthest from,
+    /// whichever way, in whole milliseconds, or that this is not known when no clock was read.
+    /// </summary>
+    public static string LargestDrift(IReadOnlyList<ExchangeClockDrift> clocks)
+    {
+        ArgumentNullException.ThrowIfNull(clocks);
+
+        var drifts = clocks.Where(clock => clock.Drift is not null).Select(clock => clock.Drift!.Value.Duration()).ToList();
+
+        return drifts.Count == 0 ? NotKnown : WholeMilliseconds(drifts.Max());
+    }
+
+    /// <summary>
+    /// How far the clock of the service may be from a clock of Binance, as the configuration
+    /// file sets it, under the drift: Binance refuses a signed request whose time is further off.
+    /// </summary>
+    public static string ToleranceExplained(IReadOnlyList<ExchangeClockDrift> clocks)
+    {
+        ArgumentNullException.ThrowIfNull(clocks);
+
+        return clocks.Count == 0
+            ? "No clock of Binance is read"
+            : $"Tolerance {WholeMilliseconds(clocks.Min(clock => clock.Tolerance))} for signed requests";
+    }
+
+    /// <summary>The label of the tile of the calls of the roles that failed.</summary>
+    public static string RoleCallsTile => "Role calls that failed";
+
+    /// <summary>
+    /// The share of the calls of the roles that did not end with a valid result, in percent, or
+    /// that there is no share to say, because no call was made.
+    /// </summary>
+    public static string RoleCallsFailed(RoleCallRate rate)
+    {
+        ArgumentNullException.ThrowIfNull(rate);
+
+        return rate.FailedPercent is { } percent ? percent.ToString("0.0", CultureInfo.InvariantCulture) + "%" : "n/a";
+    }
+
+    /// <summary>Under the share of the calls that failed: how many calls it is of, whose, and over how long.</summary>
+    public static string RoleCallsExplained(RoleCallRate rate)
+    {
+        ArgumentNullException.ThrowIfNull(rate);
+
+        return rate.Calls switch
+        {
+            0 => $"No role was called in the last {Span(rate.Window)}",
+            1 => $"{Count(rate.Failed)} of 1 call of every agent in the last {Span(rate.Window)}",
+            _ => $"{Count(rate.Failed)} of {Count(rate.Calls)} calls of every agent in the last {Span(rate.Window)}",
+        };
+    }
+
+    /// <summary>The jobs that are overdue.</summary>
+    private static int Overdue(IReadOnlyList<BackgroundJobStatus> jobs) => jobs.Count(job => job.Overdue);
+
+    /// <summary>The jobs of this version whose latest run failed. A job of an earlier version runs no more, so its last run says nothing of now.</summary>
+    private static int Failed(IReadOnlyList<BackgroundJobStatus> jobs) =>
+        jobs.Count(job => job is { Schedule: not null, State: BackgroundJobRunState.Failed });
+
+    /// <summary>A short span of time in whole milliseconds, as a tile says it.</summary>
+    private static string WholeMilliseconds(TimeSpan span) =>
+        $"{Math.Round(span.TotalMilliseconds, MidpointRounding.AwayFromZero).ToString("N0", CultureInfo.InvariantCulture)} ms";
+
+    /// <summary>A span of time that something is counted over, as it follows "the last": in hours where it is whole hours.</summary>
+    private static string Span(TimeSpan span) => span switch
+    {
+        _ when span == TimeSpan.FromHours(1) => "hour",
+        _ when span.Ticks % TimeSpan.TicksPerHour == 0 => $"{Count((long)span.TotalHours)} hours",
+        _ => Lasting(span),
+    };
 
     /// <summary>The heading of the availability of the service.</summary>
     public static string AvailabilityHeading => "Availability";
@@ -481,6 +665,73 @@ public static class OperatorStatusPages
         return run is null ? "None yet" : times.At(run.StartedAt);
     }
 
+    /// <summary>The heading of the last catalog sync of each provider on the operator status screen.</summary>
+    public static string CatalogSyncHeading => "Catalog sync";
+
+    /// <summary>The text of the link that leads from the catalog syncs to the model catalog.</summary>
+    public static string OpenCatalog => "Open the catalog";
+
+    /// <summary>The heading of what the latest sync of a provider came to.</summary>
+    public static string LastResultHeading => "Last result";
+
+    /// <summary>The heading of how many models of a provider the catalog holds that the provider still offers.</summary>
+    public static string ModelsHeading => "Models";
+
+    /// <summary>
+    /// What the latest sync of a provider came to, in a sentence: what it changed in the catalog,
+    /// or why it failed, in the word that it was recorded with, and that the catalog is as it was
+    /// (FR-CAT-7). A provider that was never synced has no run.
+    /// </summary>
+    public static string LastResult(CatalogSyncRun? run) => run switch
+    {
+        null => "No run yet",
+        { Result: CatalogSyncResult.Succeeded } => Changes(run),
+        { Failure: CatalogSyncFailure.KeyRefused } => $"Sync failed: the provider refused the key. {CatalogKept}",
+        { Failure: CatalogSyncFailure.TimedOut } => $"Sync failed: the provider did not respond. {CatalogKept}",
+        { Failure: CatalogSyncFailure.NoList } => $"Sync failed: the provider gave no list of its models. {CatalogKept}",
+        { Failure: CatalogSyncFailure.Error } => $"Sync failed: the list could not be stored. The error is in the log. {CatalogKept}",
+        _ => $"Sync failed. {CatalogKept}",
+    };
+
+    /// <summary>Whether the latest sync of a provider failed, which its result is marked for as well as said.</summary>
+    public static bool HasFailed(CatalogSyncRun? run) => run is { Result: not CatalogSyncResult.Succeeded };
+
+    /// <summary>
+    /// Under the result of the latest sync of a provider: when that sync started and why, and
+    /// after one that failed, which sync the catalog still holds. Nothing for a provider that
+    /// was never synced.
+    /// </summary>
+    public static string SyncedWhen(ProviderSyncStatus sync, PageTimes times)
+    {
+        ArgumentNullException.ThrowIfNull(sync);
+        ArgumentNullException.ThrowIfNull(times);
+
+        return sync switch
+        {
+            { Latest: null } => string.Empty,
+            { Latest: { Result: CatalogSyncResult.Succeeded } latest } => Sync(latest, times),
+            { Latest: { } latest, LatestSucceeded: { } succeeded } =>
+                $"{Sync(latest, times)}. The catalog holds the sync of {times.At(succeeded.StartedAt)}.",
+            { Latest: { } latest } => $"{Sync(latest, times)}. No sync has succeeded yet.",
+        };
+    }
+
+    /// <summary>What a sync that failed left of the catalog.</summary>
+    private static string CatalogKept => "The existing catalog was kept.";
+
+    /// <summary>What a sync that succeeded changed in the catalog of its provider, or that it changed nothing.</summary>
+    private static string Changes(CatalogSyncRun run)
+    {
+        string[] parts =
+        [
+            run.Added switch { 0 => string.Empty, 1 => "1 model added", var added => $"{Count(added)} models added" },
+            run.Changed switch { 0 => string.Empty, 1 => "1 model changed", var changed => $"{Count(changed)} models changed" },
+            run.Unavailable switch { 0 => string.Empty, 1 => "1 model became unavailable", var gone => $"{Count(gone)} models became unavailable" },
+        ];
+
+        return parts.Any(part => part.Length > 0) ? string.Join(", ", parts.Where(part => part.Length > 0)) : "No changes";
+    }
+
     /// <summary>The heading of the calls to the AI providers.</summary>
     public static string CallsHeading => "Calls to the AI providers";
 
@@ -701,11 +952,18 @@ public static class OperatorStatusPages
     }
 
     /// <summary>The heading of the sizes of the tables.</summary>
-    public static string TablesHeading => "Tables";
+    public static string TablesHeading => "Table sizes";
 
-    /// <summary>What the table of the sizes holds.</summary>
+    /// <summary>That the tables are whole, beside their heading: none is split into partitions (NFR-DAT-4).</summary>
+    public static string NotPartitioned => "No table is partitioned";
+
+    /// <summary>
+    /// What the table of the sizes holds: that the rows are an estimate and no count, and what
+    /// the retention of a table says.
+    /// </summary>
     public static string TablesExplained =>
-        "What each table of the database takes on disk, with its indexes, the largest first.";
+        "What each table of the database takes on disk, with its indexes, the largest first. The rows are what the database " +
+        "estimates, and no count. The retention is how long the scheduled jobs keep a row: a table that is kept is cleared by none of them.";
 
     /// <summary>What the tables take together.</summary>
     public static string TotalSize(IReadOnlyList<TableSize> tables)
@@ -723,6 +981,41 @@ public static class OperatorStatusPages
 
     /// <summary>The heading of what a table takes on disk.</summary>
     public static string SizeHeading => "Size";
+
+    /// <summary>The heading of how many rows the database estimates that a table holds.</summary>
+    public static string RowsHeading => "Rows";
+
+    /// <summary>The heading of how long the rows of a table are kept.</summary>
+    public static string RetentionHeading => "Retention";
+
+    /// <summary>How many rows the database estimates that a table holds, or that no estimate was read.</summary>
+    public static string Rows(long? rows) => rows is { } estimated ? Count(estimated) : NotKnown;
+
+    /// <summary>
+    /// How long the rows of a table are kept, by the table as the database names it (NFR-DAT-5):
+    /// the days of the configuration file for what a role answered, the record of a cycle with
+    /// what hangs on it, a notification, and an event of the audit trail, and one row of a day
+    /// for the equity over time. No job deletes from any other table. See docs/retention.md.
+    /// </summary>
+    /// <param name="table">The table, as the database names it.</param>
+    /// <param name="kept">How many days each kind of record is kept, as the configuration file says.</param>
+    public static string Retention(string table, RetentionSettings kept)
+    {
+        ArgumentNullException.ThrowIfNull(kept);
+
+        return table switch
+        {
+            // A call of a role goes with its cycle when the cycles are kept for fewer days than the calls.
+            "role_outputs" => Days(Math.Min(kept.TranscriptDays, kept.DecisionDays)),
+            "decision_cycles" or "risk_checks" or "risk_check_rules" or "analyst_calls" or "shadow_trades" => Days(kept.DecisionDays),
+            "notifications" => Days(kept.NotificationDays),
+            "audit_events" => Days(kept.AuditDays),
+            "equity_snapshots" => $"One a day after {Days(EquityThinning.AfterDays)}",
+            _ => "Kept",
+        };
+
+        static string Days(int days) => days == 1 ? "1 day" : $"{Count(days)} days";
+    }
 
     /// <summary>A size on disk, in the largest unit that it is at least one of. A unit is 1,024 of the one below it.</summary>
     public static string Size(long bytes)

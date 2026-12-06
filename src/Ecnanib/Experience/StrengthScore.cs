@@ -55,4 +55,19 @@ public static class StrengthScore
     /// <param name="samples">The sample size, n.</param>
     /// <param name="minSamples">The sample size below which a slice has no score: <c>Experience:MinSamples</c>.</param>
     public static bool IsEnough(int samples, int minSamples) => samples >= minSamples;
+
+    /// <summary>
+    /// The strength score of a measure where one is said, and null where none is: for a sample
+    /// below the minimum, and for a measure that cannot be said. It is decided here, in one
+    /// place, for a slice and for a row that is pooled over several (FR-EXP-4).
+    /// </summary>
+    /// <param name="measure">The measure of the role, with its sample size.</param>
+    /// <param name="minSamples">The sample size below which there is no score: <c>Experience:MinSamples</c>.</param>
+    /// <param name="damping">The constant that damps the score: <c>Experience:Damping</c>.</param>
+    public static decimal? OfMeasure(RoleMeasure measure, int minSamples, int damping)
+    {
+        ArgumentNullException.ThrowIfNull(measure);
+
+        return IsEnough(measure.Samples, minSamples) && measure.Value is { } value ? Of(value, measure.Samples, damping) : null;
+    }
 }

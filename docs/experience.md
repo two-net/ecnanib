@@ -6,9 +6,9 @@ A role-specific measure is kept for each role: for the two analysts the share of
 
 After each closed position, the agent's Risk Manager model writes a short lesson: the setup, what was expected, what happened, and one takeaway of at most 60 words (FR-EXP-6). Each Strategist and Risk Manager prompt includes up to 5 recent lessons, taken first from the same agent and then from the user's other agents on the same symbol, market, and timeframe, within a fixed size budget (FR-EXP-7). A user reads all of their lessons, disables or deletes any lesson, and resets an agent's lessons (FR-EXP-8). A disabled or deleted lesson is not recalled into prompts, and lessons are recalled only from the same user's agents.
 
-A platform-wide board shows the same track record aggregated across all users. A slice is shown only when at least 5 users and 50 trades contribute. It exposes no user identity, balance, or individual trade, and users can opt out of contributing (FR-EXP-10).
+A platform-wide board shows the same track record aggregated across all users. A slice is shown only when at least 5 users and 50 trades contribute. It exposes no user identity, balance, or individual trade, and users can opt out of contributing (FR-EXP-10). The board is the scope "Platform" of the experience screen, beside the scope of the user's own agents. In either scope the screen shows the recommended team of an agent, which one press applies (FR-TEAM-4).
 
-A track record is of one user: of the closed trades of that user's agents. It is worked out from the recorded results of the closed positions each time it is asked for, and nothing of it is stored. A strength score is worked out in the same way, and no aggregate is stored either. The board is worked out in the same way too, from the closed trades of every user who has not left it. What Experience stores is what later candles are to say something of: the calls of the analysts and the shadow trades of the vetoed plans, each of which a job gives its outcome. And the lessons, each of which a job of the Decision Engine has written. And who left the board, which is each user's own choice.
+A track record is of one user: of the closed trades of that user's agents. It is worked out from the recorded results of the closed positions each time it is asked for, and nothing of it is stored. A strength score is worked out in the same way, and no aggregate is stored either. The board is worked out in the same way too, from the closed trades of every user who has not left it, and so are the strength scores of the board, from the calls and the plans of those users. What Experience stores is what later candles are to say something of: the calls of the analysts and the shadow trades of the vetoed plans, each of which a job gives its outcome. And the lessons, each of which a job of the Decision Engine has written. And who left the board, which is each user's own choice.
 
 The code is in `src/Ecnanib/Experience`, what hands it the trades in `src/Ecnanib/DecisionEngine/ClosedPositions.cs`, what leaves it the calls and the vetoed plans of a cycle in `src/Ecnanib/DecisionEngine/CycleExperience.cs`, and the screens in `src/Ecnanib/WebUi/Pages/Experience`. What has a lesson written is in `LessonWriting.cs` and `LessonRuns.cs` of `src/Ecnanib/DecisionEngine`, and what hands a cycle its lessons in `RecalledLessons.cs` there. The rules below are enforced by tests in `tests/Ecnanib.Tests/Experience`, and in `ClosedPositionTests.cs`, `CycleExperienceTests.cs`, `LessonWritingJobTests.cs`, `LessonPromptTests.cs`, and `CycleLessonTests.cs` of `tests/Ecnanib.Tests/DecisionEngine`.
 
@@ -89,13 +89,13 @@ A `TrackRecordFilter` is a role, a market, a timeframe, a mode, and a period. Wh
 
 | Rule | Detail |
 |---|---|
-| **A record is of one mode.** | Nothing is added up over Demo and Live (FR-BIN-11). The filter has a choice of Demo and one of Live, and none of both. |
-| **Where no mode is chosen, Live is used where there is enough, and otherwise Demo** (FR-EXP-9). | `ExperienceBasis.Choose` says which: Live when it has at least `Experience:MinSamples` samples, and Demo otherwise, also when neither has. It says whether the mode that it chose has enough. |
-| **It says which was used.** | A view says its mode, whether the mode was chosen by the rule or asked for, and how many trades it would count in each. A screen shows the mode as a badge, says why it is that one, and leads to the other. |
+| **A record is of one mode.** | Nothing is added up over Demo and Live (FR-BIN-11). The experience screen has a segment of Demo and Live, the filter of the page of a model a choice of each, and neither has one of both. |
+| **Where no mode is chosen, Live is used where there is enough, and otherwise Demo** (FR-EXP-9). | `ExperienceBasis.Choose` says which: Live when it has at least `Experience:MinSamples` samples, and Demo otherwise, also when neither has. It says whether the mode that it chose has enough. The page of a model leaves the choice to the rule. The experience screen always names its mode, which is Demo unless its address asks for Live: see "The experience screen". |
+| **It says which was used.** | A view says its mode, whether the mode was chosen by the rule or asked for, and how many trades it would count in each. The page of a model shows the mode as a badge, says why it is that one, and leads to the other. |
 | **What is enough is counted for the view,** and not for a row. | The trades that the view would count in a mode, under its other choices: its role, its market, its timeframe, and its period. A trade that is in no measure is no sample. |
 | **The rule takes sample sizes, and not trades.** | So that whatever counts something else than trades goes by the same rule: the measures of the roles do (FR-EXP-3). |
 
-What recommends a team goes by the same rule, with the sample sizes of the slices that it recommends from, which `IRoleStrengths` answers for each mode: `RoleRecommendations` of Agents chooses the mode for each model, from the samples of its slice in Live and in Demo, and says which it used (FR-TEAM-4). See "The strength score", and "Role by strength" in [agents.md](agents.md).
+What recommends a team goes by the same rule, with the sample sizes of the slices that it recommends from, which `IRoleStrengths` answers for each mode, or `IBoardStrengths` where the team is recommended from the board: `RoleRecommendations` of Agents chooses the mode for each model, from the samples of its slice in Live and in Demo, and says which it used (FR-TEAM-4). See "The strength score", and "Role by strength" in [agents.md](agents.md).
 
 ## The platform-wide board
 
@@ -119,7 +119,7 @@ A `BoardView` is the records of the providers and of the models in one mode, as 
 | **A slice that is not shown is in no answer.** | It is not worked out, it has no row, and nothing says how many trades it would count, or that there is one. |
 | **An answer names no user.** | A `BoardView` holds no user, no agent, no position, no symbol, and no amount of money: the measures are in R, and the one id in it is that of a model of the catalog. `BoardRecordsTests` reads the types of the answer for it. |
 | **A record is of one mode.** | Nothing is added up over Demo and Live (FR-BIN-11). Trades that are enough only when both modes are counted together show nothing. |
-| **Where no mode is chosen, Live is used where it has a record to show, and otherwise Demo** (FR-EXP-9). | What is enough for the board is one record that may be shown: `ExperienceBasis.Choose` is asked with how many providers each mode shows, and with 1 as the minimum. The trades of a model are among those of its provider, so a mode with no provider to show has no model to show either. The choice says nothing that asking for each mode does not say. The view says its mode and whether the rule chose it, and no number of trades. |
+| **Where no mode is chosen, Live is used where it has a record to show, and otherwise Demo** (FR-EXP-9). | What is enough for the board is one record that may be shown: `ExperienceBasis.Choose` is asked with how many providers each mode shows, and with 1 as the minimum. The trades of a model are among those of its provider, so a mode with no provider to show has no model to show either. The choice says nothing that asking for each mode does not say. The view says its mode and whether the rule chose it, and no number of trades. The experience screen always asks for a mode, which is Demo unless its address asks for Live, so nothing is shown there by this choice. |
 | **Nothing of it is stored.** | It is worked out from the positions each time it is asked for, as the record of a user is. So a user who leaves the board is in no record from the next time on, and neither are the trades of an agent or of an account that is deleted. See "Not built yet". |
 | **The rows are in the order of the providers' codes, and then of the identifiers.** | Never in the order of a result: the board ranks nothing. |
 
@@ -140,8 +140,8 @@ public sealed record ContributedTrade(Guid UserId, ClosedTrade Trade);
 
 | Rule | Detail |
 |---|---|
-| **It is a question of its own.** | `IClosedTrades` answers with the trades of one user, and never with more. What reads across users has another name, so that nothing which asks for the trades of a user comes by those of another. Only `BoardRecords` asks it. |
-| **It is not asked for by owner.** | It is the one read for a page that is not: see "What is not asked for by owner" in [ownership.md](ownership.md). It says whose each trade is, by id, because the board counts the users of a slice. The id is in no answer of the board. |
+| **It is a question of its own.** | `IClosedTrades` answers with the trades of one user, and never with more. What reads across users has another name, so that nothing which asks for the trades of a user comes by those of another. Only the board asks it: `BoardRecords` for its records, and `BoardStrengths` for the plans that were executed. See "The strength scores of the board". |
+| **It is not asked for by owner.** | It is one of the two reads for a page that are not, with the samples of the strength scores of the board: see "What is not asked for by owner" in [ownership.md](ownership.md). It says whose each trade is, by id, because the board counts the users of a slice. The id is in no answer of the board. |
 | **A user who left the board is left out where the positions are read.** | The question leaves out the positions of every user who has a row of `board_opt_outs`, in the database. So a trade of such a user is handed to nothing. |
 | **Only a closed position with a result in R is read.** | The board counts no other, and says nothing of one: it has no note of the trades that wait for their result. |
 | **It is read as it was at one moment,** with who left the board. | One snapshot, as for the trades of a user. A user who leaves while it reads is in all of the answer, or in none of it. |
@@ -217,12 +217,14 @@ public interface IRoleStrengths
 
     Task<RoleStrengthView> OfModelAsync(
         Guid userId, Guid modelId, TrackRecordFilter filter, TradingMode mode, CancellationToken cancellationToken);
+
+    // And the rows that are pooled over markets and timeframes: see below.
 }
 ```
 
 | Rule | Detail |
 |---|---|
-| **A slice is of one model, one role, one market, and one timeframe.** | Nothing is added up over two of any of them. A model that was the Market Analyst of an agent on Spot on the hour and of one on Futures on 4 hours has two slices. |
+| **A slice is of one model, one role, one market, and one timeframe.** | Nothing is added up over two of any of them in a slice. A model that was the Market Analyst of an agent on Spot on the hour and of one on Futures on 4 hours has two slices. A row that adds them up is another thing, and says so: see "Pooled over markets and timeframes". |
 | **It takes its mode, and chooses none.** | A slice is of one mode. A screen hands over the mode that it shows, which its track records say. What recommends from the scores asks for each mode, and goes by `ExperienceBasis.Choose` with the sample sizes of the slices: Agents does, for the form of an agent and for the automatic reassignment of its roles (FR-TEAM-4, FR-TEAM-10). The mode of the filter is not gone by. |
 | **The filter chooses among the slices.** | A role, a market, and a timeframe each leave the other slices out. `OfModelAsync` answers every role of one model, and does not go by the role of the filter. |
 | **A period counts a sample by when it happened.** | A call and a vetoed plan by the close of the candle of their cycle, and an executed plan by when its position was closed, as a track record does. |
@@ -230,6 +232,64 @@ public interface IRoleStrengths
 | **The slices are in the order of the providers' codes, the identifiers, the roles, the markets, and the timeframes.** | Never in the order of a score: the screens rank nothing. |
 | **No aggregate is stored.** | The calls are counted by the database, by slice and outcome, because an agent of a short timeframe makes one every quarter hour. The trades and the shadow trades are handed over as they are. |
 | **What is left out is counted.** | The calls that are not scored yet, the calls that could not be scored, the shadow trades that have not ended, and the ones that ended with no result. A screen says each. |
+
+### Pooled over markets and timeframes
+
+A strength score is per model, role, market, and timeframe (FR-EXP-4). One row for a model in a role, with no market or no timeframe chosen, is something else: the same measure and the same formula, over every market, every timeframe, or both. **That row is an extension of the specification, and is labelled as one wherever it is shown.** `IRoleStrengths.OfRoleAsync` answers it for a user, as a `ModelStrength`: the model, the role, the measure with its sample, whether the sample is enough, and the score.
+
+```csharp
+Task<IReadOnlyList<ModelStrength>> OfRoleAsync(
+    Guid userId, Role role, Market? market, Timeframe? timeframe, TradingMode mode, CancellationToken cancellationToken);
+```
+
+| Rule | Detail |
+|---|---|
+| **A pooled row is worked out from the samples, and never from the measures of its slices.** | The measure of the Risk Manager is the difference of two means, and the mean of two such differences is not the difference of the means of everything. So what is added up over the slices is the raw numbers, `RoleTally`: the calls that matched and those that did not, the result in R of each executed plan, and the result in R of each vetoed plan. The measure is worked out of the sum, by `RoleMeasures`. A model that was right 4 times of 4 on one market and once in 8 on another is right 5 times of 12, and not at the mean of the two shares. |
+| **A slice and a pooled row are of the same numbers.** | `RoleStrengths` reads the samples once, as raw numbers by slice, `StrengthSamples`, and a slice and a pooled row are both made from what it read, by `StrengthRows`. `RoleStrengthsTests` holds a pooled row to what `RoleMeasures` says of the rows as they are stored. |
+| **What is chosen is not pooled over.** | With a market chosen, a row is of that market over every timeframe, and with a timeframe chosen the other way. With both chosen, a row is the slice: the same measure, the same sample, and the same score. |
+| **The formula and the minimum sample are those of a slice.** | `StrengthScore.OfMeasure` decides the score of both, in one place. The sample is that of the pooled row, so a row can have a score where none of its slices has one. A row below `Experience:MinSamples` says its sample, and "Not enough data". |
+| **A pooled row is of one mode,** as a slice is. | Nothing is added up over Demo and Live (FR-EXP-9, FR-BIN-11). |
+| **Every sample counts, however old.** | It takes no period, as a recommendation takes none. |
+| **Nothing recommends from a pooled row.** | A recommendation is of the market and the timeframe of its agent: see "Role by strength" in [agents.md](agents.md). A pooled row is for a person to read. |
+| **The rows are in the order of the providers' codes, and then of the identifiers.** | Never in the order of a score. Only a model with a sample has a row. |
+
+### The strength scores of the board
+
+`IBoardStrengths` works out the same scores across users: the measure and the strength score of each model in each role, from the scored calls, the executed plans, and the vetoed plans of every user who has not left the board. The specification names the track record for the board (FR-EXP-10), and marks the board itself as to be confirmed: **the strength scores of the board are an extension of it,** held to the rules of the board. `StrengthScope` names the two scopes of a score, `Own` and `Platform`. It takes no user, and answers with none.
+
+```csharp
+public interface IBoardStrengths
+{
+    Task<RoleStrengthView> OfEveryoneAsync(TrackRecordFilter filter, TradingMode mode, CancellationToken cancellationToken);
+
+    Task<IReadOnlyList<ModelStrength>> OfRoleAsync(
+        Role role, Market? market, Timeframe? timeframe, TradingMode mode, CancellationToken cancellationToken);
+}
+```
+
+| Rule | Detail |
+|---|---|
+| **They are the same scores.** | The measures are those of `RoleMeasures`, the formula is that of `StrengthScore`, and the minimum sample is `Experience:MinSamples`: the rows are made by what makes the rows of a user, from raw numbers of the same kind. `OfEveryoneAsync` answers a `RoleStrengthView`, which is the answer of a user's own scores, and `OfRoleAsync` the pooled rows. `BoardStrengthsTests` holds the board of one user, with the least gates, to that user's own scores: every slice and every pooled row, under every choice. |
+| **A row is shown only when at least `Experience:Board:MinUsers` users and `Experience:Board:MinTrades` samples contribute to it.** | 5 and 50 in the tracked file, as for a record. `BoardSlice.IsShown` is the rule of both. A sample is what the measure of the role counts: a scored call, an executed plan with a result in R, and for the Risk Manager a vetoed plan whose shadow trade has a result as well, on either side. A user contributes when a sample of the row is theirs, and is counted once. |
+| **A slice is held to the rule by itself, and so is a pooled row.** | A pooled row is held to it by everything that it adds up. So a pooled row can be shown where none of its slices is, and a choice of a market or of a timeframe can leave a row too few. |
+| **A row that is not shown is in no answer.** | It is not worked out, and nothing says that there is one. |
+| **A view of the board says nothing of what is left out.** | The calls that are not scored yet and the shadow trades that are open are counted for a user's own scores. For the board the four counts are 0: such a number would be of samples that too few may contribute to. |
+| **A user who left the board is left out where the samples are read.** | The calls and the shadow trades are rows of Experience, and the question leaves out every user who has a row of `board_opt_outs`, in the database. The executed plans are the trades of `IBoardTrades`, which leaves them out in the same way. It holds at once: nothing of the board is stored. The calls and the shadow trades are read as they were at one moment, and the trades at a moment of their own. |
+| **An answer names no user.** | A row holds no user, no agent, no cycle, no position, no symbol, and no amount of money: the one id in it is that of a model of the catalog. The owner of a sample is read as an id, to count the users of a row, and is in no answer. `BoardStrengthsTests` reads the types of an answer for it, and writes an answer out to look for the ids of those who contributed. |
+| **It takes its mode, and chooses none,** as `IRoleStrengths` does. | Nothing is added up over Demo and Live (FR-EXP-9, FR-BIN-11). What recommends from the board asks for each mode. |
+| **A period counts a sample by when it happened,** as for a user. | `OfEveryoneAsync` goes by the period of its filter. The pooled rows count every sample. |
+| **Nothing of it is stored.** | It is worked out each time it is asked for: see "Not built yet" for what that costs. |
+| **It is not asked for by owner.** | It reads across users, as the records of the board do, and what keeps it from showing a row of one user is what it answers with: see "What is not asked for by owner" in [ownership.md](ownership.md). |
+
+**A team is recommended from the board by the rule that recommends from a user's own scores.** `IStoredAgents.RoleRecommendationsAsync` of Agents takes a `StrengthScope`, and hands `RoleRecommendations.Of` the views of the board in Live and in Demo in place of the user's own. So Live is used where a slice has enough samples, and otherwise Demo (FR-EXP-9), a slice below the minimum sample recommends nothing (FR-EXP-4), and a candidate is a model that the user's own key can use. See "Role by strength" in [agents.md](agents.md).
+
+**What the rule does not keep from a reader** is what the records of the board do not keep from one either, and this:
+
+- **The difference of two rows that are both shown.** A pooled row beside one of its slices says what its other slices add up to, which may be of fewer users. So do the same row with and without a choice, and the same row a minute later.
+- **One side of a Risk Manager.** Its measure is the average R of what it approved minus the average R of what it vetoed, and the rule counts both sides together. Where the track record of the board says the average R of the trades that the model was the Risk Manager of, the difference of the two says the average of the vetoed side, which may be of one plan of one user. That is the result in R of a plan that was never executed, with no user, no agent, no symbol, and no amount to it.
+- **Samples that are made up.** Demo costs nothing, an agent of a short timeframe makes a call every quarter hour, and anyone can register several accounts: a few accounts can fill a row of Demo. A recommendation from the board goes by such a row as by any other, and says "Demo data".
+
+See "Not built yet".
 
 ## What a cycle leaves for Experience
 
@@ -404,31 +464,100 @@ The pages are rendered on the server for each request, and none is interactive. 
 
 | Page | What it is |
 |---|---|
-| `/experience` | The experience screen (FR-UI-2): the track record of each provider, and of each model, from the closed trades of the user, and under them the strength score of each model in each role, market, and timeframe. Each model leads to its page, with the same filter. |
+| `/experience` | The experience screen (FR-UI-2): the strength of each model in one role, as a table of bars, the recommended team of one agent, which one press applies (FR-TEAM-4), and under them the track record of each provider, and of each model, and the strength score of each model on each market and timeframe. It is of the user's own agents, or of the platform: see "The experience screen". |
 | `/experience/models/<id>` | The experience record of one model, which the catalog links each model to (FR-CAT-10): its track record in any role, and in each role, and under them its strength score in each role, market, and timeframe. A role that the model never held says that no closed trade is counted, and no measure. |
 | `/experience/lessons` | The lessons of the user, which they read, disable, and delete (FR-EXP-8): see "The pages of the lessons". The experience screen leads to it. |
-| `/experience/board` | The platform-wide board (FR-EXP-10): the track record of each provider, and of each model, from the closed trades of all users, where enough of them contribute. A user leaves the board there, and comes back to it: see "The page of the board". The experience screen leads to it, with the same filter. |
+| `/experience/board` | The address that the platform-wide board had while it was a page of its own (FR-EXP-10). The board is the scope "Platform" of the experience screen now, and this address answers that it has moved there for good, with the choices that it made: see "The scope of the platform". |
 
 | Rule | Detail |
 |---|---|
-| **The filter is in the address.** | `role`, `market`, `timeframe`, `mode`, and `period`, as `risk-manager`, `futures`, `4H`, `live`, and `90`. The form of the filter asks for the page by an address: it shows something and changes nothing, so an address can be kept and sent on. The page of a model has no choice of a role. |
-| **A choice that is absent or empty is not made.** | The form sends every choice, also one that was left as it starts. |
-| **An address that names a choice which there is not is not found.** | A value that is none of the choices, as they are written, and a choice that is made twice: `mode=both`, `mode=Live`, `market=1`, `period=31`. So a page never shows Demo in place of a mode that there is not, or every trade in place of a period that there is not. `ExperiencePages.FilterOf` reads the address, and matches each choice as it is written. |
-| **The mode is under the heading, as a badge.** | With why it is that mode, that Demo and Live are never added up, and a link to the other mode, which says how many trades it would count there. The other mode is named as a word: a page has one badge. |
+| **What a page shows is in its address.** | `role`, `market`, `tf`, `mode`, and `period`, as `risk-manager`, `futures`, `4H`, `live`, and `90`, and for the experience screen `scope` and `agent` as well. A form of a choice asks for the page by an address: it shows something and changes nothing, so an address can be kept and sent on. The page of a model has no choice of a role. |
+| **A choice that is absent or empty is not made.** | A form sends every choice, also one that was left as it starts. |
+| **An address that names a choice which there is not is not found.** | A value that is none of the choices, as they are written, and a choice that is made twice: `mode=both`, `mode=Live`, `market=1`, `period=31`. So a page never shows Demo in place of a mode that there is not, or every trade in place of a period that there is not. `ExperiencePages.Of` reads the address of the experience screen, and `FilterOf` the one of the page of a model: each matches a choice as it is written. What an address names besides is not gone by. |
+| **The page of a model has its mode beside its heading, as a badge.** | With why it is that mode, that Demo and Live are never added up, and a link to the other mode, which says how many trades it would count there. The other mode is named as a word: a page has one badge. The experience screen says its mode with a segment, and has no badge of its own: see "The experience screen". |
 | **A result in R says its sign.** | `+1.25 R`, `-0.5 R`, `0 R`, with two decimal places at the most. So a profit is told from a loss without a colour (FR-THM-5). A win rate is written in percent, as a word. |
 | **A holding time is written in its two largest units.** | `2 days 4 hours`, `3 hours 20 minutes`, `45 minutes`. |
 | **What a record cannot say is "Not available".** | And the profit factor of a record with no losing trade is "No losing trade". No cell is left blank. |
 | **What is left out is said.** | How many closed trades are not counted yet because their result is not recorded, and how many are not counted because their result says no R, each as a note. |
 | **The page of a model that no trade of the user counts for is there.** | It says that nothing is recorded for the user in that mode. The catalog links every model to its page, so it is not "not found". A path that names no model of the catalog is. |
-| **The records are asked for by owner.** | A page hands `ITrackRecords` the user who is signed in. The catalog is the same for everyone, and the page of a model has one address for every user: each sees the record of their own trades there. The board alone is of every user, and names none: see "The page of the board". |
+| **The records are asked for by owner.** | A page hands `ITrackRecords` the user who is signed in. The catalog is the same for everyone, and the page of a model has one address for every user: each sees the record of their own trades there. The scope of the platform alone is of every user, and names none: see "The scope of the platform". |
 | **What a provider wrote is shown as text.** | The name of a model, like everything else on a page (NFR-SEC-4). |
 | The times are in the time zone of the page (NFR-USA-3). | As on the other pages: see [times.md](times.md). |
 
-The texts of the screens are in `ExperiencePages`, in one place, with how a filter is named in an address and read from one.
+The texts of the screens are in `ExperiencePages`, in one place, with how what a page shows is named in an address and read from one.
+
+### The experience screen
+
+`/experience` follows the reference design: a head with the segment of the mode, a row of choices, the table of the strength of each model in one role, and the recommended team of one agent. Under them it shows what the reference design does not: the track records, the strength scores on each market and timeframe, and the links to the lessons, the catalog, and the agents. `ExperiencePageTests`, `StrengthPageTests`, `RecommendedTeamPageTests`, and `BoardPageTests` read it as a signed-in user does.
+
+**Its address says what it shows.** `ExperienceView` is what an address asks for, `ExperiencePages.Of` reads it, and `PathOf` writes it, with only what is not the usual, in this order:
+
+| Choice | In the address | Without it |
+|---|---|---|
+| The role | `role=market-analyst`, `sentiment-analyst`, `strategist`, or `risk-manager` | The Strategist. The screen is of one role: a measure is of its role (FR-EXP-3). |
+| The scope | `scope=you` or `platform` | The user's own samples. |
+| The mode | `mode=demo` or `live` | Demo. The screen never chooses a mode by a rule, and nothing of one mode is on the page of the other (FR-EXP-9, FR-BIN-11). |
+| The market | `market=spot` or `futures` | Every market together. |
+| The timeframe | `tf=15m`, `1H`, `4H`, or `1D` | Every timeframe together. |
+| The agent | `agent=<id>`, as a page writes an id | No agent is chosen, and the screen says to choose one in the place of the recommended team. |
+| The period | `period=7`, `30`, `90`, or `365` | All time. |
+
+| Rule | Detail |
+|---|---|
+| **Every choice is a link or a form that asks for the screen.** | The role, the scope, and the mode are segments of links, each of which keeps the other choices. The market and the timeframe, the agent, and the period are three forms that are sent by an address, each of which carries the other choices along: the script of the frame sends one as its choice changes, and a browser whose scripts have not run has a button for it. So the screen works before a script runs. |
+| **An agent of the address is one of the user's.** | An address that names the agent of another user is not found, like one that names none. |
+| **The table is of the strength of every model in the one role.** | A row for each model that has a sample in the role: its sample, its measure, its strength as a bar and as a figure, and the closed trades, the win rate, and the average result of the teams that the model was on. `IRoleStrengths.OfRoleAsync` answers the rows, or `IBoardStrengths.OfRoleAsync` in the scope of the platform. |
+| **A row adds up what is left open, and says so.** | With no market or no timeframe chosen, a row is pooled over all of them: see "Pooled over markets and timeframes". The fine print under the table says what a row adds up, that such a row goes beyond a strength score, and that nothing is recommended from it. With both chosen, it says that a row is the strength score. A row counts every sample, however old: the period is of what stands under the recommended team. |
+| **The measure is written as its role is measured.** | "62.5% hit rate" for an analyst, which is its measure and a half, "+0.16R average" for the Strategist, and "+0.48R veto value" for the Risk Manager, under the headings "Direction hit rate", "Average result of plans", and "Value of its vetoes". |
+| **The bar and the figure say the strength.** | The bar of the strength that is furthest from zero fills its side, to the right for a gain and to the left for a loss, and the others stand to it as their strength does. The server writes how wide a bar is, as `data-w`, and the script of the frame makes it so: a page carries no style of its own (NFR-SEC-4). The figure beside it says the same in digits, with its sign: in R, and in percentage points for an analyst. The bar says its strength in words, with its unit and its sample, to a pointer that rests on it and to a screen reader. |
+| **The formula is beside the heading** (FR-EXP-4). | "strength = measure × n ÷ (n + 20)", with the damping of the configuration file. |
+| **A row below the minimum sample says "Not enough data".** | In place of its measure, its bar, and its figure: nothing is drawn, and no figure is made up. A row whose measure cannot be said says "Not available". |
+| **The last three columns are of the teams of a model, in any role.** | A trade counts once for every model of the team that decided it, of all time, on the market and the timeframe of the screen. A model with no such trade says 0, and "n/a" for its win rate and its average. |
+| **The rows are in the order of the providers and the models,** and never of a strength. | The screen ranks nothing, and marks no row as the best: what is recommended is in the panel of the recommended team. |
+| **A model that its provider no longer offers says so beside its name.** | Its record stays (FR-CAT-5). |
+| **The track records and the strength scores are under the recommended team.** | By provider, by model, and by market and timeframe, each as a panel. They count a trade for the model that held the role of the screen, in its mode, on its market and its timeframe, and by its period, which is chosen in the row above them. |
+
+### The recommended team
+
+The panel shows the recommended team of the agent that is chosen, and its button applies it in one action (FR-TEAM-4). `IStoredAgents.RoleRecommendationsAsync` answers the scores, in the scope of the screen, and `RoleRecommendations.RecommendedTeam` the team: see "Role by strength" and "Applying the recommended team" in [agents.md](agents.md). `RecommendedTeamPageTests` presses the button, and reads what the screen says of each way that the action ends.
+
+| Rule | Detail |
+|---|---|
+| **The team is of the market and the timeframe of the agent,** whatever the screen is filtered by. | A recommendation is of one market and one timeframe (FR-EXP-4), and the panel says which, with the rule and whose samples it goes by. |
+| **Each role says the model that it is recommended, or the one that it keeps.** | With the strength score that the model is gone by, its sample, and whether the score is of Live or of Demo data: a recommendation uses Live data where there is enough, otherwise Demo data, and says which was used (FR-EXP-9). So a score of the other mode than the screen's may stand here, said as a word. |
+| **And how that stands to what the role has.** | "Now:" with the model that the role has and its score, where another is recommended, "Already in place" where the role has its strongest candidate or nothing can be recommended for it, and that no model which the user can select scores above it where one has a score and is not recommended. |
+| **The agent has its badge beside its name** (FR-UI-3). | The mode of the agent, which is its own and not that of the screen. |
+| **The button is there only while a role is recommended another model.** | Otherwise its place says "Team already matches". With no agent chosen, the place of the team says to choose one, and a user with no agent is led to the form of one. |
+| **The button stores the team that the page showed, and nothing that its user did not see.** | Its form carries the recommended model of each role, and hands it to `ApplyRecommendedTeamAsync` as `shown`. A form that carries something which no page wrote is held to a team of no role. |
+| **For an agent in Live it asks once more** (FR-UI-3). | The form has a box to tick, "I understand this changes the team of an agent that trades in Live". Without it nothing is stored, and the screen says so. |
+| **It answers with the screen again, by its address.** | A team that was applied is said in a notice, with how many roles were given another model and that the new team works from the next cycle. A reload sends no form again. |
+| **Every other way that it ends is said on the screen, with what is recommended now.** | That the box was not ticked, that the recommended team is not the one that the page showed, that a role cannot be given its model, with which role and why, and that nothing is recommended. An agent that is gone by then leads to the screen with no agent chosen, and a notice that nothing was changed. |
+| **The form is on the page whenever one is posted.** | Whatever the screen would show by then: a button that is pressed twice is answered the second time as well. The screen is not worked out for an answer that leads back to it. |
+
+### The scope of the platform
+
+`/experience?scope=platform` is the platform-wide board (FR-EXP-10): the same screen, of what `IBoardRecords` and `IBoardStrengths` answer. `BoardPageTests` reads it as a signed-in user does.
+
+| Rule | Detail |
+|---|---|
+| **It is for a signed-in user,** as every experience screen is. | A visitor is sent to sign in. The board is for the users of the service, whose trades it is made of. |
+| **It shows the same tables as the scope of the user.** | With the same columns, written in the same way. A model leads nowhere: the page of a model is of the reader's own trades. |
+| **It says whose samples it shows, what it never shows, and when a row and a record are shown.** | That the numbers are platform-wide, and whether the reader's own are among them. "The board shows no user, no balance, and no single trade", and that a model has a row, and a provider or a model a record, only when at least 5 users and 50 samples or closed trades contribute to it, with the numbers of the configuration file. |
+| **A row and a record that too few contribute to are not on the page at all.** | Not as a row that says "not enough", and not as a number of what is left out. A table with nothing to show says that no model, or no provider, has one. |
+| **It says no number of trades but in a record that is shown.** | The scope of the user says how many trades wait for their result, and how many calls are left out. The scope of the platform says neither: such a number is of trades that too few may contribute to. A model that has a strength and whose record too few contribute to says "Not shown" in place of the trades of its teams. |
+| **Its recommended team is of the reader's own agent.** | By the scores of the board, among the models that the reader's own key can use: see "The scores of the platform" in [agents.md](agents.md). It names no agent of anyone else. |
+| **It states what every experience screen states,** and for whom a trade counts. | See "What every screen states". |
+| **Under the tables, the user reads whether their own trades are counted,** and leaves the board or comes back to it with one press of a button. | The scope has one such form at a time, named for what it does: `leave-board`, or `return-to-board`. It answers with the screen again, by its own address, so a reload sends no form again, and the choices stay. A form that is sent again is the form of no page. Neither takes a proof of who the user is: it exposes no key and moves no money. |
+| **The choice is that of the user who is signed in.** | No form names a user. |
+| **A form that is sent does not have the board worked out.** | The answer leads to the screen again, and the board reads the trades of every user. |
+| **The address that the board had leads here for good.** | `/experience/board` answers that it has moved, to this scope, with the choices that it made: its `timeframe` as `tf`. The screen reads them, so an address that named what there is not has no page here either. `BoardPages.MovedTo` says where. |
+| **The account page says that there is a choice.** | Under "Your data", with a link to the board, and that the choice is stored with the account and is in a download. |
+
+The texts of the scope are in `BoardPages`, in one place.
 
 ### The strength scores
 
-Each screen has the section "Strength by role" under its track records, which `RoleStrengthsTable` shows. `StrengthPageTests` reads it as a signed-in user does.
+The page of a model has the section "Strength by role" under its track records, and the experience screen has it as "By market and timeframe", for the role of the screen. `RoleStrengthsTable` shows it. `StrengthPageTests` reads it as a signed-in user does.
 
 | Rule | Detail |
 |---|---|
@@ -438,8 +567,9 @@ Each screen has the section "Strength by role" under its track records, which `R
 | **A measure that cannot be said is "Not available",** and so is its score. | A Risk Manager with results on one side only. |
 | **A measure and a score say their unit and their sign.** | `+25 percentage points` for an analyst, which is right 75 times in 100, and `+1.5 R` for the Strategist and the Risk Manager. So a gain is told from a loss without a colour (FR-THM-5). |
 | **The sample of a Risk Manager says what it is made of.** | `6 (4 approved, 2 vetoed)`. |
-| **The scores are of the mode that the page shows,** and by its filter. | The section has no badge of its own: a page has one. The table says its mode in its name. |
-| **The mode is chosen by the closed trades,** as before. | With no mode chosen, a page shows Live where it has enough closed trades. The calls of the analysts are many more than the trades, and do not choose it: the link to the other mode shows the scores of that mode. |
+| **The scores are of the mode that the page shows,** and by its filter. | The section has no badge of its own. The table says its mode in its name. |
+| **On the page of a model, the mode is chosen by the closed trades.** | With no mode chosen, the page shows Live where it has enough closed trades. The calls of the analysts are many more than the trades, and do not choose it: the link to the other mode shows the scores of that mode. The experience screen is of the mode that its address says. |
+| **In the scope of the platform, a slice is one that enough users and samples contribute to.** | A model leads nowhere there, and nothing is noted of what is left out: see "The scope of the platform". |
 | **What the scores leave out is said,** each as a note. | The calls that are not scored yet, the calls that could not be scored, the vetoed plans that are followed still, and the ones whose shadow trade has no result, with why. |
 | **A screen with nothing measured says that,** and has no table. | The formula is there all the same. |
 | **The rows are in the order of the providers and the models,** and never of a score. | The screen ranks nothing. |
@@ -471,35 +601,15 @@ A user reads all of their lessons, disables or deletes any lesson, and resets an
 
 The texts of the pages are in `LessonPages`, in one place.
 
-### The page of the board
-
-`/experience/board` shows what `IBoardRecords` answers, with the filter of the experience screen, in the address in the same way. `BoardPageTests` reads it as a signed-in user does.
-
-| Rule | Detail |
-|---|---|
-| **It is for a signed-in user,** as every experience screen is. | A visitor is sent to sign in. The board is for the users of the service, whose trades it is made of. |
-| **It shows the same tables as the experience screen:** by provider, and by model. | With the same columns, written in the same way. A model leads nowhere: the page of a model is of the reader's own trades. |
-| **It says what it never shows, and when a record is shown.** | "The board shows no user, no balance, and no single trade", and that a provider or a model has a record only when at least 5 users and 50 closed trades contribute to it, with the numbers of the configuration file. |
-| **A record that too few contribute to is not on the page at all.** | Not as a row that says "not enough", and not as a number of what is left out. A page with no record says that no provider, and no model, has one. |
-| **It says no number of trades but in a record that is shown.** | The experience screen says how many trades the other mode would count, and how many wait for their result. The board says neither: such a number is of trades that too few may contribute to. |
-| **The mode is under the heading, as a badge.** | With why it is that mode, that Demo and Live are never added up, and a link to the other mode. |
-| **It states what every experience screen states,** and for whom a trade counts. | See "What every screen states". |
-| **Under the records, the user reads whether their own trades are counted,** and leaves the board or comes back to it with one press of a button. | The page has one form at a time, named for what it does: `leave-board`, or `return-to-board`. It answers with itself, by its own address, so a reload sends no form again, and the filter stays. A form that is sent again is the form of no page. Neither takes a proof of who the user is: it exposes no key and moves no money. |
-| **The choice is that of the user who is signed in.** | No form names a user. It is the one thing on the page that is of a user. |
-| **A form that is sent does not have the board worked out.** | The answer leads to the page again, and the board reads the trades of every user. |
-| **The account page says that there is a choice.** | Under "Your data", with a link to the board, and that the choice is stored with the account and is in a download. |
-
-The texts of the page are in `BoardPages`, in one place.
-
 ### What every screen states
 
-Every experience screen states, under the heading "What these figures cannot tell" (FR-EXP-11):
+Every experience screen states, as the fine print under its figures (FR-EXP-11):
 
 - that past results do not predict future results,
 - that small samples are unreliable, with the sample size that a record is marked below,
 - and that Demo results differ from Live results.
 
-`ExperienceNotes` states all three, and asks for nothing of the page that shows it. So a page states them whatever it has to show, also when it has no trade to show. `ExperienceStatementTests` asks every route of `Ecnanib.WebUi.Pages.Experience`, the page of the lessons and the board among them, with no trade, with trades in Demo, and with trades in both modes, so a screen that is added fails it until it makes the statements.
+`ExperienceNotes` states all three, and asks for nothing of the page that shows it. So a page states them whatever it has to show, also when it has no trade to show. `ExperienceStatementTests` asks every route of `Ecnanib.WebUi.Pages.Experience`, the page of the lessons and the address that the board had among them, which leads to the scope of the platform, with no trade, with trades in Demo, and with trades in both modes, and the experience screen with the recommended team of an agent in either scope. So a screen that is added fails it until it makes the statements.
 
 ## The settings
 
@@ -510,8 +620,8 @@ Every experience screen states, under the heading "What these figures cannot tel
 | `Experience:ShadowFeePercent:Spot` | The standard fee of an order of a shadow trade on the Spot market (FR-EXP-5), in percent of what the order is worth, from 0 to 1. | 0.1 |
 | `Experience:ShadowFeePercent:Futures` | The same on the Futures market. | 0.05 |
 | `Experience:LessonsPerPrompt` | The most lessons that a prompt of the Strategist or of the Risk Manager recalls (FR-EXP-7). A whole number, 0 or more: with 0, a prompt recalls none, and lessons are written all the same. | 5 |
-| `Experience:Board:MinUsers` | The fewest users that must contribute to a record of the platform-wide board for it to be shown (FR-EXP-10). A whole number, 1 or more. | 5 |
-| `Experience:Board:MinTrades` | The fewest closed trades that must contribute to it. A whole number, 1 or more. | 50 |
+| `Experience:Board:MinUsers` | The fewest users that must contribute to a record of the platform-wide board for it to be shown (FR-EXP-10), and to a strength score of the board. A whole number, 1 or more. | 5 |
+| `Experience:Board:MinTrades` | The fewest closed trades that must contribute to it. For a strength score of the board, the fewest samples of the measure of its role. A whole number, 1 or more. | 50 |
 
 The size budget of the recalled lessons and the limits of a lesson are fixed, and are no settings: see "Recalling lessons" and "Lessons". How a setting reaches a component is in [configuration.md](configuration.md).
 
@@ -600,15 +710,17 @@ A run that completed something says how much, as information, and a run that com
 
 ## Testing
 
-`TrackRecordTests` and `ExperienceBasisTests` hold the measures and the rule of Live or Demo to the tables above, without a database. `ExperienceTextTests` does so for how a record and a strength score are written and how a filter is named in an address.
+`TrackRecordTests` and `ExperienceBasisTests` hold the measures and the rule of Live or Demo to the tables above, without a database. `ExperienceTextTests` does so for how a record, a strength score, and a row of the table of strength are written, how what a screen shows is named in an address and read from one, where an address of the board leads, and how the form of the recommended team carries its team.
 
 `StrengthScoreTests` holds the formula, `RoleMeasuresTests` the measure of each role, `CallScoreTests` the score of a call, and `ShadowTradeRuleTests` the shadow trade, each without a database: a shadow trade is handed the candles that its test names. `ExperienceModelTests` reads the model and the architecture rules: the names of the keys to the cycle, and that nothing of Experience can reach the orders of the gateway.
 
-`ClosedPositionTests` reads the trades as Experience does, through `IClosedTrades`, and has the test with two users, which is marked for `positions`, `position_results`, and `position_roles`. `TrackRecordsTests` asks `ITrackRecords`, and `ExperiencePageTests` reads the screens as a signed-in user does.
+`ClosedPositionTests` reads the trades as Experience does, through `IClosedTrades`, and has the test with two users, which is marked for `positions`, `position_results`, and `position_roles`. `TrackRecordsTests` asks `ITrackRecords`, and `ExperiencePageTests` reads the screens as a signed-in user does: what the address of the experience screen says, its segments and its forms, its track records, and the page of a model.
 
-`BoardSliceTests` holds when a slice of the board is shown to the numbers of the specification, without a database: 4 users, 49 trades, one user with many trades, and a trade that is in no measure. `BoardRecordsTests` asks `IBoardRecords` and `IBoardContribution`: the same record as `TrackRecord.Of` gives, a record that too few contribute to, a model beside its provider, the modes, the filter, a user who leaves and comes back, an agent that is deleted, and the test with two users, which is marked for `board_opt_outs`. It reads the types of an answer as well, which hold no user and no trade. `ClosedPositionTests` reads the trades of the board as Experience does, through `IBoardTrades`. `BoardPageTests` reads the page as a signed-in user does, presses its buttons, and reads the section of the export. Those tests take 3 users and 6 trades as what must contribute, with a file of their own, and `BoardContributors.GiveContributorsAsync` gives a test several users with an agent and closed trades each.
+`BoardSliceTests` holds when a slice of the board is shown to the numbers of the specification, without a database: 4 users, 49 trades, one user with many trades, and a trade that is in no measure. `BoardRecordsTests` asks `IBoardRecords` and `IBoardContribution`: the same record as `TrackRecord.Of` gives, a record that too few contribute to, a model beside its provider, the modes, the filter, a user who leaves and comes back, an agent that is deleted, and the test with two users, which is marked for `board_opt_outs`. It reads the types of an answer as well, which hold no user and no trade. `ClosedPositionTests` reads the trades of the board as Experience does, through `IBoardTrades`. `BoardPageTests` reads the scope of the platform of the experience screen as a signed-in user does, presses its buttons, asks the address that the board had, and reads the section of the export. Those tests take 3 users and 6 trades as what must contribute, with a file of their own, and `BoardContributors.GiveContributorsAsync` gives a test several users with an agent and closed trades each.
 
-`CycleExperienceTests` stores cycles as the application does, and reads what each left. `ExperienceScoringJobTests` runs the job itself, at moments of its choosing, with `StandInCandles` in place of the candles of the exchange, which answers each ask with the candles that the test names: no test application runs the job on a schedule. `RoleStrengthsTests` asks `IRoleStrengths`, and has the test with two users, which is marked for `analyst_calls` and `shadow_trades`. `StrengthPageTests` reads the section of the strength scores on both screens.
+`CycleExperienceTests` stores cycles as the application does, and reads what each left. `ExperienceScoringJobTests` runs the job itself, at moments of its choosing, with `StandInCandles` in place of the candles of the exchange, which answers each ask with the candles that the test names: no test application runs the job on a schedule. `RoleStrengthsTests` asks `IRoleStrengths`, and has the test with two users, which is marked for `analyst_calls` and `shadow_trades`. It holds a pooled row to what the measure of its role says of the rows as they are stored, and shows that it is not the mean of the measures of its slices. `StrengthPageTests` reads the table of the strength of each model in one role on the experience screen, with its bars, its rows that add up markets and timeframes, and its rows below the minimum sample, and the section of the strength scores on both screens. `RecommendedTeamPageTests` reads the recommended team of an agent there, presses its button, and holds what the screen says of each way that the action ends: applied, nothing to change, an agent that is gone or of another user, a role that cannot be given its model, an agent in Live that was not confirmed, and a team that is recommended otherwise by then. It holds the content of the screen to the rules of accessible markup in each of those states as well.
+
+`BoardStrengthsTests` asks `IBoardStrengths`: the scores of the samples of several users by the rules of FR-EXP-3 and FR-EXP-4, a row that too few users or too few samples contribute to, the two sides of a Risk Manager counted together, a pooled row that is shown where none of its slices is, a user who leaves and comes back, the modes, and the filter. It holds the board of one user, with a file that shows a row from one user and one sample on, to that user's own scores. And it reads the types of an answer, and an answer written out, which hold no user, no agent, no cycle, and no trade. Those tests take 3 users and 6 samples as what must contribute, with a file of their own.
 
 `LessonTests` holds the limits of a lesson, that each of its parts is one line, and the rule of what a prompt recalls, with its count and its budget, without a database. `LessonsTests` asks `ILessons` and `IDueLessons`: the order of the recall, across the modes, what is not recalled, and the test with two users, which is marked for `lessons`. `LessonPageTests` reads the pages of the lessons, presses their buttons, and reads the section of the export.
 
@@ -622,7 +734,12 @@ A run that completed something says how much, as information, and a run that com
 
 ## Not built yet
 
-- Recommending a team from anything but the slice of the agent's own market and timeframe. Agents recommends the strongest candidate of each role from the strength scores, and reassigns the roles of an agent that opted in (FR-TEAM-4, FR-TEAM-10): see "Role by strength" in [agents.md](agents.md). A model that was measured on another market or timeframe has no score there, and is recommended nothing from it.
+- Recommending a team from anything but the slice of the agent's own market and timeframe. Agents recommends the strongest candidate of each role from the strength scores, of the user or of the board, and reassigns the roles of an agent that opted in by the user's own (FR-TEAM-4, FR-TEAM-10): see "Role by strength" in [agents.md](agents.md). A model that was measured on another market or timeframe has no score there, and is recommended nothing from it. A row that is pooled over markets and timeframes is shown, and recommends nothing.
+- A period for the pooled rows, and the mode of the scores of the board chosen by the rule. A pooled row counts every sample, and `IBoardStrengths` takes its mode, as `IRoleStrengths` does.
+- A track record in any role on the experience screen. The screen is of one role, and its records count a trade for the model that held that role. What the teams of a model did in any role is three columns of the table of strength, and the whole record of it is on the page of the model. A provider has no record in any role on a page.
+- Choosing the role, the scope, or the mode of the experience screen by a rule. Without a choice it shows the Strategist, the user's own samples, and Demo, whatever there is to show of them.
+- An experience screen that follows what changes. It is written for each request, and shows what was measured by then.
+- An endpoint of its own for the address that the board had. A page of the Web UI answers it with where the board is now, and writes the frame of a page that nobody is shown behind that answer.
 - The funding of a shadow trade. A position of Futures receives and pays funding, and a shadow trade is charged its fees alone: the specification names standard fees, and the funding rates of the past are not kept.
 - A shadow trade of a plan that was approved and then opened no position: one that the Risk Guard rejected, one whose entry was skipped, and one whose entry at a price was not reached. Only a plan that was executed has a result on the approved side.
 - Following a shadow trade for longer than 200 candles, and scoring what the candles of the exchange no longer reach. The gateway reads the newest candles alone: see "Market data" in [exchange.md](exchange.md).
@@ -634,11 +751,11 @@ A run that completed something says how much, as information, and a run that com
 - Keeping the lessons of an agent that is deleted. The specification keeps lessons indefinitely (NFR-DAT-5), and a lesson goes with its position, which goes with its agent, as a trade does.
 - What the market did while a position was open, in the prompt of its lesson. Candles are not kept (NFR-DAT-6): the model is sent how the position ended, and not the path to it.
 - A choice of lessons by what they are about. The tags are shown, and nothing recalls or filters by them.
-- A stored aggregate of the board. The specification names an aggregated track record with a scope of user or platform, and nothing of either is stored: the board reads every counted trade of every contributor each time it is shown, and no index serves that read, since `positions (user_id, closed_at)` starts with the owner. That is as much work as there are closed trades, for every signed-in user who opens the page.
-- Keeping two records of the board from saying together what neither may say alone. A slice is held to the least users and trades by itself, as the specification says. The difference of two that are shown, or of one at two moments, can be of fewer: see "The platform-wide board". A rule that hides a record for what another shows is not built, and neither is one against a single user who holds most of the trades of a slice.
-- Keeping what is counted on the board from being made up. Demo trades cost nothing, so a few accounts can fill a slice of Demo, and anyone can register several.
-- The strength scores on the board, and the page of one model across users. The board shows the track records, by provider and by model.
-- Recommending a team from the board. See "Role by strength" in [agents.md](agents.md).
+- A stored aggregate of the board. The specification names an aggregated track record with a scope of user or platform, and nothing of either is stored: the board reads every counted trade of every contributor each time it is shown, and no index serves that read, since `positions (user_id, closed_at)` starts with the owner. That is as much work as there are closed trades, for every signed-in user who opens the page. The strength scores of the board cost more: they read those trades, and count every scored call and read every shadow trade with a result of every contributor, which no index serves either, since `analyst_calls (user_id, closed_at)` and `shadow_trades (user_id, closed_at)` start with the owner. A recommendation from the board reads all of it twice, once for each mode, and applying the recommended team reads it again. The scope of the platform of the experience screen asks for the records twice, for the rows of the table of strength, and for the strength scores, and with an agent chosen for the recommendation as well. Nothing is kept in memory between two asks: a user who leaves the board is in no answer from the next one on.
+- Keeping two records of the board from saying together what neither may say alone. A slice is held to the least users and trades by itself, as the specification says. The difference of two that are shown, or of one at two moments, can be of fewer: see "The platform-wide board". A rule that hides a record for what another shows is not built, and neither is one against a single user who holds most of the trades of a slice. The same holds for the strength scores of the board, and for a pooled row beside its slices.
+- Holding each side of a Risk Manager's measure to the least users and samples by itself. The two sides are counted together, so one side of a row that is shown may be of one plan of one user: see "The strength scores of the board".
+- Keeping what is counted on the board from being made up. Demo trades cost nothing, so a few accounts can fill a slice of Demo, and anyone can register several. A recommendation from the board goes by what is counted there.
+- The page of one model across users. The board answers the track records, by provider and by model, and the strength scores, by model and role.
 - The board for a visitor. It is for a signed-in user, as every experience screen is.
 - Keeping the trades of an agent that is deleted. The specification keeps positions indefinitely (NFR-DAT-5), and deleting an agent deletes its positions: see "The record of an order" in [orders.md](orders.md). A track record follows the positions, so it loses those trades.
 - A track record by symbol, by agent, or by exit reason. A trade says none of them to Experience.

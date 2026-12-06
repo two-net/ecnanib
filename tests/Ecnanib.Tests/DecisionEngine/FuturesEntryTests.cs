@@ -74,6 +74,51 @@ public class FuturesEntryTests
         Assert.Equal([2, 4], application.Binance.Leverages);
         Assert.Equal(2, application.Binance.Changes.Count(path => path == MarginPath));
         Assert.Equal(2, (await application.PositionsOfAsync(agent.Id)).Count);
+
+        // Each position says the leverage that was set for its entry, and keeps saying it.
+        Assert.Equal([2, 4], (await application.PositionsOfAsync(agent.Id)).Select(position => position.Leverage));
+    }
+
+    [Fact]
+    public async Task A_position_says_the_leverage_of_its_entry_also_when_the_entry_is_found_executed_later()
+    {
+        using var application = new OrdersApplication();
+        var agent = await application.GiveAgentAsync(market: Market.Futures);
+
+        // An entry at 59900, below the price: 0.022, worth 1317.8, at a leverage of 2. It rests,
+        // and keeps the leverage that was set for it, as it keeps its stop-loss: no position is
+        // open yet that could say it.
+        await application.PlaceAsync(agent, GuardCases.OpenLongOnFutures with { EntryPrice = 59900m });
+
+        var entry = Assert.Single(await application.OrdersOfAsync(agent.Id));
+
+        Assert.Equal((OrderPurpose.Entry, OrderStatus.Open, 2), (entry.Purpose, entry.Status, entry.Leverage));
+        Assert.Empty(await application.PositionsOfAsync(agent.Id));
+
+        // Binance executes it, and nothing tells the service: what settles the orders finds it
+        // executed, with no cycle of the agent at hand, and opens the position at that leverage.
+        application.Binance.Execute(application.Binance.The(stop: false));
+        await application.Application.SettleOrdersAsync(application.Clock.GetUtcNow());
+
+        Assert.Equal(2, Assert.Single(await application.PositionsOfAsync(agent.Id)).Leverage);
+
+        // Only an entry says a leverage: the orders that protect the position say none.
+        Assert.Equal(
+            [(OrderPurpose.Entry, 2), (OrderPurpose.StopLoss, null), (OrderPurpose.TakeProfit, (int?)null)],
+            (await application.OrdersOfAsync(agent.Id)).Select(order => (order.Purpose, order.Leverage)));
+    }
+
+    [Fact]
+    public async Task A_position_of_the_Spot_market_says_no_leverage()
+    {
+        using var application = new OrdersApplication();
+        var agent = await application.GiveAgentAsync();
+
+        await application.PlaceAsync(agent, GuardCases.OpenLong);
+
+        // Spot has no leverage: neither the entry nor the position says one.
+        Assert.Null(Assert.Single(await application.PositionsOfAsync(agent.Id)).Leverage);
+        Assert.All(await application.OrdersOfAsync(agent.Id), order => Assert.Null(order.Leverage));
     }
 
     [Fact]

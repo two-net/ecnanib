@@ -86,6 +86,51 @@ public sealed record ExchangePrice(ExchangeCallOutcome Outcome, decimal? Price, 
     public DateTimeOffset? ReadAt { get; } = MarketReading.When(Outcome, ReadAt);
 }
 
+/// <summary>What reading the statistics of a symbol over the last 24 hours gave.</summary>
+/// <param name="Outcome">How the read ended.</param>
+/// <param name="LastPrice">The price that the symbol last traded at.</param>
+/// <param name="Change">
+/// How far that is from the price of 24 hours before, in the asset that the symbol is priced
+/// in: above zero when the price rose, and below it when it fell.
+/// </param>
+/// <param name="ChangePercent">The same in percent of the price of 24 hours before: <c>1.5</c> is 1.5 percent.</param>
+/// <param name="High">The highest price of the 24 hours.</param>
+/// <param name="Low">The lowest price of the 24 hours.</param>
+/// <param name="BaseVolume">How much was traded in the 24 hours, in the asset that is traded.</param>
+/// <param name="QuoteVolume">The same in the asset that the symbol is priced in.</param>
+/// <param name="ReadAt">When the read was sent, by the clock of the service.</param>
+/// <remarks>
+/// All of them are there when the read succeeded, and never otherwise. The 24 hours are the
+/// last ones as the exchange counts them, and no day of the calendar.
+/// </remarks>
+public sealed record ExchangeTicker(
+    ExchangeCallOutcome Outcome,
+    decimal? LastPrice,
+    decimal? Change,
+    decimal? ChangePercent,
+    decimal? High,
+    decimal? Low,
+    decimal? BaseVolume,
+    decimal? QuoteVolume,
+    DateTimeOffset? ReadAt)
+{
+    public decimal? LastPrice { get; } = MarketReading.Value(Outcome, LastPrice, nameof(LastPrice));
+
+    public decimal? Change { get; } = MarketReading.Value(Outcome, Change, nameof(Change));
+
+    public decimal? ChangePercent { get; } = MarketReading.Value(Outcome, ChangePercent, nameof(ChangePercent));
+
+    public decimal? High { get; } = MarketReading.Value(Outcome, High, nameof(High));
+
+    public decimal? Low { get; } = MarketReading.Value(Outcome, Low, nameof(Low));
+
+    public decimal? BaseVolume { get; } = MarketReading.Value(Outcome, BaseVolume, nameof(BaseVolume));
+
+    public decimal? QuoteVolume { get; } = MarketReading.Value(Outcome, QuoteVolume, nameof(QuoteVolume));
+
+    public DateTimeOffset? ReadAt { get; } = MarketReading.When(Outcome, ReadAt);
+}
+
 /// <summary>What reading the symbols of a market gave.</summary>
 /// <param name="Outcome">How the read ended.</param>
 /// <param name="Symbols">
@@ -154,9 +199,23 @@ public sealed record ExchangeSymbol(
 /// </param>
 /// <param name="NextFundingAt">When funding is next paid.</param>
 /// <param name="ReadAt">When the read was sent, by the clock of the service.</param>
-/// <remarks>All four are there when the read succeeded, and never otherwise.</remarks>
+/// <param name="IndexPrice">
+/// The index price: what the asset trades at on the spot markets that the exchange weighs, which
+/// the mark price is held to. It is there when the exchange said one with a read that succeeded,
+/// and never with a read that did not: nothing that places or protects an order goes by it, so
+/// an answer without it is a mark price all the same.
+/// </param>
+/// <remarks>
+/// The mark price, the funding rate, the time of the next funding, and the time of the read are
+/// there when the read succeeded, and never otherwise.
+/// </remarks>
 public sealed record ExchangeMarkPrice(
-    ExchangeCallOutcome Outcome, decimal? MarkPrice, decimal? FundingRate, DateTimeOffset? NextFundingAt, DateTimeOffset? ReadAt)
+    ExchangeCallOutcome Outcome,
+    decimal? MarkPrice,
+    decimal? FundingRate,
+    DateTimeOffset? NextFundingAt,
+    DateTimeOffset? ReadAt,
+    decimal? IndexPrice = null)
 {
     public decimal? MarkPrice { get; } = MarketReading.Value(Outcome, MarkPrice, nameof(MarkPrice));
 
@@ -165,6 +224,10 @@ public sealed record ExchangeMarkPrice(
     public DateTimeOffset? NextFundingAt { get; } = MarketReading.Value(Outcome, NextFundingAt, nameof(NextFundingAt));
 
     public DateTimeOffset? ReadAt { get; } = MarketReading.When(Outcome, ReadAt);
+
+    public decimal? IndexPrice { get; } = Outcome == ExchangeCallOutcome.Succeeded || IndexPrice is null
+        ? IndexPrice
+        : throw new ArgumentException("A reading has what was read when it succeeded, and only then.", nameof(IndexPrice));
 }
 
 /// <summary>What reading the open interest of a symbol on the Futures market gave.</summary>

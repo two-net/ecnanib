@@ -3,18 +3,24 @@
     only their hashes, so it cannot show them a second time. Its texts are in TwoFactorPages.
 *@
 
-<h2>@TwoFactorPages.CodesHeading</h2>
+<section class="panel">
+    <div class="panel-h">
+        <h2>@TwoFactorPages.CodesHeading</h2>
+    </div>
 
-<p>@TwoFactorPages.KeepCodesSafe</p>
+    <div class="panel-b stack g-12">
+        <p>@TwoFactorPages.KeepCodesSafe</p>
 
-<ul class="recovery-codes">
-    @foreach (var recoveryCode in Codes)
-    {
-        <li><code>@recoveryCode</code></li>
-    }
-</ul>
+        <ul class="recovery-codes">
+            @foreach (var recoveryCode in Codes)
+            {
+                <li><code>@recoveryCode</code></li>
+            }
+        </ul>
 
-<p><strong>@TwoFactorPages.ShownOnlyNow</strong> @TwoFactorPages.WriteThemDown</p>
+        <p><strong>@TwoFactorPages.ShownOnlyNow</strong> @TwoFactorPages.WriteThemDown</p>
+    </div>
+</section>
 
 @code {
     [Parameter, EditorRequired]

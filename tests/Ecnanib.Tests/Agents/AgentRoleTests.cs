@@ -85,15 +85,27 @@ public class AgentRoleTests
 
         // Where a provider offers her nothing, the form says why, and that another provider can
         // take the role (FR-TEAM-5).
-        Assert.Contains(
-            $" role=\"note\">{AgentPages.Says(Provider("gpt", "GPT", ModelBlock.NoKey))} <a href=\"{WebUiModule.KeysPath}\">Your keys</a></p>", read);
+        var offered = AgentBrowser.Elements(form).QuerySelector("#agent-strategist-offered[role='note'] span")!;
+
+        Assert.Equal($"{AgentPages.Says(Provider("gpt", "GPT", ModelBlock.NoKey))} Your keys", offered.TextContent);
+        Assert.Equal(WebUiModule.KeysPath, offered.QuerySelector("a")!.GetAttribute("href"));
         Assert.Contains("You have no key for GPT. Store one on the page of your keys, or choose another provider for this role.", read);
         Assert.Contains(AgentPages.Says(Provider("gemini", "Gemini", ModelBlock.NotKnown))!, read);
         Assert.DoesNotContain("You have no key for Claude", read);
 
         // Every provider can be chosen for every role.
         Assert.Equal(4, Regex.Count(form, "<option value=\"gemini\"( selected)?>Gemini</option>"));
-        Assert.Contains($"<button type=\"submit\" name=\"Show\" value=\"models\" formnovalidate>{AgentPages.ShowModelsButton}</button>", form);
+
+        // A button that stores nothing shows the models of the providers that are chosen, on a
+        // browser whose scripts have not run. Where they run, a choice of a provider or of a
+        // model sends the form by that button itself.
+        var show = AgentBrowser.Elements(form).QuerySelector("button[type='submit'][name='Show'][value='models']")!;
+
+        Assert.Equal(AgentPages.ShowModelsButton, show.TextContent);
+        Assert.True(show.HasAttribute("formnovalidate"));
+        Assert.All(
+            AgentBrowser.Elements(form).QuerySelectorAll("#agent-team select"),
+            choice => Assert.Equal("Show=models", choice.GetAttribute("data-follows")));
     }
 
     [Fact]
@@ -142,7 +154,7 @@ public class AgentRoleTests
 
         var page = await client.PageAsync(AgentBrowser.AgentPage(StoredAgent.Named(application.Database, "Reads nothing").Id));
         var without = AgentBrowser.Read(page);
-        var note = $" role=\"note\">{AgentPages.SentimentWithoutLiveSearch}</p>";
+        var note = $"<span>{AgentPages.SentimentWithoutLiveSearch}</span>";
 
         Assert.Equal(without.IndexOf(note, StringComparison.Ordinal), without.LastIndexOf(note, StringComparison.Ordinal));
         Assert.InRange(
@@ -476,7 +488,7 @@ public class AgentRoleTests
 
         Assert.Equal("claude-test-model, cannot be selected now", AgentBrowser.ModelChosenOn(editor, "strategist"));
         Assert.Equal(["claude-test-model, cannot be selected now"], AgentBrowser.ModelsOfferedOn(editor, "strategist"));
-        Assert.Equal(4, Regex.Count(editor, Regex.Escape($" role=\"note\">{AgentPages.ModelNotSelectableNow}</p>")));
+        Assert.Equal(4, Regex.Count(editor, Regex.Escape($"<span>{AgentPages.ModelNotSelectableNow}</span>")));
         Assert.Contains("You have no key for Claude.", editor);
 
         // Her other settings are saved all the same, with the form as it is: a role that keeps
@@ -591,7 +603,7 @@ public class AgentRoleTests
         var read = AgentBrowser.Read(refused);
 
         Assert.Equal(AgentBrowser.AgentStatePage(agent), path);
-        Assert.Contains($"<p class=\"form-error\" role=\"alert\">{AgentPages.RolesBlock(AgentControl.Start)}</p>", read);
+        Assert.Equal(AgentPages.RolesBlock(AgentControl.Start), TerminalMarkup.RefusalOn(TerminalMarkup.Open(refused))[0]);
         Assert.All(
             new[] { "Market Analyst", "Sentiment Analyst", "Strategist", "Risk Manager" },
             role => Assert.Contains($"<li>The {role} has no model. Choose one on the page of the agent's settings.</li>", read));
@@ -658,7 +670,7 @@ public class AgentRoleTests
         Assert.Contains($"<p class=\"form-error\" role=\"alert\">{AgentPages.RolesBlock(AgentControl.Start)}</p>", read);
         Assert.Equal(
             ["The Strategist has no model. Choose one on the page of the agent's settings.", "The Risk Manager has no model. Choose one on the page of the agent's settings."],
-            Regex.Matches(read, "<li>([^<]*)</li>").Select(role => role.Groups[1].Value));
+            Regex.Matches(read, "<div>([^<]*)</div></li>").Select(role => role.Groups[1].Value));
         Assert.Equal("Draft", AgentControlTests.StateOf(application, agent).State);
         Assert.DoesNotContain(StoredAuditEvent.All(application.Database), recorded => recorded.Action == "AgentStarted");
 

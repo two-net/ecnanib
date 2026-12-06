@@ -11,58 +11,67 @@
     server for each request, and never interactive: the password and the code travel in a form
     post. The form is on the page whatever the account says, so that a form which is posted from a
     page left open is answered. Its texts are in SignInPages.
+
+    It is written as a dialog, as the pages that send their user here are: where one of them is
+    shown over a page, this one takes its place there, and the answer to it brings that one back
+    (FR-ACC-4). Opened by its address, it stands in the middle of the page. See DialogPage.
 *@
 
 <PageTitle>@SignInPages.ConfirmTitle</PageTitle>
 
-<h1>@SignInPages.ConfirmTitle</h1>
+<DialogPage Title="@SignInPages.ConfirmTitle">
+    <form method="post" @formname="confirm-identity" @onsubmit="ConfirmAsync">
+        <AntiforgeryToken />
 
-<p>@SignInPages.ConfirmExplained((int)ReauthenticationRules.HoldsFor.TotalMinutes)</p>
+        <div class="modal-b">
+            <p>@SignInPages.ConfirmExplained((int)ReauthenticationRules.HoldsFor.TotalMinutes)</p>
 
-@if (_outcome is ReauthenticationOutcome.CodesRefused)
-{
-    <p class="form-error" role="alert">@AccountPages.CodesRefused((int)TwoFactorRules.RefusedFor.TotalMinutes)</p>
-}
-@if (_outcome is ReauthenticationOutcome.TooManyAttempts)
-{
-    <p class="form-error" role="alert">@AccountPages.TooManyAttempts(Limits.SignIn.Minutes)</p>
-}
-
-<form method="post" @formname="confirm-identity" @onsubmit="ConfirmAsync">
-    <AntiforgeryToken />
-
-    <div class="field">
-        <label for="password">@AccountPages.YourPasswordLabel</label>
-        @* The password is never written back into the page. *@
-        <input id="password" name="Password" type="password" autocomplete="current-password" required
-               aria-invalid="@PageFields.Invalid(PasswordRefused)"
-               aria-describedby="@PageFields.ErrorOf("password", PasswordRefused)"
-               autofocus="@PasswordRefused" />
-        @if (PasswordRefused)
-        {
-            <p id="password-error" class="field-error">@SignInPages.NotYourPassword(_asksForCode)</p>
-        }
-    </div>
-
-    @if (_asksForCode)
-    {
-        <div class="field">
-            <label for="code">@AccountPages.CodeLabel</label>
-            @* One field for both kinds of code, so it is not limited to digits. A code is never written back into the page. *@
-            <input id="code" name="Code" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" required
-                   aria-invalid="@PageFields.Invalid(CodeRefused)"
-                   aria-describedby="@PageFields.DescribedBy(PageFields.ErrorOf("code", CodeRefused), "code-hint")"
-                   autofocus="@CodeRefused" />
-            <p id="code-hint" class="field-hint">@AccountPages.CodeHint</p>
-            @if (CodeRefused)
+            @if (_outcome is ReauthenticationOutcome.CodesRefused)
             {
-                <p id="code-error" class="field-error">@AccountPages.CodeNotRight</p>
+                <p class="form-error" role="alert">@AccountPages.CodesRefused((int)TwoFactorRules.RefusedFor.TotalMinutes)</p>
+            }
+            @if (_outcome is ReauthenticationOutcome.TooManyAttempts)
+            {
+                <p class="form-error" role="alert">@AccountPages.TooManyAttempts(Limits.SignIn.Minutes)</p>
+            }
+
+            <div class="fld">
+                <label for="password">@AccountPages.YourPasswordLabel</label>
+                @* The password is never written back into the page. *@
+                <input class="in" id="password" name="Password" type="password" autocomplete="current-password" required
+                       aria-invalid="@PageFields.Invalid(PasswordRefused)"
+                       aria-describedby="@PageFields.ErrorOf("password", PasswordRefused)"
+                       autofocus="@PasswordRefused" />
+                @if (PasswordRefused)
+                {
+                    <p id="password-error" class="field-error">@SignInPages.NotYourPassword(_asksForCode)</p>
+                }
+            </div>
+
+            @if (_asksForCode)
+            {
+                <div class="fld">
+                    <label for="code">@AccountPages.CodeLabel</label>
+                    @* One field for both kinds of code, so it is not limited to digits. A code is never written back into the page. *@
+                    <input class="in" id="code" name="Code" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" required
+                           aria-invalid="@PageFields.Invalid(CodeRefused)"
+                           aria-describedby="@PageFields.DescribedBy(PageFields.ErrorOf("code", CodeRefused), "code-hint")"
+                           autofocus="@CodeRefused" />
+                    <span class="hint" id="code-hint">@AccountPages.CodeHint</span>
+                    @if (CodeRefused)
+                    {
+                        <p id="code-error" class="field-error">@AccountPages.CodeNotRight</p>
+                    }
+                </div>
             }
         </div>
-    }
 
-    <button type="submit">@SignInPages.Confirm</button>
-</form>
+        <div class="modal-f">
+            <a class="btn" href="@Back" data-close>@SignInPages.Cancel</a>
+            <button class="btn btn-primary" type="submit">@SignInPages.Confirm</button>
+        </div>
+    </form>
+</DialogPage>
 
 @code {
     private ReauthenticationOutcome? _outcome;
@@ -83,6 +92,16 @@
 
     // Only a path of this application is followed.
     private string Destination => SessionAuthentication.LocalPathOrHome(ReturnUrl);
+
+    // Where the link that confirms nothing leads: the screen that the action is a part of, which
+    // asks for no proof. The action itself would send its user here again.
+    private string Back =>
+        IsUnder(WebUiModule.KeysPath) ? WebUiModule.KeysPath
+        : IsUnder(WebUiModule.AccountPath) ? WebUiModule.AccountPath
+        : IsUnder(WebUiModule.AgentsPath) ? WebUiModule.AgentsPath
+        : WebUiModule.DashboardPath;
+
+    private bool IsUnder(string screen) => Destination.StartsWith(screen + '/', StringComparison.Ordinal);
 
     // A field that was refused is marked as wrong, names what says why, and has the focus when the page opens.
     private bool PasswordRefused => _outcome is ReauthenticationOutcome.WrongPassword;

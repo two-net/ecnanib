@@ -53,9 +53,14 @@ public class KeyValidationTests
 
         // And the list says so.
         var list = KeyBrowser.Read(await client.PageAsync(KeysPage));
-        Assert.Contains("Valid: Claude took it on 12 November 2026, 09:00 UTC.", list);
-        Assert.Contains("Valid: Binance took it on 12 November 2026, 09:03 UTC.", list);
-        Assert.Contains("Spot trading: allowed. Futures trading: allowed.", list);
+        var ofClaude = KeyBrowser.CardOf(list, "Claude key");
+        var ofBinance = KeyBrowser.CardOf(list, "Binance Demo key");
+
+        Assert.Equal("Valid", KeyBrowser.LabelsOn(ofClaude)[0]);
+        Assert.Contains("<span class=\"fine\">checked 12 November 2026, 09:00 UTC</span>", ofClaude);
+        Assert.Equal("Valid", KeyBrowser.LabelsOn(ofBinance)[0]);
+        Assert.Contains("<span class=\"fine\">checked 12 November 2026, 09:03 UTC</span>", ofBinance);
+        Assert.Contains("Spot trading: allowed. Futures trading: allowed.", ofBinance);
     }
 
     [Fact]
@@ -92,7 +97,7 @@ public class KeyValidationTests
         Assert.Empty(StoredExchangeCredential.All(application.Database));
         Assert.DoesNotContain(
             StoredAuditEvent.All(application.Database), recorded => recorded.Action.StartsWith("Key", StringComparison.Ordinal));
-        Assert.Contains("No key stored.", await client.PageAsync(KeysPage));
+        Assert.Equal(6, KeyBrowser.Cards(await client.PageAsync(KeysPage)).Count(card => card.Markup.Contains("No key stored", StringComparison.Ordinal)));
 
         // The log says what was refused, by the user and the provider or the environment.
         Assert.Equal(
@@ -174,7 +179,7 @@ public class KeyValidationTests
 
         // Every row of a key is as it was, to the last column: the key, its status, and the time.
         Assert.Equal(TextOf(stored), TextOf(application.RowsOf(user.Id)));
-        Assert.Contains("<code>••••Wx7Z</code>", KeyBrowser.Read(await client.PageAsync(KeysPage)));
+        Assert.Contains("<div class=\"km\">••••••••Wx7Z</div>", KeyBrowser.Read(await client.PageAsync(KeysPage)));
 
         // And nothing was recorded: no key was replaced.
         Assert.Equal(

@@ -9,29 +9,34 @@
     Rendered on the server for each request, and never interactive. Deleting a key takes no proof
     of who the user is: only adding and replacing one do (FR-ACC-4). The form is on the page
     whenever one is posted, whatever is stored by then: a form that is not there cannot be
-    answered. Its texts are in KeyPages.
+    answered. The page asks once more instead, as a dialog, which opens over the keys where the
+    scripts have run: see DialogPage. Its texts are in KeyPages.
 *@
 
 @if (_slot is not null)
 {
     <PageTitle>@KeyPages.DeleteTitle(_slot.ProviderName)</PageTitle>
 
-    <h1>@KeyPages.DeleteTitle(_slot.ProviderName)</h1>
+    <DialogPage Title="@KeyPages.DeleteTitle(_slot.ProviderName)">
+        <form method="post" @formname="@KeyPages.DeleteForm" @onsubmit="DeleteAsync">
+            <AntiforgeryToken />
 
-    @if (_slot.Key is { } stored)
-    {
-        <p>@KeyPages.DeletesAiKey <code>@KeyPages.Masked(stored)</code>, @KeyPages.AiKeyGone(_slot.ProviderName)</p>
-    }
+            <div class="modal-b">
+                @if (_slot.Key is { } stored)
+                {
+                    <p>@KeyPages.TheKey <code>@KeyPages.Masked(stored)</code> @KeyPages.RemovedForGood</p>
+                }
 
-    <p>@KeyPages.AiAgentsStop(_slot.ProviderName)</p>
+                <p>@KeyPages.AgentsStop</p>
+            </div>
 
-    <form method="post" @formname="@KeyPages.DeleteForm" @onsubmit="DeleteAsync">
-        <AntiforgeryToken />
-
-        <button type="submit">@KeyPages.DeleteKey</button>
-    </form>
-
-    <p><a href="@WebUiModule.KeysPath">@KeyPages.KeepKey</a></p>
+            <div class="modal-f">
+                @* Left to the script of the dialog, and to the browser where no script runs: the navigation of the framework would take the link first, and leave the dialog open. *@
+                <a class="btn" href="@WebUiModule.KeysPath" data-enhance-nav="false" data-close>@KeyPages.Cancel</a>
+                <button class="btn btn-danger" type="submit">@KeyPages.DeleteKey</button>
+            </div>
+        </form>
+    </DialogPage>
 }
 
 @code {
@@ -80,7 +85,9 @@
 
         await StoredKeys.DeleteAiKeyAsync(request, _slot.Provider);
 
-        // The page that says what is stored now. A reload of it deletes nothing again.
+        // The page that says what is stored now, which says once that the key is gone. A reload
+        // of it deletes nothing again.
+        Flash.Say(request, Tone.Info, KeyPages.Deleted(KeyPages.AiKeyName(_slot.ProviderName)));
         Navigation.NavigateTo(WebUiModule.KeysPath);
     }
 }

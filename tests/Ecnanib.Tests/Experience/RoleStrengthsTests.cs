@@ -4,6 +4,7 @@ using Ecnanib.Tests.Accounts;
 using Ecnanib.Tests.Agents;
 using Ecnanib.Tests.BackgroundWork;
 using Ecnanib.Tests.Persistence;
+using Microsoft.EntityFrameworkCore;
 
 namespace Ecnanib.Tests.Experience;
 
@@ -12,7 +13,9 @@ namespace Ecnanib.Tests.Experience;
 /// role, market, and timeframe is that measure damped toward zero for small samples: measure ×
 /// n ÷ (n + damping). Slices with fewer samples than the minimum show "not enough data"
 /// (FR-EXP-4). Demo and Live are scored separately (FR-EXP-9). See "The strength score" in
-/// docs/experience.md.
+/// docs/experience.md. A row that is pooled over every market, every timeframe, or both, is an
+/// extension of that, worked out from the samples of its slices and not from their measures:
+/// see "Pooled over markets and timeframes" there.
 /// </summary>
 public class RoleStrengthsTests
 {
@@ -441,6 +444,182 @@ public class RoleStrengthsTests
 
         Assert.Equal([(Claude, Role.MarketAnalyst, Market.Spot, Timeframe.OneHour, 4, 0.5m, 0.25m)], Slices(after));
         Assert.Equal(0, application.Database.Scalar<long>("SELECT count(*) FROM shadow_trades"));
+    }
+
+    [Fact]
+    public async Task A_pooled_row_is_worked_out_from_the_samples_of_all_its_slices_and_equals_what_the_raw_rows_give()
+    {
+        using var application = Application();
+        var user = await application.RegisterVerifiedAsync(Ada);
+        var grace = await application.RegisterVerifiedAsync(Grace);
+        var hourly = await application.GiveAgentAsync(user.Id, Morning.AddDays(-2), name: "Hourly");
+        var futures = await application.GiveAgentAsync(
+            user.Id, Morning.AddDays(-2), name: "Futures", market: Market.Futures, timeframe: Timeframe.FourHours);
+        var graces = await application.GiveAgentAsync(grace.Id, Morning.AddDays(-2));
+        var claude = await application.GiveModelAsync("claude", Claude, Morning);
+        var gemini = await application.GiveModelAsync("gemini", Gemini, Morning);
+        (Role, Guid)[] team = [(Role.Strategist, gemini), (Role.RiskManager, claude)];
+
+        // On Spot on the hour the analyst was right 4 times of 4, and on Futures on 4 hours
+        // once in 8.
+        await application.GiveCallsAsync(user.Id, hourly, Role.MarketAnalyst, claude, Morning.AddHours(-5), matched: 4);
+        await application.GiveCallsAsync(user.Id, futures, Role.MarketAnalyst, claude, Morning.AddHours(-5), matched: 1, missed: 7);
+
+        // On Spot two plans were executed, which made 2 R each, and one was vetoed that would
+        // have lost 1 R. On Futures four were executed, which lost 1 R each, and one was vetoed
+        // that would have made 1 R.
+        foreach (var hour in Enumerable.Range(0, 2))
+        {
+            await application.GiveTradeAsync(user.Id, hourly, Morning.AddHours(-20 + hour), resultInR: 2m, roles: team);
+        }
+
+        foreach (var hour in Enumerable.Range(0, 4))
+        {
+            await application.GiveTradeAsync(user.Id, futures, Morning.AddHours(-30 + hour), resultInR: -1m, roles: team);
+        }
+
+        await application.GiveShadowTradeAsync(user.Id, hourly, claude, Morning.AddHours(-40), resultInR: -1m);
+        await application.GiveShadowTradeAsync(user.Id, futures, claude, Morning.AddHours(-44), resultInR: 1m);
+
+        // What is in no pooled row of hers: her samples of Live, and everything of another user.
+        await application.GiveCallsAsync(user.Id, hourly, Role.MarketAnalyst, claude, Morning.AddHours(-5), missed: 9, mode: TradingMode.Live);
+        await application.GiveCallsAsync(grace.Id, graces, Role.MarketAnalyst, claude, Morning.AddHours(-5), missed: 9);
+        await application.GiveTradeAsync(grace.Id, graces, Morning.AddHours(-3), resultInR: -7m, roles: team);
+        await application.GiveShadowTradeAsync(grace.Id, graces, claude, Morning.AddHours(-2), resultInR: 7m);
+
+        Task<IReadOnlyList<ModelStrength>> Of(Role role, Market? market = null, Timeframe? timeframe = null) =>
+            application.RoleStrengths.OfRoleAsync(user.Id, role, market, timeframe, TradingMode.Demo, Cancellation);
+
+        // The slices, which a pooled row adds up: by the measure of each alone.
+        var slices = (await application.RoleStrengths.OfUserAsync(user.Id, TrackRecordFilter.None, TradingMode.Demo, Cancellation)).Slices;
+
+        Assert.Equal(
+            [
+                (Claude, Role.MarketAnalyst, Market.Spot, 4, 0.5m),
+                (Claude, Role.MarketAnalyst, Market.Futures, 8, -0.375m),
+                (Claude, Role.RiskManager, Market.Spot, 3, 3m),
+                (Claude, Role.RiskManager, Market.Futures, 5, -2m),
+                (Gemini, Role.Strategist, Market.Spot, 2, 2m),
+                (Gemini, Role.Strategist, Market.Futures, 4, -1m),
+            ],
+            slices.Select(slice => (slice.Model.Identifier, slice.Role, slice.Market, slice.Measure.Samples, slice.Measure.Value!.Value)));
+
+        // The analyst over every market and timeframe: 5 of its 12 calls matched, which is a
+        // twelfth below a half. Not 0.0625, which the two measures come to on average.
+        var analyst = Assert.Single(await Of(Role.MarketAnalyst));
+
+        Assert.Equal((Claude, Role.MarketAnalyst, 12, true), (analyst.Model.Identifier, analyst.Role, analyst.Measure.Samples, analyst.Enough));
+        Assert.Equal((5m / 12m) - 0.5m, analyst.Measure.Value);
+        Assert.Equal(StrengthScore.Of(analyst.Measure.Value!.Value, samples: 12, Damping), analyst.Score);
+
+        // The Strategist: 4 R made and 4 R lost over 6 plans is 0 R. Not 0.5 R.
+        var strategist = Assert.Single(await Of(Role.Strategist));
+
+        Assert.Equal((Gemini, 6, 0m, 0m), (strategist.Model.Identifier, strategist.Measure.Samples, strategist.Measure.Value, strategist.Score));
+
+        // The Risk Manager: what it approved made 0 R on average, and what it vetoed would have
+        // made 0 R on average. Its measure is the difference of those two means, which is 0 R,
+        // and is neither the mean of 3 R and -2 R nor their mean by sample size.
+        var riskManager = Assert.Single(await Of(Role.RiskManager));
+
+        Assert.Equal((Claude, 8, 0m, 0m), (riskManager.Model.Identifier, riskManager.Measure.Samples, riskManager.Measure.Value, riskManager.Score));
+        Assert.Equal(new ReviewedPlans(Approved: 6, Vetoed: 2), riskManager.Measure.Reviewed);
+
+        // Each is what the measure of its role says of the raw rows, read here as they are stored.
+        var (matched, missed) = await ScoredCallsAsync(application, user.Id, Role.MarketAnalyst, claude);
+        var executed = (await application.ClosedTrades.OfUserAsync(user.Id, null, Cancellation))
+            .Where(trade => trade.Mode == TradingMode.Demo)
+            .Select(trade => trade.Result!.ResultInR!.Value)
+            .ToList();
+        var vetoed = await VetoedInRAsync(application, user.Id, claude);
+
+        Assert.Equal((5, 7, 6, 2), (matched, missed, executed.Count, vetoed.Count));
+        Assert.Equal(RoleMeasures.OfAnalyst(matched, missed), analyst.Measure);
+        Assert.Equal(RoleMeasures.OfStrategist(executed), strategist.Measure);
+        Assert.Equal(RoleMeasures.OfRiskManager(executed, vetoed), riskManager.Measure);
+
+        // With one of the two chosen, a row is pooled over the other alone, and with both it is
+        // the slice: the same measure, the same sample, and the same score.
+        Assert.Equal(
+            slices.Where(slice => slice.Role == Role.RiskManager && slice.Market == Market.Spot).Select(slice => (slice.Measure, slice.Enough, slice.Score)),
+            (await Of(Role.RiskManager, Market.Spot)).Select(row => (row.Measure, row.Enough, row.Score)));
+        Assert.Equal(
+            slices.Where(slice => slice.Role == Role.RiskManager && slice.Timeframe == Timeframe.FourHours).Select(slice => (slice.Measure, slice.Enough, slice.Score)),
+            (await Of(Role.RiskManager, timeframe: Timeframe.FourHours)).Select(row => (row.Measure, row.Enough, row.Score)));
+        Assert.Equal(
+            slices.Where(slice => slice.Role == Role.MarketAnalyst && slice.Market == Market.Futures).Select(slice => (slice.Measure, slice.Enough, slice.Score)),
+            (await Of(Role.MarketAnalyst, Market.Futures, Timeframe.FourHours)).Select(row => (row.Measure, row.Enough, row.Score)));
+
+        // A choice that leaves nothing has no row, and neither has a role that nothing was measured in.
+        Assert.Empty(await Of(Role.MarketAnalyst, Market.Spot, Timeframe.FourHours));
+        Assert.Empty(await Of(Role.SentimentAnalyst));
+    }
+
+    [Fact]
+    public async Task A_pooled_row_goes_by_its_own_sample_and_its_rows_are_in_the_order_of_the_providers()
+    {
+        using var application = Application();
+        var user = await application.RegisterVerifiedAsync(Ada);
+        var hourly = await application.GiveAgentAsync(user.Id, Morning.AddDays(-2), name: "Hourly");
+        var daily = await application.GiveAgentAsync(user.Id, Morning.AddDays(-2), name: "Daily", symbol: "SOLUSDT", timeframe: Timeframe.OneDay);
+        var claude = await application.GiveModelAsync("claude", Claude, Morning);
+        var gemini = await application.GiveModelAsync("gemini", Gemini, Morning);
+
+        // The better model is of the provider that is listed last. It has 2 calls on each
+        // timeframe, which is the minimum sample on neither, and all were right. The other has
+        // 3 calls in all, none of which was.
+        await application.GiveCallsAsync(user.Id, hourly, Role.MarketAnalyst, gemini, Morning.AddHours(-5), matched: 2);
+        await application.GiveCallsAsync(user.Id, daily, Role.MarketAnalyst, gemini, Morning.AddHours(-5), matched: 2);
+        await application.GiveCallsAsync(user.Id, hourly, Role.MarketAnalyst, claude, Morning.AddHours(-5), missed: 2);
+        await application.GiveCallsAsync(user.Id, daily, Role.MarketAnalyst, claude, Morning.AddHours(-5), missed: 1);
+
+        // No slice has a score.
+        var slices = (await application.RoleStrengths.OfUserAsync(user.Id, TrackRecordFilter.None, TradingMode.Demo, Cancellation)).Slices;
+
+        Assert.Equal(4, slices.Count);
+        Assert.All(slices, slice => Assert.Equal((false, null), (slice.Enough, slice.Score)));
+
+        var pooled = await application.RoleStrengths.OfRoleAsync(user.Id, Role.MarketAnalyst, market: null, timeframe: null, TradingMode.Demo, Cancellation);
+
+        // The pooled sample of the one is the minimum, so its row has a score, by the formula
+        // of a slice: half of its measure. The row of the other says its sample and its
+        // measure, and that it has not enough data. They are in the order of the providers,
+        // and never of a score.
+        Assert.Equal(
+            [(Claude, 3, -0.5m, false, null), (Gemini, 4, 0.5m, true, (decimal?)0.25m)],
+            pooled.Select(row => (row.Model.Identifier, row.Measure.Samples, row.Measure.Value!.Value, row.Enough, row.Score)));
+
+        // Over the timeframes of one market, each has what it has there.
+        var onSpot = await application.RoleStrengths.OfRoleAsync(user.Id, Role.MarketAnalyst, Market.Spot, timeframe: null, TradingMode.Demo, Cancellation);
+
+        Assert.Equal(pooled, onSpot);
+        Assert.Empty(await application.RoleStrengths.OfRoleAsync(user.Id, Role.MarketAnalyst, Market.Futures, timeframe: null, TradingMode.Demo, Cancellation));
+    }
+
+    /// <summary>How many scored calls of a model in a role a user has in Demo, as the rows say: those that matched, and those that did not.</summary>
+    private static async Task<(int Matched, int Missed)> ScoredCallsAsync(AccountsApplication application, Guid userId, Role role, Guid modelId)
+    {
+        await using var context = await application.Contexts.CreateDbContextAsync(Cancellation);
+
+        var outcomes = await context.Set<AnalystCall>()
+            .AsNoTracking()
+            .Where(call => call.UserId == userId && call.Role == role && call.ModelId == modelId && call.Mode == TradingMode.Demo)
+            .Select(call => call.Outcome)
+            .ToListAsync(Cancellation);
+
+        return (outcomes.Count(outcome => outcome == CallOutcome.Matched), outcomes.Count(outcome => outcome == CallOutcome.Missed));
+    }
+
+    /// <summary>The result in R of every shadow trade of a user in Demo that a model vetoed the plan of, as the rows say.</summary>
+    private static async Task<IReadOnlyList<decimal>> VetoedInRAsync(AccountsApplication application, Guid userId, Guid modelId)
+    {
+        await using var context = await application.Contexts.CreateDbContextAsync(Cancellation);
+
+        return await context.Set<ShadowTrade>()
+            .AsNoTracking()
+            .Where(trade => trade.UserId == userId && trade.ModelId == modelId && trade.Mode == TradingMode.Demo && trade.ResultInR != null)
+            .Select(trade => trade.ResultInR!.Value)
+            .ToListAsync(Cancellation);
     }
 
     /// <summary>The application, with a minimum sample and a damping that a test reaches with a few rows.</summary>

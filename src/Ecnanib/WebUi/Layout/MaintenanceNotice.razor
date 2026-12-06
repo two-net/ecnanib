@@ -12,13 +12,17 @@
     what is announced shows with the next page. The frame is on the page of an error as well, so
     an announcement that cannot be read fails no page: the page is then without the banner. It
     is a part of the page with a name, which says how things are and takes no focus. It writes
-    its times as the page does. Its texts are in MaintenanceTexts, and its look is in app.css.
+    its times as the page does. Its texts are in MaintenanceTexts, and its look is in app.css:
+    the banner of the reference design, as one that is to look at, with the drawing of a warning
+    beside its sentence. The sentence says what it is, so the drawing says nothing (FR-THM-5).
     See "Announced maintenance" in docs/reliability.md.
 *@
 
 @if (_next is { } next)
 {
-    <section class="site-notice" aria-label="@MaintenanceTexts.Label">
+    <section class="banner warn" aria-label="@MaintenanceTexts.Label">
+        <Icon Of="IconName.Warning" />
+
         @if (next.UnderWay)
         {
             <p role="status">@MaintenanceTexts.UnderWay(next.EndsAt, Times)</p>

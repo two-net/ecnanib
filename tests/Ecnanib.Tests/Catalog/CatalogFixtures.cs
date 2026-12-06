@@ -9,6 +9,7 @@ using Ecnanib.Tests.Persistence;
 using Ecnanib.Tests.Settings;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Npgsql;
 
 namespace Ecnanib.Tests.Catalog;
@@ -126,6 +127,9 @@ internal sealed class CatalogApplication : IDisposable
     /// <summary>What syncs the catalog outside the schedule.</summary>
     public ICatalogSync Catalog => _application.Services.GetRequiredService<ICatalogSync>();
 
+    /// <summary>What reads the catalog as a screen lists it.</summary>
+    public ICatalogModels Models => _application.Services.GetRequiredService<ICatalogModels>();
+
     /// <summary>What says which models of the catalog can be selected.</summary>
     public ISelectableModels Selectable => _application.Services.GetRequiredService<ISelectableModels>();
 
@@ -155,6 +159,12 @@ internal sealed class CatalogApplication : IDisposable
         _application.Services.GetServices<IBackgroundJob>()
             .Single(job => job.Name == Job)
             .RunAsync(new BackgroundJobRun(scheduledFor), TestContext.Current.CancellationToken);
+
+    /// <summary>
+    /// Asks the application to stop, as the host is asked to, and does not wait for it: what the
+    /// application is doing is told to end at once, and the test reads what became of it.
+    /// </summary>
+    public void BeginStopping() => _application.Services.GetRequiredService<IHostApplicationLifetime>().StopApplication();
 
     public IReadOnlyList<LoggedEvent> Events() => _application.Events();
 
@@ -274,4 +284,25 @@ internal sealed record StoredCatalogSync(
     /// <summary>The syncs of a provider, in the order they started.</summary>
     public static IReadOnlyList<StoredCatalogSync> Of(TestDatabase database, string provider) =>
         [.. All(database).Where(sync => sync.Provider == provider)];
+
+    /// <summary>
+    /// The batch that each sync says it is of, with its provider and its cause, in the order
+    /// they started, and those of one moment by their provider. A row from before the syncs said
+    /// their batch says none.
+    /// </summary>
+    public static IReadOnlyList<(string Provider, string Cause, Guid? BatchId)> Batches(TestDatabase database)
+    {
+        using var connection = database.Open();
+        using var command = new NpgsqlCommand(
+            "SELECT provider, cause, batch_id FROM catalog_sync_runs ORDER BY started_at, provider, id", connection);
+        using var reader = command.ExecuteReader();
+
+        var batches = new List<(string Provider, string Cause, Guid? BatchId)>();
+        while (reader.Read())
+        {
+            batches.Add((reader.GetString(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetGuid(2)));
+        }
+
+        return batches;
+    }
 }

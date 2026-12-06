@@ -21,10 +21,11 @@ public class AgentLiveConfirmationTests
 {
     private const string Ada = "ada@example.com";
 
-    private const string StartButton = "<button type=\"submit\">Start the agent</button>";
-    private const string PauseButton = "<button type=\"submit\">Pause the agent</button>";
-    private const string ResumeButton = "<button type=\"submit\">Resume the agent</button>";
-    private const string SaveForLiveButton = "<button type=\"submit\" name=\"Confirm\" value=\"live\">Save for Live</button>";
+    // The controls of the head of the screen of an agent in Demo: forms that one press sends.
+    private static readonly Control StartButton = new("Start", ControlKind.Form, AgentBrowser.StartForm);
+    private static readonly Control PauseButton = new("Pause", ControlKind.Form, AgentBrowser.PauseForm);
+    private static readonly Control ResumeButton = new("Resume", ControlKind.Form, AgentBrowser.ResumeForm);
+    private const string SaveForLiveButton = "<button [^>]*type=\"submit\" name=\"Confirm\" value=\"live\"[^>]*>Save for Live</button>";
 
     private static readonly DateTimeOffset Morning = new(2026, 11, 12, 9, 0, 0, TimeSpan.Zero);
 
@@ -40,37 +41,37 @@ public class AgentLiveConfirmationTests
         var agent = await application.GiveAgentAsync(user.Id, Morning, name: "Swing", mode: TradingMode.Live);
         var statePage = AgentBrowser.AgentStatePage(agent);
 
-        (string Control, string Says, string State, string Action)[] controls =
+        // Each control in the word that the screen of the agent and the page that asks once more call it by.
+        (string Control, string Word, string State, string Action)[] controls =
         [
-            ("start", "Start the agent", "Running", "AgentStarted"),
-            ("pause", "Pause the agent", "Paused", "AgentPaused"),
-            ("resume", "Resume the agent", "Running", "AgentResumed"),
+            ("start", "Start", "Running", "AgentStarted"),
+            ("pause", "Pause", "Paused", "AgentPaused"),
+            ("resume", "Resume", "Running", "AgentResumed"),
         ];
 
         var minute = 0;
 
-        foreach (var (control, says, state, action) in controls)
+        foreach (var (control, word, state, action) in controls)
         {
-            var button = $"<button type=\"submit\">{says}</button>";
             var before = AgentControlTests.StateOf(application, agent).State;
             var confirmPage = AgentBrowser.ConfirmControlPage(agent, control);
 
-            // The page of the state has no button that acts with one press. It leads to the
+            // The screen of the agent has no button that acts with one press. It leads to the
             // page that asks once more, as it does for stopping an agent.
-            var shown = await client.PageAsync(statePage);
+            var shown = TerminalMarkup.ControlsOn(TerminalMarkup.Open(await client.PageAsync(statePage)));
 
-            Assert.DoesNotContain(button, shown);
-            Assert.Contains($"<a href=\"{confirmPage}\">{says}</a>", shown);
+            Assert.DoesNotContain(shown, offered => offered.Kind == ControlKind.Form && offered.Says == word);
+            Assert.Contains(new Control(word, ControlKind.AsksFirst, confirmPage), shown);
 
             // That page says what the control does, and that it acts on the real account.
             // Opening it changes nothing.
             var asks = AgentBrowser.Read(await client.PageAsync(confirmPage));
 
-            Assert.Contains($"<h1>{says} Swing</h1>", asks);
+            Assert.Matches(DialogMarkup.Heading($"{word} Swing?"), asks);
             Assert.Contains($"<p>Mode: {AgentBrowser.Badge(TradingMode.Live)} The agent trades in your real Binance account.</p>", asks);
             Assert.Contains($"<p><strong>{AgentPages.ActsOnLive}</strong></p>", asks);
-            Assert.Contains(button, asks);
-            Assert.Contains($"<a href=\"{statePage}\">Keep the agent as it is</a>", asks);
+            Assert.Matches(DialogMarkup.Button(word), asks);
+            Assert.Matches(DialogMarkup.Link(statePage, "Cancel"), asks);
             Assert.Equal(before, AgentControlTests.StateOf(application, agent).State);
 
             // Its button does what was asked, and leads to the page of the state.
@@ -117,7 +118,7 @@ public class AgentLiveConfirmationTests
         var statePage = AgentBrowser.AgentStatePage(agent);
         var stale = await client.PageAsync(statePage);
 
-        Assert.Contains(StartButton, stale);
+        Assert.Contains(StartButton, TerminalMarkup.ControlsOn(TerminalMarkup.Open(stale)));
 
         // It is switched to Live, on another browser. The form of the page that showed it in
         // Demo starts nothing: what asks is decided of the mode that the agent is in now.
@@ -126,7 +127,7 @@ public class AgentLiveConfirmationTests
         var (path, asks) = await client.PostAsync(statePage, AgentBrowser.StartForm, Browser.AntiforgeryTokenIn(stale));
 
         Assert.Equal(AgentBrowser.ConfirmControlPage(agent, "start"), path);
-        Assert.Contains("<h1>Start the agent Swing</h1>", asks);
+        Assert.Matches(DialogMarkup.Heading("Start Swing?"), AgentBrowser.Read(asks));
         Assert.Equal(("Draft", "Created", Morning), AgentControlTests.StateOf(application, agent));
         Assert.DoesNotContain(StoredAuditEvent.All(application.Database), recorded => recorded.Action == "AgentStarted");
 
@@ -178,13 +179,13 @@ public class AgentLiveConfirmationTests
         // page that asks once more.
         var draft = await client.PageAsync(statePage);
 
-        Assert.Contains(StartButton, draft);
+        Assert.Contains(StartButton, TerminalMarkup.ControlsOn(TerminalMarkup.Open(draft)));
         Assert.DoesNotContain("/confirm/", draft);
 
         Assert.Equal(statePage, (await client.StartAgentAsync(agent)).Path);
-        Assert.Contains(PauseButton, await client.PageAsync(statePage));
+        Assert.Contains(PauseButton, TerminalMarkup.ControlsOn(TerminalMarkup.Open(await client.PageAsync(statePage))));
         Assert.Equal(statePage, (await client.PauseAgentAsync(agent)).Path);
-        Assert.Contains(ResumeButton, await client.PageAsync(statePage));
+        Assert.Contains(ResumeButton, TerminalMarkup.ControlsOn(TerminalMarkup.Open(await client.PageAsync(statePage))));
         Assert.Equal(statePage, (await client.ResumeAgentAsync(agent)).Path);
 
         Assert.Equal("Running", AgentControlTests.StateOf(application, agent).State);
@@ -193,7 +194,7 @@ public class AgentLiveConfirmationTests
         // real money.
         var asks = AgentBrowser.Read(await client.PageAsync(AgentBrowser.ConfirmControlPage(agent, "pause")));
 
-        Assert.Contains("<h1>Pause the agent Swing</h1>", asks);
+        Assert.Matches(DialogMarkup.Heading("Pause Swing?"), asks);
         Assert.Contains(AgentBrowser.Badge(TradingMode.Demo), asks);
         Assert.DoesNotContain(AgentPages.ActsOnLive, asks);
     }
@@ -224,8 +225,8 @@ public class AgentLiveConfirmationTests
 
         Assert.Equal(settingsPage, path);
         Assert.Contains($"<p class=\"form-warning\" role=\"alert\" tabindex=\"-1\" autofocus>{AgentPages.ConfirmSaveForLive}</p>", AgentBrowser.Read(asks));
-        Assert.Contains(SaveForLiveButton, asks);
-        Assert.DoesNotContain("<button type=\"submit\">Save the agent</button>", asks);
+        Assert.Matches(SaveForLiveButton, asks);
+        Assert.DoesNotMatch(DialogMarkup.Button("Save changes"), asks);
         Assert.Equal("3", ValueOf(asks, "RiskPerTradePercent"));
         Assert.Equal(1.5m, StoredAgent.All(application.Database).Single().RiskPerTradePercent);
         Assert.DoesNotContain(StoredAuditEvent.All(application.Database), recorded => recorded.Action == "AgentRiskSettingsChanged");

@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Ecnanib.Accounts;
 using Ecnanib.Tests.Persistence;
 
@@ -40,7 +41,7 @@ public class RegistrationSwitchTests
         using var application = new AccountsApplication(registrationOpen: false);
         using var client = application.CreateClient();
 
-        var page = await client.PageAsync("/register");
+        var page = ContentOf(await client.PageAsync("/register"));
 
         Assert.Contains("Registration is closed.", page);
         Assert.DoesNotContain("<form", page);
@@ -71,7 +72,7 @@ public class RegistrationSwitchTests
         using var client = application.CreateClient();
 
         Assert.Contains("href=\"/register\"", await client.PageAsync("/"));
-        Assert.Contains("<form", await client.PageAsync("/register"));
+        Assert.Contains("<form", ContentOf(await client.PageAsync("/register")));
     }
 
     [Fact]
@@ -92,5 +93,14 @@ public class RegistrationSwitchTests
 
         Assert.True(await closed.VerifyAsync(token));
         Assert.NotNull(StoredUser.Of(database, Ada)!.EmailVerifiedAt);
+    }
+
+    /// <summary>What a page holds between the tags of its content. The bar around it has forms of its own.</summary>
+    private static string ContentOf(string page)
+    {
+        var content = Regex.Match(page, "<main[^>]*>(.*?)</main>", RegexOptions.Singleline);
+        Assert.True(content.Success, "The page has no main element.");
+
+        return content.Groups[1].Value;
     }
 }

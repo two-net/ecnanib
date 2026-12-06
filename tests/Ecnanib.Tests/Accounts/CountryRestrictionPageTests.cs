@@ -67,10 +67,17 @@ public partial class CountryRestrictionPageTests
         Assert.True(page.IndexOf("name=\"Password\"", StringComparison.Ordinal) < page.IndexOf(field, StringComparison.Ordinal));
         Assert.True(page.IndexOf(field, StringComparison.Ordinal) < page.IndexOf("name=\"TermsOfService\"", StringComparison.Ordinal));
         Assert.Contains("<label for=\"country\">Country you live in</label>", field);
-        Assert.Contains("<select id=\"country\" name=\"Country\" autocomplete=\"country\" required aria-describedby=\"country-hint\">", field);
-        Assert.Contains(
-            "<p id=\"country-hint\" class=\"field-hint\">The service is not offered in every country. " +
-            "Your answer is checked when you register, and is not kept.</p>",
+
+        var list = List().Match(field).Value;
+
+        Assert.Contains(" id=\"country\"", list);
+        Assert.Contains(" name=\"Country\"", list);
+        Assert.Contains(" autocomplete=\"country\"", list);
+        Assert.Contains(" required", list);
+        Assert.Contains(" aria-describedby=\"country-hint\"", list);
+        Assert.Matches(
+            "<[a-z]+ [^>]*id=\"country-hint\"[^>]*>The service is not offered in every country\\. " +
+            "Your answer is checked when you register, and is not kept\\.</",
             field);
 
         // Nothing is wrong with it yet, and it does not ask for the focus.
@@ -130,10 +137,12 @@ public partial class CountryRestrictionPageTests
 
         // The field is marked as wrong, names what says why before its hint, and has the focus:
         // nothing else of the form was refused.
-        Assert.Contains(
-            "<select id=\"country\" name=\"Country\" autocomplete=\"country\" required aria-invalid=\"true\" " +
-            "aria-describedby=\"country-error country-hint\" autofocus>",
-            field);
+        var list = List().Match(field).Value;
+
+        Assert.Contains(" id=\"country\"", list);
+        Assert.Contains(" aria-invalid=\"true\"", list);
+        Assert.Contains(" aria-describedby=\"country-error country-hint\"", list);
+        Assert.Contains(" autofocus", list);
         Assert.Single(Regex.Matches(page, "autofocus"));
         Assert.DoesNotContain("email-error", page);
         Assert.DoesNotContain("password-error", page);
@@ -175,7 +184,7 @@ public partial class CountryRestrictionPageTests
         Assert.DoesNotContain("Atlantis", page);
 
         // The first field that was refused has the focus, in the order of the form: the address.
-        Assert.Matches("<input id=\"email\"[^>]* autofocus", page);
+        Assert.Matches("<input [^>]*id=\"email\"[^>]* autofocus", page);
         Assert.Single(Regex.Matches(page, "autofocus"));
 
         Assert.Empty(StoredUser.All(application.Database));
@@ -206,9 +215,15 @@ public partial class CountryRestrictionPageTests
     /// <summary>A page as a person reads it: what was written for markup is text again.</summary>
     private static string Read(string page) => WebUtility.HtmlDecode(page);
 
-    // The field of the country: from its label to the end of what is under it.
-    [GeneratedRegex("<label for=\"country\">.*?</select>(?:\\s*<p id=\"country-[a-z]+\"[^>]*>.*?</p>)*", RegexOptions.Singleline)]
+    // The field of the country: from its label to the end of what is under it, its hint and what says why it is wrong.
+    [GeneratedRegex(
+        "<label for=\"country\">.*?</select>(?:\\s*<(p|span)\\b[^>]*\\bid=\"country-[a-z]+\"[^>]*>.*?</\\1>)*",
+        RegexOptions.Singleline)]
     private static partial Regex Field();
+
+    // The list of the countries: its opening tag, with what the list says of itself.
+    [GeneratedRegex("<select\\b[^>]*>")]
+    private static partial Regex List();
 
     // A choice: its code, which the first has none of, whether it is the one chosen, and its name.
     [GeneratedRegex("<option value(?:=\"([A-Z]{2})\")?( selected)?>(.*?)</option>")]

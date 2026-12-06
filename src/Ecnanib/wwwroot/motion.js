@@ -10,6 +10,8 @@
 // The server marks what a page holds:
 //   <data class="figure" value="…">   a number that counts from its old value to its new one
 //   data-change="…"                   what an element shows now, such as the state of an agent
+//   data-flash                        beside it, on a figure: a change of it is marked with the
+//                                     way that it went, "up" or "down" (FR-ANI-2)
 //   data-key="…"                      which item of a list an element is
 //   data-moves                        a part in which something moves by itself: for as long as a
 //                                     state lasts, or once, as the illustration of the start page
@@ -54,14 +56,30 @@ function onScreen(element) {
 // The marks that the stylesheet plays once.
 
 /** Marks an element, so that the stylesheet plays what the mark stands for from its start. */
-function mark(element, name) {
+function mark(element, name, way = "") {
     if (element.hasAttribute(name)) {
         // It is played already: taken away and seen without it, it is played again.
         element.removeAttribute(name);
         element.getBoundingClientRect();
     }
 
-    element.setAttribute(name, "");
+    element.setAttribute(name, way);
+}
+
+/**
+ * How a change is marked. A figure that is marked to flash says which way it went, up or down,
+ * and nothing when it went neither way. Anything else, as the state of an agent, says that it
+ * was swapped for another: the stylesheet highlights it once (FR-ANI-3).
+ */
+function wayOf(element, before, now) {
+    if (!element.hasAttribute("data-flash")) {
+        return "swap";
+    }
+
+    const from = Number(before);
+    const to = Number(now);
+
+    return Number.isFinite(from) && Number.isFinite(to) && from !== to ? (to > from ? "up" : "down") : "";
 }
 
 /** Has what moved when an element was first shown move again. */
@@ -96,11 +114,20 @@ function placesOf(number) {
     return point < 0 ? 0 : number.length - point - 1;
 }
 
-/** A value on its way, written as the figure writes its numbers. */
-function say(value, places, signed) {
-    const size = Math.abs(value).toFixed(places);
+/** The signs that a number may begin with: a plus, the minus of a keyboard, and the minus of arithmetic. */
+const signs = /^[+\-\u2212]/;
 
-    return signed && Number(size) !== 0 ? (value > 0 ? "+" : "-") + size : size;
+/**
+ * A value on its way, written as the figure writes its numbers: with its digits in threes where
+ * the page groups them, and with the minus that the page writes.
+ */
+function say(value, places, signed, grouped, minus) {
+    const size = Math.abs(value).toFixed(places);
+    const point = size.indexOf(".");
+    const whole = point < 0 ? size : size.slice(0, point);
+    const digits = grouped ? whole.replace(/\B(?=(\d{3})+$)/g, ",") + size.slice(whole.length) : size;
+
+    return signed && Number(size) !== 0 ? (value > 0 ? "+" : minus) + digits : digits;
 }
 
 /** Stops a figure that counts where it is, and takes what it holds for what the server wrote. */
@@ -156,7 +183,13 @@ function count(figure, before) {
 
     // A text that writes the sign of its number counts through nothing. One that says a loss
     // in words does not: its number would shrink and grow under a word that changed at once.
-    const signed = /^[+-]/.test(last) || /^[+-]/.test(earlier);
+    const signed = signs.test(last) || signs.test(earlier);
+
+    // As the page writes its figures: whether it groups the digits, and which minus it writes.
+    // A number that reaches a thousand on its way began or ends above it, so one of the two
+    // texts shows the grouping.
+    const grouped = last.includes(",") || earlier.includes(",");
+    const minus = (last + earlier).includes("\u2212") ? "\u2212" : "-";
     const counted = Number.isFinite(from) && Number.isFinite(to) && from !== to && (signed || from * to >= 0);
 
     // Nothing is counted where the stylesheet gives no time for it, which is how a device and
@@ -180,14 +213,14 @@ function count(figure, before) {
 
         // Fast at first and slower towards the new value.
         run.now = from + (to - from) * (1 - (1 - part) ** 3);
-        node.data = say(run.now, places, signed);
+        node.data = say(run.now, places, signed, grouped, minus);
         run.frame = requestAnimationFrame(step);
     };
 
     counts.set(figure, run);
 
     // The old value again, before the browser paints the new one that the server wrote.
-    node.data = say(from, places, signed);
+    node.data = say(from, places, signed, grouped, minus);
     run.frame = requestAnimationFrame(step);
 }
 
@@ -301,7 +334,7 @@ function read(records, quiet) {
         const other = rekeyed.has(element.closest("[data-key]"));
 
         if (!quiet && !other && before !== null && now !== null && now !== before) {
-            mark(element, "data-changed");
+            mark(element, "data-changed", wayOf(element, before, now));
             again(element);
         }
     }

@@ -62,6 +62,13 @@ public class RoleRecommendationPageTests
         Assert.Equal(NotEnough, AgentBrowser.CandidateOn(form, "sentiment-analyst"));
         Assert.Equal(NotEnough, AgentBrowser.CandidateOn(form, "risk-manager"));
 
+        // Beside the model that each role holds is its own strength in the role, with the data
+        // that the score is of (FR-EXP-9): the model of the tests was right 3 times of 4 as the
+        // Market Analyst, and has no score in the other roles (FR-EXP-4).
+        Assert.Equal(("Strength +12.5 pts", "Demo data"), AgentBrowser.StrengthOn(form, "market-analyst"));
+        Assert.Equal(("Not enough data", null), AgentBrowser.StrengthOn(form, "strategist"));
+        Assert.Equal(("Not enough data", null), AgentBrowser.StrengthOn(form, "risk-manager"));
+
         // Showing it stores nothing, and the form holds the models that the roles have.
         Assert.Equal(TeamModel, AgentBrowser.ModelChosenOn(form, "market-analyst"));
         Assert.All(StoredAgentRole.Of(application.Database, agent), role => Assert.Equal(TeamModel, role.Model));
@@ -90,7 +97,7 @@ public class RoleRecommendationPageTests
         Assert.Contains(ExperiencePages.DemoDiffers, form);
 
         // And where every score is: the experience screen, for the market and the timeframe of the agent.
-        Assert.Contains($"<a href=\"/experience?market=spot&timeframe=1H\">{AgentPages.StrengthsLink}</a>", form);
+        Assert.Contains($"<a href=\"/experience?market=spot&tf=1H\">{AgentPages.StrengthsLink}</a>", form);
     }
 
     [Fact]
@@ -107,8 +114,8 @@ public class RoleRecommendationPageTests
         // The form has the button, beside the one that saves it as it is.
         var form = AgentBrowser.Read(await client.PageAsync(AgentBrowser.AgentPage(agent)));
 
-        Assert.Contains("<button type=\"submit\">Save the agent</button>", form);
-        Assert.Contains("<button type=\"submit\" name=\"Apply\" value=\"recommended\">Save with the recommended team</button>", form);
+        Assert.Matches(DialogMarkup.Button("Save changes"), form);
+        Assert.Matches(Recommends("Save with the recommended team"), form);
 
         // One press (FR-TEAM-4): the form is as the roles are stored, but for the Sentiment
         // Analyst, which she gives a model of her own choice. The Market Analyst and the
@@ -130,7 +137,11 @@ public class RoleRecommendationPageTests
         Assert.EndsWith("Demo data. The role has it.", AgentBrowser.CandidateOn(after, "market-analyst"));
         Assert.EndsWith("Demo data. The role has it.", AgentBrowser.CandidateOn(after, "strategist"));
         Assert.DoesNotContain("name=\"Apply\"", after);
-        Assert.Contains($"<p role=\"note\">{AgentPages.NothingRecommended}</p>", after);
+        Assert.Equal(AgentPages.NothingRecommended, AgentBrowser.Elements(after).QuerySelector("#agent-recommended-none[role='note'] span")!.TextContent);
+
+        // And the chip beside each says the score of the model that it holds now, in the unit of its role.
+        Assert.Equal(("Strength +25.0 pts", "Demo data"), AgentBrowser.StrengthOn(after, "market-analyst"));
+        Assert.Equal(("Strength +0.50R", "Demo data"), AgentBrowser.StrengthOn(after, "strategist"));
     }
 
     [Fact]
@@ -151,6 +162,7 @@ public class RoleRecommendationPageTests
         Assert.StartsWith(
             "Strongest candidate: claude-b, of Claude. Strength score +25 percentage points, sample size 4, Live data.",
             AgentBrowser.CandidateOn(form, "market-analyst"));
+        Assert.Equal(("Strength +12.5 pts", "Live data"), AgentBrowser.StrengthOn(form, "market-analyst"));
 
         // The models of the roles of an agent in Live are a change to what it does with real
         // money: nothing is stored, and the form asks once more, with the recommended models in
@@ -166,7 +178,7 @@ public class RoleRecommendationPageTests
                 AgentBrowser.ModelChosenOn(asks, "sentiment-analyst"),
                 AgentBrowser.ModelChosenOn(asks, "strategist"),
                 AgentBrowser.ModelChosenOn(asks, "risk-manager")));
-        Assert.Contains("<button type=\"submit\" name=\"Confirm\" value=\"live\">Save for Live</button>", asks);
+        Assert.Matches("<button [^>]*type=\"submit\" name=\"Confirm\" value=\"live\"[^>]*>Save for Live</button>", asks);
         Assert.DoesNotContain("name=\"Apply\"", asks);
         Assert.DoesNotContain("name=\"Recommended\"", asks);
         Assert.Equal(stored, StoredAgentRole.Told(application.Database, agent));
@@ -226,8 +238,11 @@ public class RoleRecommendationPageTests
         // timeframe yet: the form says how to see the candidates, and shows none.
         var first = AgentBrowser.Read(await client.PageAsync(AgentBrowser.NewAgentPage));
 
-        Assert.Contains($"<p role=\"note\">{AgentPages.CandidatesNeedTimeframe}</p>", first);
+        Assert.Contains(
+            AgentPages.CandidatesNeedTimeframe,
+            AgentBrowser.Elements(first).QuerySelectorAll("#agent-team > .note[role='note'] span").Select(note => note.TextContent));
         Assert.Null(AgentBrowser.CandidateOn(first, "market-analyst"));
+        Assert.Equal(("No timeframe yet", null), AgentBrowser.StrengthOn(first, "market-analyst"));
         Assert.DoesNotContain("name=\"Apply\"", first);
 
         // The button that shows them stores nothing. A new agent has no model in any role, so a
@@ -242,7 +257,8 @@ public class RoleRecommendationPageTests
             "Recommended: the role has no model yet.",
             AgentBrowser.CandidateOn(read, "market-analyst"));
         Assert.Equal(NotEnough, AgentBrowser.CandidateOn(read, "risk-manager"));
-        Assert.Contains("<button type=\"submit\" name=\"Apply\" value=\"recommended\">Create with the recommended team</button>", read);
+        Assert.Equal(("No model yet", null), AgentBrowser.StrengthOn(read, "market-analyst"));
+        Assert.Matches(Recommends("Create with the recommended team"), read);
         Assert.Single(StoredAgent.All(application.Database));
 
         // One press creates the agent with the recommended model in each role that has one. The
@@ -274,8 +290,8 @@ public class RoleRecommendationPageTests
             new[] { "market-analyst", "sentiment-analyst", "strategist", "risk-manager" },
             role => Assert.Equal(NotEnough, AgentBrowser.CandidateOn(read, role)));
         Assert.DoesNotContain("name=\"Apply\"", read);
-        Assert.Contains($"<p role=\"note\">{AgentPages.NothingRecommended}</p>", read);
-        Assert.Contains($"<a href=\"/experience?market=spot&timeframe=4H\">{AgentPages.StrengthsLink}</a>", read);
+        Assert.Equal(AgentPages.NothingRecommended, AgentBrowser.Elements(read).QuerySelector("#agent-recommended-none[role='note'] span")!.TextContent);
+        Assert.Contains($"<a href=\"/experience?market=spot&tf=4H\">{AgentPages.StrengthsLink}</a>", read);
 
         // And on Futures, on the hour, nothing is either.
         var (_, onFutures) = await client.CreateAgentAsync(
@@ -515,6 +531,10 @@ public class RoleRecommendationPageTests
 
         return (agent, team);
     }
+
+    /// <summary>The button that saves the form with the recommended team, by what it says: it brings the form as such a button.</summary>
+    private static string Recommends(string says) =>
+        $"<button [^>]*type=\"submit\" name=\"Apply\" value=\"recommended\"[^>]*>{says}</button>";
 
     /// <summary>The application, with a minimum sample and a damping that a test reaches with a few rows.</summary>
     private static AccountsApplication Application() =>

@@ -397,7 +397,8 @@ Review:
 - **A text is written as text,** with the line breaks it has, and never as markup. Its look is in `app.css`.
 - The page says in plain language what a prompt is, that the service supplies it, and that a version is never changed (NFR-USA-2). Its texts are in `AgentPages`.
 - **It says what a provider is sent with the prompts,** under whose key, and under whose terms (NFR-SEC-8), and leads to the keys: see "What a provider is sent".
-- The page of the state of an agent and the page of its settings lead to it, and it has the badge of the agent's mode under its heading, as every page of an agent has (FR-UI-3).
+- The form of an agent leads to it, and it has the badge of the agent's mode beside its heading (FR-UI-3). Its head leads back to the screen and to the settings of the agent, and each kind of prompt is a part of its own under its name.
+- **The screen of an agent shows the same prompts itself,** under "Prompts" among its records, one role at a time, as its address says: the instructions of the role, the module of the agent's market, of its timeframe, and of the profile, each with its version, and for the Risk Manager the instructions for the lesson of a closed position. It asks `IPromptTemplates` as the page does. See [agent-screen.md](agent-screen.md).
 
 Whether users may edit prompts, or add instructions of their own for an agent, is an open question of the specification (Q5). Until it is decided, they may not.
 

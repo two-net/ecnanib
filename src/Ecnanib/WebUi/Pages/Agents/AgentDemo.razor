@@ -9,50 +9,74 @@
 @*
     Rendered on the server for each request, and never interactive. The page switches an agent of
     the user from Live back to Demo. It takes no proof of who the user is, and no key: no money
-    is at stake in Demo. The page asks once more instead. The agent is switched only while it is
-    a draft, or is stopped with no open position or orders, and only where its market has its
-    symbol in Demo, which SwitchToDemoAsync asks again under the lock. The form is on the page
-    whenever one is posted, whatever the agent is by then: a form that is sent twice finds the
-    agent in Demo the second time, and is answered as the first one was. Its texts are in
-    AgentModePages and AgentPages.
+    is at stake in Demo. The page asks once more instead, as a dialog: see DialogPage. The agent
+    is switched only while it is a draft, or is stopped with no open position or orders, and only
+    where its market has its symbol in Demo, which SwitchToDemoAsync asks again under the lock.
+    The form is on the page whenever one is posted, whatever the agent is by then: a form that is
+    sent twice finds the agent in Demo the second time, and is answered as the first one was. Its
+    texts are in AgentModePages and AgentPages.
 *@
 
 @if (_agent is not null)
 {
-    <PageTitle>@AgentModePages.ToDemoTitle(_agent.Name)</PageTitle>
+    <PageTitle>@AgentModePages.ToDemoTitle</PageTitle>
 
-    <h1>@AgentModePages.ToDemoTitle(_agent.Name)</h1>
-
-    <p>@AgentPages.ModeLabel <ModeBadge Mode="@_agent.Mode" /> @AgentPages.TradesIn(_agent.Mode)</p>
-
-    @if (_notSwitched is not null)
-    {
-        <p class="form-error" role="alert">@_notSwitched</p>
-
-        @if (_symbolBlocks)
-        {
-            <p><a href="@WebUiModule.AgentPath(_agent.Id)">@AgentPages.SettingsLink</a></p>
-        }
-    }
-
-    @if (_showForm)
-    {
-        <p>@AgentModePages.DemoExplained <strong>@AgentPages.Describe(_agent.State)</strong>. @AgentPages.Explain(_agent.State) @AgentModePages.LiveStaysLabeled</p>
-
-        <p>@AgentModePages.BackToLiveExplained</p>
-
+    <DialogPage Title="@AgentModePages.ToDemoTitle">
         <form method="post" @formname="@AgentPages.SwitchToDemoForm" @onsubmit="SwitchAsync">
             <AntiforgeryToken />
 
-            <button type="submit">@AgentPages.SwitchToDemo</button>
-        </form>
-    }
-    else if (_notSwitched is null)
-    {
-        <p role="status">@AgentModePages.AlreadyDemo</p>
-    }
+            <div class="modal-b">
+                @* The heading does not name the agent, so the line of its mode does, whatever else the page says. *@
+                <p>@AgentPages.ModeLabel <ModeBadge Mode="@_agent.Mode" /> @AgentStatePages.TradesIn(_agent.Name, _agent.Mode)</p>
 
-    <p><a href="@WebUiModule.AgentStatePath(_agent.Id)">@(_showForm ? AgentModePages.KeepInLive : AgentPages.StateLink)</a></p>
+                @if (_notSwitched is not null && _refused)
+                {
+                    @* A form was sent, and nothing was switched. *@
+                    <p class="form-error" role="alert">@_notSwitched</p>
+                }
+                else if (_notSwitched is not null)
+                {
+                    @* What stands in the way as the page is opened: there is nothing to answer yet. *@
+                    <div class="note warn" role="alert">
+                        <Icon Of="IconName.Warning" />
+                        <span>@_notSwitched</span>
+                    </div>
+                }
+
+                @if (_showForm)
+                {
+                    <p>
+                        @AgentModePages.DemoExplained(_agent.Name) <strong>@AgentPages.Describe(_agent.State)</strong>.
+                        @AgentPages.Explain(_agent.State) @AgentModePages.LiveStaysLabeled
+                    </p>
+
+                    <p>@AgentModePages.BackToLiveExplained</p>
+                }
+                else if (_notSwitched is null)
+                {
+                    <p role="status">@AgentModePages.AlreadyDemo</p>
+                }
+            </div>
+
+            <div class="modal-f">
+                @if (_showForm)
+                {
+                    <a class="btn" href="@WebUiModule.AgentStatePath(_agent.Id)" data-close>@AgentModePages.KeepInLive</a>
+                    <button class="btn btn-primary" type="submit">@AgentModePages.SwitchToDemo</button>
+                }
+                else
+                {
+                    <a class="btn" href="@WebUiModule.AgentStatePath(_agent.Id)" data-close>@AgentStatePages.BackToAgent</a>
+
+                    @* Where what stands in the way is changed. *@
+                    @if (_symbolBlocks)
+                    {
+                        <a class="btn btn-primary" href="@WebUiModule.AgentPath(_agent.Id)">@AgentPages.SettingsLink</a>
+                    }
+                }
+            </div>
+        </form>
+    </DialogPage>
 }
 
 @code {
@@ -60,6 +84,9 @@
     private string? _notSwitched;
     private bool _showForm;
     private bool _symbolBlocks;
+
+    // Whether what stands in the way is said to a form that was sent, and not to a page that was opened.
+    private bool _refused;
 
     [Parameter]
     public Guid Id { get; set; }
@@ -130,6 +157,7 @@
             default:
                 // Nothing was switched. The page says why, and has no form.
                 _showForm = false;
+                _refused = true;
                 Say(result);
                 break;
         }

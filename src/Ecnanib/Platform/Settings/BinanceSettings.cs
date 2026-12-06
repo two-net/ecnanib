@@ -4,8 +4,11 @@ using Ecnanib.Shared;
 namespace Ecnanib.Platform.Settings;
 
 /// <summary>The <c>Binance</c> section: endpoints, symbols, and the service-wide request budget.</summary>
-/// <param name="Spot">The Spot endpoints, each with the address of its account event feed where it has one.</param>
-/// <param name="Futures">The USDⓈ-margined perpetual Futures endpoints, each with the address of its account event feed where it has one.</param>
+/// <param name="Spot">The Spot endpoints, each with the address of its account event feed and of its market streams where it has one.</param>
+/// <param name="Futures">
+/// The USDⓈ-margined perpetual Futures endpoints, each with the address of its account event feed
+/// and of its market streams where it has one.
+/// </param>
 /// <param name="Symbols">The symbols an agent may trade (FR-AGT-6).</param>
 /// <param name="FeeSymbols">
 /// The symbols that price a fee which the exchange took in an asset of neither side of the symbol
@@ -107,6 +110,28 @@ public sealed record BinanceSettings(
         };
     }
 
+    /// <summary>
+    /// The address of the market streams of a market in a trading mode, or null where the file
+    /// names none: the prices of a page are read with calls there, and the order book and the
+    /// trades of a symbol are not available (FR-NTF-2).
+    /// </summary>
+    public Uri? StreamUrl(Market market, TradingMode mode)
+    {
+        var endpoints = market switch
+        {
+            Market.Spot => Spot,
+            Market.Futures => Futures,
+            _ => throw new ArgumentOutOfRangeException(nameof(market), market, null),
+        };
+
+        return mode switch
+        {
+            TradingMode.Live => endpoints.Live.StreamUrl,
+            TradingMode.Demo => endpoints.Demo.StreamUrl,
+            _ => throw new ArgumentOutOfRangeException(nameof(mode), mode, null),
+        };
+    }
+
     internal static BinanceSettings Read(SettingsReader file)
     {
         const string symbolsKey = "Binance:Symbols";
@@ -168,9 +193,10 @@ public sealed record BinanceSettings(
 public sealed record BinanceMarketSettings(BinanceEndpointSettings Live, BinanceEndpointSettings Demo)
 {
     internal static BinanceMarketSettings Read(SettingsReader file, string key) =>
-        new(
-            new BinanceEndpointSettings(file.Url($"{key}:Live:BaseUrl"), file.OptionalSocketUrl($"{key}:Live:FeedUrl")),
-            new BinanceEndpointSettings(file.Url($"{key}:Demo:BaseUrl"), file.OptionalSocketUrl($"{key}:Demo:FeedUrl")));
+        new(Endpoint(file, $"{key}:Live"), Endpoint(file, $"{key}:Demo"));
+
+    private static BinanceEndpointSettings Endpoint(SettingsReader file, string key) =>
+        new(file.Url($"{key}:BaseUrl"), file.OptionalSocketUrl($"{key}:FeedUrl"), file.OptionalSocketUrl($"{key}:StreamUrl"));
 }
 
 /// <summary>One Binance endpoint.</summary>
@@ -180,4 +206,10 @@ public sealed record BinanceMarketSettings(BinanceEndpointSettings Live, Binance
 /// the file names none (FR-BIN-7). On the Spot market it is the address of Binance's WebSocket API, and on the
 /// Futures market the address that its user data streams are under.
 /// </param>
-public sealed record BinanceEndpointSettings(Uri BaseUrl, Uri? FeedUrl = null);
+/// <param name="StreamUrl">
+/// The address of its market streams, a WebSocket that is reached over TLS, or null where the
+/// file names none (FR-NTF-2): the host that Binance serves its public market streams at, to which
+/// the gateway adds the streams that it reads, and on the Futures market the route that serves
+/// them. Nothing is sent there, and no credential.
+/// </param>
+public sealed record BinanceEndpointSettings(Uri BaseUrl, Uri? FeedUrl = null, Uri? StreamUrl = null);

@@ -20,6 +20,14 @@ public static class NotificationPages
     /// <summary>The text of the link that leads from a page of an agent to every notification of its user.</summary>
     public static string AllLink => "All your notifications";
 
+    /// <summary>
+    /// What a notification is about, in a few words, where it is listed short: in the bar of a
+    /// page and in a notice that pops up. With the agent that it is about, when it is about one
+    /// that its user still has: <c>Swing: Position opened</c>.
+    /// </summary>
+    public static string Heading(NotificationType type, string? agent) =>
+        agent is null ? NotificationTypes.Describe(type) : $"{agent}: {NotificationTypes.Describe(type)}";
+
     /// <summary>The text of the button that marks a notification as read.</summary>
     public static string MarkRead => "Mark as read";
 
@@ -97,9 +105,6 @@ public static class NotificationPages
     /// <summary>The text of the link to the page of the notifications after this one, which are older.</summary>
     public static string OlderLink => "Older notifications";
 
-    /// <summary>The text of the link that leads from the page of the notifications to the agents.</summary>
-    public static string AgentsLink => "Your agents";
-
     /// <summary>The text of the link to the page of the notifications in the bar at the top of every page, with how many are not read.</summary>
     public static string Link(int unread) => unread > 0 ? $"{Title} ({Count(unread)})" : Title;
 
@@ -112,7 +117,10 @@ public static class NotificationPages
     /// </summary>
     public static string TextId(Guid notificationId) => $"notification-{notificationId}";
 
-    /// <summary>How many notifications a user has, and how many of them are not read.</summary>
+    /// <summary>
+    /// How many notifications a user has, and how many of them are not read: the heading of
+    /// the panel that lists them on the page of the notifications.
+    /// </summary>
     public static string Counted(NotificationList list)
     {
         ArgumentNullException.ThrowIfNull(list);
@@ -130,8 +138,8 @@ public static class NotificationPages
         return $"Page {Count(list.Page)} of {Count(list.Pages)}";
     }
 
-    /// <summary>What the page says over the notifications: how many there are, in which order, and which page this is.</summary>
-    public static string Listed(NotificationList list) => $"{Counted(list)}, newest first. {PageOf(list)}.";
+    /// <summary>What the page says under the notifications: in which order they are, and which page this is.</summary>
+    public static string Ordered(NotificationList list) => $"Newest first. {PageOf(list)}.";
 
     /// <summary>What the page says to a user who opted in: that it is on, and where an email goes.</summary>
     public static string EmailIsOn(string? address) =>

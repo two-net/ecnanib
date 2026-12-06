@@ -1,77 +1,198 @@
-﻿@page "/"
+@page "/"
 @using Ecnanib.Accounts
 @using Ecnanib.Agents
 @using Ecnanib.Catalog
+@using Ecnanib.DecisionEngine
+@using Ecnanib.Platform.LiveUpdates
 @using Ecnanib.Platform.Settings
 @using Ecnanib.Shared
+@using Ecnanib.WebUi.Live
+@using Ecnanib.WebUi.Pages.Agents
 @using Ecnanib.WebUi.Pages.Legal
 @inject IRegistration Registration
 @inject ICatalogModels Catalog
+@inject IStoredAgents Agents
+@inject IRecordedCycles Cycles
+@inject ILiveSignals Live
 @inject TradingSettings Trading
 
 @*
     The start page (FR-UI-2): the landing page of a visitor, with the ways to register and to
-    sign in. A user arrives here after signing in, and is shown the way to their dashboard. It
-    has no form, stores nothing, and follows nothing. Its texts are in HomePages.
+    sign in, and where a user arrives after signing in, with the way to their dashboard and to
+    the screen of their first agent. It has no form and stores nothing. Its texts are in
+    HomePages.
 
-    Under what it says of the team, it presents the team as an illustration (FR-ANI-7): the
-    four roles, each with the provider that the configuration file gives it on a new agent
-    (FR-TEAM-2, FR-TEAM-3), by the name that the catalog has for the provider. That name is all
-    that the page reads. See TeamIllustration, and docs/motion.md.
+    Under what it says of the service it shows the desk of a team (FR-ANI-7): six stations
+    joined by a wire, as the screen of an agent has them. It is the team of a new agent, as an
+    illustration: the four roles, each with the provider that the configuration file gives it on
+    a new agent (FR-TEAM-2, FR-TEAM-3), by the name that the catalog has for the provider, and
+    each station with what it is there for. A provider is named as text, and marked with the two
+    letters and the colour that the pages give it, which are no logo of anyone (NFR-LEG-4).
+    Under the desk the page says in words how a cycle goes through it. See docs/layout.md.
 *@
 
 <PageTitle>@HomePages.Title</PageTitle>
 
-<h1>@Screens.SiteName</h1>
+<section class="hero">
+    <h1 class="hero-h">@HomePages.Headline</h1>
 
-<p>@HomePages.What</p>
+    <p class="lede">@HomePages.Lede</p>
 
-<p>@HomePages.Who</p>
+    <div class="row">
+        <AuthorizeView>
+            <Authorized>
+                <a class="btn btn-primary" href="@WebUiModule.DashboardPath">@HomePages.DashboardLink</a>
 
-@if (_team is { } team)
+                @if (_first is { } first)
+                {
+                    <a class="btn" href="@WebUiModule.AgentStatePath(first)">@HomePages.AgentLink</a>
+                }
+                else
+                {
+                    <a class="btn" href="@WebUiModule.NewAgentPath">@HomePages.NewAgentLink</a>
+                }
+            </Authorized>
+            <NotAuthorized>
+                @if (Registration.IsOpen)
+                {
+                    <a class="btn btn-primary" href="@WebUiModule.RegisterPath">@HomePages.RegisterLink</a>
+                }
+
+                <a class="btn" href="@SessionAuthentication.SignInPath">@HomePages.SignInLink</a>
+            </NotAuthorized>
+        </AuthorizeView>
+    </div>
+
+    <AuthorizeView>
+        <NotAuthorized>
+            @if (!Registration.IsOpen)
+            {
+                <p class="fine">@HomePages.RegistrationClosed</p>
+            }
+        </NotAuthorized>
+    </AuthorizeView>
+</section>
+
+@if (_atWork is { } atWork && _live is not null)
 {
-    <TeamIllustration Providers="team" />
+    @* The team of an agent of the user at work, as its screen shows it: a cycle as it goes, and at rest the last one (FR-ANI-1). *@
+    <LiveUpdates AgentId="@atWork" Shows="LiveShows.Cycle | LiveShows.Team" Team="@_team" Desk="@_live" Since="@_since" />
+
+    @* The page asks for itself again when a cycle of the agent is recorded, or the agent changes:
+       the desk at rest is then of the cycle that ended last, and of the team as it is. *@
+    <LiveUpdates AgentId="@atWork" Follows="@Followed" Since="@_since" />
+}
+else if (_desk is { } desk)
+{
+    <section class="panel mt-18">
+        <div class="panel-h">
+            <h2>@HomePages.TeamHeading</h2>
+        </div>
+
+        <Desk View="desk" />
+    </section>
 }
 
-<p>@HomePages.Risk <a href="@LegalPages.RiskDisclosurePath">@HomePages.RiskLink</a>.</p>
+<p class="fine explain">@HomePages.CycleExplained</p>
 
-<AuthorizeView>
-    <Authorized>
-        <p><a href="@WebUiModule.DashboardPath">@HomePages.DashboardLink</a></p>
+<div class="tryg">
+    <a class="panel try" href="@(_first is { } agent ? WebUiModule.AgentStatePath(agent) : WebUiModule.AgentsPath)"><b>@HomePages.TerminalTitle</b><span>@HomePages.TerminalSays</span></a>
+    <a class="panel try" href="@WebUiModule.MarketsPath"><b>@HomePages.MarketsTitle</b><span>@HomePages.MarketsSays</span></a>
+    <a class="panel try" href="@WebUiModule.ExperiencePath"><b>@HomePages.ExperienceTitle</b><span>@HomePages.ExperienceSays</span></a>
+    <a class="panel try" href="@WebUiModule.CatalogPath"><b>@HomePages.CatalogTitle</b><span>@HomePages.CatalogSays</span></a>
+</div>
 
-        <p><a href="@WebUiModule.AgentsPath">@HomePages.AgentsLink</a></p>
-    </Authorized>
-    <NotAuthorized>
-        @if (Registration.IsOpen)
-        {
-            <p><a href="@WebUiModule.RegisterPath">@HomePages.RegisterLink</a></p>
-        }
-        else
-        {
-            <p>@HomePages.RegistrationClosed</p>
-        }
-
-        <p><a href="@SessionAuthentication.SignInPath">@HomePages.SignInLink</a></p>
-    </NotAuthorized>
-</AuthorizeView>
+<p class="fine mt-16">@HomePages.Risk <a href="@LegalPages.RiskDisclosurePath">@HomePages.RiskLink</a>.</p>
 
 @code {
-    // The name of the provider that fills each role on a new agent, once it is read.
-    private IReadOnlyDictionary<Role, string>? _team;
+    // The desk of the team of a new agent, once the names of the providers are read.
+    private DeskView? _desk;
+
+    // The first agent of the user who is signed in, or null for a visitor and for a user who has none.
+    private Guid? _first;
+
+    // The agent whose team the page shows at work: one that runs, where the user has one, and
+    // otherwise the first. With its team, its desk at rest, and from when the page follows it.
+    private Guid? _atWork;
+    private IReadOnlyList<LiveRole> _team = [];
+    private LiveDesk? _live;
+    // What the page asks for itself again on: the agent whose desk it shows, and a cycle of it
+    // that is recorded.
+    private static readonly LiveSubject[] Followed = [LiveSubject.Agent, LiveSubject.Cycle];
+
+    private long _since;
+
+    /// <summary>The times of the page: every time is written in its time zone (NFR-USA-3). See docs/times.md.</summary>
+    [CascadingParameter]
+    private PageTimes Times { get; set; } = PageTimes.Utc;
 
     [CascadingParameter]
     private HttpContext? HttpContext { get; set; }
 
     protected override async Task OnInitializedAsync()
     {
-        if (HttpContext is { } request)
+        if (HttpContext is not { } request)
         {
-            var names = await Catalog.ProviderNamesAsync(request.RequestAborted);
+            return;
+        }
 
-            _team = AgentRoleRules.All.ToDictionary(role => role, role => NameOf(Trading.DefaultRoles.Of(role)));
+        var names = await Catalog.ProviderNamesAsync(request.RequestAborted);
 
-            // A provider that the catalog has no name for is named by its code, as the form of an agent names it.
-            string NameOf(AiProviderCode provider) => names.GetValueOrDefault(provider, provider.Value);
+        // A provider that the catalog has no name for is named by its code, as the form of an agent names it.
+        string NameOf(AiProviderCode provider) => names.GetValueOrDefault(provider, provider.Value);
+
+        // Every station as it stands once a cycle has gone through it, with what it is there for.
+        DeskStation Of(Role role)
+        {
+            var provider = Trading.DefaultRoles.Of(role);
+
+            return new DeskStation(
+                Desks.CodeOf(role),
+                AgentPages.Describe(role).Name,
+                StationState.Done,
+                AgentPages.Describe(role).Job,
+                provider.Value,
+                HomePages.ModelOf(NameOf(provider)));
+        }
+
+        _desk = new DeskView(
+            [
+                .. AgentRoleRules.All.Select(Of),
+                new DeskStation(Desks.RiskGuard, DeskPages.RiskGuard, StationState.Done, HomePages.RiskGuardJob, Note: DeskPages.FixedRules),
+                new DeskStation(Desks.Exchange, DeskPages.Exchange, StationState.Done, HomePages.ExchangeJob, Note: HomePages.ExchangeNote),
+            ],
+            string.Join(
+                ' ',
+                Desks.Wire(Desks.MarketAnalyst, Desks.Strategist, Desks.On),
+                Desks.Wire(Desks.SentimentAnalyst, Desks.Strategist, Desks.On),
+                Desks.Wire(Desks.Strategist, Desks.RiskManager, Desks.On),
+                Desks.Wire(Desks.RiskManager, Desks.RiskGuard, Desks.On),
+                Desks.Wire(Desks.RiskGuard, Desks.Exchange, Desks.On)),
+            [],
+            Ticket: null,
+            DeskPages.NoTicket);
+
+        // Asked for the user of the session, and only where there is one: the agent that the
+        // page leads to, and the one whose team it shows at work. The Decision Engine, which
+        // may not use Accounts, is handed the user who is signed in (NFR-SEC-3).
+        if (SignedInUser.IdOf(request) is { } userId)
+        {
+            // Before the page reads: what changes from here on is what the page may not show.
+            _since = Live.Mark();
+
+            var agents = (await Agents.ListAsync(request)).Agents;
+
+            _first = agents.Count > 0 ? agents.OrderBy(agent => agent.Name, StringComparer.OrdinalIgnoreCase).First().Id : null;
+
+            if ((agents.FirstOrDefault(agent => AgentStates.RunsCycles(agent.State)) ?? agents.FirstOrDefault()) is { } shown)
+            {
+                var last = await Cycles.LatestRecordsAsync(userId, shown.Id, 1, includeTests: true, request.RequestAborted);
+                var (team, desk) = DeskBuilder.For(shown, last.Count > 0 ? last[0] : null, Times);
+
+                _atWork = shown.Id;
+                _team = team;
+                _live = desk with { Heading = HomePages.AtWork(shown.Name) };
+            }
         }
     }
 }

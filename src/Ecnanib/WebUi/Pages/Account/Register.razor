@@ -14,116 +14,125 @@
 
 <PageTitle>@RegistrationPages.Title</PageTitle>
 
-<h1>@RegistrationPages.Title</h1>
+<PageHead Title="@RegistrationPages.Title" />
 
-@if (!Registration.IsOpen)
-{
-    <p>@RegistrationPages.Closed</p>
-}
-else
-{
-    @if (_emailNotSent)
+<section class="panel narrow">
+    @if (!Registration.IsOpen)
     {
-        <p class="form-error" role="alert">@AccountPages.EmailNotSent</p>
+        <div class="panel-b">
+            <p>@RegistrationPages.Closed</p>
+        </div>
     }
-    @if (_tooManyAttempts)
+    else
     {
-        <p class="form-error" role="alert">@AccountPages.TooManyAttempts(Limits.Registration.Minutes)</p>
-    }
+        <form class="panel-b stack" method="post" @formname="register" @onsubmit="RegisterAsync">
+            <AntiforgeryToken />
 
-    <form method="post" @formname="register" @onsubmit="RegisterAsync">
-        <AntiforgeryToken />
-
-        <div class="field">
-            <label for="email">@AccountPages.EmailLabel</label>
-            <input id="email" name="Email" type="email" autocomplete="email" required value="@Email"
-                   aria-invalid="@Invalid(RegistrationProblem.EmailInvalid)"
-                   aria-describedby="@Describes("email-error", RegistrationProblem.EmailInvalid)"
-                   autofocus="@(FirstRefused == "email")" />
-            @if (Has(RegistrationProblem.EmailInvalid))
+            @if (_emailNotSent)
             {
-                <p id="email-error" class="field-error">@AccountPages.EnterEmail</p>
+                <p class="form-error" role="alert">@AccountPages.EmailNotSent</p>
             }
-        </div>
-
-        <div class="field">
-            <label for="password">@AccountPages.PasswordLabel</label>
-            @* The password is never written back into the page. *@
-            <input id="password" name="Password" type="password" autocomplete="new-password" required
-                   minlength="@PasswordRules.MinimumLength"
-                   aria-invalid="@Invalid(RegistrationProblem.PasswordTooShort, RegistrationProblem.PasswordTooLong)"
-                   aria-describedby="@PageFields.DescribedBy(PageFields.ErrorOf("password", PasswordRefused), "password-hint")"
-                   autofocus="@(FirstRefused == "password")" />
-            <p id="password-hint" class="field-hint">@AccountPages.PasswordHint(PasswordRules.MinimumLength)</p>
-            @if (Has(RegistrationProblem.PasswordTooShort))
+            @if (_tooManyAttempts)
             {
-                <p id="password-error" class="field-error">@AccountPages.PasswordTooShort(PasswordRules.MinimumLength)</p>
+                <p class="form-error" role="alert">@AccountPages.TooManyAttempts(Limits.Registration.Minutes)</p>
             }
-            else if (Has(RegistrationProblem.PasswordTooLong))
-            {
-                <p id="password-error" class="field-error">@AccountPages.PasswordTooLong(PasswordRules.MaximumLength)</p>
-            }
-        </div>
 
-        @*
-            Asked only while the configuration file names a country that the service is not
-            offered in (NFR-LEG-3). The answer is checked and not kept: see docs/legal.md.
-        *@
-        @if (Registration.AsksCountry)
-        {
-            <div class="field">
-                <label for="country">@RegistrationPages.CountryLabel</label>
-                <select id="country" name="Country" autocomplete="country" required
-                        aria-invalid="@PageFields.Invalid(CountryRefused)"
-                        aria-describedby="@PageFields.DescribedBy(PageFields.ErrorOf("country", CountryRefused), "country-hint")"
-                        autofocus="@(FirstRefused == "country")">
-                    <option value="" selected="@(CountryNames.NameOf(Country) is null)">@RegistrationPages.ChooseCountry</option>
-                    @foreach (var country in CountryNames.InOrder)
-                    {
-                        <option value="@country.Code" selected="@(country.Code == Country)">@country.Name</option>
-                    }
-                </select>
-                <p id="country-hint" class="field-hint">@RegistrationPages.CountryHint</p>
-                @if (Has(RegistrationProblem.CountryNotChosen))
+            <div class="fld">
+                <label for="email">@AccountPages.EmailLabel</label>
+                <input class="in" id="email" name="Email" type="email" autocomplete="email" required value="@Email"
+                       aria-invalid="@Invalid(RegistrationProblem.EmailInvalid)"
+                       aria-describedby="@Describes("email-error", RegistrationProblem.EmailInvalid)"
+                       autofocus="@(FirstRefused == "email")" />
+                @if (Has(RegistrationProblem.EmailInvalid))
                 {
-                    <p id="country-error" class="field-error">@RegistrationPages.CountryNotChosen</p>
-                }
-                else if (Has(RegistrationProblem.CountryRestricted))
-                {
-                    <p id="country-error" class="field-error">@RegistrationPages.CountryRestricted(CountryNames.NameOf(Country))</p>
+                    <p id="email-error" class="field-error">@AccountPages.EnterEmail</p>
                 }
             </div>
-        }
 
-        <fieldset>
-            <legend>@RegistrationPages.DocumentsLegend</legend>
+            <div class="fld">
+                <label for="password">@AccountPages.PasswordLabel</label>
+                @* The password is never written back into the page. *@
+                <input class="in" id="password" name="Password" type="password" autocomplete="new-password" required
+                       minlength="@PasswordRules.MinimumLength"
+                       aria-invalid="@Invalid(RegistrationProblem.PasswordTooShort, RegistrationProblem.PasswordTooLong)"
+                       aria-describedby="@PageFields.DescribedBy(PageFields.ErrorOf("password", PasswordRefused), "password-hint")"
+                       autofocus="@(FirstRefused == "password")" />
+                <span class="hint" id="password-hint">@AccountPages.PasswordHint(PasswordRules.MinimumLength)</span>
+                @if (Has(RegistrationProblem.PasswordTooShort))
+                {
+                    <p id="password-error" class="field-error">@AccountPages.PasswordTooShort(PasswordRules.MinimumLength)</p>
+                }
+                else if (Has(RegistrationProblem.PasswordTooLong))
+                {
+                    <p id="password-error" class="field-error">@AccountPages.PasswordTooLong(PasswordRules.MaximumLength)</p>
+                }
+            </div>
 
-            @foreach (var document in Documents)
+            @*
+                Asked only while the configuration file names a country that the service is not
+                offered in (NFR-LEG-3). The answer is checked and not kept: see docs/legal.md.
+            *@
+            @if (Registration.AsksCountry)
             {
-                <div class="field">
-                    @* The value is the version this page shows, so that is the version accepted. *@
-                    <input id="@document.Id" name="@document.Field" type="checkbox" required value="@document.Version"
-                           checked="@(document.Posted == document.Version)"
-                           aria-invalid="@Invalid(document.Problem)"
-                           aria-describedby="@Describes(document.Id + "-error", document.Problem)"
-                           autofocus="@(FirstRefused == document.Id)" />
-                    @* The words before the link bring the blank that the label begins with: see RegistrationPages.Accept. *@
-                    <label for="@document.Id">
-                        @RegistrationPages.Accept
-                        <a href="@document.Path" target="_blank" rel="noopener">@document.Name (@LegalPages.OpensInNewTab)</a>
-                        (@RegistrationPages.Version(document.Version))
-                    </label>
-                    @if (Has(document.Problem))
+                <div class="fld">
+                    <label for="country">@RegistrationPages.CountryLabel</label>
+                    <select class="in" id="country" name="Country" autocomplete="country" required
+                            aria-invalid="@PageFields.Invalid(CountryRefused)"
+                            aria-describedby="@PageFields.DescribedBy(PageFields.ErrorOf("country", CountryRefused), "country-hint")"
+                            autofocus="@(FirstRefused == "country")">
+                        <option value="" selected="@(CountryNames.NameOf(Country) is null)">@RegistrationPages.ChooseCountry</option>
+                        @foreach (var country in CountryNames.InOrder)
+                        {
+                            <option value="@country.Code" selected="@(country.Code == Country)">@country.Name</option>
+                        }
+                    </select>
+                    <span class="hint" id="country-hint">@RegistrationPages.CountryHint</span>
+                    @if (Has(RegistrationProblem.CountryNotChosen))
                     {
-                        <p id="@(document.Id)-error" class="field-error">@RegistrationPages.AcceptCurrent(document.Name)</p>
+                        <p id="country-error" class="field-error">@RegistrationPages.CountryNotChosen</p>
+                    }
+                    else if (Has(RegistrationProblem.CountryRestricted))
+                    {
+                        <p id="country-error" class="field-error">@RegistrationPages.CountryRestricted(CountryNames.NameOf(Country))</p>
                     }
                 </div>
             }
-        </fieldset>
 
-        <button type="submit">@RegistrationPages.Register</button>
-    </form>
-}
+            <fieldset>
+                <legend>@RegistrationPages.DocumentsLegend</legend>
+
+                <div class="stack g-10 mt-8">
+                    @foreach (var document in Documents)
+                    {
+                        <div class="choice">
+                            @* The value is the version this page shows, so that is the version accepted. *@
+                            <input id="@document.Id" name="@document.Field" type="checkbox" required value="@document.Version"
+                                   checked="@(document.Posted == document.Version)"
+                                   aria-invalid="@Invalid(document.Problem)"
+                                   aria-describedby="@Describes(document.Id + "-error", document.Problem)"
+                                   autofocus="@(FirstRefused == document.Id)" />
+                            <div>
+                                <label for="@document.Id">
+                                    @RegistrationPages.Accept
+                                    <a href="@document.Path" target="_blank" rel="noopener">@document.Name (@LegalPages.OpensInNewTab)</a>
+                                    (@RegistrationPages.Version(document.Version))
+                                </label>
+                                @if (Has(document.Problem))
+                                {
+                                    <p id="@(document.Id)-error" class="field-error">@RegistrationPages.AcceptCurrent(document.Name)</p>
+                                }
+                            </div>
+                        </div>
+                    }
+                </div>
+            </fieldset>
+
+            <div class="row jc-e">
+                <button class="btn btn-primary" type="submit">@RegistrationPages.Register</button>
+            </div>
+        </form>
+    }
+</section>
 
 @code {
     private IReadOnlyList<RegistrationProblem> _problems = [];
@@ -210,7 +219,7 @@ else
     private bool CountryRefused => Has(RegistrationProblem.CountryNotChosen) || Has(RegistrationProblem.CountryRestricted);
 
     // The first field that was refused, in the order of the form, has the focus when the page
-    // opens, unless the page says something above the form, which has it then.
+    // opens, unless the form says something above its fields, which has it then.
     private string? FirstRefused =>
         _emailNotSent || _tooManyAttempts ? null
         : Has(RegistrationProblem.EmailInvalid) ? "email"

@@ -59,7 +59,8 @@ public class AccountDeletionTests
         // orders of a position that is over, and a notification about it. A second cycle of the
         // agent ended with a veto, so she has the shadow trade of its plan as well, beside the
         // call of an analyst that every cycle leaves. And she left the platform-wide board,
-        // which is a row of hers too.
+        // which is a row of hers too, as are her choices about notifications: the email for
+        // critical events, and a category that she muted.
         var (grace, gracesApp, _) = await application.RegisterWithTwoFactorAsync(Grace, clock);
         using var gracesDesk = application.CreateClient();
         using var gracesPhone = application.CreateClient();
@@ -73,6 +74,7 @@ public class AccountDeletionTests
         await application.GiveNotificationAsync(grace.Id, gracesAgent, clock.GetUtcNow());
         await application.BoardContribution.SetAsync(grace.Id, contributes: false, TestContext.Current.CancellationToken);
         await application.GiveEmailOptInAsync(grace.Id, clock.GetUtcNow());
+        await application.GiveNotificationMuteAsync(grace.Id, clock.GetUtcNow());
 
         // So has Ada, who is signed in on two browsers. Her stored keys go with her account, at
         // once (FR-ACC-9), and so do her agents, none of which is active, with what their teams
@@ -85,6 +87,7 @@ public class AccountDeletionTests
         await application.GiveNotificationAsync(ada.Id, adasAgent, clock.GetUtcNow());
         await application.BoardContribution.SetAsync(ada.Id, contributes: false, TestContext.Current.CancellationToken);
         await application.GiveEmailOptInAsync(ada.Id, clock.GetUtcNow());
+        await application.GiveNotificationMuteAsync(ada.Id, clock.GetUtcNow());
         using var desk = application.CreateClient();
         using var tablet = application.CreateClient();
         using var phone = application.CreateClient();
@@ -152,7 +155,7 @@ public class AccountDeletionTests
         var (asked, page) = await client.OpenAsync(DeletePage);
 
         Assert.Equal(ConfirmFirst, asked);
-        Assert.Contains("<h1>Confirm that it is you</h1>", page);
+        Assert.Matches("<h1[^>]*>Confirm that it is you</h1>", page);
         Assert.DoesNotContain(Button, page);
 
         // The form is posted all the same, as something that is not a page of the application
@@ -467,15 +470,19 @@ public class AccountDeletionTests
         await application.RegisterVerifiedAsync(Ada);
         await client.SignInAsync(Ada);
 
-        Assert.Contains("<a href=\"/account/delete\">Delete your account</a>", await client.PageAsync("/account"));
+        // The profile leads there, with a link that opens the page as a dialog over it where its scripts have run.
+        Assert.Matches("<a [^>]*href=\"/account/delete\" data-enhance-nav=\"false\" data-modal>Delete your account</a>", await client.PageAsync("/account"));
 
         await client.ConfirmIdentityAsync();
         var page = await client.PageAsync(DeletePage);
 
-        Assert.Contains("<h1>Delete your account</h1>", page);
+        // The page asks once more, as a dialog: what goes, the download first, and the way back.
+        Assert.Contains("<section class=\"modal\" data-dialog aria-labelledby=\"modal-h\">", page);
+        Assert.Contains("Delete your account</h1>", page);
         Assert.Contains("It cannot be undone.", page);
         Assert.Contains("<a href=\"/account/export\" download>download your data</a>", page);
-        Assert.Contains("<a href=\"/account\">Keep my account</a>", page);
+        Assert.Contains("<a class=\"btn\" href=\"/account\" data-enhance-nav=\"false\" data-close>Keep my account</a>", page);
+        Assert.Contains("<button class=\"btn btn-danger\" type=\"submit\">Delete my account</button>", page);
         Assert.DoesNotContain(AgentsStandInTheWay, page);
     }
 

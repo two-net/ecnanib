@@ -10,8 +10,12 @@ namespace Ecnanib.Agents;
 /// <para>
 /// It is asked by background work, where nobody is signed in, so it reads the agents of every
 /// user. Each agent says whose it is, and what is done for it is done for that user. No page and
-/// no endpoint asks it: a request reads the agents of its own user, through
+/// no endpoint asks it for an agent: a request reads the agents of its own user, through
 /// <see cref="IStoredAgents"/>. See "What is not asked for by owner" in docs/ownership.md.
+/// </para>
+/// <para>
+/// How many agents run is another matter: <see cref="CountAsync"/> answers with a number, which
+/// says nothing of any user, for the operator status screen (FR-OPS-2, FR-OPS-5).
 /// </para>
 /// <para>
 /// It only reads. Which states run cycles is <see cref="AgentStates.RunsCycles"/>, and nothing
@@ -38,6 +42,14 @@ public interface IRunningAgents
     /// <param name="cancellationToken">Ends the read.</param>
     /// <returns>The agent, or null when no agent of that id runs cycles now.</returns>
     Task<RunningAgent?> FindAsync(Guid agentId, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// How many agents run cycles now, of all users and on every timeframe: a number, and nothing
+    /// of any agent or of whose it is. It is what an operator status screen says of the load of
+    /// the service (FR-OPS-2), which shows nothing of any user (FR-OPS-5).
+    /// </summary>
+    /// <param name="cancellationToken">Ends the read.</param>
+    Task<int> CountAsync(CancellationToken cancellationToken);
 }
 
 /// <summary>An agent that runs cycles, as it was stored when it was read.</summary>

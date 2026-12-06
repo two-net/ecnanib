@@ -31,11 +31,20 @@ public class AgentControlTests
 
     private const string StoppedTemplate = "User {UserId} stopped agent {AgentId}, which was {AgentState}: {AgentStateCause}";
 
-    private const string StartButton = "<button type=\"submit\">Start the agent</button>";
-    private const string PauseButton = "<button type=\"submit\">Pause the agent</button>";
-    private const string ResumeButton = "<button type=\"submit\">Resume the agent</button>";
+    // The controls of the head of the screen of an agent in Demo, as the page offers them: a
+    // form that one press sends for starting, pausing, and resuming, and for a test cycle.
+    private static readonly Control Start = new("Start", ControlKind.Form, AgentBrowser.StartForm);
+    private static readonly Control Pause = new("Pause", ControlKind.Form, AgentBrowser.PauseForm);
+    private static readonly Control Resume = new("Resume", ControlKind.Form, AgentBrowser.ResumeForm);
+    private static readonly Control TestCycle = new("Run a test cycle", ControlKind.Form, AgentBrowser.TestCycleForm);
 
     private static readonly DateTimeOffset Morning = new(2026, 11, 12, 9, 0, 0, TimeSpan.Zero);
+
+    /// <summary>The control that leads to the page which stops an agent, and asks once more there.</summary>
+    private static Control Stop(Guid agentId) => new("Stop", ControlKind.AsksFirst, AgentBrowser.StopAgentPage(agentId));
+
+    /// <summary>The link to the settings of an agent, which every state has.</summary>
+    private static Control Edit(Guid agentId) => new("Edit", ControlKind.Link, AgentBrowser.AgentPage(agentId));
 
     [Fact]
     [ShowsAuditOf(AuditAction.AgentStarted, AuditAction.AgentPaused, AuditAction.AgentResumed, AuditAction.AgentStopped)]
@@ -52,81 +61,85 @@ public class AgentControlTests
         var agent = Assert.Single(StoredAgent.All(application.Database));
         var statePage = AgentBrowser.AgentStatePage(agent.Id);
 
-        // The list leads to the page of the agent's state, and so does the page of its settings.
-        Assert.Contains($"<a href=\"{statePage}\">State of Swing</a>", await client.PageAsync(AgentBrowser.AgentsPage));
-        Assert.Contains($"<a href=\"{statePage}\">State of the agent</a>", await client.PageAsync(AgentBrowser.AgentPage(agent.Id)));
+        // The list leads to the screen of the agent, by its name, and so does the page of its settings.
+        Assert.Matches(DialogMarkup.Link(statePage, "Swing"), await client.PageAsync(AgentBrowser.AgentsPage));
+        Assert.NotNull(TerminalMarkup.Open(await client.PageAsync(AgentBrowser.AgentPage(agent.Id))).QuerySelector($"main a[href='{statePage}']"));
 
-        // A new agent is a draft. The page says so, with what that means and why it is one, and
-        // offers to start it, and nothing else: a draft is neither paused, resumed, nor stopped.
-        var draft = AgentBrowser.Read(await client.PageAsync(statePage));
+        // A new agent is a draft. The screen says so beside its name, with why it is one, and
+        // offers to start it, to run a test cycle of it, and to edit it, and nothing else: a
+        // draft is neither paused, resumed, nor stopped, and has no position to close.
+        var draft = TerminalMarkup.Open(await client.PageAsync(statePage));
 
-        Assert.Contains("<h1>State of the agent Swing</h1>", draft);
-        Assert.Contains(
-            $"<p data-change=\"Draft\">State: <strong>Draft</strong>, since 12 November 2026, 09:00 UTC. {AgentPages.Explain(AgentState.Draft)}</p>", draft);
-        Assert.Contains("<p>You created the agent.</p>", draft);
-        Assert.Contains(StartButton, draft);
-        Assert.DoesNotContain(PauseButton, draft);
-        Assert.DoesNotContain(ResumeButton, draft);
-        Assert.DoesNotContain("Stop the agent", draft);
-        Assert.DoesNotContain(AgentPages.ClosePositionNow, draft);
-        Assert.Equal([("12 November 2026, 09:00 UTC", "Draft", "You created the agent.")], ChangesOn(draft));
+        Assert.Equal("Swing", TerminalMarkup.Said(draft.QuerySelector("main h1")));
+        Assert.Equal("Draft", TerminalMarkup.StateOn(draft));
+        Assert.Contains("You created the agent.", TerminalMarkup.WhyOn(draft));
+        Assert.Equal([Start, TestCycle, Edit(agent.Id)], TerminalMarkup.ControlsOn(draft));
+
+        // The changes of its state are a part of its records, with since when it is in each,
+        // and under them what the state means (NFR-USA-2).
+        var first = TerminalMarkup.Open(await client.PageAsync(TerminalMarkup.Tab(agent.Id, "changes")));
+
+        Assert.Equal([new Change("12 November 2026, 09:00 UTC", "DEMO", "Draft", "You created the agent.")], TerminalMarkup.ChangesOn(first));
+        Assert.Equal(
+            [(AgentPages.Describe(AgentState.Draft), AgentPages.Explain(AgentState.Draft))],
+            TerminalMarkup.FiguresOf(first.QuerySelector("#state-meanings dl")));
 
         // Started, it runs. The answer is the page itself, by a request that changes nothing.
         clock.Set(Morning.AddMinutes(1));
-        var (path, running) = await client.StartAgentAsync(agent.Id);
+        var (path, started) = await client.StartAgentAsync(agent.Id);
+        var running = TerminalMarkup.Open(started);
 
         Assert.Equal(statePage, path);
         Assert.Equal(("Running", "UserStarted", Morning.AddMinutes(1)), StateOf(application, agent.Id));
-        Assert.Contains("<strong>Running</strong>, since 12 November 2026, 09:01 UTC.", running);
-        Assert.Contains(AgentPages.Explain(AgentState.Running), AgentBrowser.Read(running));
-        Assert.Contains("<p>You started the agent.</p>", running);
-        Assert.Contains(PauseButton, running);
-        Assert.DoesNotContain(StartButton, running);
-        Assert.DoesNotContain(ResumeButton, running);
-        Assert.Contains($"<a href=\"{AgentBrowser.StopAgentPage(agent.Id)}\">Stop the agent</a>", running);
+        Assert.Equal("Running", TerminalMarkup.StateOn(running));
+        Assert.Contains("You started the agent.", TerminalMarkup.WhyOn(running));
+
+        // An agent that runs is paused or stopped, and stopping it asks once more on a page of its own.
+        Assert.Equal([Pause, TestCycle, Stop(agent.Id), Edit(agent.Id)], TerminalMarkup.ControlsOn(running));
 
         // The list says the state as well, and what each state means.
-        var list = AgentBrowser.Read(await client.PageAsync(AgentBrowser.AgentsPage));
+        var list = await client.PageAsync(AgentBrowser.AgentsPage);
 
-        Assert.Contains("<td>Running</td>", list);
-        Assert.All(Enum.GetValues<AgentState>(), state => Assert.Contains($"<dd>{AgentPages.Explain(state)}</dd>", list));
+        Assert.Equal("Running", TerminalMarkup.Said(TerminalMarkup.Open(list).QuerySelector($"main tr[data-key='{agent.Id}'] .pill")));
+        Assert.All(Enum.GetValues<AgentState>(), state => Assert.Contains($"<dd>{AgentPages.Explain(state)}</dd>", AgentBrowser.Read(list)));
 
         // Paused, it runs no cycle, and is resumed.
         clock.Set(Morning.AddMinutes(2));
-        var (_, paused) = await client.PauseAgentAsync(agent.Id);
+        var paused = TerminalMarkup.Open((await client.PauseAgentAsync(agent.Id)).Page);
 
         Assert.Equal(("Paused", "UserPaused", Morning.AddMinutes(2)), StateOf(application, agent.Id));
-        Assert.Contains("<strong>Paused</strong>, since 12 November 2026, 09:02 UTC.", paused);
-        Assert.Contains("<p>You paused the agent.</p>", paused);
-        Assert.Contains(ResumeButton, paused);
-        Assert.DoesNotContain(PauseButton, paused);
-        Assert.DoesNotContain(StartButton, paused);
+        Assert.Equal("Paused", TerminalMarkup.StateOn(paused));
+        Assert.Contains("You paused the agent.", TerminalMarkup.WhyOn(paused));
+        Assert.Equal([Resume, TestCycle, Stop(agent.Id), Edit(agent.Id)], TerminalMarkup.ControlsOn(paused));
 
         clock.Set(Morning.AddMinutes(3));
-        var (_, resumed) = await client.ResumeAgentAsync(agent.Id);
+        var resumed = TerminalMarkup.Open((await client.ResumeAgentAsync(agent.Id)).Page);
 
         Assert.Equal(("Running", "UserResumed", Morning.AddMinutes(3)), StateOf(application, agent.Id));
-        Assert.Contains("<p>You resumed the agent.</p>", resumed);
-        Assert.Contains(PauseButton, resumed);
+        Assert.Equal("Running", TerminalMarkup.StateOn(resumed));
+        Assert.Contains("You resumed the agent.", TerminalMarkup.WhyOn(resumed));
+        Assert.Equal([Pause, TestCycle, Stop(agent.Id), Edit(agent.Id)], TerminalMarkup.ControlsOn(resumed));
 
         // Stopped, on the page that asks once more. It has no position, so nothing is chosen.
         clock.Set(Morning.AddMinutes(4));
         var stopPage = AgentBrowser.Read(await client.PageAsync(AgentBrowser.StopAgentPage(agent.Id)));
 
-        Assert.Contains("<h1>Stop the agent Swing</h1>", stopPage);
+        Assert.Matches(DialogMarkup.Heading("Stop Swing?"), stopPage);
         Assert.Contains("<p>The agent has no open position.</p>", stopPage);
         Assert.DoesNotContain("type=\"radio\"", stopPage);
-        Assert.Contains($"<a href=\"{statePage}\">Keep the agent as it is</a>", stopPage);
+        Assert.Matches(DialogMarkup.Link(statePage, "Cancel"), stopPage);
         Assert.Equal("Running", StateOf(application, agent.Id).State);
 
-        var (stoppedAt, stopped) = await client.StopAgentAsync(agent.Id);
+        var (stoppedAt, answered) = await client.StopAgentAsync(agent.Id);
+        var stopped = TerminalMarkup.Open(answered);
 
         Assert.Equal(statePage, stoppedAt);
         Assert.Equal(("Stopped", "UserStopped", Morning.AddMinutes(4)), StateOf(application, agent.Id));
-        Assert.Contains("<strong>Stopped</strong>, since 12 November 2026, 09:04 UTC.", stopped);
-        Assert.Contains("<p>You stopped the agent. It had no open position.</p>", stopped);
-        Assert.Contains(StartButton, stopped);
-        Assert.DoesNotContain("Stop the agent", stopped);
+        Assert.Equal("Stopped", TerminalMarkup.StateOn(stopped));
+        Assert.Contains("You stopped the agent. It had no open position.", TerminalMarkup.WhyOn(stopped));
+
+        // A stopped agent is started again, and not stopped once more.
+        Assert.Equal([Start, TestCycle, Edit(agent.Id)], TerminalMarkup.ControlsOn(stopped));
 
         // Every change is recorded with its cause and its time, in order, and the page shows
         // them all, latest first (FR-AGT-10).
@@ -141,31 +154,26 @@ public class AgentControlTests
             StoredAgentStateChange.Of(application.Database, agent.Id).Select(change => (change.State, change.Cause, change.ChangedAt)));
         Assert.All(StoredAgentStateChange.All(application.Database), change => Assert.Equal(user.Id, change.UserId));
 
+        var changes = TerminalMarkup.Open(await client.PageAsync(TerminalMarkup.Tab(agent.Id, "changes")));
+
         Assert.Equal(
             [
-                ("12 November 2026, 09:04 UTC", "Stopped", "You stopped the agent. It had no open position."),
-                ("12 November 2026, 09:03 UTC", "Running", "You resumed the agent."),
-                ("12 November 2026, 09:02 UTC", "Paused", "You paused the agent."),
-                ("12 November 2026, 09:01 UTC", "Running", "You started the agent."),
-                ("12 November 2026, 09:00 UTC", "Draft", "You created the agent."),
+                new Change("12 November 2026, 09:04 UTC", "DEMO", "Stopped", "You stopped the agent. It had no open position."),
+                new Change("12 November 2026, 09:03 UTC", "DEMO", "Running", "You resumed the agent."),
+                new Change("12 November 2026, 09:02 UTC", "DEMO", "Paused", "You paused the agent."),
+                new Change("12 November 2026, 09:01 UTC", "DEMO", "Running", "You started the agent."),
+                new Change("12 November 2026, 09:00 UTC", "DEMO", "Draft", "You created the agent."),
             ],
-            ChangesOn(AgentBrowser.Read(stopped)));
+            TerminalMarkup.ChangesOn(changes));
+        Assert.Equal("Every change of the agent's state, latest first.", TerminalMarkup.Said(changes.QuerySelector("#a-tab p.fine")));
 
         // What each state of the table means is said under it (NFR-USA-2): the four that the
-        // changes show, and none that they do not show.
-        var meanings = AgentBrowser.Read(stopped);
-
-        Assert.Contains("<h3>What the states mean</h3>", meanings);
-        Assert.All(
-            new[] { AgentState.Draft, AgentState.Running, AgentState.Paused, AgentState.Stopped },
-            state =>
-            {
-                Assert.Contains($"<dt>{AgentPages.Describe(state)}</dt>", meanings);
-                Assert.Contains($"<dd>{AgentPages.Explain(state)}</dd>", meanings);
-            });
-        Assert.All(
-            new[] { AgentState.Halted, AgentState.AttentionRequired },
-            state => Assert.DoesNotContain($"<dt>{AgentPages.Describe(state)}</dt>", meanings));
+        // changes show, in the order of the states, and none that they do not show.
+        Assert.Equal("What the states mean", TerminalMarkup.Said(changes.QuerySelector("#state-meanings summary")));
+        Assert.Equal(
+            new[] { AgentState.Draft, AgentState.Running, AgentState.Paused, AgentState.Stopped }
+                .Select(state => (AgentPages.Describe(state), AgentPages.Explain(state))),
+            TerminalMarkup.FiguresOf(changes.QuerySelector("#state-meanings dl")));
 
         // The audit trail has what the user did to the state of the agent, by the id of the
         // agent, with the time and where the request came from (NFR-LOG-7). Creating it is none.
@@ -288,13 +296,21 @@ public class AgentControlTests
 
         var (path, answer) = await client.PostAsync(statePage, form, Browser.AntiforgeryTokenIn(page));
 
+        var refused = TerminalMarkup.Open(answer);
+
         Assert.Equal(statePage, path);
-        Assert.Contains($"<p class=\"form-error\" role=\"alert\">{says}</p>", answer);
+        Assert.Equal([says], TerminalMarkup.RefusalOn(refused));
 
         // The answer shows the agent as it is, with the controls of its state and no other.
+        Assert.Equal(AgentPages.Describe(state), TerminalMarkup.StateOn(refused));
         Assert.Equal(
-            AgentStates.Offered(state).Where(control => control != AgentControl.Stop).Select(AgentPages.Describe),
-            Regex.Matches(answer, "<button type=\"submit\">((?:Start|Pause|Resume) the agent)</button>").Select(button => button.Groups[1].Value));
+            AgentStates.Offered(state).Where(control => control != AgentControl.Stop).Select(AgentPages.FormOf),
+            TerminalMarkup.ControlsOn(refused)
+                .Where(control => control.Kind == ControlKind.Form && control != TestCycle)
+                .Select(control => control.Target));
+        Assert.Equal(
+            AgentStates.Offered(state).Contains(AgentControl.Stop),
+            TerminalMarkup.ControlsOn(refused).Contains(Stop(agent)));
 
         Assert.Equal(stored["agents"], application.RowsOf(user.Id)["agents"]);
         Assert.Equal(stored["agent_state_changes"], application.RowsOf(user.Id)["agent_state_changes"]);
@@ -321,14 +337,21 @@ public class AgentControlTests
         var resumed = await application.GiveAgentAsync(user.Id, Morning, name: "Resumed", state: state);
         var stopped = await application.GiveAgentAsync(user.Id, Morning, name: "Stopped", state: state, symbol: "SOLUSDT");
 
-        // The page says the state and what it means, and offers to resume the agent or to stop it.
-        var page = AgentBrowser.Read(await client.PageAsync(AgentBrowser.AgentStatePage(resumed)));
+        // The screen says the state, and offers to resume the agent or to stop it, and neither
+        // to start it nor to pause it.
+        var page = TerminalMarkup.Open(await client.PageAsync(AgentBrowser.AgentStatePage(resumed)));
 
-        Assert.Contains($"<strong>{AgentPages.Describe(state)}</strong>, since 12 November 2026, 09:00 UTC. {AgentPages.Explain(state)}", page);
-        Assert.Contains(ResumeButton, page);
-        Assert.DoesNotContain(StartButton, page);
-        Assert.DoesNotContain(PauseButton, page);
-        Assert.Contains($"<a href=\"{AgentBrowser.StopAgentPage(resumed)}\">Stop the agent</a>", page);
+        Assert.Equal(AgentPages.Describe(state), TerminalMarkup.StateOn(page));
+        Assert.Equal([Resume, TestCycle, Stop(resumed), Edit(resumed)], TerminalMarkup.ControlsOn(page));
+
+        // Since when it is in the state, and what the state means, is said with the changes of its state.
+        var changes = TerminalMarkup.Open(await client.PageAsync(TerminalMarkup.Tab(resumed, "changes")));
+
+        Assert.Equal(
+            [new Change("12 November 2026, 09:00 UTC", "DEMO", AgentPages.Describe(state), "You created the agent.")],
+            TerminalMarkup.ChangesOn(changes));
+        Assert.Equal(
+            [(AgentPages.Describe(state), AgentPages.Explain(state))], TerminalMarkup.FiguresOf(changes.QuerySelector("#state-meanings dl")));
 
         Assert.Equal(AgentBrowser.AgentStatePage(resumed), (await client.ResumeAgentAsync(resumed)).Path);
         Assert.Equal(("Running", "UserResumed", Morning.AddHours(1)), StateOf(application, resumed));
@@ -357,13 +380,13 @@ public class AgentControlTests
 
         // Ada has stored no Binance key. The agent does not start, and the page says why, and
         // leads to her keys. Nothing is recorded: the agent is the draft it was.
-        var (path, noKey) = await client.StartAgentAsync(spot.Id);
+        var (path, answered) = await client.StartAgentAsync(spot.Id);
+        var noKey = TerminalMarkup.Open(answered);
 
         Assert.Equal(AgentBrowser.AgentStatePage(spot.Id), path);
-        Assert.Contains(
-            $"<p class=\"form-error\" role=\"alert\">{KeyPages.Says(StartBlock.NoKey, TradingMode.Demo)}</p>", noKey);
-        Assert.Contains("<a href=\"/account/keys\">Your keys</a>", noKey);
-        Assert.Contains(StartButton, noKey);
+        Assert.Equal(KeyPages.Says(StartBlock.NoKey, TradingMode.Demo), TerminalMarkup.RefusalOn(noKey)[0]);
+        Assert.Equal("Your keys", TerminalMarkup.Said(noKey.QuerySelector("main .form-error[role='alert'] a[href='/account/keys']")));
+        Assert.Contains(Start, TerminalMarkup.ControlsOn(noKey));
         Assert.Equal(("Draft", "Created", Morning), StateOf(application, spot.Id));
 
         // She stores a key for Demo that may trade on Futures, and not on Spot.
@@ -444,10 +467,12 @@ public class AgentControlTests
         var (path, refused) = await client.StartAgentAsync(second.Id);
 
         Assert.Equal(AgentBrowser.AgentStatePage(second.Id), path);
-        Assert.Contains(
-            "<p class=\"form-error\" role=\"alert\">You have another active agent for BTCUSDT on Spot in Demo. One Binance key runs " +
-            "one active agent for each market and symbol. Stop the other one first.</p>",
-            refused);
+        Assert.Equal(
+            [
+                "You have another active agent for BTCUSDT on Spot in Demo. One Binance key runs one active agent for each market " +
+                "and symbol. Stop the other one first.",
+            ],
+            TerminalMarkup.RefusalOn(TerminalMarkup.Open(refused)));
         Assert.Equal(("Draft", "Created", Morning), StateOf(application, second.Id));
         Assert.Equal(["Draft: Created"], StoredAgentStateChange.Told(application.Database, second.Id));
 
@@ -484,7 +509,7 @@ public class AgentControlTests
         var page = await client.PageAsync(AgentBrowser.StopAgentPage(draft));
 
         Assert.Contains("<p role=\"status\">This agent is a draft: it was never started, so there is nothing to stop.</p>", page);
-        Assert.DoesNotContain("<button type=\"submit\">Stop the agent</button>", page);
+        Assert.DoesNotMatch(DialogMarkup.Button("Stop"), page);
 
         // A form that is posted all the same stops nothing.
         var (path, answer) = await client.PostAsync(AgentBrowser.StopAgentPage(draft), AgentBrowser.StopForm, Browser.AntiforgeryTokenIn(page));
@@ -499,7 +524,7 @@ public class AgentControlTests
         var again = await client.PageAsync(AgentBrowser.StopAgentPage(stopped));
 
         Assert.Contains("<p role=\"status\">This agent is stopped.</p>", again);
-        Assert.DoesNotContain("<button type=\"submit\">Stop the agent</button>", again);
+        Assert.DoesNotMatch(DialogMarkup.Button("Stop"), again);
     }
 
     [Fact]
@@ -529,14 +554,15 @@ public class AgentControlTests
             await context.SaveChangesAsync(TestContext.Current.CancellationToken);
         }
 
-        var page = await client.PageAsync(AgentBrowser.AgentStatePage(agent));
-        var shown = ChangesOn(page);
+        var page = TerminalMarkup.Open(await client.PageAsync(TerminalMarkup.Tab(agent, "changes")));
+        var shown = TerminalMarkup.ChangesOn(page);
 
         // The latest fifty, latest first, and the page says that there are more.
-        Assert.Contains($"<p>The latest {AgentStateHistory.MostShown} of 61 changes, latest first.</p>", page);
+        Assert.Equal(
+            $"The latest {AgentStateHistory.MostShown} of 61 changes, latest first.", TerminalMarkup.Said(page.QuerySelector("#a-tab p.fine")));
         Assert.Equal(AgentStateHistory.MostShown, shown.Count);
-        Assert.Equal(("12 November 2026, 10:00 UTC", "Paused", "You paused the agent."), shown[0]);
-        Assert.Equal(("12 November 2026, 09:11 UTC", "Running", "You resumed the agent."), shown[^1]);
+        Assert.Equal(new Change("12 November 2026, 10:00 UTC", "DEMO", "Paused", "You paused the agent."), shown[0]);
+        Assert.Equal(new Change("12 November 2026, 09:11 UTC", "DEMO", "Running", "You resumed the agent."), shown[^1]);
     }
 
     [Fact]
@@ -584,6 +610,10 @@ public class AgentControlTests
             (AgentBrowser.StopAgentPage(running.Id), AgentBrowser.StopForm),
             (AgentBrowser.ClosePositionPage(running.Id), AgentBrowser.ClosePositionForm),
             (AgentBrowser.TestCyclePage(running.Id), AgentBrowser.TestCycleForm),
+
+            // The screen runs a test cycle as well, and lists the changes of the state as a part of its records.
+            (AgentBrowser.AgentStatePage(running.Id), AgentBrowser.TestCycleForm),
+            (TerminalMarkup.Tab(running.Id, "changes"), AgentBrowser.StartForm),
         ];
 
         foreach (var (page, form) in forms)
@@ -641,25 +671,4 @@ public class AgentControlTests
         return (agent.State, agent.StateCause, agent.StateChangedAt);
     }
 
-    /// <summary>The changes of a state that a page lists, in the order of the page: when, the state, and why.</summary>
-    internal static IReadOnlyList<(string When, string State, string Why)> ChangesOn(string page) =>
-        [.. RowsOfChangesOn(page).Select(row => (row.Groups[1].Value, row.Groups[3].Value, row.Groups[4].Value))];
-
-    /// <summary>The mode that a page says for each change of a state, in the order of the page: the word of its badge.</summary>
-    internal static IReadOnlyList<string> ModesOfChangesOn(string page) =>
-        [.. RowsOfChangesOn(page).Select(row => Regex.Replace(row.Groups[2].Value, "<[^>]+>", string.Empty).Trim())];
-
-    /// <summary>The rows of the table of changes on a page: when, the mode, the state, and why.</summary>
-    private static IReadOnlyList<Match> RowsOfChangesOn(string page)
-    {
-        var table = Regex.Match(page, "<caption>State changes</caption>.*?</table>", RegexOptions.Singleline);
-        Assert.True(table.Success, $"The page lists no changes of a state:{Environment.NewLine}{page}");
-
-        return Regex
-            .Matches(
-                table.Value,
-                @"<tr[^>]*>\s*<th scope=""row"">(.*?)</th>\s*<td>(.*?)</td>\s*<td>(.*?)</td>\s*<td>(.*?)</td>\s*</tr>",
-                RegexOptions.Singleline)
-            .ToList();
-    }
 }

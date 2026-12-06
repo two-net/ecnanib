@@ -19,96 +19,117 @@
     as read by a user who has not seen it. A notification says whether it is read in words, and
     names its agent by the name that its user gave it, where the user still has the agent. What
     a notification says is written as text, like everything else on a page (NFR-SEC-4). An
-    address that names a page which there is not is answered with "not found". The times are UTC.
+    address that names a page which there is not is answered with "not found".
     The page follows what changes (FR-NTF-2): when a notification of its user is raised or read,
     or an agent of theirs changes, whose name a notification says, the page asks for itself
-    again, so a notification shows without a manual refresh. See docs/live-updates.md. Its texts
-    are in NotificationPages.
+    again, so a notification shows without a manual refresh. What pauses that is the button of
+    the strip, in the frame of every page. See docs/live-updates.md.
+
+    The notifications stand in one panel, each as a row: how it is to be taken, as a drawing
+    and a colour beside the words that say it (FR-THM-5), what it is about, what it says,
+    whether it is read, and when it was raised. A time is short here, a day and a time of day:
+    the strip of the page says the time zone of all of them (NFR-USA-3). Its texts are in
+    NotificationPages.
 *@
 
 @if (_list is not null)
 {
     <PageTitle>@NotificationPages.Title</PageTitle>
 
-    <h1 id="notifications-heading">@NotificationPages.Title</h1>
+    <PageHead Sub="@NotificationPages.Explained">
+        <Heading>
+            <h1 id="notifications-heading">@NotificationPages.Title</h1>
+        </Heading>
+        <ChildContent>
+            <a class="btn" href="@WebUiModule.NotificationEmailPath">@NotificationPages.EmailTitle</a>
+        </ChildContent>
+    </PageHead>
 
-    <p>@NotificationPages.Explained</p>
-
-    @* That the page follows what changes, with what pauses it: see LivePause (NFR-USA-1). *@
-    <LivePause />
-
-    @if (_list.Total == 0)
-    {
-        <p>@NotificationPages.None</p>
-    }
-    else
-    {
-        <p>@NotificationPages.Listed(_list)</p>
-
-        @if (_list.Unread > 0 && _list.Latest is { } latest)
+    <section class="panel">
+        @if (_list.Total == 0)
         {
-            <form method="post" @formname="@NotificationPages.MarkAllForm" @onsubmit="MarkAllAsync">
-                <AntiforgeryToken />
-
-                @* The newest that this page knows of: what is raised after it stays not read. *@
-                <input type="hidden" name="@NotificationPages.ThroughField" value="@latest" />
-
-                <button type="submit">@NotificationPages.MarkAll</button>
-            </form>
+            <div class="empty">@NotificationPages.None</div>
         }
+        else
+        {
+            <div class="panel-h">
+                <h2>@NotificationPages.Counted(_list)</h2>
 
-        <ul class="notifications" aria-labelledby="notifications-heading">
-            @foreach (var notification in _list.Notifications)
-            {
-                <li class="@(notification.IsRead ? "notification" : "notification notification-unread")" data-key="@notification.Id">
-                    <p><strong>@NotificationTypes.Describe(notification.Type)</strong>, @Times.At(notification.CreatedAt). @(notification.IsRead ? NotificationPages.Read : NotificationPages.NotRead)</p>
+                @if (_list.Unread > 0 && _list.Latest is { } latest)
+                {
+                    <form method="post" @formname="@NotificationPages.MarkAllForm" @onsubmit="MarkAllAsync">
+                        <AntiforgeryToken />
 
-                    <p id="@NotificationPages.TextId(notification.Id)">@notification.Content</p>
+                        @* The newest that this page knows of: what is raised after it stays not read. *@
+                        <input type="hidden" name="@NotificationPages.ThroughField" value="@latest" />
 
-                    @if (!notification.IsRead || NameOf(notification) is not null)
-                    {
-                        <div class="lesson-actions">
-                            @if (NameOf(notification) is { } name && notification.AgentId is { } agentId)
-                            {
-                                @* The agent by the name that its user gave it. One that was deleted has no page. *@
-                                <a href="@WebUiModule.AgentStatePath(agentId)">@NotificationPages.AgentLink(name)</a>
-                            }
+                        <button class="btn btn-sm" type="submit">@NotificationPages.MarkAll</button>
+                    </form>
+                }
+            </div>
+
+            <ul class="notifications" aria-labelledby="notifications-heading">
+                @foreach (var notification in _list.Notifications)
+                {
+                    var tone = Tones.Of(notification.Type);
+                    var name = NameOf(notification);
+
+                    <li class="act ai-s" data-key="@notification.Id">
+                        <span class="chip @Tones.ChipClassOf(tone)"><Icon Of="@Tones.IconOf(tone)" /></span>
+
+                        <div>
+                            <b class="fw-5">@NotificationPages.Heading(notification.Type, name)</b>
+                            <span class="fine blk" id="@NotificationPages.TextId(notification.Id)">@notification.Content</span>
+
+                            <span class="row fine mt-3">
+                                <span>@(notification.IsRead ? NotificationPages.Read : NotificationPages.NotRead)</span>
+
+                                @if (name is not null && notification.AgentId is { } agentId)
+                                {
+                                    @* The agent by the name that its user gave it. One that was deleted has no page. *@
+                                    <a href="@WebUiModule.AgentStatePath(agentId)">@NotificationPages.AgentLink(name)</a>
+                                }
+                            </span>
+                        </div>
+
+                        <div class="ta-r">
+                            <span class="t blk">@Times.ShortDay(notification.CreatedAt) @Times.Clock(notification.CreatedAt)</span>
 
                             @if (!notification.IsRead)
                             {
-                                <form method="post" @formname="@NotificationPages.MarkReadForm(notification.Id)" @onsubmit="() => MarkReadAsync(notification.Id)">
+                                <form class="mt-6" method="post" @formname="@NotificationPages.MarkReadForm(notification.Id)" @onsubmit="() => MarkReadAsync(notification.Id)">
                                     <AntiforgeryToken />
 
                                     @* Every such button says the same: it is described by what its notification says. *@
-                                    <button type="submit" aria-describedby="@NotificationPages.TextId(notification.Id)">@NotificationPages.MarkRead</button>
+                                    <button class="btn btn-sm" type="submit" aria-describedby="@NotificationPages.TextId(notification.Id)">@NotificationPages.MarkRead</button>
                                 </form>
                             }
                         </div>
-                    }
-                </li>
-            }
-        </ul>
-
-        @if (_list.Pages > 1)
-        {
-            @* Another page of the list is asked for as a page of its own, so it opens with the focus at its heading (NFR-USA-1). *@
-            <nav class="lesson-pages" aria-label="@NotificationPages.PagesNavigation" data-enhance-nav="false">
-                @if (_list.Page > 1)
-                {
-                    <a href="@LivePages.Kept(HttpContext?.Request, WebUiModule.NotificationsPagePath(_list.Page - 1))">@NotificationPages.NewerLink</a>
+                    </li>
                 }
+            </ul>
 
-                @if (_list.Page < _list.Pages)
+            <div class="row jc-sb pf">
+                <p class="fine">@NotificationPages.Ordered(_list)</p>
+
+                @if (_list.Pages > 1)
                 {
-                    <a href="@LivePages.Kept(HttpContext?.Request, WebUiModule.NotificationsPagePath(_list.Page + 1))">@NotificationPages.OlderLink</a>
+                    @* Another page of the list is asked for as a page of its own, so it opens with the focus at its heading (NFR-USA-1). *@
+                    <nav class="row" aria-label="@NotificationPages.PagesNavigation" data-enhance-nav="false">
+                        @if (_list.Page > 1)
+                        {
+                            <a class="btn btn-sm" href="@WebUiModule.NotificationsPagePath(_list.Page - 1)">@NotificationPages.NewerLink</a>
+                        }
+
+                        @if (_list.Page < _list.Pages)
+                        {
+                            <a class="btn btn-sm" href="@WebUiModule.NotificationsPagePath(_list.Page + 1)">@NotificationPages.OlderLink</a>
+                        }
+                    </nav>
                 }
-            </nav>
+            </div>
         }
-    }
-
-    <p><a href="@WebUiModule.NotificationEmailPath">@NotificationPages.EmailTitle</a></p>
-
-    <p><a href="@WebUiModule.AgentsPath">@NotificationPages.AgentsLink</a></p>
+    </section>
 
     <LiveUpdates Follows="@Followed" Since="@_since" />
 }
@@ -137,15 +158,6 @@
     {
         if (HttpContext is not { } request)
         {
-            return;
-        }
-
-        // An address that makes a choice of following which there is not has no page, as one
-        // with a page number that is none has not: see LivePause.
-        if (LivePages.PausedOf(request.Request.Query) is null)
-        {
-            Navigation.NotFound();
-
             return;
         }
 
@@ -195,7 +207,7 @@
 
         // The page as it is now, by the address that it was asked for by. A reload of it sends
         // no form again.
-        Navigation.NavigateTo(LivePages.Kept(request.Request, WebUiModule.NotificationsPagePath(_page)));
+        Navigation.NavigateTo(WebUiModule.NotificationsPagePath(_page));
     }
 
     private async Task MarkAllAsync()
@@ -212,6 +224,6 @@
             await Stored.MarkAllReadAsync(request, through);
         }
 
-        Navigation.NavigateTo(LivePages.Kept(request.Request, WebUiModule.NotificationsPagePath(_page)));
+        Navigation.NavigateTo(WebUiModule.NotificationsPagePath(_page));
     }
 }

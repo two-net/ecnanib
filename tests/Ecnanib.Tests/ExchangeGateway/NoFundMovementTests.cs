@@ -4,6 +4,7 @@ using Ecnanib.ExchangeGateway.Trading;
 using Ecnanib.Shared;
 using Ecnanib.Tests.Architecture;
 using Ecnanib.Tests.DecisionEngine;
+using Ecnanib.Tests.Logging;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Time.Testing;
 
@@ -16,7 +17,8 @@ namespace Ecnanib.Tests.ExchangeGateway;
 /// account that the credential is of, of two calls that set how a symbol of the Futures market
 /// is margined in that account, and of two that begin and renew its account event feed, and
 /// every call it makes passes one place. On a feed it sends the one request that subscribes, and
-/// nothing else. Binance is the only exchange behind it (FR-BIN-1).
+/// nothing else, and on a connection of the market streams it sends nothing at all. Binance is
+/// the only exchange behind it (FR-BIN-1).
 /// </summary>
 public class NoFundMovementTests
 {
@@ -32,6 +34,7 @@ public class NoFundMovementTests
         "GET /api/v3/account",
         "GET /api/v3/exchangeInfo",
         "GET /api/v3/klines",
+        "GET /api/v3/ticker/24hr",
         "GET /api/v3/ticker/price",
         "GET /api/v3/time",
         "GET /fapi/v1/accountConfig",
@@ -40,6 +43,7 @@ public class NoFundMovementTests
         "GET /fapi/v1/klines",
         "GET /fapi/v1/openInterest",
         "GET /fapi/v1/premiumIndex",
+        "GET /fapi/v1/ticker/24hr",
         "GET /fapi/v1/time",
         "GET /fapi/v2/ticker/price",
         "GET /fapi/v3/balance",
@@ -133,6 +137,19 @@ public class NoFundMovementTests
         nameof(IExchangeMarketData.GetOpenInterestAsync),
         nameof(IExchangeMarketData.GetPriceAsync),
         nameof(IExchangeMarketData.GetSymbolsAsync),
+        nameof(IExchangeMarketData.GetTickerAsync),
+    ];
+
+    // The same of the market as it moves, which the gateway follows for everyone on Binance's
+    // public market streams. A stream takes no credential, and a connection to one is told what
+    // to say by the address that it is opened with: nothing is sent on it. Where no stream says
+    // the statistics, they are read with the calls of the market data above.
+    private static readonly string[] MarketWatchOperations =
+    [
+        nameof(IExchangeMarketWatch.Board),
+        nameof(IExchangeMarketWatch.FollowMarket),
+        nameof(IExchangeMarketWatch.FollowSymbol),
+        nameof(IExchangeMarketWatch.Symbol),
     ];
 
     // The same of the orders, which only the Decision Engine may use.
@@ -155,24 +172,33 @@ public class NoFundMovementTests
             MarketDataOperations, typeof(IExchangeMarketData).GetMembers().Select(member => member.Name).Order(StringComparer.Ordinal));
         Assert.Equal(OrderOperations, typeof(IExchangeOrders).GetMembers().Select(member => member.Name).Order(StringComparer.Ordinal));
         Assert.Equal(FeedOperations, typeof(IExchangeAccountFeed).GetMembers().Select(member => member.Name).Order(StringComparer.Ordinal));
+        Assert.Equal(
+            MarketWatchOperations, typeof(IExchangeMarketWatch).GetMembers().Select(member => member.Name).Order(StringComparer.Ordinal));
 
         // A Binance that keeps orders, and answers every other call with what its
         // documentation gives for it, and a server of the test's in place of Binance's account
-        // event feeds, on each market in each environment. The clock is the test's, so that the
-        // renewal of a feed comes when the test says.
+        // event feeds, and another in place of its market streams, on each market in each
+        // environment. The clock is the test's, so that the renewal of a feed comes when the
+        // test says.
         var trading = new TradingBinance();
         var binance = trading.System;
         using var feeds = new FeedServer();
+        using var streams = new FeedServer();
         var clock = new FakeTimeProvider(BinanceCalls.Now);
         using var application = BinanceCalls.Behind(
             binance,
             clock: clock,
             file: file => BinanceCalls.Pairs.Aggregate(
-                file, (settings, pair) => settings.With($"Binance:{pair.Market}:{pair.Mode}:FeedUrl", feeds.At($"{pair.Market}-{pair.Mode}"))));
+                file,
+                (settings, pair) => settings
+                    .With($"Binance:{pair.Market}:{pair.Mode}:FeedUrl", feeds.At($"{pair.Market}-{pair.Mode}"))
+                    .With($"Binance:{pair.Market}:{pair.Mode}:StreamUrl", streams.At($"{pair.Market}-{pair.Mode}"))));
         var exchange = application.Services.GetRequiredService<IExchangeAdapter>();
         var marketData = application.Services.GetRequiredService<IExchangeMarketData>();
         var orders = application.Services.GetRequiredService<IExchangeOrders>();
         var feed = application.Services.GetRequiredService<IExchangeAccountFeed>();
+        var watch = application.Services.GetRequiredService<IExchangeMarketWatch>();
+        var followed = new List<IDisposable>();
 
         foreach (var mode in new[] { TradingMode.Live, TradingMode.Demo })
         {
@@ -187,7 +213,14 @@ public class NoFundMovementTests
                 await marketData.GetCandlesAsync(
                     market, mode, MarketService.Symbol, CandleInterval.OneHour, TestContext.Current.CancellationToken);
                 await marketData.GetPriceAsync(market, mode, MarketService.Symbol, TestContext.Current.CancellationToken);
+                await marketData.GetTickerAsync(market, mode, MarketService.Symbol, TestContext.Current.CancellationToken);
                 await marketData.GetSymbolsAsync(market, mode, TestContext.Current.CancellationToken);
+
+                // The market as it moves: every symbol of the market, and one symbol in whole.
+                followed.Add(watch.FollowMarket(market, mode, () => { }));
+                followed.Add(watch.FollowSymbol(market, mode, MarketService.Symbol, CandleInterval.OneHour, _ => { }));
+                _ = watch.Board(market, mode);
+                _ = watch.Symbol(market, mode, MarketService.Symbol, CandleInterval.OneHour);
 
                 // Every operation of the orders, for each kind of order that the gateway places.
                 foreach (var type in Enum.GetValues<ExchangeOrderType>())
@@ -248,6 +281,35 @@ public class NoFundMovementTests
             }
         }
 
+        // The market streams: a connection for the symbols of each market, and one for the one
+        // symbol, in each environment, and on the Futures market one more, for the order book,
+        // which Binance serves on a route of its own. Each is at the address of the file, with
+        // its streams named in it, and nothing was sent on any of them: a stream takes no
+        // request, no credential, and no order.
+        await Wait.UntilAsync(() => streams.Sessions.Count == 10, "the ten connections of the market streams");
+
+        Assert.Equal(
+            BinanceCalls.Pairs.SelectMany(pair => pair.Market == Market.Spot
+                ? new[]
+                {
+                    $"/{pair.Market}-{pair.Mode}/stream?streams=btcusdt@ticker/btcusdt@kline_1h/btcusdt@depth10/btcusdt@aggTrade",
+                    $"/{pair.Market}-{pair.Mode}/stream?streams=btcusdt@ticker/solusdt@ticker",
+                }
+                :
+                [
+                    $"/{pair.Market}-{pair.Mode}/market/stream?streams=btcusdt@ticker/btcusdt@markPrice@1s/btcusdt@kline_1h/btcusdt@aggTrade",
+                    $"/{pair.Market}-{pair.Mode}/market/stream?streams=btcusdt@ticker/btcusdt@markPrice@1s/solusdt@ticker/solusdt@markPrice@1s",
+                    $"/{pair.Market}-{pair.Mode}/public/stream?streams=btcusdt@depth10@500ms",
+                ]).Order(StringComparer.Ordinal),
+            streams.Sessions.Select(session => session.Path).Order(StringComparer.Ordinal));
+        Assert.All(streams.Sessions, session => Assert.Empty(session.Received));
+
+        // The pages that showed the market are closed.
+        foreach (var following in followed)
+        {
+            following.Dispose();
+        }
+
         // Half an hour later the feed of the Futures market is renewed, with the credential again.
         for (var minute = 0; minute < 30; minute++)
         {
@@ -270,6 +332,9 @@ public class NoFundMovementTests
         }
 
         await feed.TakeAsync(TimeSpan.Zero, TestContext.Current.CancellationToken);
+
+        // Whatever the connections of the market streams were told meanwhile, they sent nothing.
+        Assert.All(streams.Sessions, session => Assert.Empty(session.Received));
 
         // All of the four lists, and nothing that is not on them.
         Assert.Equal(
@@ -360,6 +425,7 @@ public class NoFundMovementTests
             await marketData.GetCandlesAsync(
                 market, mode, MarketService.Symbol, CandleInterval.OneDay, TestContext.Current.CancellationToken);
             await marketData.GetPriceAsync(market, mode, MarketService.Symbol, TestContext.Current.CancellationToken);
+            await marketData.GetTickerAsync(market, mode, MarketService.Symbol, TestContext.Current.CancellationToken);
             await marketData.GetSymbolsAsync(market, mode, TestContext.Current.CancellationToken);
             await marketData.GetMarkPriceAsync(mode, MarketService.Symbol, TestContext.Current.CancellationToken);
             await marketData.GetOpenInterestAsync(mode, MarketService.Symbol, TestContext.Current.CancellationToken);
@@ -392,7 +458,8 @@ public class NoFundMovementTests
 
         // The account event feed is read on a WebSocket, which one type of the gateway opens:
         // the connection of a feed, which sends the one request that subscribes, and has no way
-        // to send anything else (FR-BIN-7).
+        // to send anything else (FR-BIN-7). The market streams are read on the same type of
+        // connection, which is told what to say by its address, and is sent nothing.
         const string TheConnection = "Ecnanib.ExchangeGateway.Adapters.Binance.BinanceFeedConnection";
 
         var sockets = new[] { "System.Net.WebSockets.ClientWebSocket::", "System.Net.WebSockets.WebSocket::" }

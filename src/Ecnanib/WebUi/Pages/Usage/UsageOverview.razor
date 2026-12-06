@@ -19,7 +19,12 @@
     the address names: the choices are in the address, and an address that names a choice which
     there is not is answered with "not found". Demo and Live are added up here, and the page
     says so: a provider charges a key the same in each, so the page has no badge of a mode
-    (FR-BIN-11). The days are UTC days. Its texts are in UsagePages.
+    (FR-BIN-11). The days are UTC days.
+
+    The choices are a form that is sent by an address, as soon as one of them changes: the
+    script of the frame sends it, and a browser whose scripts have not run has a button for it.
+    Each table stands in a panel, with what is to be known about its figures under it. Its
+    texts are in UsagePages.
 *@
 
 @if (_view is not null && _filter is not null)
@@ -28,118 +33,124 @@
 
     <PageTitle>@title</PageTitle>
 
-    <h1>@title</h1>
-
-    <p>@UsagePages.Explained</p>
-
-    <p>@UsagePages.Counted</p>
-
-    <h2 id="usage-filter-heading">@UsagePages.FilterHeading</h2>
-
-    @* The page is not interactive, so the form is sent with its button, and by an address. *@
-    <form method="get" action="@WebUiModule.UsagePath" class="experience-filter" aria-labelledby="usage-filter-heading">
-        <div class="field">
-            <label for="usage-agent">@UsagePages.AgentLabel</label>
-            <select id="usage-agent" name="@WebUiModule.UsageAgentKey">
-                <option value="">@UsagePages.AllAgents</option>
-                @foreach (var agent in _agents)
-                {
-                    <option value="@agent.Id" selected="@(_filter.AgentId == agent.Id)">@agent.Name</option>
-                }
-            </select>
-        </div>
-
-        <div class="field">
-            <label for="usage-period">@UsagePages.PeriodLabel</label>
-            <select id="usage-period" name="@WebUiModule.UsagePeriodKey">
-                @foreach (var period in Enum.GetValues<UsagePeriod>())
-                {
-                    <option value="@UsagePages.Token(period)" selected="@(_filter.Period == period)">@UsagePages.Describe(period)</option>
-                }
-            </select>
-        </div>
-
-        <button type="submit">@UsagePages.Show</button>
-    </form>
-
-    <p>@UsagePages.PeriodExplained(_view, _filter)</p>
-
-    @if (_view.Days.Count == 0)
+    @if (_agent is null)
     {
-        <p>@UsagePages.NoCalls(ofOneAgent: _agent is not null)</p>
+        <PageHead Title="@title" Sub="@UsagePages.Explained">
+            <a class="btn" href="@WebUiModule.KeysPath">@UsagePages.KeysLink</a>
+        </PageHead>
     }
     else
     {
-        <h2 id="usage-providers">@UsagePages.ByProviderHeading</h2>
-
-        @* The table is wider than a narrow screen, so it scrolls by itself, also by keyboard. *@
-        <div class="track-records" role="region" aria-labelledby="usage-providers" tabindex="0">
-            <table>
-                <caption>@UsagePages.ProvidersCaption</caption>
-                <thead>
-                    <tr>
-                        <th scope="col">@CatalogPages.ProviderHeading</th>
-                        <UsageHeadings />
-                    </tr>
-                </thead>
-                <tbody>
-                    @foreach (var provider in _view.Providers)
-                    {
-                        <tr>
-                            <th scope="row">@provider.ProviderName</th>
-                            <UsageCells Figures="@provider.Figures" />
-                        </tr>
-                    }
-                </tbody>
-            </table>
-        </div>
-
-        <h2 id="usage-days">@UsagePages.ByDayHeading</h2>
-
-        <div class="track-records" role="region" aria-labelledby="usage-days" tabindex="0">
-            <table>
-                <caption>@UsagePages.DaysCaption</caption>
-                <thead>
-                    <tr>
-                        <th scope="col">@UsagePages.DayHeading</th>
-                        <th scope="col">@DashboardPages.AgentHeading</th>
-                        <th scope="col">@CatalogPages.ProviderHeading</th>
-                        <UsageHeadings />
-                    </tr>
-                </thead>
-                <tbody>
-                    @foreach (var day in _days)
-                    {
-                        <tr>
-                            <th scope="row">@PageTimes.UtcDay(day.Day)</th>
-
-                            @* The agent by the name that its user gave it, which leads to its usage alone. *@
-                            <td><a href="@UsagePages.Path(_filter with { AgentId = day.AgentId })">@NameOf(day.AgentId)</a></td>
-                            <td>@day.ProviderName</td>
-                            <UsageCells Figures="@day.Figures" />
-                        </tr>
-                    }
-                </tbody>
-            </table>
-        </div>
+        <PageHead Title="@title" Sub="@UsagePages.Explained">
+            <Crumb>
+                <a href="@UsagePages.Path(_filter with { AgentId = null })">@UsagePages.OfEveryAgentLink</a>
+            </Crumb>
+            <ChildContent>
+                <a class="btn" href="@WebUiModule.AgentStatePath(_agent.Id)">@UsagePages.AgentStateLink</a>
+                <a class="btn" href="@WebUiModule.KeysPath">@UsagePages.KeysLink</a>
+            </ChildContent>
+        </PageHead>
     }
 
-    <p>@UsagePages.NotCountedExplained</p>
+    @* The page is not interactive: the form is sent by an address, when a choice changes or with its button. *@
+    <form class="xh" method="get" action="@WebUiModule.UsagePath" data-auto aria-label="@UsagePages.FilterHeading">
+        <label class="visually-hidden" for="usage-agent">@UsagePages.AgentLabel</label>
+        <select class="in w-auto" id="usage-agent" name="@WebUiModule.UsageAgentKey">
+            <option value="">@UsagePages.AllAgents</option>
+            @foreach (var agent in _agents)
+            {
+                <option value="@agent.Id" selected="@(_filter.AgentId == agent.Id)">@agent.Name</option>
+            }
+        </select>
 
-    <p>@UsagePages.CostExplained</p>
+        <label class="visually-hidden" for="usage-period">@UsagePages.PeriodLabel</label>
+        <select class="in w-auto" id="usage-period" name="@WebUiModule.UsagePeriodKey">
+            @foreach (var period in Enum.GetValues<UsagePeriod>())
+            {
+                <option value="@UsagePages.Token(period)" selected="@(_filter.Period == period)">@UsagePages.Describe(period)</option>
+            }
+        </select>
 
-    <p>@UsagePages.Follows</p>
+        <noscript><button class="btn" type="submit">@UsagePages.Show</button></noscript>
 
-    @if (_agent is not null)
+        <span class="fine">@UsagePages.PeriodExplained(_view, _filter)</span>
+    </form>
+
+    @if (_view.Days.Count == 0)
     {
-        <p><a href="@WebUiModule.AgentStatePath(_agent.Id)">@UsagePages.AgentStateLink</a></p>
+        <section class="panel mt-14">
+            <div class="empty">@UsagePages.NoCalls(ofOneAgent: _agent is not null)</div>
 
-        <p><a href="@UsagePages.Path(_filter with { AgentId = null })">@UsagePages.OfEveryAgentLink</a></p>
+            <p class="fine pf">@UsagePages.Counted @UsagePages.Follows</p>
+        </section>
     }
+    else
+    {
+        <section class="panel mt-14">
+            <div class="panel-h">
+                <h2 id="usage-providers">@UsagePages.ByProviderHeading</h2>
+            </div>
 
-    <p><a href="@WebUiModule.KeysPath">@UsagePages.KeysLink</a></p>
+            @* The table is wider than a narrow screen, so it scrolls by itself, also by keyboard. *@
+            <div class="tblw" role="region" aria-labelledby="usage-providers" tabindex="0">
+                <table class="tbl">
+                    <caption class="visually-hidden">@UsagePages.ProvidersCaption</caption>
+                    <thead>
+                        <tr>
+                            <th scope="col">@CatalogPages.ProviderHeading</th>
+                            <UsageHeadings />
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var provider in _view.Providers)
+                        {
+                            <tr>
+                                <th scope="row">@provider.ProviderName</th>
+                                <UsageCells Figures="@provider.Figures" />
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
 
-    <p><a href="@WebUiModule.AgentsPath">@UsagePages.AgentsLink</a></p>
+            <p class="fine pf">@UsagePages.NotCountedExplained @UsagePages.CostExplained</p>
+        </section>
+
+        <section class="panel mt-16">
+            <div class="panel-h">
+                <h2 id="usage-days">@UsagePages.ByDayHeading</h2>
+            </div>
+
+            <div class="tblw" role="region" aria-labelledby="usage-days" tabindex="0">
+                <table class="tbl">
+                    <caption class="visually-hidden">@UsagePages.DaysCaption</caption>
+                    <thead>
+                        <tr>
+                            <th scope="col">@UsagePages.DayHeading</th>
+                            <th scope="col">@DashboardPages.AgentHeading</th>
+                            <th scope="col">@CatalogPages.ProviderHeading</th>
+                            <UsageHeadings />
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var day in _days)
+                        {
+                            <tr>
+                                <th scope="row">@PageTimes.UtcDay(day.Day)</th>
+
+                                @* The agent by the name that its user gave it, which leads to its usage alone. *@
+                                <td><a href="@UsagePages.Path(_filter with { AgentId = day.AgentId })">@NameOf(day.AgentId)</a></td>
+                                <td>@day.ProviderName</td>
+                                <UsageCells Figures="@day.Figures" />
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+
+            <p class="fine pf">@UsagePages.Counted @UsagePages.Follows</p>
+        </section>
+    }
 }
 
 @code {

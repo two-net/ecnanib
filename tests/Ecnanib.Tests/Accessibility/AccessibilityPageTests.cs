@@ -88,34 +88,42 @@ public partial class AccessibilityPageTests
         // Nothing that the form asks for: every field is refused, and nothing stands above it.
         var (_, page) = await client.SubmitAsync(WebUiModule.RegisterPath, "register", ("Email", "not-an-address"), ("Password", "short"));
 
-        Assert.DoesNotContain("class=\"form-error\"", page);
+        var refused = AccessibleMarkup.Read(page);
+
+        Assert.Empty(refused.QuerySelectorAll(".form-error"));
 
         // The first field that was refused asks for the focus, and no other does.
-        Assert.Equal(1, Regex.Count(page, "\\bautofocus\\b"));
-        Assert.Matches("<input id=\"email\"[^>]*aria-invalid=\"true\"[^>]*aria-describedby=\"email-error\"[^>]*\\bautofocus\\b", page);
+        var email = Assert.Single(refused.QuerySelectorAll("main input#email"));
+
+        Assert.Equal("true", email.GetAttribute("aria-invalid"));
+        Assert.Equal("email-error", email.GetAttribute("aria-describedby"));
+        Assert.Equal(email, Assert.Single(refused.QuerySelectorAll("[autofocus]")));
 
         // Each field that was refused is marked, and names what says why ahead of its hint.
-        Assert.Matches("<input id=\"password\"[^>]*aria-invalid=\"true\"[^>]*aria-describedby=\"password-error password-hint\"", page);
-        Assert.Matches("<p id=\"email-error\" class=\"field-error\">[^<]+</p>", page);
-        Assert.Matches("<p id=\"password-error\" class=\"field-error\">[^<]+</p>", page);
-        Assert.Equal(3, Regex.Count(page, "<p id=\"accept-[A-Za-z]+-error\" class=\"field-error\">"));
+        var password = Assert.Single(refused.QuerySelectorAll("main input#password"));
+
+        Assert.Equal("true", password.GetAttribute("aria-invalid"));
+        Assert.Equal("password-error password-hint", password.GetAttribute("aria-describedby"));
+        Assert.NotEmpty(Assert.Single(refused.QuerySelectorAll("p#email-error.field-error")).TextContent.Trim());
+        Assert.NotEmpty(Assert.Single(refused.QuerySelectorAll("p#password-error.field-error")).TextContent.Trim());
+        Assert.NotEmpty(Assert.Single(refused.QuerySelectorAll("span#password-hint.hint")).TextContent.Trim());
+        Assert.Equal(3, refused.QuerySelectorAll("p.field-error[id^='accept-'][id$='-error']").Length);
 
         // What says why is no alert of its own: its field says it, when the field has the focus.
-        Assert.DoesNotMatch("class=\"field-error\"[^>]*role=", page);
+        Assert.Empty(refused.QuerySelectorAll(".field-error[role]"));
 
         // With an address that is one, the next field that was refused has the focus.
         var (_, next) = await client.SubmitAsync(WebUiModule.RegisterPath, "register", ("Email", Ada), ("Password", "short"));
+        var further = AccessibleMarkup.Read(next);
 
-        Assert.Equal(1, Regex.Count(next, "\\bautofocus\\b"));
-        Assert.Matches("<input id=\"password\"[^>]*\\bautofocus\\b", next);
-        Assert.DoesNotMatch("<input id=\"email\"[^>]*aria-invalid", next);
+        Assert.Equal("password", Assert.Single(further.QuerySelectorAll("[autofocus]")).Id);
+        Assert.False(Assert.Single(further.QuerySelectorAll("main input#email")).HasAttribute("aria-invalid"));
 
         // A form that was only opened marks nothing, and nothing asks for the focus.
-        var opened = await client.PageAsync(WebUiModule.RegisterPath);
+        var opened = AccessibleMarkup.Read(await client.PageAsync(WebUiModule.RegisterPath));
 
-        Assert.DoesNotContain("autofocus", opened);
-        Assert.DoesNotContain("aria-invalid", opened);
-        Assert.Matches("<input id=\"password\"[^>]*aria-describedby=\"password-hint\"", opened);
+        Assert.Empty(opened.QuerySelectorAll("[autofocus], [aria-invalid]"));
+        Assert.Equal("password-hint", Assert.Single(opened.QuerySelectorAll("main input#password")).GetAttribute("aria-describedby"));
     }
 
     [Fact]
@@ -124,12 +132,40 @@ public partial class AccessibilityPageTests
         using var application = new AccountsApplication();
         using var client = application.CreateClient();
 
-        var page = await client.PageAsync(WebUiModule.RegisterPath);
-        var links = NewTab().Matches(page);
+        var page = AccessibleMarkup.Read(await client.PageAsync(WebUiModule.RegisterPath));
+        var links = page.QuerySelectorAll("main a[target='_blank']");
 
         // The three documents of the form, which open beside it so that what was typed stays.
-        Assert.Equal(3, links.Count);
-        Assert.All(links, link => Assert.EndsWith($" ({LegalPages.OpensInNewTab})", WebUtility.HtmlDecode(link.Groups[1].Value)));
+        Assert.Equal(3, links.Length);
+        Assert.All(links, link =>
+        {
+            Assert.EndsWith($" ({LegalPages.OpensInNewTab})", link.TextContent, StringComparison.Ordinal);
+            Assert.Equal("noopener", link.GetAttribute("rel"));
+        });
+    }
+
+    [Fact]
+    public async Task An_address_that_moved_answers_that_it_has_for_good_and_leads_to_where_the_rules_say()
+    {
+        using var application = new AccountsApplication();
+        using var staying = application.CreateClientThatStays();
+        using var client = application.CreateClient();
+        await application.RegisterVerifiedAsync(Ada);
+        await staying.SignInAsync(Ada);
+        await client.SignInAsync(Ada);
+
+        // Such an address has no state on the list of the screens: it shows nothing. What it
+        // leads to is a page that has its states there, which AccessibilityRuleTests holds.
+        Assert.NotEmpty(AccessibilityRules.Moved);
+
+        foreach (var (address, (leadsTo, _)) in AccessibilityRules.Moved)
+        {
+            using var answer = await staying.GetAsync(address, TestContext.Current.CancellationToken);
+
+            Assert.Equal(HttpStatusCode.MovedPermanently, answer.StatusCode);
+            Assert.Equal(leadsTo, answer.Headers.Location?.OriginalString);
+            Assert.Equal(leadsTo, (await client.OpenAsync(address)).Address);
+        }
     }
 
     [Fact]
@@ -176,8 +212,4 @@ public partial class AccessibilityPageTests
     // What the framework is told to give the focus to, as a page writes it.
     [GeneratedRegex("<blazor-focus-on-navigate selector=\"([^\"]*)\"")]
     private static partial Regex FocusOnOpen();
-
-    // A link that opens in a new tab, with its text.
-    [GeneratedRegex("<a href=\"[^\"]*\" target=\"_blank\" rel=\"noopener\">([^<]*)</a>")]
-    private static partial Regex NewTab();
 }

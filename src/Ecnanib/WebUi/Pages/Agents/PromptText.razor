@@ -2,15 +2,18 @@
 
 @*
     One prompt template as its user reads it: what it is for, its version, and its text
-    (FR-PRM-7). The text is written as text, with the line breaks it has: its look is in app.css.
-    Nothing here changes it.
+    (FR-PRM-7). The text is written as text, with the line breaks it has, in the look of code:
+    its look is the reference design's, in app.css. Nothing here changes it.
 *@
 
-<h3>@Name</h3>
+<div class="pb">
+    <div class="pb-h">
+        <h3 class="fs-12 fw-5">@Name</h3>
+        <span class="fine">@AgentPages.VersionOf(Template)</span>
+    </div>
 
-<p class="field-hint">@AgentPages.VersionOf(Template)</p>
-
-<p class="prompt-text">@Template.Text</p>
+    <pre>@Template.Text</pre>
+</div>
 
 @code {
     /// <summary>What the template is for, as users read it: a role, a market, a timeframe, or the profile.</summary>

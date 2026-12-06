@@ -24,44 +24,49 @@
 
     Where the configuration file holds a key for no provider, there is nothing to sync on demand,
     and the page says so in place of the button. The form is on the page while one is answered
-    all the same: a form that is not there cannot be answered. Its texts are in OperatorSyncPages.
+    all the same: a form that is not there cannot be answered. The button stands in a panel,
+    beside what it does, and the syncs in a second one. Its texts are in OperatorSyncPages.
 *@
 
 @if (_syncs is not null)
 {
     <PageTitle>@OperatorSyncPages.Title</PageTitle>
 
-    <h1>@OperatorSyncPages.Title</h1>
+    <PageHead Title="@OperatorSyncPages.Title" Sub="@OperatorSyncPages.Explained">
+        <Crumb>
+            <a href="@WebUiModule.OperatorStatusPath">@Screens.OperatorStatus.Name</a>
+        </Crumb>
+    </PageHead>
 
-    @if (Synced && !_answers)
-    {
-        <p class="form-done" role="status">@OperatorSyncPages.Done</p>
-    }
+    <div class="stack">
+        @if (Synced && !_answers)
+        {
+            <p class="form-done" role="status">@OperatorSyncPages.Done</p>
+        }
 
-    <p>@OperatorSyncPages.Explained</p>
+        <section class="panel">
+            @if (_answers || _syncs.Any(provider => provider.HasCatalogKey))
+            {
+                <form class="panel-b row jc-sb" method="post" @formname="@OperatorSyncPages.SyncForm" @onsubmit="SyncAsync">
+                    <AntiforgeryToken />
 
-    <p>@OperatorSyncPages.Counts(Settings.MissedSyncsBeforeUnavailable)</p>
+                    <p class="mw-60">@OperatorSyncPages.SyncMeans</p>
 
-    <CatalogSyncs Syncs="_syncs" />
+                    <button class="btn btn-primary" type="submit"><Icon Of="IconName.Sync" />@OperatorSyncPages.Sync</button>
+                </form>
+            }
+            else
+            {
+                <div class="panel-b">
+                    <p>@OperatorSyncPages.NothingToSync</p>
+                </div>
+            }
 
-    @if (_answers || _syncs.Any(provider => provider.HasCatalogKey))
-    {
-        <p>@OperatorSyncPages.SyncMeans</p>
+            <p class="fine pf">@OperatorSyncPages.Counts(Settings.MissedSyncsBeforeUnavailable) @OperatorSyncPages.Recorded</p>
+        </section>
 
-        <form method="post" @formname="@OperatorSyncPages.SyncForm" @onsubmit="SyncAsync">
-            <AntiforgeryToken />
-
-            <button type="submit">@OperatorSyncPages.Sync</button>
-        </form>
-    }
-    else
-    {
-        <p>@OperatorSyncPages.NothingToSync</p>
-    }
-
-    <p>@OperatorSyncPages.Recorded</p>
-
-    <p><a href="@WebUiModule.OperatorStatusPath">@OperatorPages.BackToStatus</a></p>
+        <CatalogSyncs Syncs="_syncs" />
+    </div>
 }
 
 @code {

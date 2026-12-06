@@ -53,23 +53,25 @@ public partial class CycleTimelinePageTests
         Assert.Contains("Every cycle of the agent, latest first.", read);
 
         // The latest close first: each with the mode it ran in, its outcome as words, what the
-        // outcome means, how long it took, and the way to its timeline.
+        // outcome means, how long it took, and the way to its timeline, which the row is. The
+        // time of a row is short, as in every dense list: the timeline says it in full.
         Assert.Equal(
             [
-                new ListedCycle("17 November 2026, 11:00 UTC", "Demo", "Hold", CyclePages.Explain(CycleOutcome.Hold), "28 seconds", CyclePage(agent, held)),
-                new ListedCycle(
-                    "17 November 2026, 10:00 UTC", "Demo", "No decision", CyclePages.Explain(CycleOutcome.NoDecision), "28 seconds", CyclePage(agent, undecided)),
-                new ListedCycle("17 November 2026, 09:00 UTC", "Demo", "Approved", CyclePages.Explain(CycleOutcome.Approved), "38 seconds", CyclePage(agent, approved)),
+                new ListedCycle("17 Nov 11:00", "DEMO", "Hold", CyclePages.Explain(CycleOutcome.Hold), "28 seconds", CyclePage(agent, held)),
+                new ListedCycle("17 Nov 10:00", "DEMO", "No decision", CyclePages.Explain(CycleOutcome.NoDecision), "28 seconds", CyclePage(agent, undecided)),
+                new ListedCycle("17 Nov 09:00", "DEMO", "Approved", CyclePages.Explain(CycleOutcome.Approved), "38 seconds", CyclePage(agent, approved)),
             ],
             ListedOn(page));
         Assert.Contains("The cycle ended with no decision and no new entry.", read);
 
-        // An outcome is said as words, with a class beside it: it does not rely on a colour.
-        Assert.Contains("<span class=\"cycle-outcome cycle-nodecision\">No decision</span>", page);
+        // An outcome is said as words, in a label: it does not rely on a colour.
+        Assert.Contains("<span class=\"chip warn\">No decision</span>", page);
 
-        // The page leads back to the other pages of the agent.
-        Assert.Contains($"<a href=\"{AgentBrowser.AgentStatePage(agent)}\">State of the agent</a>", page);
-        Assert.Contains($"<a href=\"/agents/{agent}/risk-checks\">Risk checks of the agent</a>", page);
+        // The page leads back to the agent, and to the other records of it.
+        Assert.Matches(DialogMarkup.Link("/agents", "Agents"), page);
+        Assert.Matches(DialogMarkup.Link(AgentBrowser.AgentStatePage(agent), "Swing"), page);
+        Assert.Matches(DialogMarkup.Link($"/agents/{agent}/risk-checks", "Risk checks of the agent"), page);
+        Assert.Matches(DialogMarkup.Link($"/agents/{agent}/test-cycle", "Run a test cycle"), page);
     }
 
     [Fact]
@@ -90,26 +92,33 @@ public partial class CycleTimelinePageTests
 
         // Which cycle it is, in which mode it ran, and how it ended, with what that means.
         Assert.Contains("The cycle for the candle that closed at 17 November 2026, 09:00 UTC, in", read);
-        Assert.Contains("<strong class=\"cycle-outcome cycle-reduced\">Reduced</strong>", page);
+        Assert.Contains("<span class=\"chip acc\">Reduced</span>", page);
         Assert.Contains("the Risk Manager reduced the risk of the plan", read);
 
-        // Everything of the cycle, in the order it happened: the data package, every role
-        // output, the Risk Guard result, the orders, and the final outcome.
+        // Everything of the cycle, in the order it happened: how it ended, the data package,
+        // every role output, the Risk Guard result, the orders, and the final outcome. The
+        // calls stand together under one heading, each with the role as its own, and so do
+        // the orders.
         Assert.Equal(
             [
+                "Outcome",
                 "The candle closed",
                 "The cycle started",
                 "Data package",
+                "The team",
                 "Market Analyst",
                 "Sentiment Analyst",
                 "Strategist",
                 "Risk Manager",
                 "Risk Guard: Open a long position",
-                "Entry order",
-                "Stop-loss order",
+                "Orders",
                 "The cycle ended: Reduced",
             ],
             Headings(read));
+        Assert.Equal(["Entry order", "Stop-loss order"], OrderNames().Matches(read).Select(order => order.Groups[1].Value));
+
+        // Each role is marked with the letters of the provider of its model, which names the model.
+        Assert.Equal(4, Regex.Count(page, "<span class=\"pc sm\" data-p=\"claude\" role=\"img\""));
 
         // Each entry says when it happened, to the second, and how long after the close.
         Assert.Equal(
@@ -132,16 +141,14 @@ public partial class CycleTimelinePageTests
         // The summary of the data package: the agent as its prompt stated it, its limits, the
         // latest candle and the indicators of each timeframe, the open orders, and what
         // Futures adds. An indicator that had too few candles says so.
-        Assert.Contains(
-            "The agent traded BTCUSDT on Futures, on 1H candles. Its equity was 1000 USDT. It held no position.",
-            Assert.Single(PackageAgent().Matches(read)).Groups[1].Value);
+        Assert.Contains("<p>The agent traded BTCUSDT on Futures, on 1H candles. Its equity was 1000 USDT. It held no position.</p>", read);
         Assert.Contains(
             "Its limits were: at most 1.5 percent of its equity at risk in a trade, a reward of at least 1.75 times the risk, a leverage of " +
             "at most 4, a liquidation buffer of at least 2.5, a daily loss limit of 5 percent, a drawdown limit of 20 percent, and an " +
             "entry at most 0.8 percent from the current price.",
             read);
-        Assert.Contains("<th scope=\"col\">1H candles</th>", page);
-        Assert.Contains("<th scope=\"col\">1W candles</th>", page);
+        Assert.Matches("<th scope=\"col\"[^>]*>1H candles</th>", page);
+        Assert.Matches("<th scope=\"col\"[^>]*>1W candles</th>", page);
         Assert.Equal(
             [
                 new Measure("Closed candles in the package", ["120", "30"]),
@@ -183,7 +190,6 @@ public partial class CycleTimelinePageTests
                 new ShownField("Bias", ["bullish"]),
                 new ShownField("Key levels", ["price 60000, kind support", "price 62500.5, kind resistance"]),
                 new ShownField("Volatility", ["normal"]),
-                new ShownField("Rationale", ["Higher lows above the 50-period average."]),
             ],
             results[0]);
         Assert.Equal(
@@ -192,7 +198,6 @@ public partial class CycleTimelinePageTests
                 new ShownField("Notable events", ["A spot ETF saw record inflows."]),
                 new ShownField("Confidence", ["0.6"]),
                 new ShownField("Live data, as the model says", ["yes"]),
-                new ShownField("Rationale", ["Mixed headlines, with no clear lead."]),
             ],
             results[1]);
         Assert.Equal(
@@ -203,16 +208,24 @@ public partial class CycleTimelinePageTests
                 new ShownField("Stop-loss", ["59000"]),
                 new ShownField("Take-profit", ["64000"]),
                 new ShownField("Risk fraction", ["0.01, which is 1 percent of the agent's equity"]),
-                new ShownField("Rationale", ["A pullback into support, with the trend."]),
             ],
             results[2]);
         Assert.Equal(
             [
                 new ShownField("Verdict", ["approve"]),
                 new ShownField("Risk fraction", ["none"]),
-                new ShownField("Rationale", ["The stop is beyond the level."]),
             ],
             results[3]);
+
+        // The rationale of each is the model's own words, in a paragraph under its result.
+        Assert.Equal(
+            [
+                "Higher lows above the 50-period average.",
+                "Mixed headlines, with no clear lead.",
+                "A pullback into support, with the trend.",
+                "The stop is beyond the level.",
+            ],
+            Rationale().Matches(page).Select(rationale => AgentBrowser.Read(rationale.Groups[1].Value)));
 
         // The mark of the sentiment report is the service's, and not the model's (FR-CYC-3):
         // the model says that it had live data, and its call ran no search.
@@ -253,9 +266,10 @@ public partial class CycleTimelinePageTests
         // The final outcome, with what it means, and how long the cycle ran.
         Assert.Contains("with the lower risk, and with nothing else of it changed. The cycle ran for 38 seconds.", read);
 
-        // The page leads back to the list, and to the other pages of the agent.
-        Assert.Contains($"<a href=\"{CyclesPage(agent)}\">Cycles of the agent</a>", page);
-        Assert.Contains($"<a href=\"{AgentBrowser.AgentStatePage(agent)}\">State of the agent</a>", page);
+        // The page leads back to the list, to the agent, and to the other records of it.
+        Assert.Matches(DialogMarkup.Link(CyclesPage(agent), "Cycles"), page);
+        Assert.Matches(DialogMarkup.Link(AgentBrowser.AgentStatePage(agent), "Swing"), page);
+        Assert.Matches(DialogMarkup.Link($"/agents/{agent}/risk-checks", "Risk checks of the agent"), page);
     }
 
     [Fact]
@@ -301,12 +315,14 @@ public partial class CycleTimelinePageTests
         var read = AgentBrowser.Read(page);
 
         // It is shown like any other cycle, with its outcome: nothing of it is left out.
-        Assert.Contains("<strong class=\"cycle-outcome cycle-nodecision\">No decision</strong>", page);
+        Assert.Contains("<span class=\"chip warn\">No decision</span>", page);
         Assert.Equal(
             [
+                "Outcome",
                 "The candle closed",
                 "The cycle started",
                 "Data package",
+                "The team",
                 "Market Analyst",
                 "Sentiment Analyst",
                 "Market Analyst, called once more",
@@ -338,10 +354,10 @@ public partial class CycleTimelinePageTests
                 new ShownField("Bias", ["sideways"]),
                 new ShownField("Key levels", ["none"]),
                 new ShownField("Volatility", ["normal"]),
-                new ShownField("Rationale", ["<b>Range</b> & chop."]),
                 new ShownField("mood", ["calm"]),
             ],
             results[0]);
+        Assert.Equal("<b>Range</b> & chop.", AgentBrowser.Read(Rationale().Matches(page)[0].Groups[1].Value));
 
         // What a model wrote is text on the page, and never markup of it.
         Assert.Contains("&lt;b&gt;Range&lt;/b&gt; &amp; chop.", page);
@@ -363,6 +379,7 @@ public partial class CycleTimelinePageTests
         var noEntry = AgentBrowser.Read(await client.PageAsync(CyclePage(agent, skipped)));
 
         Assert.Equal("No order", Headings(noEntry)[^2]);
+        Assert.DoesNotContain("Orders", Headings(noEntry));
         Assert.Equal(
             "The Risk Guard accepted the plan, and no entry was placed. Your Binance account held less of the asset that the symbol is " +
             "priced in than the entry needed.",
@@ -373,7 +390,7 @@ public partial class CycleTimelinePageTests
         var stopped = AgentBrowser.Read(await client.PageAsync(CyclePage(agent, halted)));
 
         Assert.Equal(
-            ["The candle closed", "The cycle started", "Data package", "No order", "The cycle ended: Halted"],
+            ["Outcome", "The candle closed", "The cycle started", "Data package", "No order", "The cycle ended: Halted"],
             Headings(stopped));
         Assert.Contains("No data package was built: a loss limit halted the agent before its team was called.", stopped);
         Assert.Contains("The candle that the cycle is for closed.", stopped);
@@ -489,20 +506,20 @@ public partial class CycleTimelinePageTests
         var inLive = await GiveBareCycleAsync(application, user.Id, agent, Morning, CycleOutcome.Hold, TradingMode.Live);
         var inDemo = await GiveBareCycleAsync(application, user.Id, agent, Morning.AddHours(1), CycleOutcome.Hold);
 
-        // The badge of the agent under the heading, and the mode of each cycle in its row:
+        // The badge of the agent beside the heading, and the mode of each cycle in its row:
         // what an agent did in Live is never read as Demo (FR-BIN-11).
         var list = await client.PageAsync(CyclesPage(agent));
 
-        Assert.Matches($@"</h1>\s*<p>Mode: {Regex.Escape(AgentBrowser.Badge(TradingMode.Demo))} ", list);
-        Assert.Equal(["Demo", "Live"], ListedOn(list).Select(cycle => cycle.Mode));
+        Assert.Matches(DialogMarkup.BadgeAfterHeading(AgentBrowser.Badge(TradingMode.Demo)), list);
+        Assert.Equal(["DEMO", "LIVE"], ListedOn(list).Select(cycle => cycle.Mode));
 
         // And on the timeline of each.
         var live = await client.PageAsync(CyclePage(agent, inLive));
         var demo = await client.PageAsync(CyclePage(agent, inDemo));
 
-        Assert.Matches($@"</h1>\s*<p>Mode: {Regex.Escape(AgentBrowser.Badge(TradingMode.Demo))} ", live);
-        Assert.Contains($"09:00 UTC, in {AgentBrowser.Badge(TradingMode.Live)}. Outcome:", live);
-        Assert.Contains($"10:00 UTC, in {AgentBrowser.Badge(TradingMode.Demo)}. Outcome:", demo);
+        Assert.Matches(DialogMarkup.BadgeAfterHeading(AgentBrowser.Badge(TradingMode.Demo)), live);
+        Assert.Contains($"09:00 UTC, in {AgentBrowser.Badge(TradingMode.Live)}. The team decided to hold", live);
+        Assert.Contains($"10:00 UTC, in {AgentBrowser.Badge(TradingMode.Demo)}. The team decided to hold", demo);
         Assert.DoesNotContain(AgentBrowser.Badge(TradingMode.Live), demo);
     }
 
@@ -519,7 +536,7 @@ public partial class CycleTimelinePageTests
 
         Assert.Contains("No cycle of this agent has been recorded yet.", AgentBrowser.Read(none));
         Assert.Empty(ListedOn(none));
-        Assert.DoesNotContain("<table>", none);
+        Assert.DoesNotContain("<li class=\"dec\"", none);
 
         // 52 cycles, an hour apart.
         for (var hour = 0; hour < 52; hour++)
@@ -532,7 +549,7 @@ public partial class CycleTimelinePageTests
         // The latest 50, from the latest close down.
         Assert.Contains("The latest 50 of 52 cycles, latest first.", AgentBrowser.Read(many));
         Assert.Equal(50, ListedOn(many).Count);
-        Assert.Equal("19 November 2026, 12:00 UTC", ListedOn(many)[0].ClosedAt);
+        Assert.Equal("19 Nov 12:00", ListedOn(many)[0].ClosedAt);
         Assert.DoesNotContain("No cycle of this agent has been recorded yet.", AgentBrowser.Read(many));
     }
 
@@ -546,15 +563,19 @@ public partial class CycleTimelinePageTests
         var agent = await application.GiveAgentAsync(user.Id, Morning);
         var cycle = await application.GiveCycleAsync(user.Id, agent, Morning);
 
-        Assert.Contains(
-            $"<a href=\"{CyclesPage(agent)}\">Cycles of the agent</a>",
-            await client.PageAsync(AgentBrowser.AgentStatePage(agent)));
+        // The screen of the agent leads to every cycle of it, under its decisions, and each
+        // decision to the timeline of its cycle.
+        var screen = TerminalMarkup.Open(await client.PageAsync(AgentBrowser.AgentStatePage(agent)));
+
+        Assert.Equal("Every cycle", TerminalMarkup.Said(screen.QuerySelector($"#a-tab a[href='{CyclesPage(agent)}']")));
+        Assert.Equal(
+            "The whole timeline of this cycle", TerminalMarkup.Said(screen.QuerySelector($"#a-tab details.dec a[href='{CyclePage(agent, cycle)}']")));
 
         // The page of the risk checks shows a check, and leads to the cycle that it was made in.
         var checks = await client.PageAsync($"/agents/{agent}/risk-checks");
 
-        Assert.Contains($"<a href=\"{CyclePage(agent, cycle)}\">Timeline of the cycle of this check</a>", checks);
-        Assert.Contains($"<a href=\"{CyclesPage(agent)}\">Cycles of the agent</a>", checks);
+        Assert.Matches(DialogMarkup.Link(CyclePage(agent, cycle), "Timeline of the cycle of this check"), checks);
+        Assert.Matches(DialogMarkup.Link(CyclesPage(agent), "Cycles of the agent"), checks);
     }
 
     [Fact]
@@ -617,16 +638,16 @@ public partial class CycleTimelinePageTests
         foreach (var path in new[] { CyclesPage(agent), CyclePage(agent, cycle) })
         {
             var page = await client.PageAsync(path);
+            var content = DialogMarkup.ContentOf(page);
 
-            // The one form of a page is the button of the bar at the top, which signs out. A
-            // user reads the record of a cycle, and changes none.
-            var form = Assert.Single(Form().Matches(page));
-
-            Assert.Contains("action=\"/sign-out\"", form.Value);
-            Assert.DoesNotContain("<textarea", page);
-            Assert.DoesNotContain("<select", page);
-            Assert.DoesNotContain("contenteditable", page);
-            Assert.All(Input().Matches(page), input => Assert.Contains("type=\"hidden\"", input.Value));
+            // The forms of a page are those of its frame, which every page has. Its content
+            // has none, and no field: a user reads the record of a cycle, and changes none.
+            Assert.Empty(Form().Matches(content));
+            Assert.Empty(Input().Matches(content));
+            Assert.DoesNotContain("<button", content);
+            Assert.DoesNotContain("<textarea", content);
+            Assert.DoesNotContain("<select", content);
+            Assert.DoesNotContain("contenteditable", content);
 
             // A form that is posted at it all the same is the form of no page.
             var token = Browser.AntiforgeryTokenIn(page);
@@ -721,20 +742,28 @@ public partial class CycleTimelinePageTests
             rejection,
             result);
 
-    /// <summary>The headings of the entries of a timeline, in the order of the page.</summary>
-    private static IReadOnlyList<string> Headings(string read) => [.. Heading().Matches(read).Select(heading => heading.Groups[1].Value)];
+    /// <summary>
+    /// The headings of the parts of a timeline, in the order of the page: those of its parts,
+    /// and under them those of the calls of the roles. The mark of a model beside a role is no
+    /// word of its heading.
+    /// </summary>
+    private static IReadOnlyList<string> Headings(string read) =>
+    [
+        .. Heading().Matches(DialogMarkup.ContentOf(read))
+            .Select(heading => Space().Replace(Tag().Replace(ModelMark().Replace(heading.Groups[1].Value, string.Empty), string.Empty), " ").Trim()),
+    ];
 
     /// <summary>The cycles that a list shows, in the order of the page.</summary>
     private static IReadOnlyList<ListedCycle> ListedOn(string page) =>
     [
         .. Listed().Matches(page).Select(row => new ListedCycle(
-            AgentBrowser.Read(row.Groups[1].Value),
-            row.Groups[2].Value,
-            AgentBrowser.Read(row.Groups[3].Value),
-            AgentBrowser.Read(row.Groups[4].Value),
-            AgentBrowser.Read(row.Groups[5].Value),
-            row.Groups[6].Value,
-            row.Groups["kind"].Value)),
+            AgentBrowser.Read(row.Groups["closed"].Value),
+            row.Groups["mode"].Value,
+            AgentBrowser.Read(row.Groups["outcome"].Value),
+            AgentBrowser.Read(row.Groups["means"].Value),
+            AgentBrowser.Read(row.Groups["took"].Value),
+            row.Groups["href"].Value,
+            row.Groups["test"].Success)),
     ];
 
     /// <summary>The rows of the table of a data package, each with its value for every series.</summary>
@@ -752,24 +781,46 @@ public partial class CycleTimelinePageTests
         ];
     }
 
-    /// <summary>The structured results that a timeline shows, in the order of the page, each field by field.</summary>
+    /// <summary>
+    /// The structured results that a timeline shows, in the order of the page, each field by
+    /// field: a field with its value on a line, or with the entries of its list on the lines
+    /// under it, each set in.
+    /// </summary>
     private static IReadOnlyList<IReadOnlyList<ShownField>> ResultsOn(string page) =>
     [
-        .. Result().Matches(page).Select(result => (IReadOnlyList<ShownField>)
-        [
-            .. Field().Matches(result.Groups[1].Value).Select(field => new ShownField(
-                AgentBrowser.Read(field.Groups[1].Value),
-                [.. Value().Matches(field.Groups[2].Value).Select(value => AgentBrowser.Read(value.Groups[1].Value))])),
-        ]),
+        .. Result().Matches(page).Select(result =>
+        {
+            var fields = new List<(string Name, List<string> Values)>();
+
+            foreach (var line in AgentBrowser.Read(result.Groups[1].Value).Split('\n'))
+            {
+                if (line.StartsWith("  ", StringComparison.Ordinal))
+                {
+                    fields[^1].Values.Add(line.Trim());
+                }
+                else if (line.EndsWith(':'))
+                {
+                    fields.Add((line[..^1], []));
+                }
+                else
+                {
+                    var at = line.IndexOf(": ", StringComparison.Ordinal);
+
+                    fields.Add((line[..at], [line[(at + 2)..]]));
+                }
+            }
+
+            return (IReadOnlyList<ShownField>)[.. fields.Select(field => new ShownField(field.Name, field.Values))];
+        }),
     ];
 
     /// <summary>A cycle as a list shows it.</summary>
     /// <remarks>
-    /// A cycle of these tests was started by the close of a candle, and is listed as scheduled:
+    /// A cycle of these tests was started by the close of a candle, and is not marked as a test:
     /// a test cycle, which its user runs, is in <see cref="TestCyclePageTests"/> (FR-CYC-12).
     /// </remarks>
     private sealed record ListedCycle(
-        string ClosedAt, string Mode, string Outcome, string Means, string Took, string Timeline, string Kind = "Scheduled");
+        string ClosedAt, string Mode, string Outcome, string Means, string Took, string Timeline, bool Test = false);
 
     /// <summary>A row of the table of a data package: what it measures, and its value for each series.</summary>
     private sealed record Measure(string Name, IReadOnlyList<string> Values)
@@ -787,60 +838,79 @@ public partial class CycleTimelinePageTests
         public override int GetHashCode() => Name.GetHashCode(StringComparison.Ordinal);
     }
 
-    [GeneratedRegex(@"<h2[^>]*>([^<]*)</h2>")]
+    // The headings of the parts of a page, and of the calls of the roles under them.
+    [GeneratedRegex(@"<h[23][^>]*>(.*?)</h[23]>", RegexOptions.Singleline)]
     private static partial Regex Heading();
 
-    [GeneratedRegex(@"<p class=""timeline-time"">([^<]*)</p>")]
+    // The mark of a model, which stands beside the role in its heading.
+    [GeneratedRegex(@"<span class=""pc[^>]*>[^<]*</span>")]
+    private static partial Regex ModelMark();
+
+    [GeneratedRegex("<[^>]+>")]
+    private static partial Regex Tag();
+
+    [GeneratedRegex(@"\s+")]
+    private static partial Regex Space();
+
+    // A moment to the second, with how long after the close it was: what a part of a timeline says of when it happened.
+    [GeneratedRegex(@">\s*(\d{1,2} [A-Z][a-z]+ \d{4}, \d{2}:\d{2}:\d{2} UTC, [^<]*?)\s*</(?:span|p)>")]
     private static partial Regex Times();
 
-    [GeneratedRegex(@"<p class=""package-agent"">([^<]*)</p>")]
-    private static partial Regex PackageAgent();
-
-    [GeneratedRegex(@"<p class=""sentiment-mark"">([^<]*)</p>")]
+    [GeneratedRegex(@"<p>(The service marks this report [^<]*)</p>")]
     private static partial Regex SentimentMark();
 
-    [GeneratedRegex(@"<p class=""call-templates"">([^<]*)</p>")]
+    [GeneratedRegex(@"<p class=""fine"">(Its prompt was composed from [^<]*)</p>")]
     private static partial Regex Templates();
 
-    [GeneratedRegex(@"<p class=""no-order"">([^<]*)</p>")]
+    // What the part that is headed "No order" says.
+    [GeneratedRegex(@"<h2>No order</h2>\s*</div>\s*<div class=""panel-b"">\s*<p>([^<]*)</p>")]
     private static partial Regex NoOrder();
 
-    [GeneratedRegex(@"<strong class=""call-outcome"">([^<]*)</strong>")]
+    // How a call ended, in bold, before what was made of its answer.
+    [GeneratedRegex(@"<strong class=""strong"">([^<]*)</strong>\.")]
     private static partial Regex CallOutcomes();
 
-    [GeneratedRegex(@"<strong class=""order-status"">([^<]*)</strong>")]
+    // What an order is for: the first words of its line, after its mark.
+    [GeneratedRegex(@"</span>\s*<div>\s*([^<]*?)\s*<span class=""blk"">")]
+    private static partial Regex OrderNames();
+
+    // What has become of an order, in bold, before "as it is now".
+    [GeneratedRegex(@"<span class=""blk""><strong>([^<]*)</strong>,")]
     private static partial Regex OrderStatuses();
 
-    [GeneratedRegex(@"<strong class=""guard-verdict"">([^<]*)</strong>")]
+    // The verdict of a check, in the label beside its heading.
+    [GeneratedRegex(@"<span class=""chip (?:good|bad)"">(Accepted|Rejected)</span>")]
     private static partial Regex Verdict();
 
-    [GeneratedRegex(@"<tr>\s*<th scope=""row"">([^<]*)</th>\s*<td><span class=""rule-outcome")]
+    // The name of a rule, after its mark, which says its outcome in words to a screen reader.
+    [GeneratedRegex(@"<span class=""visually-hidden"">[^<]*</span>\s*</span>\s*<div>([^<]*?) <span>")]
     private static partial Regex RuleNames();
 
+    // A row of the list of the cycles: one link, with the close of its candle, how it ended,
+    // whether it is a test, what that means, the mode, and how long it took.
     [GeneratedRegex(
-        @"<tr[^>]*>\s*<th scope=""row"">([^<]*)</th>\s*<td><span class=""cycle-kind cycle-kind-[a-z]+"">(?<kind>[^<]*)</span></td>\s*" +
-        @"<td><span class=""mode-badge mode-[a-z]+"">(Demo|Live)</span></td>\s*" +
-        @"<td><span class=""cycle-outcome cycle-[a-z]+"">([^<]*)</span></td>\s*<td>([^<]*)</td>\s*<td>([^<]*)</td>\s*" +
-        @"<td><a href=""([^""]*)"">Timeline</a></td>\s*</tr>")]
+        @"<li class=""dec""[^>]*>\s*<a href=""(?<href>[^""]*)"">\s*<span class=""t"">(?<closed>[^<]*)</span>\s*" +
+        @"<span class=""row g-6"">\s*<span class=""chip[^""]*"">(?<outcome>[^<]*)</span>\s*(?<test><span class=""chip"">Test</span>\s*)?</span>\s*" +
+        @"<span class=""d"">(?<means>[^<]*)</span>\s*" +
+        @"<span class=""row g-6 nw"">\s*<span class=""mode[^""]*"">(?<mode>DEMO|LIVE)</span>\s*<span class=""fine nowrap"">(?<took>[^<]*)</span>")]
     private static partial Regex Listed();
 
-    [GeneratedRegex(@"<div class=""agents package-series"".*?</table>", RegexOptions.Singleline)]
+    [GeneratedRegex(@"<table class=""tbl"">.*?</table>", RegexOptions.Singleline)]
     private static partial Regex PackageTable();
 
-    [GeneratedRegex(@"<tr>\s*<th scope=""row"">([^<]*)</th>((?:\s*<td>[^<]*</td>)+)\s*</tr>")]
+    [GeneratedRegex(@"<tr>\s*<th scope=""row"">([^<]*)</th>((?:\s*<td[^>]*>[^<]*</td>)+)\s*</tr>")]
     private static partial Regex MeasureRow();
 
-    [GeneratedRegex(@"<td>([^<]*)</td>")]
+    [GeneratedRegex(@"<td[^>]*>([^<]*)</td>")]
     private static partial Regex Cell();
 
-    [GeneratedRegex(@"<dl class=""role-result"">(.*?)</dl>", RegexOptions.Singleline)]
+    // The structured result of a call, in the look of code.
+    [GeneratedRegex(@"<pre>(.*?)</pre>", RegexOptions.Singleline)]
     private static partial Regex Result();
 
-    [GeneratedRegex(@"<dt>([^<]*)</dt>((?:\s*<dd>[^<]*</dd>)+)")]
-    private static partial Regex Field();
-
-    [GeneratedRegex(@"<dd>([^<]*)</dd>")]
-    private static partial Regex Value();
+    // The rationale of a call: the paragraph under its structured result.
+    [GeneratedRegex(@"</pre>\s*<p>([^<]*)</p>")]
+    private static partial Regex Rationale();
 
     [GeneratedRegex("<form[^>]*>")]
     private static partial Regex Form();

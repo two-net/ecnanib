@@ -43,16 +43,16 @@ public partial class SetupChecklistPageTests
         var page = Read(await ada.Browser.PageAsync(Dashboard));
         var checklist = ChecklistOf(page);
 
-        // Under the heading of the dashboard and what it says of itself, above the sections of
-        // the modes: a section of its own, named by its heading.
-        Assert.StartsWith("<section class=\"setup-checklist\" aria-labelledby=\"setup-heading\">", checklist, StringComparison.Ordinal);
+        // Under the heading of the dashboard and what it says of itself, above the figures of
+        // the mode: a panel of its own, named by its heading.
+        Assert.StartsWith("<section class=\"panel setup-checklist mb-14\" aria-labelledby=\"setup-heading\">", checklist, StringComparison.Ordinal);
         Assert.Contains("<h2 id=\"setup-heading\">Getting started</h2>", checklist);
         Assert.True(page.IndexOf("<h1>Dashboard</h1>", StringComparison.Ordinal) < page.IndexOf(checklist, StringComparison.Ordinal));
-        Assert.True(page.IndexOf(checklist, StringComparison.Ordinal) < page.IndexOf("Your agents in Live", StringComparison.Ordinal));
+        Assert.True(page.IndexOf(checklist, StringComparison.Ordinal) < page.IndexOf("<section class=\"panel stats\">", StringComparison.Ordinal));
 
         // What it is, when it goes away, and how many of its steps are done.
         Assert.Contains("This list goes away once the last two steps are done.", checklist);
-        Assert.Contains(">None of the 4 steps is done yet.</strong>", checklist);
+        Assert.Contains(">None of the 4 steps is done yet.</span>", checklist);
 
         // The four steps of the requirement, in its order, in a list that numbers them. Each
         // says that it is not done as a word (FR-THM-5).
@@ -67,9 +67,9 @@ public partial class SetupChecklistPageTests
 
         // What there is to do for each, and where: the keys, and the form of a new agent.
         Assert.Contains("Neither is stored yet.", steps[0].Says);
-        Assert.Contains("<a href=\"/account/keys\">Go to your API keys</a>", steps[0].Says);
+        Assert.Contains("<a class=\"btn btn-sm\" href=\"/account/keys\">Go to your API keys</a>", steps[0].Says);
         Assert.Contains("It starts in Demo: Binance's test environment, with no real funds.", steps[1].Says);
-        Assert.Contains("<a href=\"/agents/new\">Create an agent</a>", steps[1].Says);
+        Assert.Contains("<a class=\"btn btn-sm\" href=\"/agents/new\">Create an agent</a>", steps[1].Says);
 
         // The last two lead nowhere yet, and neither has its button: no team has decided.
         Assert.Contains("No team of yours has decided anything yet.", steps[2].Says);
@@ -99,7 +99,7 @@ public partial class SetupChecklistPageTests
 
         Assert.Equal(NotDone, keys.State);
         Assert.Contains("A key of an AI provider is stored. Still to add: a Binance key for Demo, which your agent trades with.", keys.Says);
-        Assert.Contains("<a href=\"/account/keys\">Go to your API keys</a>", keys.Says);
+        Assert.Contains("<a class=\"btn btn-sm\" href=\"/account/keys\">Go to your API keys</a>", keys.Says);
 
         // With the Binance key for Demo, the step is done, and leads nowhere.
         await application.GiveExchangeKeyAsync(ada.User.Id, Morning);
@@ -110,7 +110,7 @@ public partial class SetupChecklistPageTests
         Assert.Equal(Done, keys.State);
         Assert.Contains("A key of an AI provider and a Binance key for Demo are stored.", keys.Says);
         Assert.DoesNotContain("<a ", keys.Says);
-        Assert.Contains(">1 of the 4 steps is done.</strong>", page);
+        Assert.Contains(">1 of the 4 steps is done.</span>", page);
 
         // The step says the account as it is: a key that is deleted is a step that is open again.
         await ada.Browser.DeleteExchangeKeyAsync("demo");
@@ -168,8 +168,8 @@ public partial class SetupChecklistPageTests
 
         Assert.Equal([Done, Done, NotDone, NotDone], steps.Select(step => step.State));
         Assert.Contains("The team of Swing has decided.", steps[2].Says);
-        Assert.Contains($"<a href=\"/agents/{agent}/state\">Read the decisions of Swing</a>", steps[2].Says);
-        Assert.Contains("<button type=\"submit\">Mark as reviewed</button>", steps[2].Says);
+        Assert.Contains($"<a class=\"btn btn-sm\" href=\"/agents/{agent}/state\">Read the decisions of Swing</a>", steps[2].Says);
+        Assert.Contains("<button class=\"btn btn-sm btn-primary\" type=\"submit\">Mark as reviewed</button>", steps[2].Says);
         Assert.Equal([ReviewedForm], FormsOn(page));
         Assert.False(IsMarked(application, Ada, "decisions_reviewed_at"));
 
@@ -190,16 +190,16 @@ public partial class SetupChecklistPageTests
 
         Assert.Equal([Done, Done, Done, NotDone], steps.Select(step => step.State));
         Assert.Contains("You marked the decisions as reviewed.", steps[2].Says);
-        Assert.Contains(">3 of the 4 steps are done.</strong>", reviewed);
+        Assert.Contains(">3 of the 4 steps are done.</span>", reviewed);
 
         // Now Live: what it is, what a switch takes (FR-AGT-7), that staying in Demo is a choice
         // too, where an agent is switched, the risk disclosure, and the button.
         Assert.Contains("In Live an agent trades in your real Binance account, with real money, and can lose it.", steps[3].Says);
         Assert.Contains("a valid Binance key for Live, your confirmation of the risk, and a fresh proof of who you are", steps[3].Says);
         Assert.Contains("Staying in Demo is a choice too: mark this step either way.", steps[3].Says);
-        Assert.Contains("<a href=\"/agents\">Go to your agents</a>", steps[3].Says);
-        Assert.Contains("<a href=\"/legal/risk-disclosure\">Read the risk disclosure</a>", steps[3].Says);
-        Assert.Contains("<button type=\"submit\">I have considered Live</button>", steps[3].Says);
+        Assert.Contains("<a class=\"btn btn-sm\" href=\"/agents\">Go to your agents</a>", steps[3].Says);
+        Assert.Contains("<a class=\"btn btn-sm\" href=\"/legal/risk-disclosure\">Read the risk disclosure</a>", steps[3].Says);
+        Assert.Contains("<button class=\"btn btn-sm btn-primary\" type=\"submit\">I have considered Live</button>", steps[3].Says);
         Assert.Equal([ConsideredForm], FormsOn(reviewed));
 
         // Its user stays in Demo, and says that they considered Live. All four are done, and
@@ -220,7 +220,7 @@ public partial class SetupChecklistPageTests
 
         var emptied = Read(await ada.Browser.PageAsync(Dashboard));
 
-        Assert.Contains("<p>You have no agent in Demo.</p>", emptied);
+        Assert.Contains("No Demo agents yet.", emptied);
         Assert.DoesNotContain("setup-checklist", emptied);
 
         // What was said first stands: the times are those of the two forms.
@@ -350,7 +350,7 @@ public partial class SetupChecklistPageTests
         page = Read(await client.PageAsync(Dashboard));
         steps = StepsOf(ChecklistOf(page));
 
-        Assert.Contains($"<a href=\"/agents/{trend}/state\">Read the decisions of Trend</a>", steps[2].Says);
+        Assert.Contains($"<a class=\"btn btn-sm\" href=\"/agents/{trend}/state\">Read the decisions of Trend</a>", steps[2].Says);
         Assert.Equal([ReviewedForm], FormsOn(page));
 
         // Both are said then, and the checklist is shown no more, though the user never stored
@@ -397,7 +397,7 @@ public partial class SetupChecklistPageTests
     private static DateTimeOffset MarkedAt(AccountsApplication application, string email, string column) =>
         new(application.Database.Scalar<DateTime>($"SELECT {column} FROM users WHERE email = '{email}'"), TimeSpan.Zero);
 
-    [GeneratedRegex("<section class=\"setup-checklist\".*?</section>", RegexOptions.Singleline)]
+    [GeneratedRegex("<section class=\"panel setup-checklist[^\"]*\".*?</section>", RegexOptions.Singleline)]
     private static partial Regex Checklist();
 
     [GeneratedRegex(

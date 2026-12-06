@@ -2,7 +2,7 @@
 
 Every call to Binance goes through the Exchange Gateway: one adapter behind a common interface (SRS 3.1, NFR-ARC-3). Binance is the only exchange. The gateway reaches its Spot market and its USDⓈ-margined perpetual Futures market, each on the real exchange and in Binance's test environment, with Binance's official public APIs, at the four addresses of the configuration file (FR-BIN-1, FR-BIN-2).
 
-A call that needs a credential is signed with the user's own, for the environment that is asked. The gateway places orders, each with the identifier that its caller gave it, and says of each call whether there is an order, so that none is sent twice (FR-BIN-6). On Futures it reads how an account stands, and sets the margin type and the leverage of a symbol, which are no settings of the whole account (FR-BIN-F2). It reads the position that an account holds there with its margin, and the funding that the account received and paid, and it adds no margin to a position (FR-BIN-F4, FR-BIN-F5). It has no operation that withdraws, deposits, or transfers funds (FR-BIN-9). Every call passes one limiter, for all users, because Binance counts its limits on requests against the address of the service (FR-BIN-4). The clock of the service is held against Binance's, and new entries pause while it is off (FR-BIN-5). Market data is read once and shared by all who need it, and is held in memory for a short time and nowhere else (FR-BIN-3, NFR-DAT-6). Where Binance has an account event feed, the gateway follows the account of a credential on it, and says when something changed there (FR-BIN-7). Every call is logged with its duration, its outcome, and the request weight that Binance reports (NFR-LOG-5).
+A call that needs a credential is signed with the user's own, for the environment that is asked. The gateway places orders, each with the identifier that its caller gave it, and says of each call whether there is an order, so that none is sent twice (FR-BIN-6). On Futures it reads how an account stands, and sets the margin type and the leverage of a symbol, which are no settings of the whole account (FR-BIN-F2). It reads the position that an account holds there with its margin, and the funding that the account received and paid, and it adds no margin to a position (FR-BIN-F4, FR-BIN-F5). It has no operation that withdraws, deposits, or transfers funds (FR-BIN-9). Every call passes one limiter, for all users, because Binance counts its limits on requests against the address of the service (FR-BIN-4). The clock of the service is held against Binance's, and new entries pause while it is off (FR-BIN-5). Market data is read once and shared by all who need it, and is held in memory for a short time and nowhere else (FR-BIN-3, NFR-DAT-6). Where Binance has an account event feed, the gateway follows the account of a credential on it, and says when something changed there (FR-BIN-7). What a page shows of the market as it moves is followed on Binance's public market streams, once for everyone who follows the same (FR-NTF-2). Every call is logged with its duration, its outcome, and the request weight that Binance reports (NFR-LOG-5).
 
 The code is in `src/Ecnanib/ExchangeGateway`. The rules below are enforced by tests in `tests/Ecnanib.Tests/ExchangeGateway` and `tests/Ecnanib.Tests/Architecture`.
 
@@ -62,7 +62,7 @@ public sealed record ExchangeFunding(string TransactionId, decimal Amount, strin
 
 An operation ends with an error in two cases, neither of which is Binance's doing: the caller cancelled, or what it was given is no call, which is one without a key or without a user, or for a market or an environment that does not exist. Everything else is an outcome.
 
-Candles, prices, and the rules of the symbols are not read through this interface, where a call is made once for whoever makes it. They have an interface of their own, `IExchangeMarketData`, behind which a read is shared: see "Market data". The account event feed has one as well, `IExchangeAccountFeed`, behind which a connection stays open: see "The account event feed".
+Candles, prices, and the rules of the symbols are not read through this interface, where a call is made once for whoever makes it. They have an interface of their own, `IExchangeMarketData`, behind which a read is shared: see "Market data". The account event feed has one as well, `IExchangeAccountFeed`, behind which a connection stays open: see "The account event feed". So has the market as it moves, `IExchangeMarketWatch`, behind which a connection is shared by everyone who follows the same: see "Market streams".
 
 ## Markets and environments
 
@@ -96,6 +96,8 @@ These are all the calls that the gateway makes. Each is a `GET`, but for the cal
 | The candles of a symbol on Futures | `/fapi/v1/klines?symbol=…&interval=…&limit=499` | No | 2 |
 | The price of a symbol on Spot | `/api/v3/ticker/price?symbol=…` | No | 2 |
 | The price of a symbol on Futures | `/fapi/v2/ticker/price?symbol=…` | No | 1 |
+| The statistics of a symbol on Spot over the last 24 hours | `/api/v3/ticker/24hr?symbol=…` | No | 2 |
+| The statistics of a symbol on Futures over the last 24 hours | `/fapi/v1/ticker/24hr?symbol=…` | No | 1 |
 | The symbols of Spot, with their rules | `/api/v3/exchangeInfo?showPermissionSets=false` | No | 20 |
 | The symbols of Futures, with their rules | `/fapi/v1/exchangeInfo` | No | 1 |
 | The mark price of a symbol on Futures, with its funding | `/fapi/v1/premiumIndex?symbol=…` | No | 1 |
@@ -135,12 +137,14 @@ The calls of the account event feed of Futures, each with the API key in its hea
 
 On Spot the feed is no call: it is a connection to Binance's WebSocket API, which Binance counts as 2 of the limit of Spot, and one request on it, which it counts as 2 more. The limiter counts both: see "The account event feed".
 
+A connection to the market streams is no call either, and Binance counts no request weight for one. It passes the limiter all the same, as a call that weighs nothing: see "Market streams".
+
 | Rule | Detail |
 |---|---|
 | **The list is in one place.** | `Adapters/Binance/BinanceEndpoint.cs` has one value for each call: the market whose address serves it, its method, its path, its query, its weight, and the limit that Binance counts it against. Nothing outside that class can make one. |
 | **Every parameter is in the query,** also of a call that is no `GET`. | Binance takes them there. No call has a body, and the log of outbound calls leaves the query out. |
-| **Every call passes one place.** | `Adapters/Binance/BinanceCall.cs` makes the exchange: the limiter, the address, the signature, the time limit, and what the answer means. It takes a `BinanceEndpoint` and nothing else. `NoFundMovementTests` fails when another type of the gateway takes a client from the host's factory or sends with one. The connection of an account event feed is no call, and one type opens it: see "The account event feed". |
-| **A parameter of a caller is percent-encoded,** which Binance requires. | The calls of the market data take a symbol, and the candles the length of a candle. `BinanceEndpoint` makes such a call from the one of the list that it is, so what a caller gives is one value of one parameter, whatever it is. A query that a call always has, such as `omitZeroBalances=true`, is a part of its call. |
+| **Every call passes one place.** | `Adapters/Binance/BinanceCall.cs` makes the exchange: the limiter, the address, the signature, the time limit, and what the answer means. It takes a `BinanceEndpoint` and nothing else. `NoFundMovementTests` fails when another type of the gateway takes a client from the host's factory or sends with one. The connection of an account event feed is no call, and one type opens it: see "The account event feed". The connections of the market streams are opened by the same type, at an address that `Adapters/Binance/BinanceStream.cs` makes, which is the one list of the streams as `BinanceEndpoint` is that of the calls: see "Market streams". |
+| **A parameter of a caller is percent-encoded,** which Binance requires. | The calls of the market data take a symbol, and the candles the length of a candle. The statistics of a day are asked for one symbol: asked without one, Binance answers for every symbol of the market, and counts 80 on Spot and 40 on Futures. `BinanceEndpoint` makes such a call from the one of the list that it is, so what a caller gives is one value of one parameter, whatever it is. A query that a call always has, such as `omitZeroBalances=true`, is a part of its call. |
 | The candles of Futures cost 2 for what is asked. | Binance counts them by the rows that are asked for: 1 below 100, 2 below 500, 5 up to 1,000. A read asks for 499, which is the most that cost 2: see "Market data". |
 | **The time limit is 15 seconds,** on the application's clock. | It covers the sending and the reading of the answer, and not the wait for a turn at the limiter before them. A call that runs into it ends as `TimedOut`. |
 | The weight is what Binance documents. | The limiter counts it: see "The limiter". What Binance has counted is in the log, and the limiter goes by it when it is more. |
@@ -545,7 +549,7 @@ public sealed record ExchangeAccountChange(Guid UserId, Market Market, TradingMo
 
 ## Market data
 
-Market data is candles, prices, and the rules of the symbols, and on Futures also the mark price, the funding rate, and the open interest. It is fetched once per symbol and timeframe and shared by all agents that need it (FR-BIN-3): every read costs of the one budget that all users spend, so a read for each agent would be what uses it up (risk R2). `Adapters/Binance/BinanceMarketData.cs` reads it, and `MarketDataTests`, `MarketDataSharingTests`, and `CandleCacheTests` hold it to the rules below, on a clock that the tests move.
+Market data is candles, prices, the statistics of a day, and the rules of the symbols, and on Futures also the mark price, the funding rate, and the open interest. It is fetched once per symbol and timeframe and shared by all agents that need it (FR-BIN-3): every read costs of the one budget that all users spend, so a read for each agent would be what uses it up (risk R2). `Adapters/Binance/BinanceMarketData.cs` reads it, and `MarketDataTests`, `MarketDataSharingTests`, and `CandleCacheTests` hold it to the rules below, on a clock that the tests move.
 
 ```csharp
 public interface IExchangeMarketData
@@ -554,6 +558,8 @@ public interface IExchangeMarketData
         Market market, TradingMode mode, string symbol, CandleInterval interval, CancellationToken cancellationToken);
 
     Task<ExchangePrice> GetPriceAsync(Market market, TradingMode mode, string symbol, CancellationToken cancellationToken);
+
+    Task<ExchangeTicker> GetTickerAsync(Market market, TradingMode mode, string symbol, CancellationToken cancellationToken);
 
     Task<ExchangeSymbols> GetSymbolsAsync(Market market, TradingMode mode, CancellationToken cancellationToken);
 
@@ -566,6 +572,14 @@ public sealed record ExchangeCandles(ExchangeCallOutcome Outcome, IReadOnlyList<
 
 public sealed record ExchangeCandle(
     DateTimeOffset OpenedAt, DateTimeOffset ClosedAt, decimal Open, decimal High, decimal Low, decimal Close, decimal Volume);
+
+public sealed record ExchangeTicker(
+    ExchangeCallOutcome Outcome, decimal? LastPrice, decimal? Change, decimal? ChangePercent, decimal? High, decimal? Low,
+    decimal? BaseVolume, decimal? QuoteVolume, DateTimeOffset? ReadAt);
+
+public sealed record ExchangeMarkPrice(
+    ExchangeCallOutcome Outcome, decimal? MarkPrice, decimal? FundingRate, DateTimeOffset? NextFundingAt, DateTimeOffset? ReadAt,
+    decimal? IndexPrice = null);
 ```
 
 ### Read once, and shared
@@ -573,7 +587,7 @@ public sealed record ExchangeCandle(
 | Rule | Detail |
 |---|---|
 | **Whoever asks first causes the read.** | Whoever asks while that read is under way waits for the same read, and whoever asks while what was read still counts gets it with no call. So two agents on the same symbol and timeframe cause one fetch, and not two. Everyone gets the same answer, as it was read: `ReadAt` says when the read was sent. |
-| **Nothing is read that nobody asked for.** | There is no job that reads ahead. The gateway may use no other component, so it does not know which agents run, and whatever starts a cycle asks: the job of the Decision Engine does, at each close, for the symbols and timeframes of the agents that run then. Each cycle that starts then asks for the rest of its data package: the candles of the higher timeframes, and on Futures the mark price and the open interest. See [cycles.md](cycles.md). And what works out the equity of an agent asks for the price that its open position is valued at, the mark price on Futures and the price that the symbol last traded at on Spot, each time that the equity is asked for: at a cycle, as a plan is checked, and at every reconciliation (FR-RSK-8). An agent that holds no position is asked for none. See "The equity of an agent" in [orders.md](orders.md). |
+| **Nothing is read that nobody asked for.** | There is no job that reads ahead. The gateway may use no other component, so it does not know which agents run, and whatever starts a cycle asks: the job of the Decision Engine does, at each close, for the symbols and timeframes of the agents that run then. Each cycle that starts then asks for the rest of its data package: the candles of the higher timeframes, and on Futures the mark price and the open interest. See [cycles.md](cycles.md). And what works out the equity of an agent asks for the price that its open position is valued at, the mark price on Futures and the price that the symbol last traded at on Spot, each time that the equity is asked for: at a cycle, as a plan is checked, and at every reconciliation (FR-RSK-8). An agent that holds no position is asked for none. See "The equity of an agent" in [orders.md](orders.md). What follows the market for the pages asks for the statistics of a day where no stream says them, and for the candles of an hour that the trend of a symbol is drawn from, while somebody follows: see "Market streams". And the screen of an agent asks for the candles that it draws: see "The indicators" in [cycles.md](cycles.md). |
 | **A read is the service's own call.** | It needs no credential, and takes the turn of the service at the limiter, in one line with the reads of the clock: see "The limiter". It is in the log of outbound calls once, however many share it. |
 | **Each market has data of its own in each environment.** | A read goes to the address of its market in its environment, as every call does. An agent in the test environment decides on the candles, the prices, and the rules of the environment that its orders go to. |
 | **Only the symbols of `Binance:Symbols` are served.** | Any other symbol is no call: it ends with an error, and nothing is sent. So what is held has a bound, and no text of a caller reaches Binance. |
@@ -587,7 +601,8 @@ public sealed record ExchangeCandle(
 |---|---|---|
 | Candles | A symbol and a length of a candle, on a market in an environment | Until the candle that is in progress closes, and 1 minute at most |
 | The price | A symbol, on a market in an environment | 1 second |
-| The mark price, with the funding rate and the time of the next funding | A symbol of Futures, in an environment | 1 second |
+| The statistics of the last 24 hours | A symbol, on a market in an environment | 1 second |
+| The mark price, with the funding rate, the time of the next funding, and the index price | A symbol of Futures, in an environment | 1 second |
 | The open interest | A symbol of Futures, in an environment | 1 second |
 | The symbols, with their rules | A market in an environment | 1 hour |
 | A read that failed | The same | 5 seconds |
@@ -640,6 +655,21 @@ public sealed record ExchangeSymbol(
 - **Nor does a symbol of Futures that takes no take-profit.** `TakeProfitOrders` says whether Binance takes a take-profit in the symbol as an order of its own, which is placed at the market when it is triggered: on Futures it rests beside the stop-loss of a position (FR-BIN-F3).
 - The rules of a market order, `MARKET_LOT_SIZE`, are not read.
 
+### The statistics of a day, and the index price
+
+`GetTickerAsync` gives the statistics of a symbol over the last 24 hours, which are the last ones as Binance counts them, and no day of the calendar. They are what a page of the markets shows. Binance says them on a stream as well, which costs nothing: the call is what begins where the file names no address of the streams, and what goes on when a stream ends. See "Market streams".
+
+| | Read from | |
+|---|---|---|
+| `LastPrice` | `lastPrice` | The price that the symbol last traded at. A symbol that has not traded has none, and its answer does not read. |
+| `Change`, `ChangePercent` | `priceChange`, `priceChangePercent` | How far that is from the price of 24 hours before, and the same in percent of that price: `1.5` is 1.5 percent. Both are below zero when the price fell. |
+| `High`, `Low` | `highPrice`, `lowPrice` | The highest and the lowest price of the 24 hours. |
+| `BaseVolume`, `QuoteVolume` | `volume`, `quoteVolume` | How much was traded, in the asset that is traded and in the one that the symbol is priced in. |
+
+- **They are whole or they are none.** An answer that lacks one of them is `Failed`, as every figure of the market data is.
+- **They are served for the symbols of `Binance:Symbols` alone,** as candles are. A symbol that prices a fee has a price, and no statistics.
+- **`ExchangeMarkPrice.IndexPrice` is the index price,** `indexPrice` of the answer that the mark price is read from: what the asset trades at on the spot markets that Binance weighs, which the mark price is held to. It is there when Binance said one. An answer without it is a mark price all the same: what values a position and triggers its protection goes by the mark price, and never by the index.
+
 ### Following a price
 
 **Prices update in the UI within 2 seconds, without a manual refresh** (FR-NTF-2). A page that shows a price follows it, and `IExchangePriceWatch` reads it for everyone who does:
@@ -676,15 +706,183 @@ Which price a position is valued at is for what keeps the positions to say: see 
 
 The database is not a market-data warehouse (NFR-DAT-6). The gateway keeps what it read in memory, for this process, as the limiter counts and the watch on the clock watches, and writes none of it anywhere. There is no table for it: `SingleStoreTests` holds the database to the tables of the model, by name, and `CandleCacheTests` reads everything, over the close of a candle, and finds every row of every table as it was. What a cycle decided on is for the cycle to record, as a summary (FR-CYC-10).
 
+## Market streams
+
+Prices update in the UI within 2 seconds, without a manual refresh (FR-NTF-2). A page of the markets, and a line of prices on every page, show the symbols of the configuration file with their statistics over the last 24 hours. The screen of an agent shows one symbol in whole: its statistics, its candle in progress, the top of its order book, and its latest trades. Binance says all of it on its market streams: connections that stay open, on which it says what changes as it changes. The gateway follows them once for everyone who follows the same (FR-BIN-3), and holds what was heard last in memory, and nowhere else (NFR-DAT-6). `Adapters/Binance/BinanceMarketStreams.cs` is that, and `MarketWatchTests`, `MarketStreamTests`, and `DepthLadderTests` hold it to the rules below, against a server of the test's in Binance's place, on a clock that the tests move.
+
+```csharp
+public interface IExchangeMarketWatch
+{
+    IDisposable FollowMarket(Market market, TradingMode mode, Action heard);
+
+    MarketBoard Board(Market market, TradingMode mode);
+
+    IDisposable FollowSymbol(Market market, TradingMode mode, string symbol, CandleInterval interval, Action<SymbolChange> heard);
+
+    SymbolBoard? Symbol(Market market, TradingMode mode, string symbol, CandleInterval interval);
+}
+
+public sealed record MarketBoard(MarketFeedState State, IReadOnlyList<SymbolTicker> Tickers);
+
+public sealed record SymbolTicker(
+    string Symbol, decimal LastPrice, decimal Change, decimal ChangePercent, decimal High, decimal Low,
+    decimal BaseVolume, decimal QuoteVolume, FuturesTicker? Futures, IReadOnlyList<decimal> Trend, DateTimeOffset At);
+
+public sealed record FuturesTicker(
+    decimal MarkPrice, decimal IndexPrice, decimal FundingRate, DateTimeOffset NextFundingAt, DateTimeOffset At);
+
+public sealed record SymbolBoard(
+    MarketFeedState State, SymbolTicker? Ticker, ExchangeCandle? InProgress, MarketDepth? Depth, IReadOnlyList<MarketTrade> Trades);
+
+public enum MarketFeedState { Starting, Streaming, Polling, Stale, NotAvailable }
+
+[Flags]
+public enum SymbolChange { Ticker = 1, Candle = 2, CandleClosed = 4, Depth = 8, Trades = 16, State = 32 }
+
+public sealed record MarketDepth(IReadOnlyList<DepthLevel> Bids, IReadOnlyList<DepthLevel> Asks, DateTimeOffset At)
+{
+    public DepthLadder Ladder(int levels);
+}
+
+public sealed record DepthLevel(decimal Price, decimal Quantity);
+
+public sealed record DepthLadder(IReadOnlyList<DepthRow> Bids, IReadOnlyList<DepthRow> Asks, decimal? Spread, decimal? BidShare);
+
+public sealed record DepthRow(decimal Price, decimal Quantity, decimal Total);
+
+public sealed record MarketTrade(
+    long FirstTradeId, long LastTradeId, decimal Price, decimal Quantity, DateTimeOffset At, bool BuyerIsTaker);
+```
+
+### Why a stream
+
+A stream costs nothing of the limit on requests. Reading the same with calls, once a second, costs this of a limit in a minute, for one symbol:
+
+| | Spot | Futures |
+|---|---|---|
+| The statistics | `/api/v3/ticker/24hr`, 2: 120 | `/fapi/v1/ticker/24hr`, 1, and the mark price, 1: 120 |
+| The top of the order book | `/api/v3/depth`, 5 for up to 100 levels: 300 | `/fapi/v1/depth`, 2 for up to 50 levels: 120 |
+| The trades | `/api/v3/aggTrades`, 4: 240 | `/fapi/v1/aggTrades`, 20: 1,200 |
+| Together | 660 | 1,440 |
+| What `HasRoom` leaves the pages, at 70 percent | 2,100 | 840 |
+
+One symbol of Futures would take more than the pages are allowed, and so would four of Spot. So the candle in progress, the order book, and the trades are read on a stream or not at all, and the gateway has no call for an order book or for the trades of the market. The statistics alone are read with calls where no stream says them: see "Without a stream".
+
+### The addresses
+
+| Setting | In the tracked file | |
+|---|---|---|
+| `Binance:Spot:Live:StreamUrl` | `wss://stream.binance.com:9443` | The market streams of Spot, on the real exchange. |
+| `Binance:Spot:Demo:StreamUrl` | `wss://demo-stream.binance.com` | The same, in its test environment. |
+| `Binance:Futures:Live:StreamUrl` | `wss://fstream.binance.com` | The market streams of Futures, on the real exchange. The gateway adds the route. |
+| `Binance:Futures:Demo:StreamUrl` | `wss://demo-fstream.binance.com` | The same, in its test environment. |
+
+- **The address is the host,** and the gateway adds what it reads: `<StreamUrl>/stream?streams=<name>/<name>` on Spot, and on Futures `<StreamUrl>/market/stream?streams=…` and `<StreamUrl>/public/stream?streams=…`. In that form Binance says each event beside the name of its stream, `{"stream":"<name>","data":{…}}`, which is how what is heard is told apart.
+- **Futures serves its streams on routes,** since March 2026: the order book under `/public`, and the rest of the market data under `/market`. A stream that is asked for on the route of the other, or on an address with no route, is not said, and Binance says nothing of that either. So the route is a part of what a stream is, and `BinanceStream` names it with the stream. Binance's notice takes the addresses without a route out of service after 23 April 2026.
+- **The key may be left out, or left empty.** There is no stream there then: the statistics are read with calls, and the candle in progress, the order book, and the trades are not available. See "Without a stream".
+- **It is another address than that of the account event feed,** on both markets, and it takes no credential. `TrackedFileTests` holds the tracked file to Binance's own four.
+
+### The streams
+
+`Adapters/Binance/BinanceStream.cs` has every stream that the gateway reads, as `BinanceEndpoint` has every call: what it says, of which symbol, the name that Binance gives it, and its route. Nothing outside that class can make one. `Adapters/Binance/BinanceStreamAnswers.cs` reads what each says.
+
+| What | Stream | Binance says it | Read from it |
+|---|---|---|---|
+| The statistics of a symbol over the last 24 hours | `<symbol>@ticker`, on Futures under `/market` | Every second on Spot, and every 2 seconds on Futures | `c` the price that it last traded at, `p` the change and `P` the same in percent, `h` and `l` the highest and the lowest price, `v` and `q` how much was traded in the two assets, `E` when |
+| The mark price of a symbol of Futures | `<symbol>@markPrice@1s`, under `/market` | Every second | `p` the mark price, `i` the index price, `r` the funding rate, `T` the time of the next funding, `E` when |
+| The candle in progress | `<symbol>@kline_<interval>`, on Futures under `/market` | Every 2 seconds on Spot, and every 250 milliseconds on Futures, while it changes, and once more as it closes | Inside `k`: `t` when it began, `T` its last millisecond, `o`, `h`, `l`, `c` its prices, `v` its volume, `x` whether it is closed |
+| The top of the order book | `<symbol>@depth10` on Spot, and `<symbol>@depth10@500ms` on Futures, under `/public` | Every second on Spot, and every half second on Futures, in whole | `bids` and `asks` on Spot, which says no time. `b`, `a`, and `E` on Futures |
+| The trades | `<symbol>@aggTrade`, on Futures under `/market` | As they happen on Spot, and every 100 milliseconds on Futures | `f` and `l` the numbers of its first and its last execution, `p` its price, `q` how much, `T` when, `m` whether the order of the buyer rested |
+
+| Rule | Detail |
+|---|---|
+| **A symbol is in a name in small letters,** which Binance requires. | It is one of `Binance:Symbols`, so a name holds no text of a caller. The length of a candle is in it by the name that the call for candles gives it: `15m`, `1h`, `4h`, `1d`, `1w`. |
+| **A message reads in whole or not at all.** | A figure that is a number and not text, one that is missing, a symbol or a kind that is not that of the stream, and a level of an order book that does not read leave the message at that: what was heard before it stands. Binance writes amounts as text, and they are read as decimals, as the answers to the calls are. |
+| **The trades are those of one order that took, at one price, as one.** | Binance calls them aggregate trades. `BuyerIsTaker` is the other way round from `m`: Binance says whether the order of the buyer rested, which is when the seller took. The 24 newest are held, newest first. |
+| **A candle ends a millisecond after its last one,** as a candle of a call does. | The candle in progress is never among the closed candles of `GetCandlesAsync`. When Binance says that it has closed, or begins to say the next, it is in progress no longer, and what follows is told `CandleClosed`: the closed candles have one more, once Binance gives it, which may be a moment later. See "Candles". |
+| **The order book is the levels of Binance, and none is put together with another.** | The 10 best prices of each side, of the 5, 10, or 20 that Binance gives on such a stream, best first, each with how much rests there. A book that is grouped by a step of the price would take every level of the book, which this stream does not have: see "Not built yet". |
+| **A symbol that the market does not have is silent.** | Binance takes an address that names one, and says nothing on that stream. So every symbol of the file is named, whatever the market has, and a symbol that nothing was heard of is not among `Tickers`. |
+| An address names 100 streams at the most. | Binance takes 1,024 on one connection. What names more streams than that is followed on several connections. |
+
+### Following
+
+| Rule | Detail |
+|---|---|
+| **There are two things to follow.** | `FollowMarket`: the statistics of every symbol of the file on a market, and on Futures the mark price, the index price, and the funding of each, for a page of the markets and a line of prices. `FollowSymbol`: one symbol in whole, with its candle in progress of one length, for the screen of an agent. Each is of a market in an environment, as every read of the gateway is: which environment a page shows is the page's to say. |
+| **What is followed is followed once, for everyone who follows it.** | However many pages show a market, or a symbol with a length of a candle, there is one connection for each route that serves it: one on Spot, and on Futures one for the market data, and for a symbol one more for the order book. |
+| **A connection is opened with the first that follows, and closed a minute after the last has gone.** | `BinanceMarketStreams.LingersFor`. A page that shows prices lets go as its user leaves it, and the next page follows a moment later: it finds the connection there, and what was heard on it. Nothing is followed that nobody has asked for. |
+| **A connection subscribes by its address, and sends nothing.** | It is a `BinanceFeedConnection`, as that of an account event feed is, whose one request is never sent here. `NoFundMovementTests` holds every connection of the market streams to nothing sent. |
+| **What follows is told at most every half second,** with everything that changed since. | `BinanceMarketStreams.TellsEvery`. Binance says a trade as it happens, which is many times a second. `FollowMarket` is told that something changed. `FollowSymbol` is told what: its statistics, its candle, that a candle has closed, its order book, its trades, or how its statistics are kept. What a follower throws is logged, and reaches nobody else. |
+| **What begins to follow is told at once,** when the watch holds something. | And reads it from memory. |
+| **A page that is written asks for what is held.** | `Board` and `Symbol` ask Binance nothing, and never wait. A market that nobody follows holds no symbol, and a symbol that nobody follows is null. |
+| **A connection that ends is opened anew.** | A second later, and twice as long after each attempt that heard nothing, up to a minute: never in a tight loop (FR-BIN-4). Binance closes every connection after a day. |
+| **A connection that says nothing for a minute is taken for dead.** | `BinanceMarketStreams.QuietFor`. It is let go of, and opened anew. Binance says the statistics of a symbol that trades every second or two. |
+| **Opening a connection passes the limiter** (FR-BIN-4). | Binance counts no request weight for a connection of a market stream, so it is counted as a call that weighs nothing: none is opened while a limit is held, or while calls wait there. A connection that Binance refuses with its signal of too many, 429 or 418, tells the limiter, which then sends no call on that limit for a while. |
+| **No more than 20 connections are opened in a minute,** for everything that is followed. | `BinanceMarketStreams.MostOpenedAMinute`. Binance allows an address 300 attempts in five minutes on Spot, of which the account event feeds take up to 20 a minute as well. |
+| **Only the symbols of `Binance:Symbols` are followed.** | A symbol that the file does not list is followed with nothing: it is `NotAvailable`, nothing of it is asked of Binance, and that is said once, as a warning. A position keeps its symbol, also when the file no longer lists it. |
+| It follows in memory, for one process. | As the limiter counts. See "One instance" in [live-updates.md](live-updates.md). What it logs is of no request and of no user. |
+
+### Without a stream
+
+Nothing is made up. `MarketFeedState` says how the statistics that are held are kept, so that a page says no more of them than is so:
+
+| State | When | What is there |
+|---|---|---|
+| `Starting` | Nothing was heard yet: nobody follows, or what follows began less than 10 seconds ago. | Nothing |
+| `Streaming` | Every connection that says statistics is open, and one said some within the last 10 seconds. | Everything that Binance has said |
+| `Polling` | No stream says the statistics now. They are read with calls, or were said within the last 10 seconds. | The statistics |
+| `Stale` | Neither a stream nor a call has said anything for 10 seconds. | The statistics as they were, each with when it was said |
+| `NotAvailable` | Nothing is held, and nothing came: there is no stream and the calls gave nothing, or the symbol is none of the file. | Nothing |
+
+| Rule | Detail |
+|---|---|
+| **The statistics are read with calls while no stream says them.** | `GetTickerAsync` for each symbol, and on Futures `GetMarkPriceAsync`, every second (`BinanceMarketStreams.ReadsEvery`): at once where the file names no address of the streams, and with the next second where no stream has said them yet, where its connection is not open, or where it has said none for 10 seconds. They are the shared reads of the market data, which count for a second. |
+| **Only while somebody follows, and the limit has room.** | `IExchangeLimits.HasRoom`, before each round. A connection that waits out its minute for the next page is read with no call. While the limit has no room, what is held grows old, and is said to be: `Stale`. |
+| **What only a stream says is let go of as its connection ends.** | The candle in progress, the order book, and the trades. An order book that nothing says now is not shown as one, and a list of trades that has stopped is not shown as the latest. They are there again when the connection is, from what Binance says then. |
+| **Each figure says when it was said.** | `At`: by Binance's clock where a stream said it, and when the read was sent, by the clock of the service, where a call did. The order book of Spot says no time, and is said to be of when it was heard. |
+
+### The trend
+
+`SymbolTicker.Trend` is the closes of the newest 24 closed candles of an hour, oldest first: the day that the statistics are of, as a line. It is of the symbols of a market, and a symbol that is followed alone has none: its screen has its candles.
+
+- **It is read with the shared candles of the market data,** `GetCandlesAsync` of an hour, which the cycles of the symbol on that timeframe read as well: when somebody follows the market and something was heard of the symbol, and again when an hour has closed. That is 2 of request weight for a symbol in an hour.
+- **While the limit has room,** as the statistics are. Candles that came one short, just after a close, are asked for again a minute later.
+
+### The top of the order book as a page lists it
+
+`MarketDepth.Ladder(levels)` gives the best levels of each side, best first, each with how much rests at it and at every better price of its side, the best ask less the best bid, and the share of the bids in what rests at the levels that are listed. It is worked out from the depth alone. A side that holds nothing leaves no spread, and a book that holds nothing no share: neither is a number that stands for one.
+
+### What Binance documents, and what a run has shown
+
+These were read in Binance's documentation on 30 November 2026:
+
+| What | Where |
+|---|---|
+| The address of the streams of Spot, the form of an address that names several streams, how an event is said beside the name of its stream, that a symbol is in small letters, that a connection lasts a day, and the limits: 1,024 streams on a connection, and 300 connections in five minutes for an address | "WebSocket Streams" of the Spot API: <https://developers.binance.com/docs/binance-spot-api-docs/web-socket-streams>, as its source has it at <https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md> |
+| The names of the streams of Spot, how often each is said, and every field that is read | The same page: "Individual Symbol Ticker Streams", "Kline/Candlestick Streams for UTC", "Partial Book Depth Streams", "Aggregate Trade Streams" |
+| The address of the streams of the test environment of Spot | "Demo Mode", general information: <https://developers.binance.com/docs/binance-spot-api-docs/demo-mode/general-info> |
+| The address of the streams of Futures, its routes, which stream is served on which, and that an address with no route says the order book alone | "Websocket Market Streams" and "Important WebSocket Change Notice" of the USDⓈ-M Futures API: <https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-market-streams/Connect> and <https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-market-streams/Important-WebSocket-Change-Notice> |
+| The names of the streams of Futures, how often each is said, and every field that is read | The reference of the streams: <https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/market> and <https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/public>, read as Binance's own client library has it: <https://github.com/binance/binance-connector-js> |
+| The address of the streams of the test environment of Futures, without its routes | General information of the USDⓈ-M Futures API: <https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/general-info> |
+| The statistics of a day by a call, and what a call for an order book and for the trades would weigh | Spot: <https://github.com/binance/binance-spot-api-docs/blob/master/rest-api.md>, "24hr ticker price change statistics", "Order book", "Compressed/Aggregate trades list". Futures: <https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data> |
+
+Binance's documentation of Futures names the routes for the real exchange alone, and its page on the streams of Spot names no request weight for a connection. A run of `LiveBinanceTests` on 30 November 2026 followed every symbol of each market and `BTCUSDT` in whole, on both markets, on the real exchange and in the test environment, at the addresses of the tracked file, and read the statistics of a day with a call. Each ended as its table says: see "Checking against Binance itself". The run and what Binance sent beside it also showed:
+
+- The test environment of Futures serves its streams on the same two routes, under `wss://demo-fstream.binance.com`.
+- Each message reads as the gateway reads it, in all four. The messages of Futures carry more than its reference lists, which is not read.
+- An address that names a symbol which the market does not have is taken, and that stream is silent.
+- The statistics of a day cost 2 of request weight on Spot and 1 on Futures, and the answer of Futures has the index price beside the mark price, in both environments.
+
 ## No funds are moved
 
 Ecnanib never withdraws, deposits, or transfers funds, between the Spot and the Futures wallet of a user included (FR-BIN-9). A key that could withdraw is not even held: see "Binance permissions" in [credentials.md](credentials.md).
 
 | Rule | Detail |
 |---|---|
-| **The gateway has no such operation.** | `IExchangeAdapter` has the six above, and each reads. `IExchangeMarketData` has five, and each reads, with a call of Binance's public API, which takes no credential and so can move nothing. `IExchangeOrders` has seven: an order, and a pair of them, buys or sells in the account that the credential is of, and moves nothing out of it, into it, or between its wallets, and the margin of a symbol is a setting of that account. `IExchangeAccountFeed` has five, which follow the events of an account, and only read. |
-| **It can send Binance nothing but the calls of the list.** | See "The calls". `NoFundMovementTests` asks the gateway for everything it does, in each market and each environment, and holds what was sent to the four lists. It fails for an operation of any of the four interfaces that it does not ask, so an operation that is added is held to the lists too. |
+| **The gateway has no such operation.** | `IExchangeAdapter` has the six above, and each reads. `IExchangeMarketData` has six, and each reads, with a call of Binance's public API, which takes no credential and so can move nothing. `IExchangeOrders` has seven: an order, and a pair of them, buys or sells in the account that the credential is of, and moves nothing out of it, into it, or between its wallets, and the margin of a symbol is a setting of that account. `IExchangeAccountFeed` has five, which follow the events of an account, and only read. `IExchangeMarketWatch` has four, which follow Binance's public market streams, and read what was heard of them from memory: a stream takes no credential, and nothing is sent on one. |
+| **It can send Binance nothing but the calls of the list.** | See "The calls". `NoFundMovementTests` asks the gateway for everything it does, in each market and each environment, and holds what was sent to the four lists. It fails for an operation of any of the five interfaces that it does not ask, so an operation that is added is held to the lists too. |
 | **A call of the account event feed names nothing.** | Each of the two carries the API key in its header, and no parameter at all: no order, no asset, no amount, and no address. On a connection of a feed the gateway sends the one request that subscribes to the events of an account, on Spot, and nothing on Futures: `NoFundMovementTests` holds it to that. |
+| **A connection of the market streams is sent nothing.** | The streams that it reads are named in the address that it is opened with, and that is all that Binance is told. `NoFundMovementTests` follows every symbol of each market and one symbol in whole, in each environment, and finds each connection at an address of the list, with nothing sent on it. |
 | **Binance keeps the calls that move funds apart.** | Withdrawals, the addresses of deposits, and transfers between wallets are in its wallet API, under `/sapi`. The gateway makes one call there, which reads what a key may do. |
 | A call about an order names one order, and nothing to move. | Each call that is no `GET` and is about an order carries the identifier of its order, or of its pair. None carries an amount of an asset to send, or an address to send it to. |
 | **A call that sets the margin of a symbol names the symbol, and what it is to have.** | The margin type, or the leverage, and nothing else: no asset, no amount, and no address. `NoFundMovementTests` holds the two calls to those parameters. Binance has a call that adds margin to a position of isolated margin, or takes it out, which moves funds within the wallet of Futures: the gateway does not make it, and the service never adds margin on its own (FR-BIN-F5). `NoFundMovementTests` names that call, `/fapi/v1/positionMargin`, as one that is never sent, and holds what is sent about the margin of a position to two calls that read: its positions, and its income. |
@@ -736,6 +934,20 @@ Binance answered the subscription to the account event feed on {Market} {Environ
 - **An event names the user, the market, the environment, and the host,** and nothing else of the address: the key of a stream of Futures is in its path. No event holds a key, and none holds anything that Binance said of an account. The two calls of the feed of Futures are in the log of outbound calls, as every call is, and the key of a stream that Binance answers with is masked where that log writes a body, at the debug level: see "Masking" in [logging.md](logging.md).
 - **`FeedEnd`** is `Closed`, when Binance closed the connection, `Expired`, when it said that the stream is over, `NotKept`, when nobody asked for the feed any more, `Stopped`, with the application, and `Broken`, which is a warning. A feed that could not be followed is a warning as well.
 
+The market streams are no calls of a client of the host's factory either. The gateway says their connections itself, under `Ecnanib.ExchangeGateway.Adapters.Binance.BinanceMarketStreams`:
+
+```
+The market streams of {Watched} on {Market} {Environment} are open, at {Host}, for {StreamRoute}, after {DurationMs} ms
+The market streams of {Watched} on {Market} {Environment} could not be opened, at {Host}, for {StreamRoute}: {Reason}. They are tried again, and the statistics are read with calls until then
+The market streams of {Watched} on {Market} {Environment} ended, at {Host}, for {StreamRoute}: {StreamEnd}
+The market streams of {Symbol} on {Market} {Environment} are not followed: the symbol is not one of Binance:Symbols of the configuration file
+```
+
+- **`Watched`** is `every symbol`, or a symbol with the length of its candle, such as `BTCUSDT 15m`. **`StreamRoute`** is `all streams` on Spot, and `market data` or `the order book` on Futures.
+- **That a connection could not be opened is a warning, said once,** and not with every attempt, until it is open again. `Reason` is `NotConnected`, when there was no answer, `Refused`, when the attempt was answered with a status, `Throttled` and `Banned`, for Binance's signals of too many, `NoRoom`, when the limiter did not let the attempt through, and `TooManyOpened`, when enough connections were opened in the minute.
+- **`StreamEnd`** is `Closed`, when Binance closed the connection, `NotFollowed`, when nobody followed any more or the application stops, and `Broken` and `Quiet`, which are warnings: the connection broke, or said nothing for a minute.
+- **An event is of no request and of no user** (NFR-LOG-3). The connections are for everyone who follows, and nothing of the page that came first flows into what they log. Nothing that a stream said is logged.
+
 The watch on the clock says what it reads, under `Ecnanib.ExchangeGateway.Adapters.Binance.BinanceClock`:
 
 ```
@@ -780,7 +992,10 @@ The variables are `ECNANIB_LIVE_BINANCE_<ENVIRONMENT>_KEY` and `ECNANIB_LIVE_BIN
 | The check of such a credential. | `Refused` |
 | The candles of `BTCUSDT` on each market, of each length. | `Succeeded`, with candles of that length in the order of their time, the newest closed within its length of now, and for 2 of request weight each. |
 | The price of `BTCUSDT` and the symbols of each market. | `Succeeded`, with a price, and with `BTCUSDT` among the symbols, with its rules. |
-| The mark price and the open interest of `BTCUSDT` on Futures. | `Succeeded`, with a funding rate, and a next funding that is ahead. |
+| The mark price and the open interest of `BTCUSDT` on Futures. | `Succeeded`, with a funding rate, a next funding that is ahead, and an index price. |
+| The statistics of `BTCUSDT` over the last 24 hours on each market. | `Succeeded`, with a price, for 2 of request weight on Spot and 1 on Futures. |
+| The market streams of each market: every symbol of the file is followed. | `Streaming` within 30 seconds, with the statistics of `BTCUSDT`, on Futures with its mark price, its index price, and its funding, and then with the trend of a day. |
+| The market streams of `BTCUSDT` on each market: the symbol is followed in whole, with its candle of a quarter of an hour. | `Streaming` within a minute, with its statistics, its candle in progress, in which now lies, the top of its order book, best first and with the best bid below the best ask, and trades, newest first. What follows is told of each. |
 | The position of the account in `BTCUSDT` on Futures, with the credential that was given. | `Succeeded`: no position, or one with its prices, whichever the account holds. |
 | The funding that the account received and paid in `BTCUSDT` on Futures in the last thirty days. | `Succeeded`: none, or rows of that time, each with a number of its own, and each at a whole hour, which a funding time of Binance is. |
 | A stop of `BTCUSDT` on each market of the test environment, which buys a tenth above the price: asked about before it is placed, placed, asked about, taken off, taken off once more, and asked about again. | `NotFound`, then `Answered` as an order that rests, the same order when it is asked about, `Canceled` when it is taken off, `NotFound` when it is taken off once more, and `Canceled` when it is asked about after that. |
@@ -790,7 +1005,7 @@ The variables are `ECNANIB_LIVE_BINANCE_<ENVIRONMENT>_KEY` and `ECNANIB_LIVE_BIN
 
 | The account event feed of each market of the test environment: the account is followed, a stop of `BTCUSDT` is placed a tenth above the price, and taken off. | `Following`. A change of everything in the account as the feed begins, and a change of `BTCUSDT` when the stop is placed, and again when it is taken off, each within 20 seconds. |
 
-The market data needs no credential. It is asked under the same condition all the same, so that no run reaches Binance that was not meant to.
+The market data needs no credential, and neither do the market streams. They are asked under the same condition all the same, so that no run reaches Binance that was not meant to. A run that is given no credential that Binance knows can be held to those tests by their names, with `--filter-method`: they send the credential nowhere.
 
 The tests read the variables. The application reads none (NFR-CFG-2).
 
@@ -823,6 +1038,9 @@ Run it when a call is added or changed, and when Binance changes its API. These 
 - Where the events of the feeds say their symbol. Binance's documentation shows `s` for `executionReport`, `listStatus`, and `TRADE_LITE`, and the object `o` of `ORDER_TRADE_UPDATE` and of `ALGO_UPDATE` and the positions `P` of `ACCOUNT_UPDATE` without their fields. An event that does not say its symbol where the gateway looks is taken as one about everything of the account, so what follows is a question more, and no change that is missed.
 - What Binance counts a connection of a user data stream of Futures as, and how many it lets an address open. Its documentation says neither.
 - That Binance begins the next candle as one closes, also when nothing trades. Its documentation does not say when. Where it begins a candle late, the candle before it is given late, and never early: see "Candles".
+- What Binance counts a connection of a market stream as. Its documentation of Spot names a limit of 300 connections in five minutes for an address, and no request weight, and that of Futures names neither. The limiter counts a connection as a call that weighs nothing, and what Binance has counted comes back with the next call.
+- That the number of an execution of an account, as `myTrades` and `userTrades` give it, is one of the numbers that a trade of the market says its first and its last execution with. Binance's documentation names both a trade id, and does not say that they are one. Nothing of the gateway goes by it.
+- How often Binance says the statistics of a symbol that nothing trades in, and whether it says a candle in progress then. A connection that says nothing for a minute is opened anew, and the statistics are read with calls meanwhile.
 
 The calls of the market data were asked of Binance itself on 16 November 2026, on both markets, on the real exchange and in the test environment. Each ended as the table says. The run and what Binance answered beside it also showed what its documentation leaves open:
 
@@ -839,11 +1057,15 @@ The calls of the market data were asked of Binance itself on 16 November 2026, o
 - The positions of an account in all its symbols, in one read. The margin of each open position is read with a call of its own, in its symbol. See "Not built yet" in [orders.md](orders.md).
 - The list of three orders of Spot, in which Binance places a pair by itself when an entry at a price is executed. See "Not built yet" in [orders.md](orders.md).
 - A page that asks for prices, and a data package that holds one. What has the Risk Guard check the plan of a cycle asks for the price that the symbol last traded at, and for the rules of its symbol, which it holds the plan to (FR-RSK-4): see "The facts" in [risk-guard.md](risk-guard.md). What starts the cycles asks for the candles of an agent's own timeframe through each close, and the data package of each cycle for the candles of the higher timeframes, and on Futures for the mark price, the funding rate, and the open interest (FR-CYC-2): see "The data package" in [cycles.md](cycles.md). An agent's timeframe is one of four, `Timeframe` in `Shared`: `CandleInterval` has a member of the same name for each, which `CandleIntervals.Of` gives, and the week as well, for context alone.
-- A stream of prices. A price that a page follows is read once a second, which costs of the request budget, up to the half that the limiter leaves it: see "Following a price". Binance has market streams on a WebSocket, which cost no request weight.
+- The price watch on a stream. A price that a page follows with `IExchangePriceWatch` is still read once a second, which costs of the request budget, up to the half that the limiter leaves it: see "Following a price". The market streams say the same prices for nothing, to what follows `IExchangeMarketWatch`.
+- An order book that is grouped by a step of the price, or deeper than its 10 best prices. It would take every level of the book, which Binance says as differences on a stream of its own, beside a call that reads the whole book: `/api/v3/depth` and `/fapi/v1/depth`, which the gateway does not make.
+- The trades of the market before a connection was opened. Binance has them with a call, `/api/v3/aggTrades`, which weighs 4, and `/fapi/v1/aggTrades`, which weighs 20: the gateway does not make it, and the trades of a symbol begin with the first that its stream says.
+- The statistics of every symbol of a market on one stream, `!ticker@arr`, and with one call. Each symbol of the file is named in the address, and read with a call of its own where no stream says it.
+- A count of the connections that the market streams hold, and how each is kept, for the operator status screen (FR-OPS-2).
 - Reading the limits of "The limiter" from `exchangeInfo`, which the gateway now calls for the symbols.
 - Listing the orders that rest in an account, and the positions of an account in all its symbols. What reconciles an agent asks about each order that has a row, by its identifier, and about the position of the account in the symbol of the agent (FR-BIN-7, FR-BIN-8): see "Reconciling" in [orders.md](orders.md).
-- The account event feed for market data, and anything of an event but which symbol it is about. An event is a signal, and what changed is asked.
-- Reading the prices of every symbol of a market with one call, where many are followed. Each price that is followed is a read of its own.
+- Anything of an event of the account event feed but which symbol it is about. An event is a signal, and what changed is asked.
+- Reading the prices of every symbol of a market with one call, where many are followed with `IExchangePriceWatch`. Each price that is followed there is a read of its own.
 - A count of the connections that the account event feeds hold, for the operator status screen (FR-OPS-2).
-- Noticing a connection of a feed that is dead without saying so before the network does. Binance asks every connection whether it is still there, and the gateway answers, but it does not ask Binance. Until the connection breaks, what changes in the account is found by the reconciliation that runs on a schedule.
+- Noticing a connection of a feed that is dead without saying so before the network does. Binance asks every connection whether it is still there, and the gateway answers, but it does not ask Binance. Until the connection breaks, what changes in the account is found by the reconciliation that runs on a schedule. A connection of the market streams that says nothing for a minute is taken for dead: an account event feed may say nothing for longer than that, and is not.
 - Pausing the calls to Binance while it is out. An outage pauses new entries, and every call goes on being made: a position is protected and closed whenever Binance takes the call. That a read of market data which failed is not made again for 5 seconds is no pause of the calls.

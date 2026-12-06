@@ -1,0 +1,59 @@
+@using Ecnanib.Agents
+
+@*
+    The changes of the state of an agent on its screen, newest first, each with its cause and
+    its time, and the mode that it happened in (FR-AGT-10, FR-BIN-11), and under them what each
+    state that the table shows means (NFR-USA-2). Its texts are in AgentStatePages and
+    AgentPages.
+*@
+
+<div class="tblw" role="region" aria-labelledby="changes-caption" tabindex="0">
+    <table class="tbl">
+        <caption class="visually-hidden" id="changes-caption">@AgentStatePages.ChangesHeading</caption>
+        <thead>
+            <tr>
+                <th scope="col">@AgentStatePages.WhenHeading</th>
+                <th scope="col">@AgentPages.ModeHeading</th>
+                <th scope="col">@AgentPages.StateHeading</th>
+                <th scope="col">@AgentStatePages.WhyHeading</th>
+            </tr>
+        </thead>
+        <tbody>
+            @foreach (var change in History.Changes)
+            {
+                <tr data-key="@change.ChangedAt.UtcTicks">
+                    @* The time names its row, as in the other tables. *@
+                    <th scope="row">@Times.At(change.ChangedAt)</th>
+                    <td><ModeBadge Mode="@change.Mode" /></td>
+                    <td><StatePill State="@change.State" /></td>
+                    <td class="wrap">@AgentPages.Says(change.Cause)</td>
+                </tr>
+            }
+        </tbody>
+    </table>
+</div>
+
+<p class="fine pf">@(History.Total > History.Changes.Count ? AgentStatePages.LatestChanges(History.Changes.Count, History.Total) : AgentStatePages.AllChanges)</p>
+
+@* What each state of the table means, under it: a state is explained where it appears (NFR-USA-2). *@
+<details class="tv" id="state-meanings">
+    <summary>@AgentPages.StatesHeading</summary>
+
+    <div class="panel-b">
+        <AgentStateMeanings States="@States" />
+    </div>
+</details>
+
+@code {
+    /// <summary>The times of the page: every time is written in its time zone (NFR-USA-3). See docs/times.md.</summary>
+    [CascadingParameter]
+    private PageTimes Times { get; set; } = PageTimes.Utc;
+
+    /// <summary>The changes of the state of the agent.</summary>
+    [Parameter, EditorRequired]
+    public AgentStateHistory History { get; set; } = default!;
+
+    // The states that the changes of the table show, in the order that the states have.
+    private IReadOnlyList<AgentState> States =>
+        [.. Enum.GetValues<AgentState>().Where(state => History.Changes.Any(change => change.State == state))];
+}

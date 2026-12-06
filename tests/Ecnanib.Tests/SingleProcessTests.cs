@@ -1,8 +1,10 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.RegularExpressions;
 using Ecnanib.AiProviderGateway;
 using Ecnanib.Api;
 using Ecnanib.Tests.Settings;
+using Ecnanib.WebUi.Pages;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Ecnanib.Tests;
@@ -23,7 +25,11 @@ public class SingleProcessTests(EcnanibApplicationFactory application) : IClassF
 
         Assert.Equal(HttpStatusCode.OK, page.StatusCode);
         Assert.Equal("text/html", page.Content.Headers.ContentType?.MediaType);
-        Assert.Contains("<h1>Ecnanib</h1>", await page.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        // The start page of the UI, by its title and its one heading.
+        var start = await page.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+
+        Assert.Contains($"<title>{HomePages.Title}</title>", start);
+        Assert.Matches($"<h1[^>]*>{Regex.Escape(HomePages.Headline)}</h1>", start);
 
         Assert.Equal(HttpStatusCode.OK, health.StatusCode);
         var answer = await health.Content.ReadFromJsonAsync<HealthResponse>(TestContext.Current.CancellationToken);

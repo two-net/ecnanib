@@ -356,7 +356,7 @@ All components run inside one application with one database (section 5.1).
 |---|---|---|
 | FR-BIN-1 | Binance is the only exchange. Integration uses Binance's official public APIs for Spot and for USDⓈ-margined perpetual Futures. | Must |
 | FR-BIN-2 | Each market is supported in two environments: Live, and Binance's official demo or test environment. Endpoints for all four are set in the configuration file. | Must |
-| FR-BIN-3 | Market data (candles, prices, and symbol rules; on Futures also mark price, funding rate, and open interest) is fetched once per symbol and timeframe and shared by all agents that need it. | Must |
+| FR-BIN-3 | Market data (candles, prices, 24-hour statistics, the top of the order book, recent trades, and symbol rules; on Futures also mark price, index price, funding rate, and open interest) is fetched once per symbol and timeframe and shared by all agents and screens that need it. | Must |
 | FR-BIN-4 | A single service-wide rate limiter governs all Binance requests, because Binance counts limits per IP address. It keeps usage under a configured share of the limit, backs off when the exchange signals throttling, never retries in a tight loop, and shares capacity fairly among users. | Must |
 | FR-BIN-5 | The server clock stays within the tolerance Binance requires for signed requests. Drift is monitored, and new entries pause if drift exceeds the tolerance. | Must |
 | FR-BIN-6 | Every order carries a unique client order identifier. If the outcome of a request is unknown, the system queries the order's status before any retry, so an order is never sent twice. | Must |
@@ -409,13 +409,13 @@ All components run inside one application with one database (section 5.1).
 | FR-EXP-1 | For every closed position the system records net profit or loss, the result in R, fees, funding, holding time, and exit reason, linked to the agent, market, timeframe, symbol, mode, and the model that held each role. | Must |
 | FR-EXP-2 | The system maintains a track record per provider and per model, filterable by role, market, timeframe, mode, and period, showing: closed trades, win rate, average R, total R, profit factor, largest drawdown in R, and average holding time. | Must |
 | FR-EXP-3 | A role-specific measure is kept for each role. For the two analyst roles: the share of non-neutral calls whose direction matched the price change over the next 4 closed candles, minus 50%. For the Strategist: the average R of executed plans. For the Risk Manager: the average R of approved plans minus the average R that vetoed plans would have produced. | Must |
-| FR-EXP-4 | A strength score per model, role, market, and timeframe is the role's measure damped toward zero for small samples: measure × n ÷ (n + 20), where n is the sample size. Slices with fewer than 20 samples show "not enough data" and are excluded from recommendations. The formula is shown in the UI. | Must |
+| FR-EXP-4 | A strength score per model, role, market, and timeframe is the role's measure damped toward zero for small samples: measure × n ÷ (n + 20), where n is the sample size. Slices with fewer than 20 samples show "not enough data" and are excluded from recommendations. The formula is shown in the UI. The experience screen may also show a model's measure pooled over every market or every timeframe, under the same rule for small samples; a recommendation is always made from the slice of the agent's own market and timeframe. | Must |
 | FR-EXP-5 | Vetoed plans are evaluated as shadow trades against later closed candles, using their own entry, stop-loss, and take-profit with standard fees, and assuming the stop-loss was hit first when both fall inside one candle. Shadow trades never place orders. | Must |
 | FR-EXP-6 | After each closed position, the agent's Risk Manager model writes a short lesson: the setup, what was expected, what happened, and one takeaway of at most 60 words. | Must |
 | FR-EXP-7 | Each Strategist and Risk Manager prompt includes up to 5 recent lessons, taken first from the same agent and then from the user's other agents on the same symbol, market, and timeframe, within a fixed size budget. | Must |
 | FR-EXP-8 | A user can read all of their lessons, disable or delete any lesson, and reset an agent's lessons. | Must |
 | FR-EXP-9 | Demo and Live experience are kept and scored separately. Recommendations use Live data where there is enough, otherwise Demo data, and say which was used. | Must |
-| FR-EXP-10 | A platform-wide board shows the same track record aggregated across all users. A slice is shown only when at least 5 users and 50 trades contribute. It exposes no user identity, balance, or individual trade, and users can opt out of contributing. **To confirm.** | Should |
+| FR-EXP-10 | A platform-wide board shows the same track record aggregated across all users. A slice is shown only when at least 5 users and 50 trades contribute. It exposes no user identity, balance, or individual trade, and users can opt out of contributing. The board also shows the strength score of each model in each role (FR-EXP-4) under the same thresholds, and a user may take the recommended team from it instead of from their own results. **To confirm.** | Should |
 | FR-EXP-11 | Experience screens state that past results do not predict future results, that small samples are unreliable, and that Demo results differ from Live. | Must |
 
 ### 4.11 Dashboard and reporting
@@ -423,7 +423,7 @@ All components run inside one application with one database (section 5.1).
 | ID | Requirement | Priority |
 |---|---|---|
 | FR-RPT-1 | The dashboard shows, per mode: total equity across agents, profit and loss for the day, open positions, a status card per agent, recent decisions, and alerts. | Must |
-| FR-RPT-2 | The agent screen shows: live team status, the current position and protective orders, an equity curve, the trade list, performance figures (return, win rate, average R, profit factor, largest drawdown, fees, funding), and the decision timeline with every role's output and the Risk Guard result. | Must |
+| FR-RPT-2 | The agent screen shows: live team status, the market of the agent's pair in the environment that the agent trades in (price, 24-hour figures, candle chart, top of the order book, and recent trades), the current position and protective orders, open orders and the order history, an equity curve, the trade list, performance figures (return, win rate, average R, profit factor, largest drawdown, fees, funding), and the decision timeline with every role's output and the Risk Guard result. | Must |
 | FR-RPT-3 | AI usage is shown per agent, provider, and day: calls, tokens, and estimated cost where pricing is known. | Must |
 | FR-RPT-4 | A user can export their trades and decisions as CSV. | Should |
 
@@ -431,7 +431,7 @@ All components run inside one application with one database (section 5.1).
 
 | ID | Requirement | Priority |
 |---|---|---|
-| FR-NTF-1 | In-app notifications cover: position opened or closed; agent halted or needing attention; key invalid; model unavailable; order or protection failure; reconciliation mismatch; and liquidation warning. | Must |
+| FR-NTF-1 | In-app notifications cover: position opened or closed; agent halted or needing attention; key invalid; model unavailable; order or protection failure; reconciliation mismatch; and liquidation warning. A user can turn off the in-app notice for a category (positions, agent state, model catalog): such a notification is still stored and listed, and email for critical events (FR-NTF-3) is not affected. | Must |
 | FR-NTF-2 | Agent status, positions, prices, and cycle progress update in the UI within 2 seconds, without a manual refresh. | Must |
 | FR-NTF-3 | Users can opt in to email for critical events. | Should |
 
@@ -454,7 +454,7 @@ All components run inside one application with one database (section 5.1).
 | FR-ANI-1 | The agent screen shows the team at work as an animated pipeline: each role appears with its provider and model, moves through waiting, working, done, or failed, and the hand-off between roles is visible as the cycle progresses. | Must |
 | FR-ANI-2 | Changing figures (price, profit and loss, equity) animate from the old value to the new one, and charts animate when they load and when new data arrives. | Must |
 | FR-ANI-3 | Agent state changes, navigation, dialogs, and list changes use short transitions. Content areas show skeleton placeholders while loading. | Must |
-| FR-ANI-4 | When the device asks for reduced motion, non-essential animation is replaced by instant changes or simple fades. The user can also reduce animation in settings. | Must |
+| FR-ANI-4 | When the device asks for reduced motion, non-essential animation is replaced by instant changes or simple fades. The user can also reduce animation in settings, or choose full animation there whatever the device asks. | Must |
 | FR-ANI-5 | Animation never blocks input. Interface transitions last 150 to 400 ms. Continuous animation is used only for states that are live. Nothing flashes more than three times per second. | Must |
 | FR-ANI-6 | Animations hold 60 frames per second on mid-range devices, cause no layout shift, and pause when off screen or in a background tab. | Must |
 | FR-ANI-7 | The public landing page presents the four-provider team with an animated illustration. | Could |
@@ -464,7 +464,7 @@ All components run inside one application with one database (section 5.1).
 | ID | Requirement | Priority |
 |---|---|---|
 | FR-UI-1 | The UI is a responsive web application, usable at desktop and mobile widths. | Must |
-| FR-UI-2 | Screens: landing, registration and sign-in, dashboard, agent list, agent editor, agent detail, experience, model catalog, settings (profile, security, API keys, appearance, notifications), and operator status. | Must |
+| FR-UI-2 | Screens: landing, registration and sign-in, dashboard, markets, agent list, agent editor, agent detail, experience, model catalog, settings (profile, security, API keys, appearance, notifications), and operator status. | Must |
 | FR-UI-3 | A Demo or Live badge is always visible on agent screens. Every action that affects Live trading asks for confirmation. | Must |
 | FR-UI-4 | First-time users see a setup checklist: add keys, create a Demo agent, review its decisions, then consider Live. | Should |
 

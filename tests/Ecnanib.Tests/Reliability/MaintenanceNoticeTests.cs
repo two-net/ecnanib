@@ -21,7 +21,7 @@ namespace Ecnanib.Tests.Reliability;
 public class MaintenanceNoticeTests
 {
     private const string Ada = "ada@example.com";
-    private const string Banner = "<section class=\"site-notice\" aria-label=\"Maintenance\">";
+    private const string Banner = "<section class=\"banner warn\" aria-label=\"Maintenance\">";
     private const string NoPositionIsClosed = "Open positions keep their protective orders on the exchange, and no position is closed for it.";
     private const string NotRead = "The maintenance that is announced could not be read for the banner of a page";
 
@@ -54,15 +54,15 @@ public class MaintenanceNoticeTests
             {
                 using var answer = await client.GetAsync(path, Cancellation);
 
-                Assert.DoesNotContain("site-notice", await answer.Content.ReadAsStringAsync(Cancellation));
+                Assert.DoesNotContain(Banner, await answer.Content.ReadAsStringAsync(Cancellation));
             }
         }
 
         StoredMaintenance.Give(application.Database, Starts, Ends, announcedAt: Morning);
 
-        const string said =
-            Banner + "<p role=\"status\">Maintenance is announced from 28 November 2026, 02:00 UTC to 28 November 2026, 04:00 UTC. " +
-            "The service may not answer during it. " + NoPositionIsClosed + "</p></section>";
+        var said = new System.Text.RegularExpressions.Regex(Told(
+            "Maintenance is announced from 28 November 2026, 02:00 UTC to 28 November 2026, 04:00 UTC. " +
+            "The service may not answer during it. " + NoPositionIsClosed));
 
         var told = 0;
 
@@ -83,13 +83,13 @@ public class MaintenanceNoticeTests
                     continue;
                 }
 
-                Assert.True(page.Contains(said, StringComparison.Ordinal), $"The page at {path} does not tell of the maintenance that is announced.");
+                Assert.True(said.IsMatch(page), $"The page at {path} does not tell of the maintenance that is announced.");
 
                 // Once, under the bar and before the content, which the link past the bar leads to.
-                Assert.Equal(1, System.Text.RegularExpressions.Regex.Count(page, "site-notice"));
+                Assert.Equal(1, System.Text.RegularExpressions.Regex.Count(page, System.Text.RegularExpressions.Regex.Escape(Banner)));
                 Assert.True(
                     page.IndexOf("</header>", StringComparison.Ordinal) < page.IndexOf(Banner, StringComparison.Ordinal)
-                    && page.IndexOf(Banner, StringComparison.Ordinal) < page.IndexOf("<main id=\"content\"", StringComparison.Ordinal),
+                    && page.IndexOf(Banner, StringComparison.Ordinal) < page.IndexOf("<main ", StringComparison.Ordinal),
                     $"The page at {path} does not have the banner between its bar and its content.");
 
                 told++;
@@ -118,9 +118,8 @@ public class MaintenanceNoticeTests
 
         clock.Set(Starts);
 
-        Assert.Contains(
-            Banner + "<p role=\"status\">Maintenance is under way until 28 November 2026, 04:00 UTC. The service may not answer for a " +
-            "while. " + NoPositionIsClosed + "</p></section>",
+        Assert.Matches(
+            Told("Maintenance is under way until 28 November 2026, 04:00 UTC. The service may not answer for a while. " + NoPositionIsClosed),
             await visitor.PageAsync("/"));
 
         clock.Set(Ends.AddMinutes(-1));
@@ -130,7 +129,7 @@ public class MaintenanceNoticeTests
         // From its end on no page tells of it.
         clock.Set(Ends);
 
-        Assert.DoesNotContain("site-notice", await visitor.PageAsync("/"));
+        Assert.DoesNotContain(Banner, await visitor.PageAsync("/"));
     }
 
     [Fact]
@@ -207,16 +206,27 @@ public class MaintenanceNoticeTests
 
             AccessibleMarkup.AssertIsAccessible(path, page);
 
-            // It is a part of the page with a name, directly in the page, and holds one
-            // sentence that says how things are: no link, no form, and nothing that takes the focus.
-            var banner = Assert.Single(page.QuerySelectorAll("section.site-notice"));
+            // It is a part of the page with a name, outside the bar, the content, and the foot,
+            // and holds a drawing that says nothing and one sentence that says how things are:
+            // no link, no form, and nothing that takes the focus.
+            var banner = Assert.Single(page.QuerySelectorAll("section.banner.warn"));
 
-            Assert.Equal("body", banner.ParentElement?.LocalName);
+            Assert.Null(banner.Closest("header, main, footer, nav"));
             Assert.Equal("Maintenance", banner.GetAttribute("aria-label"));
-            Assert.Equal("status", Assert.Single(banner.Children).GetAttribute("role"));
+            Assert.Equal(["svg", "p"], banner.Children.Select(child => child.LocalName));
+            Assert.Equal("true", banner.Children[0].GetAttribute("aria-hidden"));
+            Assert.Equal("status", banner.Children[1].GetAttribute("role"));
             Assert.Empty(banner.QuerySelectorAll("a, form, button, input, [tabindex], [autofocus]"));
         }
     }
+
+    /// <summary>
+    /// The banner with its sentence, as a page writes it, for a search of the page: the drawing
+    /// of a warning, which says nothing, and then the sentence.
+    /// </summary>
+    private static string Told(string sentence) =>
+        "(?s)" + System.Text.RegularExpressions.Regex.Escape(Banner) + "<svg [^>]*aria-hidden=\"true\"[^>]*>.*?</svg>\\s*"
+        + System.Text.RegularExpressions.Regex.Escape($"<p role=\"status\">{sentence}</p></section>");
 
     [Fact]
     public async Task An_announcement_that_cannot_be_read_fails_no_page()
@@ -229,8 +239,8 @@ public class MaintenanceNoticeTests
         var page = await visitor.PageAsync("/");
 
         // The page is there, without the banner, and the log says why.
-        Assert.Contains("<main id=\"content\"", page);
-        Assert.DoesNotContain("site-notice", page);
+        Assert.Contains("<main ", page);
+        Assert.DoesNotContain(Banner, page);
 
         var said = Assert.Single(application.Events(), written => written.Template == NotRead);
 

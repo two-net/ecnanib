@@ -6,6 +6,7 @@ using Ecnanib.Platform.Persistence;
 using Ecnanib.Tests.Accounts;
 using Ecnanib.Tests.Agents;
 using Ecnanib.Tests.BackgroundWork;
+using Ecnanib.Tests.Logging;
 using Ecnanib.Tests.Persistence;
 using Ecnanib.WebUi.Pages;
 using Microsoft.EntityFrameworkCore;
@@ -184,6 +185,81 @@ public class NotificationEmailTests
 
         Assert.Equal(critical, NotificationTypes.IsCritical(type));
         Assert.Equal(critical ? 1 : 0, Critical(application).Count);
+    }
+
+    [Fact]
+    public async Task A_critical_event_of_a_category_that_its_user_muted_is_sent_by_email_all_the_same()
+    {
+        const string gone = "The agent in BTCUSDT (Demo) waits for you: the model of its Strategist is no longer offered by its provider.";
+        const string resumed = "The agent in BTCUSDT (Demo) runs again.";
+
+        var clock = new TestClock(Morning);
+        using var application = new AccountsApplication(clock: clock, host: host => host.HandleAtTheEnd(DirectMutes.HandleAsync));
+        var ada = await application.RegisterVerifiedAsync(Ada);
+        await application.GiveEmailOptInAsync(ada.Id, Morning);
+        using var client = application.CreateClient();
+        await client.SignInAsync(Ada);
+
+        // She opted in to email, and mutes what is said of the state of an agent and of the
+        // catalog in the application: some of the critical events are of those two.
+        Assert.Equal("AgentState, Catalog", await MutedAsync(NotificationCategory.AgentState, NotificationCategory.Catalog));
+
+        // Two critical events of what she muted, one of what she muted that is not critical,
+        // and a critical event that is of no category.
+        await RaiseAsync(NotificationType.AgentHalted, Halted, 1);
+        await RaiseAsync(NotificationType.ModelUnavailable, gone, 2);
+        await RaiseAsync(NotificationType.AgentResumed, resumed, 3);
+        await RaiseAsync(NotificationType.LiquidationWarning, Warned, 4);
+
+        // Muting decides whether one is written as read, and nothing about its email: each
+        // critical event is marked for one, as for a user who muted nothing (FR-NTF-3).
+        Assert.Equal(
+            [
+                (NotificationType.AgentHalted, true, true),
+                (NotificationType.ModelUnavailable, true, true),
+                (NotificationType.AgentResumed, true, false),
+                (NotificationType.LiquidationWarning, false, true),
+            ],
+            (await StoredAsync(application, ada.Id)).Select(notification => (notification.Type, notification.IsRead, notification.EmailPending)));
+
+        clock.Set(Morning.AddMinutes(5));
+        await application.SendNotificationEmailsAsync();
+
+        // One message with all three critical events, the muted ones among them, and without
+        // what is no critical event.
+        var message = Assert.Single(Critical(application));
+
+        Assert.Equal(Ada, message.To);
+        Assert.Equal($"{Service}: 3 critical events", message.Subject);
+        Assert.Contains($"Agent halted, {PageTimes.Utc.At(Morning.AddMinutes(1))}\n{Halted}\n", message.TextBody);
+        Assert.Contains($"Model unavailable, {PageTimes.Utc.At(Morning.AddMinutes(2))}\n{gone}\n", message.TextBody);
+        Assert.Contains($"Liquidation warning, {PageTimes.Utc.At(Morning.AddMinutes(4))}\n{Warned}\n", message.TextBody);
+        Assert.DoesNotContain(resumed, message.TextBody);
+
+        // The rows say what was sent. In the application the muted ones are read, as they were
+        // written, and the one that is of no category is the one that she has not read.
+        Assert.Equal(
+            [(DateTimeOffset?)Morning.AddMinutes(5), Morning.AddMinutes(5), null, Morning.AddMinutes(5)],
+            (await StoredAsync(application, ada.Id)).Select(notification => notification.EmailedAt));
+        Assert.Equal(
+            "1 unread of 4: AgentHalted read, ModelUnavailable read, AgentResumed read, LiquidationWarning unread", await client.ToldAsync());
+
+        async Task<string> MutedAsync(params NotificationCategory[] categories)
+        {
+            foreach (var category in categories)
+            {
+                await client.MuteAsync(category);
+            }
+
+            return await client.MutedAsync();
+        }
+
+        Task RaiseAsync(NotificationType type, string content, int minutes)
+        {
+            clock.Set(Morning.AddMinutes(minutes));
+
+            return application.Notifications.RaiseAsync(ada.Id, type, agentId: null, mode: null, content, Cancellation);
+        }
     }
 
     [Fact]

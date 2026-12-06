@@ -87,6 +87,13 @@ internal sealed class BinanceEndpoint
     private static readonly BinanceEndpoint FuturesPrice =
         new(Market.Futures, "fapi/v2/ticker/price", BinanceLimit.Futures, weight: 1, reportsUsage: false);
 
+    // The statistics of a symbol over the last 24 hours. Binance counts 2 for one symbol on the
+    // Spot market, and 1 on the Futures market. Asked without a symbol it answers for every
+    // symbol of the market, and counts 80 and 40: that is never asked.
+    private static readonly BinanceEndpoint SpotTicker = new(Market.Spot, "api/v3/ticker/24hr", BinanceLimit.Spot, weight: 2);
+
+    private static readonly BinanceEndpoint FuturesTicker = new(Market.Futures, "fapi/v1/ticker/24hr", BinanceLimit.Futures, weight: 1);
+
     // Every symbol of a market with its rules, in one answer. On the Spot market it is asked
     // without the permission sets of each symbol, which are most of the answer and are not read.
     private static readonly BinanceEndpoint SpotSymbols =
@@ -195,14 +202,28 @@ internal sealed class BinanceEndpoint
     /// </summary>
     public static readonly BinanceEndpoint SpotFeed = new(Market.Spot, "ws-api/v3", BinanceLimit.Spot, weight: 4, reportsUsage: false);
 
+    /// <summary>
+    /// What a connection to the market streams of the Spot market costs of the limit on
+    /// requests: nothing. Binance limits how many connections an address opens, 300 in five
+    /// minutes, and documents no request weight for one. It is no call of <see cref="BinanceCall"/>:
+    /// <see cref="BinanceMarketStreams"/> opens the connection, and asks the limiter with this,
+    /// so that none is opened while Binance has signalled that it has had too many (FR-BIN-4).
+    /// </summary>
+    public static readonly BinanceEndpoint SpotStreams = new(Market.Spot, "stream", BinanceLimit.Spot, weight: 0, reportsUsage: false);
+
+    /// <summary>The same of the Futures market, whose documentation names no limit on connections.</summary>
+    public static readonly BinanceEndpoint FuturesStreams =
+        new(Market.Futures, "stream", BinanceLimit.Futures, weight: 0, reportsUsage: false);
+
     /// <summary>Every call, which is how the limiter knows the heaviest of each limit.</summary>
     public static readonly IReadOnlyList<BinanceEndpoint> All =
     [
         SpotTime, FuturesTime, KeyPermissions, SpotAccount, FuturesAccountSettings, FuturesBalances, FuturesPositions, FuturesFunding,
-        SpotCandles, FuturesCandles, SpotPrice, FuturesPrice, SpotSymbols, FuturesSymbols, FuturesMarkPrice, FuturesOpenInterest,
+        SpotCandles, FuturesCandles, SpotPrice, FuturesPrice, SpotTicker, FuturesTicker, SpotSymbols, FuturesSymbols,
+        FuturesMarkPrice, FuturesOpenInterest,
         SpotOrder, SpotOrderStatus, SpotOrderCancel, SpotTrades, SpotPair, SpotPairCancel,
         FuturesOrder, FuturesOrderStatus, FuturesOrderCancel, FuturesStop, FuturesStopStatus, FuturesStopCancel, FuturesTrades,
-        FuturesMarginType, FuturesLeverage, FuturesFeedStart, FuturesFeedKeep, SpotFeed,
+        FuturesMarginType, FuturesLeverage, FuturesFeedStart, FuturesFeedKeep, SpotFeed, SpotStreams, FuturesStreams,
     ];
 
     /// <summary>The clock of a market.</summary>
@@ -226,25 +247,42 @@ internal sealed class BinanceEndpoint
             _ => throw new ArgumentOutOfRangeException(nameof(market), market, null),
         };
 
-        // The length of a candle, by the name that Binance gives it.
-        var length = interval switch
-        {
-            CandleInterval.FifteenMinutes => "15m",
-            CandleInterval.OneHour => "1h",
-            CandleInterval.FourHours => "4h",
-            CandleInterval.OneDay => "1d",
-            CandleInterval.OneWeek => "1w",
-            _ => throw new ArgumentOutOfRangeException(nameof(interval), interval, null),
-        };
-
-        return candles.With(("symbol", symbol), ("interval", length), ("limit", CandleRows.ToString(CultureInfo.InvariantCulture)));
+        return candles.With(
+            ("symbol", symbol), ("interval", IntervalName(interval)), ("limit", CandleRows.ToString(CultureInfo.InvariantCulture)));
     }
+
+    /// <summary>The length of a candle, by the name that Binance gives it, in a call and in the name of a stream.</summary>
+    public static string IntervalName(CandleInterval interval) => interval switch
+    {
+        CandleInterval.FifteenMinutes => "15m",
+        CandleInterval.OneHour => "1h",
+        CandleInterval.FourHours => "4h",
+        CandleInterval.OneDay => "1d",
+        CandleInterval.OneWeek => "1w",
+        _ => throw new ArgumentOutOfRangeException(nameof(interval), interval, null),
+    };
 
     /// <summary>The price that a symbol last traded at on a market.</summary>
     public static BinanceEndpoint PriceOf(Market market, string symbol) => market switch
     {
         Market.Spot => SpotPrice.With(("symbol", symbol)),
         Market.Futures => FuturesPrice.With(("symbol", symbol)),
+        _ => throw new ArgumentOutOfRangeException(nameof(market), market, null),
+    };
+
+    /// <summary>The statistics of a symbol on a market over the last 24 hours.</summary>
+    public static BinanceEndpoint TickerOf(Market market, string symbol) => market switch
+    {
+        Market.Spot => SpotTicker.With(("symbol", symbol)),
+        Market.Futures => FuturesTicker.With(("symbol", symbol)),
+        _ => throw new ArgumentOutOfRangeException(nameof(market), market, null),
+    };
+
+    /// <summary>What a connection to the market streams of a market costs of the limit on requests.</summary>
+    public static BinanceEndpoint StreamsOf(Market market) => market switch
+    {
+        Market.Spot => SpotStreams,
+        Market.Futures => FuturesStreams,
         _ => throw new ArgumentOutOfRangeException(nameof(market), market, null),
     };
 

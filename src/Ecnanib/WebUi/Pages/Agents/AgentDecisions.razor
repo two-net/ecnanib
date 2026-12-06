@@ -1,106 +1,155 @@
 @using Ecnanib.DecisionEngine
+@using Ecnanib.RiskGuard
+@using Ecnanib.Shared
 
 @*
-    The decision timeline of an agent, on its screen (FR-RPT-2): its latest cycles, the latest
-    first, each with every role's output and the Risk Guard result. A decision says the close of
-    the candle that its cycle was for, the mode that the agent was in then (FR-BIN-11), as a
-    word, for the page has the one badge of its agent (FR-UI-3), and how the cycle ended. Under
-    it stands each call of a role with the model that was called, how the
-    call ended, and what the model answered, field by field, then each check of the Risk Guard
-    with its verdict and the outcome of every rule (FR-RSK-9), and then the orders that the
-    cycle placed, each as it is now, or why it placed none. Everything is explained in plain
-    language, and an outcome is said as words (NFR-USA-2). Each decision leads to the timeline
-    of its cycle, which has the rest of its record: the summary of its data package, and the
-    usage and the prompt templates of each call (FR-CYC-10). A cycle that its user ran as a test
-    is not among the decisions: the list of the cycles has it. What a model wrote is written as
-    text, like everything else on a page (NFR-SEC-4). The texts are in AgentReportPages,
-    CyclePages, and RiskCheckPages. See docs/agent-screen.md.
+    The latest decisions of an agent's team on its screen, each with what every role answered
+    and what the Risk Guard came to (FR-RPT-2, FR-CYC-10). A decision is one line that opens:
+    when its candle closed, how it ended, why, in a line, and how many rules of the Risk Guard
+    held. Opened, it shows each call of a role with its model, what the call came to, and its
+    answer; then each check of the Risk Guard with its rules, and the orders, each as it is
+    now. The whole record of a cycle is its timeline, which a decision leads to. A cycle that
+    its user ran as a test says so, and places no order (FR-CYC-12).
+
+    What a model answered is written as text, like everything else on a page (NFR-SEC-4). How a
+    decision ended is said in words, and a rule that held and one that did not are told apart
+    by their mark and by words that a screen reader reads (FR-THM-5). A decision that is open
+    stays open when the page is written again: see shell.js. Its texts are in TerminalPages,
+    CyclePages, and RiskCheckPages.
 *@
 
-<section class="agent-decisions" aria-labelledby="decisions-heading">
-    <h2 id="decisions-heading">@AgentReportPages.DecisionsHeading</h2>
+@if (Decisions.Count == 0)
+{
+    <div class="empty">@TerminalPages.NoDecisions</div>
+}
 
-    @if (Decisions.Count == 0)
-    {
-        <p>@AgentReportPages.NoDecisions</p>
-    }
-    else
-    {
-        <p>@AgentReportPages.DecisionsExplained</p>
+@foreach (var cycle in Decisions)
+{
+    var held = cycle.Checks.SelectMany(check => check.Rules).Count(rule => rule.Outcome == RuleOutcome.Passed);
+    var rules = cycle.Checks.Sum(check => check.Rules.Count);
+    var findings = CycleFindings.Of(cycle);
 
-        @foreach (var cycle in Decisions)
-        {
-            <article class="decision" aria-labelledby="@AgentReportPages.Id(cycle, "heading")" data-key="@cycle.Id">
-                <h3 id="@AgentReportPages.Id(cycle, "heading")">@AgentReportPages.DecisionOf(cycle, Times)</h3>
+    @* Its key, for what moves: a decision that enters. Its id keeps it open across a refresh. *@
+    <details class="dec" id="@($"dec-{cycle.Id}")" data-key="@cycle.Id">
+        <summary>
+            <span class="t">@Times.Short(cycle.ClosedAt, Timeframe)</span>
+            <span class="@CyclePages.ChipClassOf(cycle.Outcome)">@CyclePages.Describe(cycle.Outcome)</span>
 
-                <p>
-                    @AgentReportPages.InMode(cycle.Mode). @CyclePages.OutcomeLabel
-                    <strong class="cycle-outcome cycle-@(cycle.Outcome.ToString().ToLowerInvariant())">@CyclePages.Describe(cycle.Outcome)</strong>.
-                    @CyclePages.Explain(cycle.Outcome, cycle.Kind)
-                </p>
+            <span class="d">
+                @* A decision that was made in the other mode than the agent is in now says so, as
+                   its trades and the changes of its state do (FR-BIN-11). A blank follows each
+                   mark, so that the line reads as words where no mark is seen. *@
+                @if (cycle.Mode != Mode)
+                {
+                    <ModeBadge Mode="@cycle.Mode" />@Blank
+                }
 
+                @if (cycle.Kind == CycleKind.Test)
+                {
+                    <span class="chip">@TerminalPages.Test</span>@Blank
+                }
+
+                @Why(cycle, findings)
+            </span>
+
+            <span class="fine nw">@(rules > 0 ? TerminalPages.RulesHeld(held, rules) : string.Empty)</span>
+        </summary>
+
+        <div class="dec-b">
+            <div class="rcards">
                 @foreach (var call in cycle.Calls)
                 {
-                    <h4>@CyclePages.Title(call)</h4>
+                    <div class="rcard">
+                        <h3>
+                            @if (Providers.TryGetValue(call.ProviderName, out var provider))
+                            {
+                                <ProviderChip Provider="@provider" Model="@AgentPages.NameOf(call.ModelIdentifier, call.ModelName)" Small="true" />
+                            }
 
-                    <p>@AgentPages.Describe(call.Role).Job @CyclePages.CalledWith(call)</p>
+                            @CyclePages.Title(call)
+                        </h3>
 
-                    <RoleCallAnswer Call="@call" />
+                        <p class="fine">@CyclePages.CalledWith(call) @CyclePages.Usage(call)</p>
+
+                        <RoleCallAnswer Call="@call" />
+                    </div>
                 }
+            </div>
 
-                @foreach (var check in cycle.Checks)
-                {
-                    var heading = AgentReportPages.Id(cycle, $"check-{check.Sequence}-heading");
+            @foreach (var check in cycle.Checks)
+            {
+                var heading = $"dec-{cycle.Id}-check-{check.Sequence}";
 
-                    <h4 id="@heading">@CyclePages.CheckHeading(check.Action)</h4>
+                <div>
+                    <p class="fw-5 mb-6" id="@heading">@CyclePages.CheckHeading(check.Action): @RiskCheckPages.Describe(check.Verdict)</p>
 
-                    <p>
-                        <strong class="guard-verdict">@RiskCheckPages.Describe(check.Verdict)</strong>.
-                        @RiskCheckPages.Explain(check)
-                    </p>
+                    <RiskCheckRules Check="@check" LabelledBy="@heading" />
+                </div>
+            }
 
-                    @* Named by the decision and by the check, so the checks of two decisions are told apart (NFR-USA-1). *@
-                    <RiskCheckRules Check="@check" LabelledBy="@($"{AgentReportPages.Id(cycle, "heading")} {heading}")" />
-                }
+            @if (cycle.Orders.Count > 0)
+            {
+                <div>
+                    <p class="fw-5 mb-6">@TerminalPages.Orders</p>
 
-                @if (cycle.Orders.Count == 0)
-                {
-                    <p class="no-order">@CyclePages.NoOrder(cycle)</p>
-                }
-                else
-                {
-                    <h4>@AgentReportPages.OrdersHeading</h4>
-
-                    <ul class="decision-orders">
+                    <ul class="gl one">
                         @foreach (var order in cycle.Orders)
                         {
                             <li>
-                                <strong>@CyclePages.Describe(order.Purpose)</strong>. @CyclePages.Says(order)
-                                <span class="order-status">@CyclePages.Describe(order.Status)</span>, @CyclePages.AsItIsNow.
-                                @CyclePages.Became(order)
+                                @* The line says in words what has become of the order: the mark adds nothing to them. *@
+                                <RuleMark Holds="@CyclePages.MarkOf(order.Status)" />
+                                <div>@CyclePages.Describe(order.Purpose) <span>@CyclePages.Describe(order.Status), @CyclePages.AsItIsNow. @CyclePages.Says(order)</span></div>
                             </li>
                         }
                     </ul>
-                }
+                </div>
+            }
+            else if (cycle.Kind != CycleKind.Test)
+            {
+                <p class="fine">@CyclePages.NoOrder(cycle)</p>
+            }
 
-                <p><a href="@WebUiModule.AgentCyclePath(AgentId, cycle.Id)">@AgentReportPages.WholeRecord</a></p>
-            </article>
-        }
-    }
+            <p class="fine"><a href="@WebUiModule.AgentCyclePath(AgentId, cycle.Id)">@TerminalPages.WholeTimeline</a></p>
+        </div>
+    </details>
+}
 
-    <p>@AgentReportPages.EveryCycle <a href="@WebUiModule.AgentCyclesPath(AgentId)">@CyclePages.Link</a></p>
-</section>
+@* The whole records, of which these are the latest: every cycle of the agent, and every check of the Risk Guard. *@
+<div class="row fine pf">
+    <a href="@WebUiModule.AgentCyclesPath(AgentId)">@TerminalPages.EveryCycle</a>
+    <a href="@WebUiModule.AgentRiskChecksPath(AgentId)">@TerminalPages.RiskChecks</a>
+</div>
 
 @code {
     /// <summary>The times of the page: every time is written in its time zone (NFR-USA-3). See docs/times.md.</summary>
     [CascadingParameter]
     private PageTimes Times { get; set; } = PageTimes.Utc;
 
-    /// <summary>The agent whose decisions they are, which the links to its cycles name.</summary>
+    /// <summary>The agent.</summary>
     [Parameter, EditorRequired]
     public Guid AgentId { get; set; }
 
-    /// <summary>The latest cycles of the agent, each as a complete record, latest close first.</summary>
+    /// <summary>Its timeframe, which says how short the time of a candle is written.</summary>
+    [Parameter, EditorRequired]
+    public Timeframe Timeframe { get; set; }
+
+    /// <summary>The mode that the agent is in now: a decision that it made in the other one says its mode (FR-BIN-11).</summary>
+    [Parameter, EditorRequired]
+    public TradingMode Mode { get; set; }
+
+    // What stands between a mark of a decision and what follows it.
+    private const string Blank = " ";
+
+    /// <summary>The latest cycles of the agent, newest first, as complete records.</summary>
     [Parameter, EditorRequired]
     public IReadOnlyList<CycleRecord> Decisions { get; set; } = [];
+
+    /// <summary>The providers by the names that the records say, for the mark of a model.</summary>
+    [Parameter]
+    public IReadOnlyDictionary<string, AiProviderCode> Providers { get; set; } = new Dictionary<string, AiProviderCode>();
+
+    /// <summary>Why a cycle ended as it did, in a line: what the Strategist gave as its reason, or what was missing.</summary>
+    private static string Why(CycleRecord cycle, CycleFindings findings) =>
+        findings.Plan?.Rationale
+        ?? (cycle.NoEntry is { } none ? CyclePages.Explain(none) : string.Empty);
 }

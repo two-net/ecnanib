@@ -15,55 +15,69 @@
     <meta name="referrer" content="no-referrer" />
 </HeadContent>
 
-<h1>@RegistrationPages.VerifyTitle</h1>
+<PageHead Title="@RegistrationPages.VerifyTitle" />
 
-@if (_outcome is EmailVerificationOutcome.Verified)
-{
-    <p class="form-done" role="status">@RegistrationPages.Confirmed</p>
-    <p><a href="@SessionAuthentication.SignInPath">@AccountPages.SignInLink</a></p>
-}
-else if (_outcome is EmailVerificationOutcome.LinkNotValid || string.IsNullOrEmpty(Token))
-{
-    <p class="form-error" role="alert">@RegistrationPages.LinkNotValid((int)EmailVerification.LinkLifetime.TotalHours)</p>
-    <p><a href="/register">@RegistrationPages.RegisterAgain</a> @RegistrationPages.GetNewLink</p>
-}
-else
-{
-    <form method="post" @formname="verify-email" @onsubmit="ConfirmAsync">
-        <AntiforgeryToken />
+<section class="panel narrow">
+    @if (_outcome is EmailVerificationOutcome.Verified)
+    {
+        <div class="panel-b stack">
+            <p class="form-done" role="status">@RegistrationPages.Confirmed</p>
 
-        @if (_outcome is null)
-        {
-            <p>@RegistrationPages.ConfirmToFinish</p>
-        }
-        else
-        {
-            @* The link of an address that was registered again: whoever reads its mail chooses the password. *@
-            <p>@RegistrationPages.RegisteredAgain</p>
-
-            <div class="field">
-                <label for="password">@AccountPages.PasswordLabel</label>
-                @* The password is never written back into the page. *@
-                <input id="password" name="Password" type="password" autocomplete="new-password" required
-                       minlength="@PasswordRules.MinimumLength"
-                       aria-invalid="@PageFields.Invalid(PasswordRefused)"
-                       aria-describedby="@PageFields.DescribedBy(PageFields.ErrorOf("password", PasswordRefused), "password-hint")"
-                       autofocus="@PasswordRefused" />
-                <p id="password-hint" class="field-hint">@AccountPages.PasswordHint(PasswordRules.MinimumLength)</p>
-                @if (_outcome is EmailVerificationOutcome.PasswordTooShort)
-                {
-                    <p id="password-error" class="field-error">@AccountPages.PasswordTooShort(PasswordRules.MinimumLength)</p>
-                }
-                @if (_outcome is EmailVerificationOutcome.PasswordTooLong)
-                {
-                    <p id="password-error" class="field-error">@AccountPages.PasswordTooLong(PasswordRules.MaximumLength)</p>
-                }
+            <div class="row jc-e">
+                <a class="btn btn-primary" href="@SessionAuthentication.SignInPath">@AccountPages.SignInLink</a>
             </div>
-        }
+        </div>
+    }
+    else if (_outcome is EmailVerificationOutcome.LinkNotValid || string.IsNullOrEmpty(Token))
+    {
+        <div class="panel-b stack">
+            <p class="form-error" role="alert">@RegistrationPages.LinkNotValid((int)EmailVerification.LinkLifetime.TotalHours)</p>
 
-        <button type="submit">@RegistrationPages.Confirm</button>
-    </form>
-}
+            <div class="row jc-e">
+                <a class="btn" href="/register">@RegistrationPages.RegisterAgain</a>
+            </div>
+        </div>
+    }
+    else
+    {
+        <form class="panel-b stack" method="post" @formname="verify-email" @onsubmit="ConfirmAsync">
+            <AntiforgeryToken />
+
+            @if (_outcome is null)
+            {
+                <p>@RegistrationPages.ConfirmToFinish</p>
+            }
+            else
+            {
+                @* The link of an address that was registered again: whoever reads its mail chooses the password. *@
+                <p>@RegistrationPages.RegisteredAgain</p>
+
+                <div class="fld">
+                    <label for="password">@AccountPages.PasswordLabel</label>
+                    @* The password is never written back into the page. *@
+                    <input class="in" id="password" name="Password" type="password" autocomplete="new-password" required
+                           minlength="@PasswordRules.MinimumLength"
+                           aria-invalid="@PageFields.Invalid(PasswordRefused)"
+                           aria-describedby="@PageFields.DescribedBy(PageFields.ErrorOf("password", PasswordRefused), "password-hint")"
+                           autofocus="@PasswordRefused" />
+                    <span class="hint" id="password-hint">@AccountPages.PasswordHint(PasswordRules.MinimumLength)</span>
+                    @if (_outcome is EmailVerificationOutcome.PasswordTooShort)
+                    {
+                        <p id="password-error" class="field-error">@AccountPages.PasswordTooShort(PasswordRules.MinimumLength)</p>
+                    }
+                    @if (_outcome is EmailVerificationOutcome.PasswordTooLong)
+                    {
+                        <p id="password-error" class="field-error">@AccountPages.PasswordTooLong(PasswordRules.MaximumLength)</p>
+                    }
+                </div>
+            }
+
+            <div class="row jc-e">
+                <button class="btn btn-primary" type="submit">@RegistrationPages.Confirm</button>
+            </div>
+        </form>
+    }
+</section>
 
 @code {
     private EmailVerificationOutcome? _outcome;

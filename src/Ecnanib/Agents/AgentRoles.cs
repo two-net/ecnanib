@@ -177,7 +177,8 @@ internal sealed record RoleChoice(Role Role, Guid ModelId);
 /// when the agent is started or resumed.
 /// </para>
 /// </remarks>
-internal sealed class AgentRoles(IKeyModels keyModels, ICatalogModels catalog, IRoleStrengths strengths, TradingSettings trading)
+internal sealed class AgentRoles(
+    IKeyModels keyModels, ICatalogModels catalog, IRoleStrengths strengths, IBoardStrengths boardStrengths, TradingSettings trading)
 {
     /// <summary>What a user can give the roles of an agent, and what each role has by default.</summary>
     public async Task<RoleChoices> ChoicesAsync(Guid userId, CancellationToken cancellationToken)
@@ -200,22 +201,43 @@ internal sealed class AgentRoles(IKeyModels keyModels, ICatalogModels catalog, I
     }
 
     /// <summary>
-    /// The models that have a strength score in each role on a market and a timeframe, from
-    /// what the agents of one user did, strongest first, with which of them the user can give a
-    /// role now (FR-TEAM-4). Experience says the scores of each mode, and
-    /// <see cref="RoleRecommendations.Of"/> which mode each model is gone by (FR-EXP-9).
+    /// The models that have a strength score in each role on a market and a timeframe,
+    /// strongest first, with which of them the user can give a role now (FR-TEAM-4): from what
+    /// the agents of one user did, or from the platform-wide board. Experience says the scores
+    /// of each mode, and <see cref="RoleRecommendations.Of"/> which mode each model is gone by
+    /// (FR-EXP-9).
     /// </summary>
     /// <remarks>
-    /// Every sample counts, however old: a recommendation has no period. Nothing of what the
-    /// agents of anyone else did is in it (NFR-SEC-3). It only reads, and asks no provider.
+    /// <para>
+    /// Every sample counts, however old: a recommendation has no period. It only reads, and asks
+    /// no provider.
+    /// </para>
+    /// <para>
+    /// <b>In the scope of the user, nothing of what the agents of anyone else did is in it</b>
+    /// (NFR-SEC-3). In the scope of the platform, the scores are those of the board, which says
+    /// one only where enough users and samples contribute, and nothing of one user (FR-EXP-10).
+    /// The rule that reads them is the same, and so is which models the user can be given: those
+    /// that their own key can use.
+    /// </para>
     /// </remarks>
     public async Task<RoleRecommendations> RecommendationsAsync(
-        Guid userId, Market market, Timeframe timeframe, CancellationToken cancellationToken)
+        Guid userId, Market market, Timeframe timeframe, StrengthScope scope, CancellationToken cancellationToken)
     {
         var slices = new TrackRecordFilter(Role: null, market, timeframe, Mode: null, TrackPeriod.AllTime);
 
-        var live = await strengths.OfUserAsync(userId, slices, TradingMode.Live, cancellationToken);
-        var demo = await strengths.OfUserAsync(userId, slices, TradingMode.Demo, cancellationToken);
+        var (live, demo) = scope switch
+        {
+            StrengthScope.Own => (
+                await strengths.OfUserAsync(userId, slices, TradingMode.Live, cancellationToken),
+                await strengths.OfUserAsync(userId, slices, TradingMode.Demo, cancellationToken)),
+
+            // The board takes no user: its scores are the same for everyone who asks.
+            StrengthScope.Platform => (
+                await boardStrengths.OfEveryoneAsync(slices, TradingMode.Live, cancellationToken),
+                await boardStrengths.OfEveryoneAsync(slices, TradingMode.Demo, cancellationToken)),
+
+            _ => throw new ArgumentOutOfRangeException(nameof(scope), scope, "There is no such scope of strength scores."),
+        };
 
         var selectable = (await keyModels.SelectableAsync(userId, cancellationToken))
             .SelectMany(provider => provider.Models)

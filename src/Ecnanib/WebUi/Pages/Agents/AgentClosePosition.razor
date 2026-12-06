@@ -9,53 +9,65 @@
 @*
     Rendered on the server for each request, and never interactive. The page closes the open
     position of an agent of the user, at market, in whatever state the agent is: the control is
-    there at all times for an agent that has a position (FR-AGT-12). The page asks once more,
-    because a close cannot be undone. Agents places no order: ClosePositionAsync records the
-    request and asks whatever keeps positions. The form is on the page whenever one is posted,
-    whatever the agent holds by then: a form that is sent twice finds no position the second time.
-    Its texts are in AgentStatePages and AgentPages.
+    there at all times for an agent that has a position (FR-AGT-12). The page asks once more, as
+    a dialog, because a close cannot be undone: see DialogPage. Agents places no order:
+    ClosePositionAsync records the request and asks whatever keeps positions. The form is on the
+    page whenever one is posted, whatever the agent holds by then: a form that is sent twice
+    finds no position the second time. The badge of the mode is under the heading, and what
+    acts on Live says so (FR-UI-3). Its texts are in AgentStatePages and AgentPages.
 *@
 
 @if (_agent is not null)
 {
-    <PageTitle>@AgentStatePages.ClosePositionTitle(_agent.Name)</PageTitle>
+    <PageTitle>@AgentStatePages.ClosePositionTitle</PageTitle>
 
-    <h1>@AgentStatePages.ClosePositionTitle(_agent.Name)</h1>
-
-    <p>@AgentPages.ModeLabel <ModeBadge Mode="@_agent.Mode" /> @AgentPages.TradesIn(_agent.Mode)</p>
-
-    @if (_notClosed is not null)
-    {
-        <p class="form-error" role="alert">@_notClosed</p>
-    }
-
-    @if (_closed)
-    {
-        <p class="form-done" role="status">@AgentStatePages.Closed(_agent.State)</p>
-    }
-    else if (_showForm)
-    {
-        <p>@AgentStatePages.CloseExplained</p>
-
-        <p>@AgentStatePages.StateStays <strong>@AgentPages.Describe(_agent.State)</strong>. @AgentPages.Explain(_agent.State)</p>
-
-        @if (_agent.Mode == TradingMode.Live)
-        {
-            <p><strong>@AgentPages.ActsOnLive</strong></p>
-        }
-
+    <DialogPage Title="@AgentStatePages.ClosePositionTitle">
         <form method="post" @formname="@AgentPages.ClosePositionForm" @onsubmit="CloseAsync">
             <AntiforgeryToken />
 
-            <button type="submit">@AgentPages.ClosePositionNow</button>
-        </form>
-    }
-    else if (_notClosed is null)
-    {
-        <p role="status">@AgentPages.NothingOpen</p>
-    }
+            <div class="modal-b">
+                @* The heading does not name the agent, so the line of its mode does, whatever else the page says. *@
+                <p>@AgentPages.ModeLabel <ModeBadge Mode="@_agent.Mode" /> @AgentStatePages.TradesIn(_agent.Name, _agent.Mode)</p>
 
-    <p><a href="@WebUiModule.AgentStatePath(_agent.Id)">@(_showForm && !_closed ? AgentStatePages.KeepPositionLink : AgentPages.StateLink)</a></p>
+                @if (_notClosed is not null)
+                {
+                    <p class="form-error" role="alert">@_notClosed</p>
+                }
+
+                @if (_closed)
+                {
+                    <p class="form-done" role="status">@AgentStatePages.Closed(_agent.State)</p>
+                }
+                else if (_showForm)
+                {
+                    <p>@AgentStatePages.CloseExplainedBefore <strong>@_agent.Name</strong> @AgentStatePages.CloseExplainedAfter</p>
+
+                    <p>@AgentStatePages.StateStays <strong>@AgentPages.Describe(_agent.State)</strong>. @AgentPages.Explain(_agent.State)</p>
+
+                    @if (_agent.Mode == TradingMode.Live)
+                    {
+                        <p><strong>@AgentPages.ActsOnLive</strong></p>
+                    }
+                }
+                else if (_notClosed is null)
+                {
+                    <p role="status">@AgentPages.NothingOpen</p>
+                }
+            </div>
+
+            <div class="modal-f">
+                @if (_showForm && !_closed)
+                {
+                    <a class="btn" href="@WebUiModule.AgentStatePath(_agent.Id)" data-close>@AgentStatePages.Cancel</a>
+                    <button class="btn btn-primary" type="submit">@AgentStatePages.ClosePosition</button>
+                }
+                else
+                {
+                    <a class="btn" href="@WebUiModule.AgentStatePath(_agent.Id)" data-close>@AgentStatePages.BackToAgent</a>
+                }
+            </div>
+        </form>
+    </DialogPage>
 }
 
 @code {

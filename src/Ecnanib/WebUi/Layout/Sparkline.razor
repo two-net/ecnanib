@@ -1,0 +1,82 @@
+@using System.Globalization
+
+@*
+    A small line that shows where a figure has been going: the equity of an agent on its card,
+    with a dot at where it stands now, and the price of a pair in the list of the markets, in
+    the colour of a rise or of a fall. The server draws it, from the figures that the page read,
+    so it is on a page whose scripts have not run. It is named in words, which say what the
+    line shows and, for a price, which way it went (NFR-USA-1, FR-THM-5).
+*@
+
+@if (_path is not null)
+{
+    @if (Price)
+    {
+        <svg class="mk-sp" viewBox="0 0 96 28" role="img" aria-label="@Label">
+            <path d="@_path" fill="none" stroke="@(_rises ? "var(--good)" : "var(--bad)")" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+        </svg>
+    }
+    else
+    {
+        <svg class="spark" viewBox="0 0 112 36" role="img" aria-label="@Label">
+            <path d="@_path" fill="none" stroke="var(--muted)" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+            <circle cx="104" cy="@_end" r="3.5" fill="var(--accent-fill)" stroke="var(--surface)" stroke-width="2" />
+        </svg>
+    }
+}
+
+@code {
+    private string? _path;
+    private string _end = "0";
+    private bool _rises;
+
+    /// <summary>The figures, oldest first. Fewer than one draws nothing.</summary>
+    [Parameter, EditorRequired]
+    public IReadOnlyList<decimal> Values { get; set; } = [];
+
+    /// <summary>What the line shows, in words.</summary>
+    [Parameter, EditorRequired]
+    public string Label { get; set; } = string.Empty;
+
+    /// <summary>Whether the line is of a price, which is drawn smaller and in the colour of where it went.</summary>
+    [Parameter]
+    public bool Price { get; set; }
+
+    /// <summary>Whether a line of prices went up from its first figure to its last, as its colour says.</summary>
+    public static bool Rises(IReadOnlyList<decimal> values) => values.Count > 0 && values[^1] >= values[0];
+
+    protected override void OnParametersSet()
+    {
+        _path = null;
+
+        if (Values.Count == 0)
+        {
+            return;
+        }
+
+        // A line needs two points: one figure is drawn as a level.
+        var values = Values.Count == 1 ? [Values[0], Values[0]] : Values;
+
+        var (width, height, left, across, top, tall) = Price ? (96m, 28m, 2m, 4m, 2m, 4m) : (112m, 36m, 4m, 12m, 3m, 6m);
+        var low = values.Min();
+        var high = values.Max();
+        var pad = (high - low) * (Price ? 0.12m : 0.15m);
+
+        if (pad == 0m)
+        {
+            pad = 1m;
+        }
+
+        low -= pad;
+        high += pad;
+
+        string Y(decimal value) => One(top + (high - value) / (high - low) * (height - tall));
+
+        _path = string.Concat(values.Select((value, index) =>
+            (index == 0 ? "M" : "L") + One(left + index * (width - across) / (values.Count - 1)) + " " + Y(value)));
+        _end = Y(values[^1]);
+        _rises = Rises(values);
+    }
+
+    private static string One(decimal value) => value.ToString("0.0", CultureInfo.InvariantCulture);
+}

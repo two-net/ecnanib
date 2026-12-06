@@ -1,106 +1,342 @@
 @attribute [Route(WebUiModule.CatalogPath)]
 @attribute [Authorize]
+@using Ecnanib.Accounts
+@using Ecnanib.Agents
 @using Ecnanib.Catalog
-@using Ecnanib.WebUi.Pages.Experience
+@using Ecnanib.Credentials
+@using Ecnanib.Platform.LiveUpdates
+@using Ecnanib.Platform.Settings
+@using Ecnanib.Shared
+@using Ecnanib.WebUi.Pages.Operator
 @inject ICatalogModels Models
+@inject ICatalogSync Syncs
+@inject IOperatorCatalogSync Operators
+@inject IStoredAgents Agents
+@inject CatalogSyncSettings Settings
+@inject ILiveSignals Live
+@inject TimeProvider Time
+@inject NavigationManager Navigation
 
 @*
-    Rendered on the server for each request, and never interactive. The page lists the catalog
-    by provider: each model with whether its provider still offers it and with what the provider
-    says about it, and each provider with when its catalog was last synced (FR-CAT-10). What a
-    provider does not say is written as unknown, and is never guessed or left blank (FR-CAT-4).
-    The catalog is the same for every user, so nothing here is asked for by owner. What a
-    provider wrote is written as text, like everything else on a page. Its texts are in
-    CatalogPages.
+    The screen of the catalog (FR-CAT-10, FR-UI-2). Rendered on the server for each request. It
+    lists the catalog by provider, a panel for each: every model with its name, which leads to
+    its experience record, its identifier, what its provider says about it, and whether the
+    provider still offers it. What a provider does not say is written as not reported, and is
+    never guessed or left out (FR-CAT-4). Under the panels it lists the latest syncs, one row
+    for the providers that were synced together, with how the sync of each ended (FR-CAT-7).
+
+    The catalog is the same for every user, so nothing of it is asked for by owner. One thing
+    on the screen is of the user who reads it: under a model, how many of their own agents give
+    a role to it, which is asked for by owner (NFR-SEC-3). What a provider wrote is written as
+    text, like everything else on a page.
+
+    An operator has the button that has the catalog synced now (FR-CAT-2, FR-OPS-4): a form of
+    this page, which no other user is shown, so the form that another user posts is the form of
+    no page. What starts the sync asks again whether the user of its request is an operator,
+    and records that the sync was asked for (FR-OPS-5). It does not wait for the sync: the
+    screen asks for itself again, and says what came of the request in a notice.
+
+    While a sync is under way, on demand or on the schedule, the screen says where each provider
+    stands, dims the models of the one that is being synced, and asks for itself again every few
+    seconds: no row of a user says how far a sync has come. At any other time it follows
+    nothing. Its texts are in CatalogPages, and what a sync came to is worded as the operator
+    status screen words it, in OperatorStatusPages.
 *@
 
 <PageTitle>@Screens.Catalog.Name</PageTitle>
 
-<h1>@Screens.Catalog.Name</h1>
+<AuthorizeView Policy="@OperatorAccess.Policy">
+    <Authorized>
+        <PageHead Title="@Screens.Catalog.Name" Sub="@CatalogPages.Explained">
+            <form method="post" @formname="@CatalogPages.SyncForm" @onsubmit="SyncAsync">
+                <AntiforgeryToken />
 
-<p>@CatalogPages.Explained</p>
+                <button class="btn btn-primary" type="submit" disabled="@(_underWay is not null)"><Icon Of="IconName.Sync" /><span>@(_underWay is null ? CatalogPages.SyncNow : CatalogPages.Syncing)</span></button>
+            </form>
+        </PageHead>
+    </Authorized>
+    <NotAuthorized>
+        <PageHead Title="@Screens.Catalog.Name" Sub="@CatalogPages.Explained" />
+    </NotAuthorized>
+</AuthorizeView>
 
-<p>@CatalogPages.SelectableExplained</p>
+<p class="fine mb-12">@CatalogPages.LastSync(_history.FirstOrDefault()?.StartedAt, Times) @CatalogPages.Scheduled(Settings.IntervalHours, _status.Count(provider => provider.HasCatalogKey), _status.Count)</p>
 
-@foreach (var provider in _catalog)
-{
-    var heading = $"catalog-{provider.Provider.Value}";
+<div class="grid-2">
+    @foreach (var provider in _catalog)
+    {
+        var heading = CatalogPages.HeadingId(provider.Provider);
+        var state = StateOf(provider.Provider);
 
-    <section class="catalog-provider">
-        <h2 id="@heading">@provider.ProviderName</h2>
+        <section class="panel" data-prov="@provider.Provider.Value">
+            <div class="panel-h">
+                <div class="row nw">
+                    <span class="@ProviderMarks.ClassOf(small: false)" data-p="@provider.Provider.Value" aria-hidden="true">@ProviderMarks.LettersOf(provider.Provider)</span>
+                    <h2 id="@heading">@provider.ProviderName</h2>
+                </div>
 
-        <p>@CatalogPages.Synced(provider, Times)</p>
+                @* Where the sync of the provider stands, while one is under way. At any other time, only that its latest sync failed. *@
+                @switch (state)
+                {
+                    case ProviderSyncState.Syncing:
+                        <span class="row fine nw"><span class="spin" aria-hidden="true"></span>@CatalogPages.StateOf(ProviderSyncState.Syncing)</span>
+                        break;
 
-        @if (CatalogPages.SyncFailed(provider, Times) is { } failed)
-        {
-            <p role="note">@failed</p>
-        }
+                    case ProviderSyncState.Succeeded:
+                        <span class="chip good"><Icon Of="IconName.Check" />@CatalogPages.StateOf(ProviderSyncState.Succeeded)</span>
+                        break;
 
-        @if (provider.Models.Count == 0)
-        {
-            <p>@CatalogPages.NoModels(provider.ProviderName)</p>
-        }
-        else
-        {
-            @* The table is wider than a narrow screen, so it scrolls by itself, also by keyboard. *@
-            <div class="catalog-models" role="region" aria-labelledby="@heading" tabindex="0">
-                <table>
-                    <caption>@CatalogPages.ModelsCaption(provider.ProviderName)</caption>
-                    <thead>
-                        <tr>
-                            <th scope="col">@CatalogPages.NameHeading</th>
-                            <th scope="col">@CatalogPages.IdentifierHeading</th>
-                            <th scope="col">@CatalogPages.StatusHeading</th>
-                            <th scope="col">@CatalogPages.ForAgentsHeading</th>
-                            <th scope="col">@CatalogPages.LiveSearchHeading</th>
-                            <th scope="col">@CatalogPages.ContextHeading</th>
-                            <th scope="col">@CatalogPages.OutputHeading</th>
-                            <th scope="col">@CatalogPages.ReleasedHeading</th>
-                            <th scope="col">@CatalogPages.DeprecatedHeading</th>
-                            <th scope="col">@CatalogPages.RetiresHeading</th>
-                            <th scope="col">@CatalogPages.ExperienceHeading</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        @foreach (var model in provider.Models)
-                        {
-                            <tr>
-                                <th scope="row">@(model.DisplayName ?? CatalogPages.Unknown)</th>
-                                <td><code>@model.Identifier</code></td>
-                                <td>@CatalogPages.Status(model, Times)</td>
-                                <td>@CatalogPages.YesOrNo(model.Selectable)</td>
-                                <td>@CatalogPages.YesOrNo(model.LiveSearch)</td>
-                                <td>@CatalogPages.Tokens(model.ContextTokens)</td>
-                                <td>@CatalogPages.Tokens(model.OutputTokens)</td>
-                                <td>@CatalogPages.Day(model.ReleasedAt)</td>
-                                <td>@CatalogPages.Day(model.DeprecatedAt)</td>
-                                <td>@CatalogPages.Day(model.RetiresAt)</td>
-                                @* Named after the model, so that each link says where it leads by itself. *@
-                                <td><a href="@WebUiModule.ModelExperiencePath(model.Id)">@ExperiencePages.TitleOf(CatalogPages.NameOf(model))</a></td>
-                            </tr>
-                        }
-                    </tbody>
-                </table>
+                    case ProviderSyncState.Failed:
+                        <span class="chip bad">@CatalogPages.StateOf(ProviderSyncState.Failed)</span>
+                        break;
+
+                    case { } other:
+                        <span class="fine">@CatalogPages.StateOf(other)</span>
+                        break;
+
+                    case null when provider.LastSyncFailedAt is not null:
+                        <span class="chip bad">@CatalogPages.SyncFailedMark</span>
+                        break;
+                }
             </div>
-        }
-    </section>
+
+            @if (provider.Models.Count == 0)
+            {
+                <div class="empty">@CatalogPages.NoModels(provider.ProviderName)</div>
+            }
+            else
+            {
+                <div class="@CatalogPages.RowsClassOf(state)" role="list" aria-labelledby="@heading">
+                    @foreach (var model in provider.Models)
+                    {
+                        var used = UsedBy(model);
+
+                        <div class="mrow" role="listitem">
+                            <div>
+                                @* Named after the model, so that each link says where it leads by itself. *@
+                                @if (CatalogPages.IsNew(model, _now))
+                                {
+                                    <div class="nm"><a href="@WebUiModule.ModelExperiencePath(model.Id)">@CatalogPages.NameOf(model)</a> <span class="chip acc">@CatalogPages.New</span></div>
+                                }
+                                else
+                                {
+                                    <div class="nm"><a href="@WebUiModule.ModelExperiencePath(model.Id)">@CatalogPages.NameOf(model)</a></div>
+                                }
+
+                                <code>@model.Identifier</code>
+                            </div>
+
+                            <div class="caps">
+                                <span class="chip">@CatalogPages.Context(model.ContextTokens)</span>
+                                <span class="@CatalogPages.CapClassOf(model.LiveSearch)">@CatalogPages.LiveSearch(model.LiveSearch)</span>
+                                <span class="@CatalogPages.CapClassOf(model.Selectable)">@CatalogPages.ForAgents(model.Selectable)</span>
+                            </div>
+
+                            <div class="ta-r">
+                                <span class="@CatalogPages.PillClassOf(model)"><i class="@CatalogPages.MarkClassOf(model)"></i>@CatalogPages.StatusName(model, Settings.MissedSyncsBeforeUnavailable)</span>
+
+                                <div class="fine mt-4">@(used > 0 ? CatalogPages.UsedBy(used) : CatalogPages.FirstSeen(model, Times))</div>
+
+                                @if (model.Status == AiModelStatus.Unavailable)
+                                {
+                                    <div class="fine">@CatalogPages.LastListed(model, Times)</div>
+                                }
+                            </div>
+
+                            <div class="fine span-all">@CatalogPages.Reported(model)</div>
+                        </div>
+                    }
+                </div>
+            }
+
+            @* When the list is of, and under it that a later sync failed: each on one line of the page, so that a blank stands between them. *@
+            @if (CatalogPages.SyncFailed(provider, Times) is { } failed)
+            {
+                <p class="fine pf">@CatalogPages.Synced(provider, Times) <span class="blk dn" role="note">@failed</span></p>
+            }
+            else
+            {
+                <p class="fine pf">@CatalogPages.Synced(provider, Times)</p>
+            }
+        </section>
+    }
+</div>
+
+<section class="panel mt-16">
+    <div class="panel-h">
+        <h2 id="@CatalogPages.RunsId">@CatalogPages.RunsHeading</h2>
+        <span class="fine">@CatalogPages.RunsExplained</span>
+    </div>
+
+    @if (_history.Count == 0)
+    {
+        <div class="empty">@CatalogPages.NoRuns</div>
+    }
+    else
+    {
+        @* A table that is wider than a narrow screen scrolls by itself, also by keyboard. *@
+        <div class="tblw" role="region" aria-labelledby="@CatalogPages.RunsId" tabindex="0">
+            <table class="tbl">
+                <caption class="visually-hidden">@CatalogPages.RunsCaption</caption>
+                <thead>
+                    <tr>
+                        <th scope="col">@CatalogPages.RunHeading</th>
+                        @foreach (var provider in _catalog)
+                        {
+                            <th scope="col">@provider.ProviderName</th>
+                        }
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var batch in _history)
+                    {
+                        <tr>
+                            <th scope="row">@CatalogPages.RunAt(batch.StartedAt, Times) <span class="fine blk">@CatalogPages.CauseOf(batch.Cause)</span></th>
+                            @foreach (var provider in _catalog)
+                            {
+                                var run = batch.Runs.FirstOrDefault(sync => sync.Provider == provider.Provider);
+
+                                <td class="@CatalogPages.RunClassOf(run)">
+                                    @* Why a sync failed is for an operator to read: it says how the key of the service stands. *@
+                                    <AuthorizeView Policy="@OperatorAccess.Policy">
+                                        <Authorized>@Came(batch, provider.Provider, run, withReason: true)</Authorized>
+                                        <NotAuthorized>@Came(batch, provider.Provider, run, withReason: false)</NotAuthorized>
+                                    </AuthorizeView>
+                                </td>
+                            }
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+</section>
+
+<p class="fine mt-10">@CatalogPages.UnavailableExplained(Settings.MissedSyncsBeforeUnavailable) @CatalogPages.SelectableExplained</p>
+
+@if (_underWay is not null)
+{
+    @* How far a sync has come is said by no row of a user: the page asks again by the clock, for as long as one is under way. *@
+    <LiveUpdates Follows="@Followed" Every="@Pace" Since="@_since" />
 }
 
 @code {
+    // The page asks for itself again on nothing of its user: the catalog is of the service.
+    private static readonly LiveSubject[] Followed = [];
+
+    // How often the page asks for itself again while a sync is under way.
+    private static readonly TimeSpan Pace = TimeSpan.FromSeconds(3);
+
     /// <summary>The times of the page: every time is written in its time zone (NFR-USA-3). See docs/times.md.</summary>
     [CascadingParameter]
     private PageTimes Times { get; set; } = PageTimes.Utc;
 
     private IReadOnlyList<ProviderCatalog> _catalog = [];
+    private IReadOnlyList<CatalogSyncBatch> _history = [];
+    private IReadOnlyList<ProviderSyncStatus> _status = [];
+    private IReadOnlyList<AgentView> _agents = [];
+
+    // The sync that this instance runs now with the keys of the service, or nothing.
+    private CatalogSyncProgress? _underWay;
+    private DateTimeOffset _now;
+    private long _since;
 
     [CascadingParameter]
     private HttpContext? HttpContext { get; set; }
 
     protected override async Task OnInitializedAsync()
     {
-        if (HttpContext is { } request)
+        if (HttpContext is not { } request)
         {
-            _catalog = await Models.ListAsync(request.RequestAborted);
+            return;
         }
+
+        var cancellationToken = request.RequestAborted;
+
+        // Before the page reads: what changes from here on is what the page may not show.
+        _since = Live.Mark();
+        _now = Time.GetUtcNow();
+
+        // Read before the catalog: a sync that ends in between is still followed, and the page
+        // that asks again finds what it stored. Read after, the page would follow nothing and
+        // show the catalog of before.
+        _underWay = Syncs.UnderWay();
+
+        // The catalog and its syncs are of the service, and the same for every user.
+        _catalog = await Models.ListAsync(cancellationToken);
+        _history = await Syncs.HistoryAsync(CatalogPages.Runs, cancellationToken);
+        _status = await Syncs.StatusAsync(cancellationToken);
+
+        // The agents of the user of the session, and of no other: a model says how many of them use it.
+        _agents = (await Agents.ListAsync(request)).Agents;
     }
+
+    private async Task SyncAsync()
+    {
+        if (HttpContext is not { } request)
+        {
+            return;
+        }
+
+        // What starts the sync asks again whether the user of the request is an operator, and
+        // records that the sync was asked for. It answers at once, with the batch that began.
+        if (await Operators.StartAsync(request) is not null)
+        {
+            Flash.Say(request, Tone.Info, CatalogPages.SyncStarted, CatalogPages.SyncStartedSays);
+        }
+        else if (_status.Any(provider => provider.HasCatalogKey))
+        {
+            // There is something to sync, so nothing was started because a sync is under way.
+            Flash.Say(request, Tone.Warning, CatalogPages.SyncUnderWay, CatalogPages.SyncUnderWaySays);
+        }
+        else
+        {
+            Flash.Say(request, Tone.Warning, CatalogPages.NothingToSync, CatalogPages.NothingToSyncSays);
+        }
+
+        // The page as it is now, by a request that changes nothing: a reload of it asks for no
+        // sync again.
+        Navigation.NavigateTo(WebUiModule.CatalogPath);
+    }
+
+    /// <summary>
+    /// Where the sync of a provider stands, while one is under way. A sync that was recorded
+    /// by the time the page read the syncs is over, whatever was said of it a moment before:
+    /// the name of the provider and the row of the sync then say the same.
+    /// </summary>
+    private ProviderSyncState? StateOf(AiProviderCode provider)
+    {
+        if (_underWay is not { } underWay)
+        {
+            return null;
+        }
+
+        var ended = _history.FirstOrDefault(batch => batch.Id == underWay.BatchId)?.Runs.FirstOrDefault(run => run.Provider == provider);
+
+        return ended switch
+        {
+            { Result: CatalogSyncResult.Succeeded } => ProviderSyncState.Succeeded,
+            not null => ProviderSyncState.Failed,
+            null => underWay.Providers.FirstOrDefault(progress => progress.Provider == provider)?.State,
+        };
+    }
+
+    /// <summary>How many agents of the user give a role to a model.</summary>
+    private int UsedBy(CatalogModel model) => _agents.Count(agent => agent.Roles.Any(role => role.ModelId == model.Id));
+
+    /// <summary>
+    /// What the sync of a provider came to in a batch, as the operator status screen words it.
+    /// A provider that the batch did not sync says so, and one whose sync is not over yet, in
+    /// the batch that is under way, says where it stands.
+    /// </summary>
+    private string Came(CatalogSyncBatch batch, AiProviderCode provider, CatalogSyncRun? run, bool withReason) => run switch
+    {
+        // That a sync failed is for every user to read, and that the catalog is as it was
+        // (FR-CAT-7). Why it failed is for an operator.
+        not null when !withReason && OperatorStatusPages.HasFailed(run) => CatalogPages.RunFailed,
+        not null => OperatorStatusPages.LastResult(run),
+        null when _underWay?.BatchId == batch.Id && StateOf(provider) is ProviderSyncState.Waiting or ProviderSyncState.Syncing =>
+            CatalogPages.StateOf(StateOf(provider)!.Value),
+        null => CatalogPages.NotInRun,
+    };
 }

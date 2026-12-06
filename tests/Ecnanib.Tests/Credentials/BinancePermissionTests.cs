@@ -106,10 +106,19 @@ public class BinancePermissionTests
         // The list says what each may trade on. Neither gets the warning: one is restricted,
         // and of the other it is not known.
         var list = KeyBrowser.Read(await client.PageAsync(KeysPage));
-        Assert.Contains("Spot trading: allowed. Futures trading: not allowed.", list);
-        Assert.Contains("Spot trading: not allowed. Futures trading: allowed.", list);
+        Assert.Contains("Spot trading: allowed. Futures trading: not allowed.", KeyBrowser.CardOf(list, "Binance Live key"));
+        Assert.Contains("Spot trading: not allowed. Futures trading: allowed.", KeyBrowser.CardOf(list, "Binance Demo key"));
         Assert.DoesNotContain(AnyAddress, list);
         Assert.DoesNotContain(OutboundAddress, list);
+
+        // Neither can withdraw, as every stored key. That a key works only from listed addresses
+        // is said where Binance reports it, and nothing is said of it where it does not.
+        Assert.Equal(
+            ["Valid", "Encrypted at rest", "Withdrawals off", "IP restricted"],
+            KeyBrowser.LabelsOn(KeyBrowser.CardOf(list, "Binance Live key")));
+        Assert.Equal(
+            ["Valid", "Encrypted at rest", "Withdrawals off"],
+            KeyBrowser.LabelsOn(KeyBrowser.CardOf(list, "Binance Demo key")));
     }
 
     [Fact]
@@ -128,11 +137,15 @@ public class BinancePermissionTests
         Assert.Equal(KeysPage, path);
         Assert.False(StoredExchangeCredential.Of(application.Database, user.Id, "Live").IpRestricted);
 
-        // The list warns, and names the addresses to allow at Binance.
+        // The card of the key warns, and names the addresses to allow at Binance.
+        var card = KeyBrowser.CardOf(list, "Binance Live key");
+
+        Assert.Equal(["Valid", "Encrypted at rest", "Withdrawals off", "No IP restriction"], KeyBrowser.LabelsOn(card));
+        Assert.Matches("<p class=\"note warn[^\"]*\" role=\"note\">", card);
         Assert.Contains(
-            $"<p class=\"key-warning\" role=\"note\">{AnyAddress} A key that works only from listed addresses is safer. " +
-            $"Restrict it at Binance to the addresses of this service, {OutboundAddress}, and check it again.</p>",
-            KeyBrowser.Read(list));
+            $"<span>{AnyAddress} A key that works only from listed addresses is safer. " +
+            $"Restrict it at Binance to the addresses of this service, {OutboundAddress}, and check it again.</span></p>",
+            card);
 
         // Once the user has restricted the key, and it is checked again, the warning is gone.
         application.Providers.BinanceAnswer = (_, _) => StandInProviders.TakenInLive;
@@ -140,7 +153,10 @@ public class BinancePermissionTests
 
         Assert.True(StoredExchangeCredential.Of(application.Database, user.Id, "Live").IpRestricted);
         Assert.DoesNotContain(AnyAddress, restricted);
-        Assert.DoesNotContain("key-warning", restricted);
+        Assert.DoesNotContain("role=\"note\"", restricted);
+        Assert.Equal(
+            ["Valid", "Encrypted at rest", "Withdrawals off", "IP restricted"],
+            KeyBrowser.LabelsOn(KeyBrowser.CardOf(restricted, "Binance Live key")));
     }
 
     [Fact]
@@ -157,8 +173,8 @@ public class BinancePermissionTests
         var (_, list) = await client.StoreExchangeKeyAsync("live", Keys.BinanceApi, Keys.BinanceSecret);
 
         Assert.Contains(
-            $"<p class=\"key-warning\" role=\"note\">{AnyAddress} A key that works only from listed addresses is safer.</p>",
-            KeyBrowser.Read(list));
+            $"<span>{AnyAddress} A key that works only from listed addresses is safer.</span></p>",
+            KeyBrowser.CardOf(list, "Binance Live key"));
         Assert.DoesNotContain("outbound-addresses", form);
         Assert.DoesNotContain("list the addresses", form);
     }

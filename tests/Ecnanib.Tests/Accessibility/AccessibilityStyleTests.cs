@@ -6,59 +6,77 @@ namespace Ecnanib.Tests.Accessibility;
 
 /// <summary>
 /// The UI is fully operable by keyboard (NFR-USA-1), which takes that whoever uses a keyboard
-/// sees where they are: what has the focus is outlined, in a colour that reads on the page of
-/// either theme (WCAG 2.4.7, 1.4.11), and so does the line that shows a control to be one.
-/// These tests hold the stylesheets to that, and to the exceptions of
-/// <see cref="AccessibilityRules"/>. See docs/accessibility.md.
+/// sees where they are: what has the focus is outlined, in a colour that reads on what a
+/// control stands on in either theme (WCAG 2.4.7, 1.4.11). These tests hold the stylesheets to
+/// that, and to the exceptions of <see cref="AccessibilityStyleRules"/>. See
+/// docs/accessibility.md and "Colours" in docs/themes.md.
 /// </summary>
 /// <remarks>
 /// What is held are the rules of the stylesheets as they are written, and as the application
-/// serves them: that a control which has the focus is drawn with its outline is seen by the run
-/// that drives a browser.
+/// serves them, with the contrast that the colours of the themes have: that a control which
+/// has the focus is drawn with its outline is seen by the run that drives a browser.
 /// </remarks>
 public partial class AccessibilityStyleTests
 {
-    // What WCAG 2.1 AA asks of what shows a control, and of what shows where the keyboard is (1.4.11).
-    private const double ForControls = 3;
-
-    // The colour of the text of a page, which the browser gives the value of the theme: black
-    // on a light page, and white on a dark one. A rule names it as CanvasText, and a colour
-    // that is mixed from the colour of the text is mixed from it.
-    private const string TextColour = "CanvasText";
-    private const string TextOnLight = "#000000";
-    private const string TextOnDark = "#ffffff";
-
     [Fact]
-    public async Task What_has_the_focus_of_the_keyboard_is_outlined_in_both_themes()
+    public async Task What_has_the_focus_of_the_keyboard_is_outlined_in_the_accent()
     {
         var focused = (await RulesAsync()).Where(rule => rule.Selector == ":focus-visible").ToList();
 
         Assert.True(
             focused.Count > 0,
             "No rule of the stylesheets is for :focus-visible alone, so what has the focus of the keyboard is drawn as each " +
-            $"browser draws it, which need not read on a page. Give :focus-visible an outline of 2px solid {TextColour}.");
+            $"browser draws it, which need not read on a page. Give :focus-visible an outline of 2px solid var({AccessibilityStyleRules.Outline}).");
 
         var outline = focused.Select(rule => Outline().Match(rule.Declarations)).LastOrDefault(outline => outline.Success);
 
-        Assert.True(outline is not null, $"The rule for :focus-visible sets no outline. Give it an outline of 2px solid {TextColour}.");
-
-        var parts = outline.Groups[1].Value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        var width = parts.Select(part => Pixels().Match(part)).FirstOrDefault(pixels => pixels.Success);
-
         Assert.True(
-            width is not null
-                && double.Parse(width.Groups[1].Value, CultureInfo.InvariantCulture) >= 2
-                && parts.Contains("solid", StringComparer.OrdinalIgnoreCase),
-            $"The outline of :focus-visible is \"{outline.Groups[1].Value.Trim()}\". Make it a solid line of 2px or more, so that it shows around every control.");
+            outline is not null,
+            $"The rule for :focus-visible sets no outline. Give it an outline of 2px solid var({AccessibilityStyleRules.Outline}).");
 
-        // The colour of the text, which is the furthest from the page in either theme.
-        Assert.True(
-            parts.Contains(TextColour, StringComparer.OrdinalIgnoreCase),
-            $"The outline of :focus-visible is \"{outline.Groups[1].Value.Trim()}\", in a colour that this test cannot say the value of " +
-            $"on a light and on a dark page. Draw it in {TextColour}, which is the colour of the text in either theme.");
+        AssertShows(":focus-visible", outline.Groups[1].Value);
+    }
 
-        AssertReads("The outline of :focus-visible", TextOnLight, Colours.LightPage, "light");
-        AssertReads("The outline of :focus-visible", TextOnDark, Colours.DarkPage, "dark");
+    [Fact]
+    public async Task Every_outline_that_a_rule_draws_is_as_wide_and_in_the_same_colour()
+    {
+        // A rule for one control that drew its own outline thinner, or in another colour, would
+        // be held by nothing: so each that draws one draws it as the rule for everything does.
+        var drawn = (await RulesAsync())
+            .Select(rule => (rule.Selector, Outline: Outline().Match(rule.Declarations)))
+            .Where(rule => rule.Outline.Success && !NoOutline().IsMatch(rule.Outline.Value))
+            .ToList();
+
+        Assert.NotEmpty(drawn);
+        Assert.All(drawn, rule => AssertShows(rule.Selector, rule.Outline.Groups[1].Value));
+    }
+
+    [Fact]
+    public async Task The_outline_reads_on_what_a_control_stands_on_in_both_themes()
+    {
+        var colours = await ThemeColours.OfThePagesAsync();
+
+        // The list holds something, so the loop looks at something.
+        Assert.NotEmpty(AccessibilityStyleRules.Surfaces);
+
+        foreach (var (theme, values) in colours.Both)
+        {
+            var outline = ThemeColours.ColourOf(values, AccessibilityStyleRules.Outline);
+
+            foreach (var (surface, what) in AccessibilityStyleRules.Surfaces)
+            {
+                Assert.False(string.IsNullOrWhiteSpace(what), $"{surface} does not say what it is.");
+
+                var contrast = Colours.Contrast(outline, ThemeColours.ColourOf(values, surface));
+
+                Assert.True(
+                    contrast >= AccessibilityStyleRules.ForWhatIsDrawn,
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"The outline of the focus is {AccessibilityStyleRules.Outline} ({outline}) on {surface} on a {theme} page, with a contrast of " +
+                        $"{contrast:0.##} to 1. What shows where the keyboard is takes {AccessibilityStyleRules.ForWhatIsDrawn} to 1 (WCAG 1.4.11)."));
+            }
+        }
     }
 
     [Fact]
@@ -70,76 +88,61 @@ public partial class AccessibilityStyleTests
             .ToHashSet(StringComparer.Ordinal);
 
         var unlisted = taken
-            .Where(selector => !AccessibilityRules.WithoutOutline.ContainsKey(selector))
+            .Where(selector => !AccessibilityStyleRules.WithoutOutline.ContainsKey(selector))
             .Order(StringComparer.Ordinal)
             .Select(selector =>
                 $"A stylesheet takes the outline away from {selector}, so nothing shows that it has the focus of the keyboard. " +
-                "Leave it its outline, or list the selector in AccessibilityRules.WithoutOutline with why.");
+                $"Leave it its outline, or list the selector in {nameof(AccessibilityStyleRules)}.{nameof(AccessibilityStyleRules.WithoutOutline)} with why.");
 
-        var stale = AccessibilityRules.WithoutOutline.Keys
+        var stale = AccessibilityStyleRules.WithoutOutline.Keys
             .Where(selector => !taken.Contains(selector))
             .Select(selector =>
-                $"AccessibilityRules.WithoutOutline lists {selector}, and no rule of the stylesheets takes its outline away any more. " +
-                "Remove the entry.");
+                $"{nameof(AccessibilityStyleRules)}.{nameof(AccessibilityStyleRules.WithoutOutline)} lists {selector}, and no rule of the " +
+                "stylesheets takes its outline away any more. Remove the entry.");
 
         var wrong = unlisted.Concat(stale).ToList();
 
         Assert.True(wrong.Count == 0, string.Join(Environment.NewLine, wrong));
+        Assert.All(AccessibilityStyleRules.WithoutOutline, listed => Assert.False(
+            string.IsNullOrWhiteSpace(listed.Value), $"{listed.Key} is listed as without an outline without a word of why."));
     }
 
     [Fact]
-    public async Task The_line_around_a_control_reads_on_the_page_of_each_theme()
+    public async Task A_control_that_is_stripped_of_its_look_is_given_its_outline_back()
     {
         var rules = await RulesAsync();
 
-        // The list holds something, so the loop looks at something.
-        Assert.NotEmpty(AccessibilityRules.ControlBorders);
+        // A rule that takes everything of the browser's look from a control takes its outline
+        // with it, also the one of the rule for everything. So such a control has a rule of its
+        // own for when it has the focus of the keyboard.
+        var stripped = rules.Where(rule => Regex.IsMatch(rule.Declarations, @"(?<![-\w])all:\s*(?:unset|initial|revert)")).ToList();
 
-        foreach (var selector in AccessibilityRules.ControlBorders.Keys)
-        {
-            var ofTheControl = rules.Where(rule => rule.Selector == selector).ToList();
-
-            Assert.True(
-                ofTheControl.Count > 0,
-                $"AccessibilityRules.ControlBorders lists {selector}, and no rule of the stylesheets is for it any more. " +
-                "Remove the entry, or give it the selector that the control has now.");
-
-            var border = ofTheControl.Select(rule => MixedBorder().Match(rule.Declarations)).FirstOrDefault(border => border.Success);
-
-            Assert.True(
-                border is not null,
-                $"{selector} does not draw its border with color-mix(in srgb, currentColor N%, transparent) any more, so this test " +
-                "cannot say how it reads. Draw it that way, or in a colour of the system, and take the selector off the list.");
-
-            var share = double.Parse(border.Groups[1].Value, CultureInfo.InvariantCulture) / 100;
-            var line = string.Create(CultureInfo.InvariantCulture, $"The line around {selector}, which is {share * 100:0.#} percent of the colour of the text,");
-
-            AssertReads(line, Colours.Over(TextOnLight, share, Colours.LightPage), Colours.LightPage, "light");
-            AssertReads(line, Colours.Over(TextOnDark, share, Colours.DarkPage), Colours.DarkPage, "dark");
-        }
+        Assert.All(stripped, control => Assert.True(
+            rules.Any(rule => rule.Selector == $"{control.Selector}:focus-visible"
+                && Outline().Match(rule.Declarations) is { Success: true } outline
+                && !NoOutline().IsMatch(outline.Value)),
+            $"{control.Selector} is stripped of all its look, its outline too. Give {control.Selector}:focus-visible an outline of " +
+            $"2px solid var({AccessibilityStyleRules.Outline})."));
     }
 
-    [Theory]
-    [InlineData("#000000", 0.4, "#ffffff", "#999999")]
-    [InlineData("#000000", 0.5, "#ffffff", "#808080")]
-    [InlineData("#ffffff", 0.5, "#1e1e1e", "#8f8f8f")]
-    [InlineData("#b3261e", 1, "#ffffff", "#b3261e")]
-    [InlineData("#b3261e", 0, "#1e1e1e", "#1e1e1e")]
-    public void A_colour_that_is_mixed_with_nothing_is_that_much_of_itself_on_the_page(string colour, double share, string page, string seen)
+    /// <summary>Asserts that an outline is a solid line of the least width or more, in the colour of the list.</summary>
+    private static void AssertShows(string selector, string outline)
     {
-        Assert.Equal(seen, Colours.Over(colour, share, page));
-    }
-
-    /// <summary>Asserts that what shows a control, or where the keyboard is, reads on the page of a theme.</summary>
-    private static void AssertReads(string what, string colour, string page, string theme)
-    {
-        var contrast = Colours.Contrast(colour, page);
+        var parts = outline.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        var width = parts.Select(part => Pixels().Match(part)).FirstOrDefault(pixels => pixels.Success);
 
         Assert.True(
-            contrast >= ForControls,
-            string.Create(
-                CultureInfo.InvariantCulture,
-                $"{what} is {colour} on a {theme} page, with a contrast of {contrast:0.##} to 1. What shows a control takes {ForControls} to 1 (WCAG 1.4.11)."));
+            width is not null
+                && double.Parse(width.Groups[1].Value, CultureInfo.InvariantCulture) >= AccessibilityStyleRules.LeastWidth
+                && parts.Contains("solid", StringComparer.OrdinalIgnoreCase),
+            $"The outline of {selector} is \"{outline.Trim()}\". Make it a solid line of 2px or more, so that it shows around every control.");
+
+        // A colour of the themes, which has a value for a light page and one for a dark one:
+        // the test of the contrast computes both.
+        Assert.True(
+            parts.Contains($"var({AccessibilityStyleRules.Outline})", StringComparer.Ordinal),
+            $"The outline of {selector} is \"{outline.Trim()}\", in a colour that no test says the contrast of. Draw it in " +
+            $"var({AccessibilityStyleRules.Outline}), which reads on what a control stands on in either theme.");
     }
 
     /// <summary>
@@ -153,28 +156,15 @@ public partial class AccessibilityStyleTests
 
         foreach (var (_, styles) in await Stylesheets.AllAsync())
         {
-            foreach (Match rule in Rule().Matches(Stylesheets.WithoutComments(styles)))
-            {
-                foreach (var selector in rule.Groups[1].Value.Split(','))
-                {
-                    // Without the mark that the styles beside a component carry, which is new with every build.
-                    rules.Add((Space().Replace(Scope().Replace(selector, string.Empty), " ").Trim(), rule.Groups[2].Value));
-                }
-            }
+            // Without the mark that the styles beside a component carry, which is new with every build.
+            rules.AddRange(Stylesheets.SelectorsOf(styles).Select(rule => (Stylesheets.Spaced(Scope().Replace(rule.Selector, string.Empty)), rule.Declarations)));
         }
 
         return rules;
     }
 
-    // A rule: its selectors, and what it declares. One that holds rules is not one itself.
-    [GeneratedRegex(@"([^{}]+)\{([^{}]*)\}")]
-    private static partial Regex Rule();
-
     [GeneratedRegex(@"\[b-[a-z0-9]+\]")]
     private static partial Regex Scope();
-
-    [GeneratedRegex(@"\s+")]
-    private static partial Regex Space();
 
     // The outline that a rule declares, whole.
     [GeneratedRegex(@"(?<![-\w])outline\s*:\s*([^;}]+)", RegexOptions.IgnoreCase)]
@@ -186,8 +176,4 @@ public partial class AccessibilityStyleTests
     // An outline that is none, or as wide as nothing.
     [GeneratedRegex(@"(?<![-\w])outline(?:-style|-width)?\s*:\s*(?:none|0(?:px|rem|em)?)\s*(?:!important\s*)?(?:;|$)", RegexOptions.IgnoreCase)]
     private static partial Regex NoOutline();
-
-    // A border that is drawn in a share of the colour of the text, over whatever is behind it.
-    [GeneratedRegex(@"(?<![-\w])border(?:-[a-z-]+)?\s*:[^;}]*color-mix\(in srgb,\s*currentColor\s+(\d+(?:\.\d+)?)%,\s*transparent\)", RegexOptions.IgnoreCase)]
-    private static partial Regex MixedBorder();
 }

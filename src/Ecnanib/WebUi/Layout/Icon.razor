@@ -1,0 +1,147 @@
+@*
+    A small drawing beside the words of a control or of a notice: the navigation of a narrow
+    screen, the buttons of the bar, a notice, a key. It is drawn by the page itself, in the
+    colour of the text around it, and says nothing: what it stands beside says in words what it
+    is, so a screen reader passes it by (NFR-USA-1). It is no mark of anyone: see "Names and
+    logos" in docs/legal.md. Its size is the stylesheet's to say, by where it stands.
+*@
+
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+    @switch (Of)
+    {
+        case IconName.Home:
+            <path d="M4 7a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v2.5a2.5 2.5 0 0 0 0 5V17a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-2.5a2.5 2.5 0 0 0 0-5V7z" />
+            <path d="M14 5.5v13" stroke-dasharray="2 2.6" />
+            break;
+
+        case IconName.Dashboard:
+            <rect x="3" y="3" width="8" height="10" rx="1.5" />
+            <rect x="13" y="3" width="8" height="6" rx="1.5" />
+            <rect x="13" y="11" width="8" height="10" rx="1.5" />
+            <rect x="3" y="15" width="8" height="6" rx="1.5" />
+            break;
+
+        case IconName.Markets:
+            <path d="M7 3.500v3.500M7 15v5.500M17 3.500v5.500M17 17v3.500" />
+            <rect x="4.500" y="7" width="5" height="8" rx="1" />
+            <rect x="14.500" y="9" width="5" height="8" rx="1" />
+            break;
+
+        case IconName.Agents:
+            <circle cx="8.5" cy="8" r="3" />
+            <circle cx="17" cy="9" r="2.3" />
+            <path d="M3 19c.6-3 2.7-4.8 5.5-4.8S13.400 16 14 19" />
+            <path d="M15.500 14.600c2.700-.4 4.900 1 5.700 4" />
+            break;
+
+        case IconName.Experience:
+            <path d="M5 20V11M11 20V4M17 20v-7M2.500 20h19" />
+            break;
+
+        case IconName.Catalog:
+            <path d="M12 3 3 7.500 12 12l9-4.500L12 3z" />
+            <path d="m3 12 9 4.500 9-4.500" />
+            <path d="m3 16.500 9 4.500 9-4.500" />
+            break;
+
+        case IconName.Preferences:
+            <path d="M4 6h8M16 6h4M4 12h2M10 12h10M4 18h7M15 18h5" />
+            <circle cx="14" cy="6" r="2" />
+            <circle cx="8" cy="12" r="2" />
+            <circle cx="13" cy="18" r="2" />
+            break;
+
+        case IconName.Operator:
+            <path d="M12 3 4.500 6v5.500c0 4.600 3.100 8 7.500 9.500 4.400-1.500 7.500-4.900 7.500-9.500V6L12 3z" />
+            <path d="m9 12 2 2 4-4" />
+            break;
+
+        case IconName.Bell:
+            <path d="M6 16v-5a6 6 0 1 1 12 0v5l1.500 2h-15L6 16z" />
+            <path d="M10 20.500a2 2 0 0 0 4 0" />
+            break;
+
+        case IconName.Account:
+            <circle cx="12" cy="8.500" r="3.500" />
+            <path d="M5 20c.8-3.600 3.500-5.500 7-5.500s6.200 1.900 7 5.500" />
+            break;
+
+        case IconName.Play:
+            <path d="M8 5.500v13l10-6.500-10-6.500z" />
+            break;
+
+        case IconName.Pause:
+            <path d="M8.500 5v14M15.500 5v14" />
+            break;
+
+        case IconName.Sun:
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2.500v2M12 19.500v2M5.300 5.300l1.400 1.400M17.300 17.300l1.400 1.400M2.500 12h2M19.500 12h2M5.300 18.700l1.400-1.400M17.300 6.700l1.400-1.400" />
+            break;
+
+        case IconName.Moon:
+            <path d="M20 14.500A8 8 0 0 1 9.500 4a8 8 0 1 0 10.500 10.500z" />
+            break;
+
+        case IconName.Device:
+            <rect x="3" y="4" width="18" height="12" rx="2" />
+            <path d="M8 20h8M12 16v4" />
+            break;
+
+        case IconName.Check:
+            <path d="m5 12.500 4.500 4.500L19 7.500" />
+            break;
+
+        case IconName.Cross:
+            <path d="M6 6l12 12M18 6 6 18" />
+            break;
+
+        case IconName.Lock:
+            <rect x="5" y="11" width="14" height="9" rx="2" />
+            <path d="M8 11V8a4 4 0 0 1 8 0v3" />
+            break;
+
+        case IconName.Key:
+            <circle cx="8" cy="15" r="4" />
+            <path d="m11 12 9-9M16.500 6.500l3 3M13.500 9.500l2 2" />
+            break;
+
+        case IconName.Sync:
+            <path d="M20 11A8 8 0 0 0 5.700 6.500L4 8.500" />
+            <path d="M4 4v4.500h4.500" />
+            <path d="M4 13a8 8 0 0 0 14.300 4.500l1.700-2" />
+            <path d="M20 20v-4.500h-4.500" />
+            break;
+
+        case IconName.Plus:
+            <path d="M12 5v14M5 12h14" />
+            break;
+
+        case IconName.More:
+            <circle cx="5" cy="12" r="1.300" />
+            <circle cx="12" cy="12" r="1.300" />
+            <circle cx="19" cy="12" r="1.300" />
+            break;
+
+        case IconName.Warning:
+            <path d="M12 4 2.800 19.500h18.400L12 4z" />
+            <path d="M12 10v4.500M12 17.200v.300" />
+            break;
+
+        case IconName.Info:
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 11v5.500M12 7.600v.300" />
+            break;
+
+        case IconName.Halt:
+            <circle cx="12" cy="12" r="9" />
+            <path d="M9 9h6v6H9z" />
+            break;
+    }
+</svg>
+
+@code {
+    /// <summary>Which drawing.</summary>
+    [Parameter, EditorRequired]
+    public IconName Of { get; set; }
+}

@@ -210,6 +210,9 @@ internal sealed class AccountsApplication : IDisposable
     /// <summary>What reads the checks of the Risk Guard that were stored for an agent.</summary>
     public IRiskCheckRecords RiskCheckRecords => _application.Services.GetRequiredService<IRiskCheckRecords>();
 
+    /// <summary>What reads the orders of an agent for its user: those that are not over, those that are, and the latest executions (FR-RPT-2).</summary>
+    public IOrderRecords OrderRecords => _application.Services.GetRequiredService<IOrderRecords>();
+
     /// <summary>What reads the cycles that were recorded for an agent, each as a complete record.</summary>
     public IRecordedCycles RecordedCycles => _application.Services.GetRequiredService<IRecordedCycles>();
 
@@ -236,6 +239,15 @@ internal sealed class AccountsApplication : IDisposable
 
     /// <summary>Whether the trades of a user are counted on the platform-wide board, which is that user's choice.</summary>
     public IBoardContribution BoardContribution => _application.Services.GetRequiredService<IBoardContribution>();
+
+    /// <summary>What works out the strength scores of the platform-wide board from the samples of everyone who contributes.</summary>
+    public IBoardStrengths BoardStrengths => _application.Services.GetRequiredService<IBoardStrengths>();
+
+    /// <summary>The agents of a user and their settings, as a page asks for them with its request.</summary>
+    public IStoredAgents StoredAgents => _application.Services.GetRequiredService<IStoredAgents>();
+
+    /// <summary>What says the size that the Risk Guard would compute for the settings of an agent, on an example entry.</summary>
+    public ISizingEstimates SizingEstimates => _application.Services.GetRequiredService<ISizingEstimates>();
 
     /// <summary>The lessons of a user: what a prompt recalls of them, and what their user reads and does with them.</summary>
     public ILessons Lessons => _application.Services.GetRequiredService<ILessons>();
@@ -302,6 +314,9 @@ internal sealed class AccountsApplication : IDisposable
     /// <summary>The open position of an agent, as the page of the agent says it.</summary>
     public IOpenPositions OpenPositions => _application.Services.GetRequiredService<IOpenPositions>();
 
+    /// <summary>The candles of an agent with their indicators, as the screen of the agent draws them.</summary>
+    public IAgentCharts AgentCharts => _application.Services.GetRequiredService<IAgentCharts>();
+
     /// <summary>The equity of each agent of a user, as the dashboard shows it.</summary>
     public IAgentEquities AgentEquities => _application.Services.GetRequiredService<IAgentEquities>();
 
@@ -334,6 +349,9 @@ internal sealed class AccountsApplication : IDisposable
 
     /// <summary>How deep the queue of the cycles is now, as an operator status screen shows it (FR-OPS-2).</summary>
     public ICycleLoad CycleLoad => _application.Services.GetRequiredService<ICycleLoad>();
+
+    /// <summary>How many calls of the roles were made of late, and how many failed, as an operator status screen shows it (FR-OPS-2).</summary>
+    public IRoleCallRates RoleCallRates => _application.Services.GetRequiredService<IRoleCallRates>();
 
     /// <summary>How long the screens took to answer, as an operator status screen shows it (NFR-PRF-1).</summary>
     public IScreenTimes ScreenTimes => _application.Services.GetRequiredService<IScreenTimes>();

@@ -31,13 +31,11 @@ public static class PasswordPages
     public static string SentExplained =>
         "We sent a message to the address you entered. If the address has an account, the message holds a link to choose a new password.";
 
-    /// <summary>How long the link works, and what to do when no message arrives, before the link that asks for a new one.</summary>
+    /// <summary>How long the link works, and what to do when no message arrives, over the link that asks for a new one.</summary>
     /// <param name="minutes">How many minutes the link works for.</param>
     public static string LinkWorksFor(int minutes) =>
-        $"The link works for {minutes.ToString(CultureInfo.InvariantCulture)} minutes. If no message arrives, look in your spam folder, or";
-
-    /// <summary>The text of that link, at the end of the sentence.</summary>
-    public static string AskAgainLink => "ask for a new one";
+        $"The link works for {minutes.ToString(CultureInfo.InvariantCulture)} minutes. If no message arrives, look in your spam folder, " +
+        "or ask for a new one.";
 
     /// <summary>The title of the page that the link opens, in the browser, and its heading.</summary>
     public static string ResetTitle => "Choose a new password";
@@ -48,7 +46,10 @@ public static class PasswordPages
         "This link does not work any more. It may have been used, replaced by a later one, or be older than " +
         $"{minutes.ToString(CultureInfo.InvariantCulture)} minutes.";
 
-    /// <summary>The text of the link that asks for a new link, under that.</summary>
+    /// <summary>
+    /// The text of the link that asks for a new link: under that, and on the page that says a
+    /// link was sent, under what it says of a message that does not arrive.
+    /// </summary>
     public static string NewLinkLink => "Ask for a new link";
 
     /// <summary>The label of the field that takes the new password.</summary>
@@ -63,9 +64,7 @@ public static class PasswordPages
     /// <summary>The title of the page that says the password was changed, in the browser, and its heading.</summary>
     public static string DoneTitle => "Your password was changed";
 
-    /// <summary>What that page says.</summary>
-    public static string Done => "Your account has a new password, and it was signed out on every device.";
-
-    /// <summary>What stands after the link to the page that signs in.</summary>
-    public static string WithNewPassword => "with the new password.";
+    /// <summary>What that page says, over the link to the page that signs in.</summary>
+    public static string Done =>
+        "Your account has a new password, and it was signed out on every device. Sign in with the new password.";
 }

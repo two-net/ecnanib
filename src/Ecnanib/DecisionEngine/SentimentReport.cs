@@ -106,8 +106,16 @@ public sealed record SentimentReport
 
         using var report = JsonDocument.Parse(answered);
 
-        return new SentimentReport(
-            JsonSerializer.Serialize(report.RootElement, OneLine),
-            liveData: call.Request.LiveSearch && result.LiveSearches > 0);
+        return new SentimentReport(JsonSerializer.Serialize(report.RootElement, OneLine), RestsOnLiveData(call, result));
     }
+
+    /// <summary>
+    /// Whether what a call of the Sentiment Analyst gave rests on live data: the call offered
+    /// the model a live search, and the provider ran at least one. It is the one rule of the
+    /// mark, for the report that the Strategist reads and for what a page shows of the call
+    /// while its cycle runs.
+    /// </summary>
+    /// <param name="call">The call, which says whether the model was offered a live search.</param>
+    /// <param name="result">What the gateway answered the call with, which says how many searches the provider ran.</param>
+    internal static bool RestsOnLiveData(RoleCall call, AiCallResult result) => call.Request.LiveSearch && result.LiveSearches > 0;
 }

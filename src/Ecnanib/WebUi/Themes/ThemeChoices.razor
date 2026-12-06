@@ -1,31 +1,61 @@
 @using Ecnanib.Accounts
 @using Ecnanib.WebUi.Pages.Account
+@inject NavigationManager Navigation
 
 @*
-    The choice of a theme, as the two pages of the appearance offer it: System, Dark, and Light,
-    one under another, each with what it means below it (FR-THM-1). It is the fields of a form
-    and no form itself: the page around it has the form, and says where the choice is saved. The
-    one that is chosen now is ticked. Its texts are in AppearancePages.
+    The choice of a theme, as the two pages of the appearance offer it: System, Light, and Dark,
+    side by side, with what the one that is chosen means under them (FR-THM-1). Each is a button
+    of one form, which names the theme and is sent to the address of the theme, as the button of
+    the bar is: the theme is saved to the account of a user, and on the device of a visitor
+    (FR-THM-3), and the page comes back in it. So it works on a page whose scripts have not run.
+    The script of the frame does the same without leaving the page, and marks the button of the
+    theme that the page is in then: see shell.js. Its texts are in AppearancePages.
+
+    What the choice means is written for each case, and all but one is hidden. The server knows
+    which theme is chosen, and not what the device is set to: for System it says what holds on
+    every device, and the script shows in its place which of the two the device is set to now.
 *@
 
-<fieldset>
-    <legend>@AppearancePages.Legend</legend>
+<section class="panel">
+    <div class="panel-h">
+        <h2>@AppearancePages.Legend</h2>
+    </div>
 
-    @foreach (var theme in AppearancePages.Choices)
-    {
-        var word = PageTheme.WordOf(theme);
+    <div class="panel-b stack g-10">
+        <form method="post" action="@WebUiModule.ThemePath" data-theme-form>
+            <AntiforgeryToken />
+            <input type="hidden" name="@WebUiModule.ReturnField" value="@Here" />
 
-        <div class="choice">
-            <input id="theme-@(word)" type="radio" name="@AppearancePages.Field" value="@word" required
-                   checked="@(theme == Chosen)" aria-describedby="theme-@(word)-hint" />
-            <label for="theme-@(word)">@AppearancePages.NameOf(theme)</label>
-            <p id="theme-@(word)-hint" class="field-hint">@AppearancePages.Explain(theme)</p>
-        </div>
-    }
-</fieldset>
+            <div class="seg" role="group" aria-label="@AppearancePages.Legend">
+                @foreach (var theme in AppearancePages.Choices)
+                {
+                    <button type="submit" name="@AppearancePages.Field" value="@PageTheme.WordOf(theme)" aria-pressed="@Pressed(theme)">@AppearancePages.NameOf(theme)</button>
+                }
+            </div>
+        </form>
+
+        <p class="fine" data-says="theme">
+            <span data-case="system" hidden="@(Chosen != Theme.System)">@AppearancePages.FollowsDevice</span>
+            <span data-case="system-dark" hidden>@AppearancePages.FollowsDeviceNow(dark: true)</span>
+            <span data-case="system-light" hidden>@AppearancePages.FollowsDeviceNow(dark: false)</span>
+            <span data-case="light" hidden="@(Chosen != Theme.Light)">@AppearancePages.Always(Theme.Light, OfAccount)</span>
+            <span data-case="dark" hidden="@(Chosen != Theme.Dark)">@AppearancePages.Always(Theme.Dark, OfAccount)</span>
+        </p>
+    </div>
+</section>
 
 @code {
     /// <summary>The theme that is chosen now.</summary>
     [Parameter, EditorRequired]
     public Theme Chosen { get; set; }
+
+    /// <summary>Whether the choice is of an account, which holds on every device, and not of the device of a visitor.</summary>
+    [Parameter]
+    public bool OfAccount { get; set; }
+
+    /// <summary>The path of the page that the choice is on, which the browser comes back to.</summary>
+    private string Here => Screens.PathOf(Navigation.Uri);
+
+    // What a button says of itself to a screen reader, and to the stylesheet: whether it is the one that is chosen.
+    private string Pressed(Theme theme) => theme == Chosen ? "true" : "false";
 }

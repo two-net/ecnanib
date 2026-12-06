@@ -5,27 +5,29 @@
     for which the page makes a connection once it is in the browser. The page says which
     subjects it is to ask for itself again on, and which parts are written to it over the
     connection. A page that answers a form asks for itself again on nothing: what the form
-    answered would be gone from it. The part is told apart by the path of the page, so that it
-    stays when the page asks for itself again, and is another one on another page. Everything
-    else of the page is rendered on the server for each request, as before.
+    answered would be gone from it. Everything else of the page is rendered on the server for
+    each request, as before.
 
-    A page that its user paused (NFR-USA-1) makes no connection: its parts are written once,
-    with what they show as the page is written, and nothing is followed for it, so it changes
-    no more by itself. That is how every page is written before its connection is made, so
-    nothing else is needed for it. A page that shows no part writes nothing then. What pauses
-    a page, and has it follow again, is LivePause, which the page writes under its heading.
+    A part of the content of a page is told apart by the path of the page, so that it stays
+    when the page asks for itself again, and is another one on another page. A part of the
+    frame, such as what the bar shows of the notifications, is told apart by a name of its own:
+    it is the same part on every page, and stays as the browser goes from one to the other.
+
+    Pages that their user paused (NFR-USA-1) make no connection: the parts are written once,
+    with what they show as the page is written, and nothing is followed for them, so they change
+    no more by themselves. That is how every page is written before its connection is made, so
+    nothing else is needed for it. What pauses the pages, and has them follow again, is the
+    button of the strip, which is in the frame of every page: see DeviceLive.
 
     The part stands in an element of its own, in both cases. The framework takes the element
     that holds such a part for another kind of element than one that holds none, and puts a new
-    one in its place when a page goes from the one to the other: without an element of its own
-    that would be the content of the page, and whatever had the focus there, such as the link
-    that pauses, would lose it.
+    one in its place when a page goes from the one to the other.
 *@
 
 @if (!_paused)
 {
     <div class="live-parts">
-        <LiveIsland @key="_page" @rendermode="InteractiveServer" View="@_view" />
+        <LiveIsland @key="_key" @rendermode="InteractiveServer" View="@_view" />
     </div>
 }
 else if (Shows != LiveShows.None)
@@ -37,9 +39,16 @@ else if (Shows != LiveShows.None)
 }
 
 @code {
-    private string _page = string.Empty;
+    private string _key = string.Empty;
     private LiveView _view = default!;
     private bool _paused;
+
+    /// <summary>
+    /// The name that a part of the frame is told apart by, on every page, or null for a part of
+    /// the content of a page, which is told apart by the path of its page.
+    /// </summary>
+    [Parameter]
+    public string? Part { get; set; }
 
     /// <summary>The agent that the page is of, or null for a page of every agent of its user.</summary>
     [Parameter]
@@ -80,10 +89,26 @@ else if (Shows != LiveShows.None)
 
     /// <summary>
     /// The roles of the team of the agent, each with the model that it was given, for a page
-    /// that shows the team at work as a pipeline (FR-ANI-1).
+    /// that shows the team at work (FR-ANI-1).
     /// </summary>
     [Parameter]
     public IReadOnlyList<LiveRole>? Team { get; set; }
+
+    /// <summary>The desk of the team of the agent, for a page that shows it (FR-ANI-1).</summary>
+    [Parameter]
+    public LiveDesk? Desk { get; set; }
+
+    /// <summary>What the screen of an agent shows beside its records, as the page read it.</summary>
+    [Parameter]
+    public LiveSide? Side { get; set; }
+
+    /// <summary>
+    /// How often the page asks for itself again by the clock, for a page that shows something
+    /// which no row of its user says the change of: how far a sync has come, how the service
+    /// stands. Nothing for a page that does not; no oftener than every two seconds.
+    /// </summary>
+    [Parameter]
+    public TimeSpan? Every { get; set; }
 
     /// <summary>What ILiveSignals.Mark said before the page read what it shows.</summary>
     [Parameter, EditorRequired]
@@ -97,10 +122,10 @@ else if (Shows != LiveShows.None)
         // A page is written for a request. Without one there is nothing to follow for.
         var request = HttpContext?.Request ?? throw new InvalidOperationException("A page that follows is written for a request, and there is none.");
 
-        _page = request.Path.Value ?? string.Empty;
-        _view = LiveView.Of(request, AgentId, Follows, Shows, Market, Mode, Symbol, QuoteAsset, Since, Values, Team);
-
-        // A choice that there is not is answered by LivePause, with the page that says so.
-        _paused = LivePages.PausedOf(request.Query) == true;
+        // A part of the content is told apart by the path of its page, and from another part
+        // of the same page by what it shows.
+        _key = Part ?? $"{request.Path.Value}#{(int)Shows}";
+        _view = LiveView.Of(request, AgentId, Follows, Shows, Market, Mode, Symbol, QuoteAsset, Since, Values, Team, Every, Desk, Side);
+        _paused = DeviceLive.IsPaused(request);
     }
 }

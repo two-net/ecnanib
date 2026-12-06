@@ -1,7 +1,10 @@
 using System.Net;
 using Ecnanib.Accounts;
 using Ecnanib.Tests.Accounts;
+using Ecnanib.Tests.Notifications;
 using Ecnanib.Tests.Settings;
+using Ecnanib.WebUi;
+using Ecnanib.WebUi.Pages.Notifications;
 using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Components.Endpoints;
 using Microsoft.AspNetCore.Routing;
@@ -13,11 +16,18 @@ namespace Ecnanib.Tests.Security;
 /// The application defends against request forgery (NFR-SEC-4): a request that changes something
 /// is taken only with the token of a page that the application served to the same browser. The
 /// forms of signed-in users have such tests beside what they do. These are the forms a visitor
-/// can post, and the rule that holds every endpoint to <see cref="ForgeryRules"/>.
+/// can post, what the frame of every page posts to an endpoint that is no page, and the rule
+/// that holds every endpoint to <see cref="ForgeryRules"/>.
 /// </summary>
 public class RequestForgeryTests(EcnanibApplicationFactory running) : IClassFixture<EcnanibApplicationFactory>
 {
     private const string Ada = "ada@example.com";
+
+    // The cookies that the two buttons of the frame set on a device.
+    private const string ThemeCookie = "__Host-ecnanib-theme";
+    private const string LiveCookie = "__Host-ecnanib-live";
+
+    private static readonly DateTimeOffset Morning = new(2026, 11, 17, 9, 20, 0, TimeSpan.Zero);
 
     [Theory]
     [InlineData("sign-in", "not-the-token")]
@@ -75,6 +85,85 @@ public class RequestForgeryTests(EcnanibApplicationFactory running) : IClassFixt
         Assert.Equal(stored, application.EverythingStored());
         Assert.Equal(sent, application.Email.Sent.Count);
         Assert.Empty(Browser.CookiesSetBy(answer));
+    }
+
+    [Theory]
+    [InlineData("theme", "not-the-token", true)]
+    [InlineData("theme", null, true)]
+    [InlineData("theme", "not-the-token", false)]
+    [InlineData("theme", null, false)]
+    [InlineData("live", "not-the-token", true)]
+    [InlineData("live", null, true)]
+    [InlineData("live", "not-the-token", false)]
+    [InlineData("live", null, false)]
+    [InlineData("seen", "not-the-token", true)]
+    [InlineData("seen", null, true)]
+    public async Task What_the_frame_of_a_page_posts_without_the_token_of_its_page_is_refused_and_does_nothing(string what, string? token, bool signedIn)
+    {
+        using var application = new AccountsApplication();
+        using var client = application.CreateClient();
+
+        // A user who has a notification that they have not read, so each of the three has
+        // something that it could do.
+        var ada = await application.RegisterVerifiedAsync(Ada);
+        var told = await application.GiveNotificationAsync(ada.Id, agentId: null, Morning);
+
+        if (signedIn)
+        {
+            await client.SignInAsync(Ada);
+        }
+
+        // The button of the bar that changes the theme, the button of the strip that pauses the
+        // pages, and what the bar sends when its user opens the notifications: none is a page,
+        // so each checks the token itself.
+        var (path, fields) = what switch
+        {
+            "theme" => (WebUiModule.ThemePath, Fields(("Theme", "dark"), (WebUiModule.ReturnField, "/"))),
+            "live" => (WebUiModule.LivePath, Fields(("Live", "paused"), (WebUiModule.ReturnField, "/"))),
+            _ => (WebUiModule.NotificationsSeenPath, Fields((NotificationPages.ThroughField, told.ToString()))),
+        };
+
+        // As a page of another site would post it: to the right address, with the right
+        // fields, and with the cookies of the browser, but without what only a page of the
+        // application carries.
+        await client.PageAsync("/");
+        using var content = new FormUrlEncodedContent(
+        [
+            .. token is null ? [] : new KeyValuePair<string, string>[] { new("__RequestVerificationToken", token) },
+            .. fields,
+        ]);
+        using var answer = await client.PostAsync(path, content, TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.BadRequest, answer.StatusCode);
+
+        // The theme of the account is as it was, the device is sent no cookie, and the
+        // notification is not read.
+        Assert.Equal("System", application.Database.Scalar<string>($"SELECT theme FROM users WHERE email = '{Ada}'"));
+        Assert.DoesNotContain(Browser.CookiesSetBy(answer), cookie => cookie.StartsWith(ThemeCookie, StringComparison.Ordinal));
+        Assert.DoesNotContain(Browser.CookiesSetBy(answer), cookie => cookie.StartsWith(LiveCookie, StringComparison.Ordinal));
+        Assert.Equal(0L, application.Database.Scalar<long>("SELECT count(*) FROM notifications WHERE is_read"));
+    }
+
+    [Fact]
+    public async Task What_the_frame_of_a_page_posts_with_the_token_of_its_page_is_taken()
+    {
+        using var application = new AccountsApplication();
+        using var client = application.CreateClient();
+        await application.RegisterVerifiedAsync(Ada);
+        await client.SignInAsync(Ada);
+
+        // The same request as the one that is refused, with the token of the page that the
+        // browser was served: so what refuses the other is the token, and nothing else.
+        var token = Browser.AntiforgeryTokenIn(await client.PageAsync("/"));
+        using var content = new FormUrlEncodedContent(
+        [
+            new("__RequestVerificationToken", token),
+            .. Fields(("Theme", "dark"), (WebUiModule.ReturnField, "/")),
+        ]);
+        using var answer = await client.PostAsync(WebUiModule.ThemePath, content, TestContext.Current.CancellationToken);
+
+        Assert.True(answer.IsSuccessStatusCode, $"POST {WebUiModule.ThemePath} answered {(int)answer.StatusCode}.");
+        Assert.Equal("Dark", application.Database.Scalar<string>($"SELECT theme FROM users WHERE email = '{Ada}'"));
     }
 
     [Fact]

@@ -11,60 +11,69 @@
 @*
     Rendered on the server for each request, and never interactive. Deleting a lesson takes no
     proof of who the user is: it exposes no key and moves no money. The page asks once more
-    instead (FR-EXP-8), and says what the lesson is. The lesson is named by the id of its
-    position, and is one of the agent that the path names: a lesson of another agent, or of
-    another user, is not found, like one that does not exist. The form is on the page whenever
-    one is posted, whatever is stored by then: a form that is sent twice finds no lesson the
-    second time, and is answered as the first one was. The badge of the agent's mode is under the
-    heading (FR-UI-3), and the lesson says its own mode as a word: what an agent learned in Demo
-    stays its lesson after it was switched to Live. Its texts are in LessonPages.
+    instead (FR-EXP-8), as a dialog, and says what the lesson is: see DialogPage. The lesson is
+    named by the id of its position, and is one of the agent that the path names: a lesson of
+    another agent, or of another user, is not found, like one that does not exist. The form is on
+    the page whenever one is posted, whatever is stored by then: a form that is sent twice finds
+    no lesson the second time, and is answered as the first one was. The badge of the agent's
+    mode is under the heading (FR-UI-3), and the lesson says its own mode as a word: what an
+    agent learned in Demo stays its lesson after it was switched to Live. Its texts are in
+    LessonPages.
 *@
 
 @if (_agent is not null)
 {
     <PageTitle>@LessonPages.DeleteTitleOf(_agent.Name)</PageTitle>
 
-    <h1>@LessonPages.DeleteTitleOf(_agent.Name)</h1>
+    <DialogPage Title="@LessonPages.DeleteTitleOf(_agent.Name)">
+        <form method="post" @formname="@LessonPages.DeleteForm" @onsubmit="DeleteAsync">
+            <AntiforgeryToken />
 
-    <p>@LessonPages.ModeLabel <ModeBadge Mode="@_agent.Mode" /> @AgentPages.TradesIn(_agent.Mode)</p>
+            <div class="modal-b">
+                <p>@LessonPages.ModeLabel <ModeBadge Mode="@_agent.Mode" /> @AgentPages.TradesIn(_agent.Mode)</p>
 
-    @if (_lesson is not null)
-    {
-        <p>@LessonPages.DeleteExplained</p>
+                @if (_lesson is not null)
+                {
+                    <p>@LessonPages.DeleteExplained</p>
 
-        <article class="lesson" aria-labelledby="@LessonPages.HeadingId(_lesson.Id)">
-            <h2 id="@LessonPages.HeadingId(_lesson.Id)">@LessonPages.HeadingOf(_lesson)</h2>
+                    <article class="rcard" aria-labelledby="@LessonPages.HeadingId(_lesson.Id)">
+                        <h2 class="fs-15 strong" id="@LessonPages.HeadingId(_lesson.Id)">@LessonPages.HeadingOf(_lesson)</h2>
 
-            <p>@LessonPages.WrittenFrom(_lesson) @LessonPages.ClosedAt(Times.At(_lesson.ClosedAt))</p>
+                        <p>@LessonPages.WrittenFrom(_lesson) @LessonPages.ClosedAt(Times.At(_lesson.ClosedAt))</p>
 
-            <dl>
-                <dt>@LessonPages.SetupLabel</dt>
-                <dd>@_lesson.Setup</dd>
-                <dt>@LessonPages.ExpectedLabel</dt>
-                <dd>@_lesson.Expected</dd>
-                <dt>@LessonPages.HappenedLabel</dt>
-                <dd>@_lesson.Happened</dd>
-                <dt>@LessonPages.TakeawayLabel</dt>
-                <dd>@_lesson.Takeaway</dd>
-            </dl>
+                        <dl class="kv wide txt">
+                            <dt>@LessonPages.SetupLabel</dt>
+                            <dd>@_lesson.Setup</dd>
+                            <dt>@LessonPages.ExpectedLabel</dt>
+                            <dd>@_lesson.Expected</dd>
+                            <dt>@LessonPages.HappenedLabel</dt>
+                            <dd>@_lesson.Happened</dd>
+                            <dt>@LessonPages.TakeawayLabel</dt>
+                            <dd>@_lesson.Takeaway</dd>
+                        </dl>
 
-            <p>@(_lesson.Enabled ? LessonPages.EnabledExplained : LessonPages.DisabledExplained)</p>
-        </article>
-    }
+                        <p>@(_lesson.Enabled ? LessonPages.EnabledExplained : LessonPages.DisabledExplained)</p>
+                    </article>
+                }
+            </div>
+
+            <div class="modal-f">
+                <a class="btn" href="@WebUiModule.LessonsOfAgentPath(_agent.Id)" data-close>@LessonPages.Keep</a>
+
+                @if (_showForm)
+                {
+                    <button class="btn btn-danger" type="submit">@LessonPages.Delete</button>
+                }
+            </div>
+        </form>
+    </DialogPage>
 }
-
-@if (_showForm)
+else if (_showForm)
 {
+    @* A form that was posted for an agent that is not there: it is answered all the same, and shows nothing. *@
     <form method="post" @formname="@LessonPages.DeleteForm" @onsubmit="DeleteAsync">
         <AntiforgeryToken />
-
-        <button type="submit">@LessonPages.Delete</button>
     </form>
-}
-
-@if (_agent is not null)
-{
-    <p><a href="@WebUiModule.LessonsOfAgentPath(_agent.Id)">@LessonPages.Keep</a></p>
 }
 
 @code {

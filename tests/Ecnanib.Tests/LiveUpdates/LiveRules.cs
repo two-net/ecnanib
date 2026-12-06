@@ -37,10 +37,11 @@ internal static class LiveRules
         ["positions"] = new(
             LiveSubject.Holdings,
             "agent_id",
-            ["alerted_at", "funding_due_at"],
+            ["alerted_at", "funding_due_at", "liquidation_price", "margin_read_at"],
             Written,
             "The position of an agent on the page of its state, and whether it has one, which the list says as well. The open " +
-            "positions of the dashboard, and the prices that are followed for it."),
+            "positions of the dashboard, and the prices that are followed for it. What the exchange last said of the margin of a " +
+            "position is read every few minutes for every open position, and is on the page the next time that it is written."),
 
         ["orders"] = new(
             LiveSubject.Holdings,

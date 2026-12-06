@@ -70,6 +70,16 @@ public static class ExchangeGatewayModule
         // market has room (FR-NTF-2). It reads while a page follows, so it has no job either.
         services.AddSingleton<IExchangePriceWatch, ExchangePriceWatch>();
 
+        // The market as it moves, for the pages that show it: the statistics of every symbol,
+        // and one symbol in whole, with its candle in progress, the top of its order book, and
+        // its trades (FR-NTF-2). Binance says them on its market streams, where the
+        // configuration file names their address, which cost nothing of the one budget: there
+        // is one connection for all who follow the same, while somebody does (FR-BIN-3). Where
+        // no stream says them, the statistics are read with the shared reads above, while the
+        // limit has room. It is one object, which holds what it heard last in memory, and
+        // nothing in the database (NFR-DAT-6), and it has no job.
+        services.AddSingleton<IExchangeMarketWatch, BinanceMarketStreams>();
+
         // Binance reports the request weight and the order count it has counted against the
         // service in these response headers, one per interval, such as X-MBX-USED-WEIGHT-1M.
         // Its wallet API, which the check of a key calls, reports its weight under a name of its

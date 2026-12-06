@@ -147,10 +147,10 @@ public class AgentAccountDependentsTests
 
         // She signs in, reads why it waits, and resumes it.
         Assert.Equal("/", (await user.SignInAsync(Ada)).Path);
-        var page = await user.PageAsync(AgentBrowser.AgentStatePage(agent));
+        var page = TerminalMarkup.Open(await user.PageAsync(AgentBrowser.AgentStatePage(agent)));
 
-        Assert.Contains($"<p>{AgentPages.Says(AgentStateCause.AccountDisabled)}</p>", page);
-        Assert.Contains("<button type=\"submit\">Resume the agent</button>", page);
+        Assert.Contains(AgentPages.Says(AgentStateCause.AccountDisabled), TerminalMarkup.WhyOn(page));
+        Assert.Contains(new Control("Resume", ControlKind.Form, AgentBrowser.ResumeForm), TerminalMarkup.ControlsOn(page));
 
         clock.Set(Morning.AddHours(1).AddMinutes(10));
         Assert.Equal(AgentBrowser.AgentStatePage(agent), (await user.ResumeAgentAsync(agent)).Path);

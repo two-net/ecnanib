@@ -1,5 +1,7 @@
 using System.Net;
 using System.Text.RegularExpressions;
+using AngleSharp.Dom;
+using AngleSharp.Html.Parser;
 using Ecnanib.Agents;
 using Ecnanib.DecisionEngine;
 using Ecnanib.Experience;
@@ -531,8 +533,78 @@ internal static class ExperienceBrowser
         "Closed trades", "Win rate", "Average R", "Total R", "Profit factor", "Largest drawdown", "Average holding time", "Notes",
     ];
 
+    /// <summary>The address of the experience screen in the scope of the platform, which is the platform-wide board.</summary>
+    public const string Platform = "/experience?scope=platform";
+
     /// <summary>The path of the page of a model's experience record.</summary>
     public static string ModelPage(Guid modelId) => $"/experience/models/{modelId}";
+
+    /// <summary>A page as a browser reads it: its elements, which a test asks for by what they are.</summary>
+    public static IDocument Open(string page) => new HtmlParser().ParseDocument(page);
+
+    /// <summary>What an element says, as a person reads it: its text, with each run of white space as one blank.</summary>
+    public static string Said(IElement? element) =>
+        element is null ? string.Empty : Regex.Replace(element.TextContent, @"\s+", " ").Trim();
+
+    /// <summary>
+    /// The choices of a segment of the experience screen, by the id of the segment: what each
+    /// says, where it leads, and whether it is the one that the screen shows.
+    /// </summary>
+    public static IReadOnlyList<(string Says, string Leads, bool Shown)> SegmentOf(IDocument screen, string id) =>
+    [
+        .. screen.QuerySelectorAll($"main #{id} a")
+            .Select(choice => (Said(choice), choice.GetAttribute("href")!, choice.GetAttribute("aria-current") == "page")),
+    ];
+
+    /// <summary>The headings of the columns of the table of strength on the experience screen.</summary>
+    public static IReadOnlyList<string> StrengthColumnsOn(IDocument screen) =>
+        [.. screen.QuerySelectorAll($"{StrengthTable} thead th").Select(Said)];
+
+    /// <summary>
+    /// The rows of the table of strength on the experience screen: each as the name of its
+    /// model, without the two letters of its mark, and then the text of its cells.
+    /// </summary>
+    public static IReadOnlyList<string[]> StrengthsOn(IDocument screen) =>
+    [
+        .. screen.QuerySelectorAll($"{StrengthTable} tbody tr")
+            .Select(row => (string[])[Said(row.QuerySelector("th .row > :last-child")), .. row.QuerySelectorAll("td").Select(Said)]),
+    ];
+
+    /// <summary>
+    /// The bars of the table of strength, in the order of its rows: how wide each is on the side
+    /// of a loss and on the side of a gain, in percent, and what it says to whoever asks it.
+    /// </summary>
+    public static IReadOnlyList<(string Loss, string Gain, string Says)> BarsOn(IDocument screen) =>
+    [
+        .. screen.QuerySelectorAll($"{StrengthTable} .xbar")
+            .Select(bar => (
+                bar.QuerySelector(".neg i")!.GetAttribute("data-w")!,
+                bar.QuerySelector(".pos i")!.GetAttribute("data-w")!,
+                bar.GetAttribute("aria-label")!)),
+    ];
+
+    /// <summary>
+    /// The roles of the recommended team on the experience screen, in the order of the roles:
+    /// each as what it says, line by line, with its model by its name alone.
+    /// </summary>
+    public static IReadOnlyList<string[]> TeamOn(IDocument screen) =>
+    [
+        .. screen.QuerySelectorAll("main #x-team .rslot")
+            .Select(slot => (string[])[.. slot.Children.Select(line => Said(line.ClassList.Contains("who") ? line.LastElementChild : line))]),
+    ];
+
+    /// <summary>The notice that a form left for a page, as what it says and what it adds, or null when the page has none.</summary>
+    public static (string Says, string Adds)? NoticeOn(IDocument page) =>
+        page.QuerySelector("[data-toasts] .toast") is { } notice
+            ? (Said(notice.QuerySelector(":scope > b")), Said(notice.QuerySelector(":scope > span")))
+            : null;
+
+    // The table of strength, which the heading of its panel names.
+    private const string StrengthTable = "main [aria-labelledby='x-h'] table";
+
+    /// <summary>The badge of a mode, as a page writes it: the mode in capitals, as a label is written.</summary>
+    public static string Badge(TradingMode mode) =>
+        mode == TradingMode.Live ? "<span class=\"mode live\">LIVE</span>" : "<span class=\"mode\">DEMO</span>";
 
     /// <summary>The headings of the columns of the table with a caption on a page.</summary>
     public static IReadOnlyList<string> ColumnsOf(string page, string caption) =>
@@ -545,8 +617,8 @@ internal static class ExperienceBrowser
                 .Select(row => Cells(row.Groups[1].Value).ToArray()),
         ];
 
-    /// <summary>Whether a page has a table with a caption.</summary>
-    public static bool HasTable(string page, string caption) => page.Contains($"<caption>{caption}</caption>", StringComparison.Ordinal);
+    /// <summary>Whether a page has a table with a caption. A caption that only a screen reader says is a caption too.</summary>
+    public static bool HasTable(string page, string caption) => Regex.IsMatch(page, $"<caption[^>]*>{Regex.Escape(caption)}</caption>");
 
     /// <summary>The value of the choice that a select of the filter on a page starts from, by the name of the select.</summary>
     public static string ChosenIn(string page, string name)
@@ -576,7 +648,7 @@ internal static class ExperienceBrowser
 
     private static string TableOf(string page, string caption)
     {
-        var table = Regex.Match(page, $"<caption>{Regex.Escape(caption)}</caption>(.*?)</table>", RegexOptions.Singleline);
+        var table = Regex.Match(page, $"<caption[^>]*>{Regex.Escape(caption)}</caption>(.*?)</table>", RegexOptions.Singleline);
 
         Assert.True(table.Success, $"The page has no table \"{caption}\":{Environment.NewLine}{page}");
 

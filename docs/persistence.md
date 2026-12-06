@@ -149,14 +149,15 @@ public interface IDatabaseSizes
     Task<IReadOnlyList<TableSize>> ReadAsync(CancellationToken cancellationToken);
 }
 
-public sealed record TableSize(string Name, long Bytes);
+public sealed record TableSize(string Name, long Bytes, long? Rows = null);
 ```
 
 - **Every ordinary table of the schema, the largest first.** The statement reads the catalog of the database, and names no table of the application: so it lists whatever tables there are, the one that keeps the migrations among them, and a table that nobody thought of shows too.
 - **The size is what the table takes on disk in all:** with its indexes, and with what it stores out of line, which is `pg_total_relation_size`.
-- **It reads no row of any table.** The statement is fixed text, takes no value, and is sent by `Platform` on a connection of the application's pool, as the lock of the background work sends its own.
+- **The rows are an estimate, and no count.** `Rows` is how many live rows the statistics of the database count for the table, which is `pg_stat_get_live_tuples`, read in the same statement. The database keeps that number as transactions end, so it follows what is written a little behind, and sets it right when it analyzes the table. It starts anew when the database recovers from a crash: a table then reads as holding fewer rows than it does, until the database analyzes it. Counting the rows would read every one of them, and is not done.
+- **It reads no row of any table.** The statement is fixed text, takes no value, reads the catalog of the database and its statistics alone, and is sent by `Platform` on a connection of the application's pool, as the lock of the background work sends its own.
 
-`DatabaseSizesTests` holds the list to the tables of the model, and finds a table that grew larger.
+`DatabaseSizesTests` holds the list to the tables of the model, finds a table that grew larger, and holds the rows of a table to what the database estimates.
 
 ### Reads that agree
 
@@ -194,7 +195,7 @@ This needs neither a configuration file nor a database. Read the generated file,
 - A migration that drops or rewrites data is marked as destructive, with `[DestructiveMigration]` on its class, and the application backs the database up before it applies one (NFR-DAT-11). `DestructiveMigrationTests` fails for one that is not marked. Marking a migration that was applied changes nothing that it does. See "Destructive migrations" in [backups.md](backups.md).
 - Two things in the database are not of the model, each a function with its triggers. The tool generated the migration of each empty, and the statements were written by hand. `ModelTests` cannot tell whether they are there.
   - What keeps the versions of the prompt templates as they are: `PromptTemplateVersionTests` holds the database to it. See [prompts.md](prompts.md).
-  - What says that a row of a user changed, for the pages that follow: `live_signal()`, with a trigger on each table of [`LiveRules.cs`](../tests/Ecnanib.Tests/LiveUpdates/LiveRules.cs). `LiveRuleTests` holds the database to that list. A migration that rebuilds one of those tables gives it its trigger again, and a table that a page comes to follow is given one by a migration that is written by hand, as `AddEquitySignal` gives one to the equity of an agent over time. See "What the database says" in [live-updates.md](live-updates.md).
+  - What says that a row of a user changed, for the pages that follow: `live_signal()`, with a trigger on each table of [`LiveRules.cs`](../tests/Ecnanib.Tests/LiveUpdates/LiveRules.cs). `LiveRuleTests` holds the database to that list. A migration that rebuilds one of those tables gives it its trigger again, and a table that a page comes to follow is given one by a migration that is written by hand, as `AddEquitySignal` gives one to the equity of an agent over time. The columns whose change alone a trigger says to nobody are arguments of the trigger, so a migration that adds such a column drops the trigger and creates it anew, by hand as well, as `AddPositionMargin` does for what is read of the margin of a position. See "What the database says" in [live-updates.md](live-updates.md).
 
 ## Seed data
 

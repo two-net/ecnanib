@@ -1,9 +1,15 @@
+/* The dialog looks as every dialog of the pages does, in the colours of the theme of its page
+   (FR-THM-1): that look is in app.css, and so is what turns beside its sentence while the
+   server is being rejoined, with everything else that moves (FR-ANI-5). Here is only what the
+   framework asks of the dialog: it names the state of the connection on it, and a sentence or
+   a button that is not of that state is not shown. */
 .components-reconnect-first-attempt-visible,
 .components-reconnect-repeated-attempt-visible,
 .components-reconnect-failed-visible,
 .components-pause-visible,
 .components-resume-failed-visible,
-.components-rejoining-animation {
+.components-rejoining-animation,
+.components-reconnect-foot {
     display: none;
 }
 
@@ -19,79 +25,34 @@
     display: block;
 }
 
-
-/* The dialog as it is, for every device: nothing of it waits for something that moves to show
-   it. What moves when it opens is in app.css, with everything else that moves, for a device
-   and an account that do not ask for less (FR-ANI-3, FR-ANI-4). See docs/motion.md. */
-#components-reconnect-modal {
-    /* It brings a white background of its own, so its text stays dark on a dark page too. */
-    color-scheme: light only;
-    background-color: white;
-    /* As wide as before on a wide screen, and never wider than a narrow one, so the page does
-       not scroll sideways under it (NFR-USA-1). */
-    box-sizing: border-box;
-    width: 24rem;
-    max-width: calc(100% - 2rem);
-    margin: 20vh auto;
-    padding: 2rem;
-    border: 0;
-    border-radius: 0.5rem;
-    box-shadow: 0 3px 6px 2px rgba(0, 0, 0, 0.3);
+/* A button of the state is a button as every other of the pages is, and the foot of the dialog
+   is there for the states that have one. */
+#components-reconnect-modal.components-reconnect-failed button.components-reconnect-failed-visible,
+#components-reconnect-modal.components-reconnect-paused button.components-pause-visible,
+#components-reconnect-modal.components-reconnect-resume-failed button.components-resume-failed-visible {
+    display: inline-flex;
 }
 
-#components-reconnect-modal::backdrop {
-    background-color: rgba(0, 0, 0, 0.4);
-}
-
-.components-reconnect-container {
+#components-reconnect-modal.components-reconnect-failed .components-reconnect-foot,
+#components-reconnect-modal.components-reconnect-paused .components-reconnect-foot,
+#components-reconnect-modal.components-reconnect-resume-failed .components-reconnect-foot {
     display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 1rem;
+    padding-top: 0;
 }
 
-#components-reconnect-modal p {
-    margin: 0;
-    text-align: center;
+/* A sentence or two: narrower than a dialog that asks something, and never wider than a narrow
+   screen, so the page does not scroll sideways under it (NFR-USA-1). */
+#components-reconnect-modal {
+    width: min(380px, calc(100% - 32px));
 }
 
-/* White on a blue that it reads on, with a contrast of more than 4.5 to 1 (FR-THM-5). The dialog
-   is light in both themes, so the button is the same in both. */
-#components-reconnect-modal button {
-    border: 0;
-    background-color: #3b6ea2;
-    color: white;
-    padding: 4px 24px;
-    border-radius: 4px;
+/* What it says stands in the middle of the dialog where it has no foot, and takes the room
+   beside what turns. */
+.components-reconnect-container {
+    padding-block: 16px;
+    color: var(--ink);
 }
 
-    #components-reconnect-modal button:hover {
-        background-color: #2d5a88;
-    }
-
-    #components-reconnect-modal button:active {
-        background-color: #3b6ea2;
-    }
-
-/* Two rings, one inside the other, which stand still here. In app.css they grow and fade one
-   after the other for as long as the server is being rejoined, which is a state that is live
-   (FR-ANI-5): only how large a ring is drawn and how far it shows are changed (FR-ANI-6). */
-.components-rejoining-animation {
-    position: relative;
-    width: 80px;
-    height: 80px;
+#components-reconnect-said {
+    min-width: 0;
 }
-
-    .components-rejoining-animation div {
-        position: absolute;
-        inset: 0;
-        box-sizing: border-box;
-        border: 3px solid #0087ff;
-        border-radius: 50%;
-        opacity: 0.4;
-    }
-
-        .components-rejoining-animation div:nth-child(2) {
-            opacity: 1;
-            transform: scale(0.5);
-        }

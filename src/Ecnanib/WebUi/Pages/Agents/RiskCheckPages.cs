@@ -18,18 +18,6 @@ public static class RiskCheckPages
     /// <summary>The title and the heading of the page.</summary>
     public static string TitleOf(string agentName) => $"Risk checks of the agent {agentName}";
 
-    /// <summary>What stands before the badge of the mode of the agent, under the heading of the page.</summary>
-    public static string ModeLabel => "Mode:";
-
-    /// <summary>What leads from the page to the state of the agent.</summary>
-    public static string StateLink => "State of the agent";
-
-    /// <summary>What leads from the page to the settings of the agent.</summary>
-    public static string SettingsLink => "Settings of the agent";
-
-    /// <summary>What leads from the page back to the list of the agents.</summary>
-    public static string BackToAgents => "Back to your agents";
-
     /// <summary>What the page says above the checks when it does not show every check of the agent.</summary>
     public static string LatestListed(int listed, int total) =>
         $"The latest {listed.ToString(CultureInfo.InvariantCulture)} of {total.ToString(CultureInfo.InvariantCulture)} checks, latest first.";
@@ -37,8 +25,8 @@ public static class RiskCheckPages
     /// <summary>What the page says above the checks when it shows every check of the agent.</summary>
     public static string EveryListed => "Every check of the agent's plans, latest first.";
 
-    /// <summary>What stands between the verdict of a check and the badge of the mode that it was made in.</summary>
-    public static string MadeIn => "in";
+    /// <summary>What stands before the badge of the mode that a check was made in.</summary>
+    public static string MadeIn => "Made in";
 
     /// <summary>
     /// Which candle the cycle of a check was for, after the badge of its mode, and whether the
@@ -49,18 +37,6 @@ public static class RiskCheckPages
     public static string ForCandle(string closedAt, CycleKind kind) => kind == CycleKind.Test
         ? $"for the candle that closed at {closedAt}, in a test cycle"
         : $"for the candle that closed at {closedAt}";
-
-    /// <summary>The name of the table of the rules of a check, which is read out and not shown.</summary>
-    public static string RulesCaption => "The rules of the check";
-
-    /// <summary>The heading of the column that names a rule.</summary>
-    public static string RuleHeading => "Rule";
-
-    /// <summary>The heading of the column that says whether a rule held.</summary>
-    public static string OutcomeHeading => "Outcome";
-
-    /// <summary>The heading of the column that says why a rule held or did not.</summary>
-    public static string WhyHeading => "Why";
 
     /// <summary>What the Risk Guard is, in plain language (FR-RSK-3).</summary>
     public static string Explained =>
@@ -97,6 +73,13 @@ public static class RiskCheckPages
         GuardVerdict.Rejected => "Rejected",
         _ => throw new ArgumentOutOfRangeException(nameof(verdict), verdict, "No such verdict."),
     };
+
+    /// <summary>
+    /// The names that the stylesheet knows the label of a verdict by: <c>chip good</c> for a
+    /// plan that was accepted, and <c>chip bad</c> for one that was rejected. The label says
+    /// the verdict as a word, whatever its colour (FR-THM-5).
+    /// </summary>
+    public static string ChipClassOf(GuardVerdict verdict) => verdict == GuardVerdict.Accepted ? "chip good" : "chip bad";
 
     /// <summary>What the verdict of a check means for its plan.</summary>
     public static string Explain(RiskCheckView check)
@@ -177,6 +160,18 @@ public static class RiskCheckPages
         RuleOutcome.Unknown => "Not known",
         RuleOutcome.NotApplied => "Not asked",
         _ => throw new ArgumentOutOfRangeException(nameof(outcome), outcome, "No such outcome."),
+    };
+
+    /// <summary>
+    /// Whether a rule let its plan go on, for the mark beside it: true for a rule that holds,
+    /// false for one that does not hold or is not known to hold, and null for one that the plan
+    /// is not held to. The mark says the outcome in the words of <see cref="Describe(RuleOutcome)"/>.
+    /// </summary>
+    public static bool? MarkOf(RuleOutcome outcome) => outcome switch
+    {
+        RuleOutcome.Passed => true,
+        RuleOutcome.Failed or RuleOutcome.Unknown => false,
+        _ => null,
     };
 
     /// <summary>The name of a rule, as a user reads it.</summary>

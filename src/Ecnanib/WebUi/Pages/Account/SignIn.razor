@@ -17,43 +17,46 @@
 
 <PageTitle>@SignInPages.Title</PageTitle>
 
-<h1>@SignInPages.Title</h1>
+<PageHead Title="@SignInPages.Title" />
 
-@if (_failed)
-{
-    @* One answer whatever was wrong, so that it does not tell whether an address has an account. *@
-    <p class="form-error" role="alert">@SignInPages.NotRight</p>
-}
-@if (_tooManyAttempts)
-{
-    @* The same whatever the password was, and whether or not the address has an account. *@
-    <p class="form-error" role="alert">@AccountPages.TooManyAttempts(Limits.SignIn.Minutes)</p>
-}
-@if (_disabled)
-{
-    @* Said only after the right password, so it tells nobody else that the address has an account. *@
-    <p class="form-error" role="alert" id="@SignInPages.DisabledId">@SignInPages.Disabled</p>
-}
+<section class="panel narrow">
+    <form class="panel-b stack" method="post" @formname="sign-in" @onsubmit="SignInAsync">
+        <AntiforgeryToken />
+        <DeviceTimeZoneField />
 
-<form method="post" @formname="sign-in" @onsubmit="SignInAsync">
-    <AntiforgeryToken />
-    <DeviceTimeZoneField />
+        @if (_failed)
+        {
+            @* One answer whatever was wrong, so that it does not tell whether an address has an account. *@
+            <p class="form-error" role="alert">@SignInPages.NotRight</p>
+        }
+        @if (_tooManyAttempts)
+        {
+            @* The same whatever the password was, and whether or not the address has an account. *@
+            <p class="form-error" role="alert">@AccountPages.TooManyAttempts(Limits.SignIn.Minutes)</p>
+        }
+        @if (_disabled)
+        {
+            @* Said only after the right password, so it tells nobody else that the address has an account. *@
+            <p class="form-error" role="alert" id="@SignInPages.DisabledId">@SignInPages.Disabled</p>
+        }
 
-    <div class="field">
-        <label for="email">@AccountPages.EmailLabel</label>
-        <input id="email" name="Email" type="email" autocomplete="username" required value="@Email" />
-    </div>
+        <div class="fld">
+            <label for="email">@AccountPages.EmailLabel</label>
+            <input class="in" id="email" name="Email" type="email" autocomplete="username" required value="@Email" />
+        </div>
 
-    <div class="field">
-        <label for="password">@AccountPages.PasswordLabel</label>
-        @* The password is never written back into the page. *@
-        <input id="password" name="Password" type="password" autocomplete="current-password" required />
-    </div>
+        <div class="fld">
+            <label for="password">@AccountPages.PasswordLabel</label>
+            @* The password is never written back into the page. *@
+            <input class="in" id="password" name="Password" type="password" autocomplete="current-password" required />
+        </div>
 
-    <button type="submit">@SignInPages.SignIn</button>
-</form>
-
-<p><a href="/forgot-password">@PasswordPages.ForgotTitle</a></p>
+        <div class="row jc-sb">
+            <a href="/forgot-password">@PasswordPages.ForgotTitle</a>
+            <button class="btn btn-primary" type="submit">@SignInPages.SignIn</button>
+        </div>
+    </form>
+</section>
 
 @code {
     private bool _failed;

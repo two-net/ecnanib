@@ -6,11 +6,12 @@
     total R, profit factor, largest drawdown in R, and average holding time (FR-EXP-2), with what
     is to be noted about it: that it is a small sample (FR-EXP-11), and how many of its results
     are estimates. A result in R says its sign, so a profit is told from a loss without a colour
-    (FR-THM-5). A record of no trades says that, and no measure. Its texts are in
-    ExperiencePages.
+    (FR-THM-5): the colour that it has beside its sign is the reference design's. A figure
+    stands at the right of its column. A record of no trades says that, and no measure. Its
+    texts are in ExperiencePages.
 *@
 
-<td>@Record.Trades.ToString(CultureInfo.InvariantCulture)</td>
+<td class="r">@Record.Trades.ToString(CultureInfo.InvariantCulture)</td>
 
 @if (Record.Trades == 0)
 {
@@ -18,11 +19,11 @@
 }
 else
 {
-    <td>@ExperiencePages.WinRate(Record)</td>
-    <td>@ExperiencePages.InR(Record.AverageR)</td>
-    <td>@ExperiencePages.InR(Record.TotalR)</td>
-    <td>@ExperiencePages.ProfitFactor(Record)</td>
-    <td>@ExperiencePages.Drawdown(Record)</td>
+    <td class="r">@ExperiencePages.WinRate(Record)</td>
+    <td class="@ExperiencePages.FigureClassOf(ExperiencePages.InR(Record.AverageR))">@ExperiencePages.InR(Record.AverageR)</td>
+    <td class="@ExperiencePages.FigureClassOf(ExperiencePages.InR(Record.TotalR))">@ExperiencePages.InR(Record.TotalR)</td>
+    <td class="r">@ExperiencePages.ProfitFactor(Record)</td>
+    <td class="r">@ExperiencePages.Drawdown(Record)</td>
     <td>@ExperiencePages.Held(Record.AverageHoldingTime)</td>
     <td>@ExperiencePages.Notes(Record)</td>
 }

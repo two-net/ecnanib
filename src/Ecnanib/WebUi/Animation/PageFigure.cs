@@ -23,7 +23,7 @@ public sealed record PageFigure
     /// <summary>What the text says before the number.</summary>
     public string Before { get; }
 
-    /// <summary>The number as the page writes it: <c>1012.4</c>, <c>+12.4</c>, <c>-5.99</c>.</summary>
+    /// <summary>The number as the page writes it: <c>1,012.40</c>, <c>+12.4</c>, <c>−5.99</c>.</summary>
     public string Number { get; }
 
     /// <summary>
@@ -43,8 +43,9 @@ public sealed record PageFigure
     /// <param name="before">What the text says before it.</param>
     /// <param name="after">What the text says after it.</param>
     /// <param name="isLoss">
-    /// True when the words around the number say that it is a loss, and the number itself is
-    /// written without a sign: "would lose 5.99". Its value is then less than nothing.
+    /// True when what is around the number says that it is a loss, and the number itself is
+    /// written without a sign: "would lose 5.99", or <c>−$5.99</c>, whose sign stands before
+    /// the sign of the dollar. Its value is then less than nothing.
     /// </param>
     public static PageFigure Of(string number, string before = "", string after = "", bool isLoss = false)
     {
@@ -52,7 +53,9 @@ public sealed record PageFigure
         ArgumentNullException.ThrowIfNull(before);
         ArgumentNullException.ThrowIfNull(after);
 
-        var unsigned = number.TrimStart('+');
+        // As a script reads a number: no plus, no grouping of the digits, and the minus of a
+        // keyboard for the minus of arithmetic, which is what the pages write.
+        var unsigned = number.TrimStart('+').Replace(",", string.Empty, StringComparison.Ordinal).Replace('\u2212', '-');
 
         return new PageFigure(before, number, isLoss && !unsigned.StartsWith('-') ? $"-{unsigned}" : unsigned, after);
     }

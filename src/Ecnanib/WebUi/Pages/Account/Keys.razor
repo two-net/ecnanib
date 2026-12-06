@@ -1,148 +1,268 @@
 @attribute [Route(WebUiModule.KeysPath)]
 @attribute [Authorize]
 @using Ecnanib.Accounts
+@using Ecnanib.Agents
 @using Ecnanib.Credentials
 @using Ecnanib.DecisionEngine
 @using Ecnanib.Platform.Settings
 @using Ecnanib.Shared
-@using Ecnanib.WebUi.Pages.Agents
 @using Ecnanib.WebUi.Pages.Usage
 @inject IStoredKeys StoredKeys
+@inject IStoredAgents StoredAgents
 @inject IAiUsage AiUsage
 @inject BinanceSettings Binance
 
 @*
-    Rendered on the server for each request, and never interactive. The page shows which keys are
-    stored, each by its last four characters, with what its provider said when it was last asked
-    about it (FR-KEY-3). A key itself is never read for it, and so is never in what the browser
-    gets (FR-KEY-8). A form of the page asks the provider about a stored key again: the forms
-    are on the page whenever one is posted, for the keys that are stored then. Under each key
-    for an AI provider the page says its usage: the calls that were made with it, their tokens,
-    and what they are estimated to cost where the price is known (FR-KEY-11). Its texts are in
-    KeyPages.
+    Rendered on the server for each request, and never interactive. The keys among the
+    preferences (FR-UI-2): a card for the key of each AI provider, and one for Binance in each
+    environment. A card shows a stored key by its last four characters, with what its provider
+    said when it was last asked about it, and when (FR-KEY-3). A key itself is never read for
+    it, and so is never in what the browser gets (FR-KEY-8). A card says how many agents of the
+    user depend on its key: an agent with a role of that provider, and an agent that trades in
+    that environment.
+
+    A button of a card asks the provider about its key again: the forms are on the page whenever
+    one is posted, for the keys that are stored then. The links of a card lead to the pages that
+    take a key and that delete one, each of which asks once more, as a dialog over this page
+    where the scripts have run: see DialogPage. Such a link is left to the script of what opens
+    over a page, and to the browser where no script runs (data-enhance-nav): the navigation of
+    the framework would take it first, and open the page in place of the dialog.
+
+    The card of a key for an AI provider says its usage: the calls that were made with it, their
+    tokens, and what they are estimated to cost where the price is known (FR-KEY-11). The card
+    of a Binance credential says which markets it may trade on, and warns where Binance reports
+    that it works from any address (FR-KEY-4, FR-KEY-5). Its texts are in KeyPages.
 *@
 
 <PageTitle>@KeyPages.Title</PageTitle>
 
-<h1>@KeyPages.Title</h1>
+<PreferencesHead />
 
-<p>@KeyPages.Explained</p>
+<div class="stack">
+    <div class="note">
+        <Icon Of="IconName.Info" />
+        <span>@KeyPages.Explained</span>
+    </div>
 
-<p>@KeyPages.Kept</p>
-
-@if (_checked is not null)
-{
-    <p class="form-done" role="status">@_checked</p>
-}
-
-@if (_state is not null)
-{
-    @if (!_state.AddressVerified)
+    @if (_checked is not null)
     {
-        <p role="status">@KeyPages.VerifyFirst</p>
+        @* What the provider said of the key that was asked about. *@
+        @if (_checkedValid)
+        {
+            <p class="form-done" role="status">@_checked</p>
+        }
+        else
+        {
+            <p class="form-error" role="alert">@_checked</p>
+        }
     }
 
-    <h2>@KeyPages.AiProvidersHeading</h2>
-
-    @* What the providers are sent under these keys, and under whose terms (NFR-SEC-8). *@
-    <p>@KeyPages.SentToProviders</p>
-
-    <ul class="keys">
-        @foreach (var slot in _state.AiKeys)
-        {
-            <li>
-                <strong>@slot.ProviderName</strong>
-                <div>
-                    @if (slot.Key is { } key)
-                    {
-                        <span>@KeyPages.Key <code>@KeyPages.Masked(key)</code>, @KeyPages.WasSaved(key, Times)</span>
-                        <span>@KeyPages.Checked(key, slot.ProviderName, Times)</span>
-                        @if (_usage.TryGetValue(slot.Provider, out var usage))
-                        {
-                            <span>@KeyPages.Usage(usage)</span>
-                        }
-                        <a href="@WebUiModule.AiKeyPath(slot.Provider)">@KeyPages.ReplaceLink(slot.ProviderName)</a>
-                        <a href="@WebUiModule.DeleteAiKeyPath(slot.Provider)">@KeyPages.DeleteLink(slot.ProviderName)</a>
-                        <form method="post" @formname="@KeyPages.CheckAiForm(slot.Provider)" @onsubmit="() => CheckAiKeyAsync(slot)">
-                            <AntiforgeryToken />
-
-                            <button type="submit">@KeyPages.CheckAgain(slot.ProviderName)</button>
-                        </form>
-                    }
-                    else
-                    {
-                        <span>@KeyPages.NoKey</span>
-                        @if (_state.AddressVerified)
-                        {
-                            <a href="@WebUiModule.AiKeyPath(slot.Provider)">@KeyPages.AddLink(slot.ProviderName)</a>
-                        }
-                    }
-                </div>
-            </li>
-        }
-    </ul>
-
-    @if (_usage.Count > 0)
+    @if (_state is not null)
     {
-        @* What the usage under a key is, and where it is shown by day (FR-KEY-11, FR-RPT-3). *@
-        <p>@KeyPages.UsageExplained <a href="@WebUiModule.UsagePath">@UsagePages.ByDayLink</a></p>
-    }
-
-    <h2>@KeyPages.BinanceHeading</h2>
-
-    <p>@KeyPages.NeverWithdraws</p>
-
-    <ul class="keys">
-        @foreach (var slot in _state.ExchangeKeys)
+        @if (!_state.AddressVerified)
         {
-            <li>
-                <strong>@AgentPages.NameOf(slot.Environment)</strong>
-                <div>
-                    @if (slot.Key is { } key)
-                    {
-                        <span>@KeyPages.ApiKey <code>@KeyPages.Masked(key)</code>, @KeyPages.WasSaved(key, Times)</span>
-                        <span>@KeyPages.CheckedByBinance(key, Times)</span>
-                        @if (slot.Permissions is { } permissions)
-                        {
-                            <span>@KeyPages.Trades(permissions)</span>
-                        }
-                        <a href="@WebUiModule.ExchangeKeyPath(slot.Environment)">@KeyPages.ReplaceLink(AgentPages.NameOf(slot.Environment))</a>
-                        <a href="@WebUiModule.DeleteExchangeKeyPath(slot.Environment)">@KeyPages.DeleteLink(AgentPages.NameOf(slot.Environment))</a>
-                        <form method="post" @formname="@KeyPages.CheckExchangeForm(slot.Environment)" @onsubmit="() => CheckExchangeKeyAsync(slot)">
-                            <AntiforgeryToken />
-
-                            <button type="submit">@KeyPages.CheckAgain(AgentPages.NameOf(slot.Environment))</button>
-                        </form>
-                        @if (slot.Permissions is { IpRestricted: false })
-                        {
-                            @* Only where Binance reports it: its test environment does not (FR-KEY-4). *@
-                            <p class="key-warning" role="note">@KeyPages.WorksFromAnyAddress(KeyPages.OutboundAddresses(Binance))</p>
-                        }
-                    }
-                    else
-                    {
-                        <span>@KeyPages.NoKey</span>
-                        @if (_state.AddressVerified)
-                        {
-                            <a href="@WebUiModule.ExchangeKeyPath(slot.Environment)">@KeyPages.AddLink(AgentPages.NameOf(slot.Environment))</a>
-                        }
-                    }
-                </div>
-            </li>
+            <p class="note warn" role="status">
+                <Icon Of="IconName.Warning" />
+                <span>@KeyPages.VerifyFirst</span>
+            </p>
         }
-    </ul>
-}
 
-<p><a href="/account">@AccountPages.BackToAccount</a></p>
+        <section class="panel" id="@ListId">
+            @foreach (var slot in _state.AiKeys)
+            {
+                var name = KeyPages.AiKeyName(slot.ProviderName);
+
+                <div class="kcard">
+                    <div class="kic"><Icon Of="@IconOf(slot.Key)" /></div>
+
+                    <div>
+                        <div class="fw-5">@name</div>
+
+                        @if (slot.Key is { } key)
+                        {
+                            <div class="km">@KeyPages.Masked(key)</div>
+
+                            <div class="row mt-6">
+                                <span class="chip @ToneOf(key)">
+                                    @if (key.Status == KeyStatus.Valid)
+                                    {
+                                        <Icon Of="IconName.Check" />
+                                    }
+
+                                    @KeyPages.StatusOf(key)
+                                </span>
+                                <span class="chip"><Icon Of="IconName.Lock" />@KeyPages.EncryptedAtRest</span>
+                                <span class="fine">@Checked(key)</span>
+                            </div>
+
+                            @if (key.Status == KeyStatus.Invalid)
+                            {
+                                <div class="fine mt-4">@KeyPages.RefusedBy(slot.ProviderName)</div>
+                            }
+
+                            <div class="fine mt-4">@KeyPages.UsedBy(UsedBy(slot))</div>
+                            <div class="fine mt-4">@KeyPages.SavedOn(key, Times)</div>
+
+                            @if (_usage.TryGetValue(slot.Provider, out var usage))
+                            {
+                                <div class="fine mt-4">@KeyPages.Usage(usage)</div>
+                            }
+                        }
+                        else
+                        {
+                            <div class="km">@KeyPages.NoKey</div>
+
+                            <div class="row mt-6">
+                                <span class="chip">@KeyPages.StatusOf(null)</span>
+                            </div>
+
+                            <div class="fine mt-4">@KeyPages.UsedBy(UsedBy(slot))</div>
+                        }
+                    </div>
+
+                    <div class="row jc-e">
+                        @if (slot.Key is not null)
+                        {
+                            <form method="post" @formname="@KeyPages.CheckAiForm(slot.Provider)" @onsubmit="() => CheckAiKeyAsync(slot)">
+                                <AntiforgeryToken />
+
+                                <button class="btn btn-sm" type="submit" aria-label="@KeyPages.ValidateKey(name)">@KeyPages.Validate</button>
+                            </form>
+
+                            <a class="btn btn-sm" href="@WebUiModule.AiKeyPath(slot.Provider)" aria-label="@KeyPages.ReplaceKey(name)" data-enhance-nav="false" data-modal>@KeyPages.Replace</a>
+                            <a class="btn btn-sm btn-ghost btn-danger" href="@WebUiModule.DeleteAiKeyPath(slot.Provider)" aria-label="@KeyPages.DeleteKeyOf(name)" data-enhance-nav="false" data-modal>@KeyPages.Delete</a>
+                        }
+                        else if (_state.AddressVerified)
+                        {
+                            <a class="btn btn-sm" href="@WebUiModule.AiKeyPath(slot.Provider)" aria-label="@KeyPages.AddKeyFor(slot.ProviderName)" data-enhance-nav="false" data-modal>@KeyPages.AddKey</a>
+                        }
+                    </div>
+                </div>
+            }
+
+            @foreach (var slot in _state.ExchangeKeys)
+            {
+                var name = KeyPages.ExchangeKeyName(slot.Environment);
+
+                <div class="kcard">
+                    <div class="kic"><Icon Of="@IconOf(slot.Key)" /></div>
+
+                    <div>
+                        <div class="fw-5">@name</div>
+
+                        @if (slot.Key is { } key)
+                        {
+                            <div class="km">@KeyPages.Masked(key)</div>
+
+                            <div class="row mt-6">
+                                <span class="chip @ToneOf(key)">
+                                    @if (key.Status == KeyStatus.Valid)
+                                    {
+                                        <Icon Of="IconName.Check" />
+                                    }
+
+                                    @KeyPages.StatusOf(key)
+                                </span>
+                                <span class="chip"><Icon Of="IconName.Lock" />@KeyPages.EncryptedAtRest</span>
+
+                                @if (slot.Permissions is { } permissions)
+                                {
+                                    @* True of every credential that Binance was asked about: one that can withdraw is not stored (FR-KEY-4). *@
+                                    <span class="chip good">@KeyPages.WithdrawalsOff</span>
+
+                                    @* Only where Binance reports it: its test environment does not. *@
+                                    @if (permissions.IpRestricted is { } restricted)
+                                    {
+                                        <span class="chip @(restricted ? "good" : "warn")">@KeyPages.IpRestriction(restricted)</span>
+                                    }
+                                }
+
+                                <span class="fine">@Checked(key)</span>
+                            </div>
+
+                            @if (key.Status == KeyStatus.Invalid)
+                            {
+                                <div class="fine mt-4">@KeyPages.RefusedBy(KeyPages.Exchange)</div>
+                            }
+
+                            <div class="fine mt-4">@KeyPages.UsedBy(UsedBy(slot))</div>
+                            <div class="fine mt-4">
+                                @KeyPages.SavedOn(key, Times)
+
+                                @if (slot.Permissions is { } may)
+                                {
+                                    @KeyPages.Trades(may)
+                                }
+                            </div>
+
+                            @if (slot.Permissions is { IpRestricted: false })
+                            {
+                                @* Only where Binance reports it: with the addresses of the service to list there (FR-KEY-4). *@
+                                <p class="note warn mt-8" role="note">
+                                    <Icon Of="IconName.Warning" />
+                                    <span>@KeyPages.WorksFromAnyAddress(KeyPages.OutboundAddresses(Binance))</span>
+                                </p>
+                            }
+                        }
+                        else
+                        {
+                            <div class="km">@KeyPages.NoKey</div>
+
+                            <div class="row mt-6">
+                                <span class="chip">@KeyPages.StatusOf(null)</span>
+                            </div>
+
+                            <div class="fine mt-4">@KeyPages.UsedBy(UsedBy(slot))</div>
+                        }
+                    </div>
+
+                    <div class="row jc-e">
+                        @if (slot.Key is not null)
+                        {
+                            <form method="post" @formname="@KeyPages.CheckExchangeForm(slot.Environment)" @onsubmit="() => CheckExchangeKeyAsync(slot)">
+                                <AntiforgeryToken />
+
+                                <button class="btn btn-sm" type="submit" aria-label="@KeyPages.ValidateKey(name)">@KeyPages.Validate</button>
+                            </form>
+
+                            <a class="btn btn-sm" href="@WebUiModule.ExchangeKeyPath(slot.Environment)" aria-label="@KeyPages.ReplaceKey(name)" data-enhance-nav="false" data-modal>@KeyPages.Replace</a>
+                            <a class="btn btn-sm btn-ghost btn-danger" href="@WebUiModule.DeleteExchangeKeyPath(slot.Environment)" aria-label="@KeyPages.DeleteKeyOf(name)" data-enhance-nav="false" data-modal>@KeyPages.Delete</a>
+                        }
+                        else if (_state.AddressVerified)
+                        {
+                            <a class="btn btn-sm" href="@WebUiModule.ExchangeKeyPath(slot.Environment)" aria-label="@KeyPages.AddKeyFor(KeyPages.Binance(slot.Environment))" data-enhance-nav="false" data-modal>@KeyPages.AddKey</a>
+                        }
+                    </div>
+                </div>
+            }
+        </section>
+
+        @* What the providers are sent under these keys, and under whose terms (NFR-SEC-8). *@
+        <p class="fine">@KeyPages.SentToProviders</p>
+
+        @if (_usage.Count > 0)
+        {
+            @* What the usage under a key is, and where it is shown by day (FR-KEY-11, FR-RPT-3). *@
+            <p class="fine">@KeyPages.UsageExplained <a href="@WebUiModule.UsagePath">@UsagePages.ByDayLink</a></p>
+        }
+
+        <p class="fine">@KeyPages.NeverWithdraws</p>
+    }
+</div>
 
 @code {
+    /// <summary>The id of the part that holds the cards of the keys.</summary>
+    public const string ListId = "p-keys";
+
     /// <summary>The times of the page: every time is written in its time zone (NFR-USA-3). See docs/times.md.</summary>
     [CascadingParameter]
     private PageTimes Times { get; set; } = PageTimes.Utc;
 
     private StoredKeysState? _state;
     private IReadOnlyDictionary<AiProviderCode, KeyUsage> _usage = new Dictionary<AiProviderCode, KeyUsage>();
+    private IReadOnlyList<AgentView> _agents = [];
     private string? _checked;
+    private bool _checkedValid;
 
     [CascadingParameter]
     private HttpContext? HttpContext { get; set; }
@@ -166,6 +286,7 @@
 
         // What the provider said, and the keys as they are stored now.
         _checked = KeyPages.Says(outcome, KeyPages.AiKeyName(slot.ProviderName));
+        _checkedValid = outcome == KeyCheckOutcome.Valid;
         await ShowAsync(request);
     }
 
@@ -179,10 +300,14 @@
         var outcome = await StoredKeys.CheckExchangeKeyAsync(request, slot.Environment);
 
         _checked = KeyPages.Says(outcome, KeyPages.ExchangeKeyName(slot.Environment));
+        _checkedValid = outcome == KeyCheckOutcome.Valid;
         await ShowAsync(request);
     }
 
-    /// <summary>Reads the keys as they are stored now, and the usage of each key for an AI provider.</summary>
+    /// <summary>
+    /// Reads the keys as they are stored now, the usage of each key for an AI provider, and the
+    /// agents of the user, which a card counts.
+    /// </summary>
     private async Task ShowAsync(HttpContext request)
     {
         var state = await StoredKeys.StateAsync(request);
@@ -196,7 +321,29 @@
             .ToList();
         var usage = await AiUsage.OfKeysAsync(SignedInUser.RequiredIdOf(request), keys, request.RequestAborted);
 
+        // The agents of the user of the session, and of no other.
+        _agents = (await StoredAgents.ListAsync(request)).Agents;
         _usage = usage.ToDictionary(key => key.Provider);
         _state = state;
     }
+
+    /// <summary>How many agents have a role with a model of the provider of a key: they call it with that key.</summary>
+    private int UsedBy(AiKeySlot slot) => _agents.Count(agent => agent.Roles.Any(role => role.Provider == slot.Provider));
+
+    /// <summary>How many agents trade in the environment of a credential: their orders are placed with it.</summary>
+    private int UsedBy(ExchangeKeySlot slot) => _agents.Count(agent => agent.Mode == slot.Environment);
+
+    /// <summary>When the provider of a key last answered a check of it, or that it is checked soon.</summary>
+    private string Checked(StoredKey key) => key.ValidatedAt is { } at ? KeyPages.CheckedAt(at, Times) : KeyPages.CheckedSoon;
+
+    // What the label of a stored key looks like, by what its last check found: good, bad, or neither.
+    private static string? ToneOf(StoredKey key) => key.Status switch
+    {
+        KeyStatus.Valid => "good",
+        KeyStatus.Invalid => "bad",
+        _ => null,
+    };
+
+    // A lock for a key that its provider took, and a key for every other.
+    private static IconName IconOf(StoredKey? key) => key is { Status: KeyStatus.Valid } ? IconName.Lock : IconName.Key;
 }

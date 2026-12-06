@@ -40,7 +40,7 @@ public class LessonPageTests
         var empty = AgentBrowser.Read(await client.PageAsync(LessonsPage));
 
         Assert.Contains("<h1 id=\"lessons-heading\">Lessons</h1>", empty);
-        Assert.Contains("<p>No lesson is written yet. The first one is written after a position of one of your agents is closed.</p>", empty);
+        Assert.Contains("<div class=\"empty\">No lesson is written yet. The first one is written after a position of one of your agents is closed.</div>", empty);
         Assert.Empty(LessonBrowser.LessonsOn(empty));
 
         var swing = await application.GiveAgentAsync(user.Id, Morning.AddDays(-2), name: "Swing");
@@ -76,29 +76,48 @@ public class LessonPageTests
 
         var earliest = lessons[2];
 
-        Assert.Equal(["Setup", "Expected", "What happened", "Takeaway", "About"], earliest.Parts.Keys);
+        Assert.Equal(["Setup", "Expected", "What happened", "Takeaway"], earliest.Parts.Keys);
         Assert.Equal("Long on a breakout above the range high.", earliest.Parts["Setup"]);
         Assert.Equal("Continuation to the next resistance.", earliest.Parts["Expected"]);
         Assert.Equal("The price fell back into the range and the stop-loss was executed.", earliest.Parts["What happened"]);
-        Assert.Equal("entry, timing", earliest.Parts["About"]);
 
-        // Whether it is recalled, and the controls for it, each named after its lesson.
+        // What it is about, as small labels that a screen reader is told the name of.
+        Assert.Equal(["entry", "timing"], earliest.Tags);
+        Assert.Contains("<span class=\"visually-hidden\">About</span>", page);
+
+        // Whether it is recalled, in words and as its switch, and the controls for it, each
+        // named after its lesson. The button is for a browser whose scripts have not run.
         Assert.Equal("Enabled: it may be recalled into prompts.", earliest.State);
+        Assert.Equal(new LessonBrowser.Switch("Use the BTCUSDT lesson of 17 November 2026, 04:20 UTC in prompts", On: true), earliest.Used);
         Assert.Equal(["Disable the BTCUSDT lesson of 17 November 2026, 04:20 UTC"], earliest.Buttons);
         Assert.Equal("Disabled: it is recalled into no prompt.", lessons[0].State);
+        Assert.Equal(new LessonBrowser.Switch("Use the BTCUSDT lesson of 17 November 2026, 08:20 UTC in prompts", On: false), lessons[0].Used);
         Assert.Equal(["Enable the BTCUSDT lesson of 17 November 2026, 08:20 UTC"], lessons[0].Buttons);
         Assert.Contains(lessons[1].Links, link => link.Text == "Delete the SOLUSDT lesson of 17 November 2026, 06:20 UTC");
+
+        // A lesson that is disabled is marked for the stylesheet as well, and the others are not.
+        Assert.Equal(1, Regex.Count(page, "<article class=\"lesson off\""));
+        Assert.Equal(2, Regex.Count(page, "<article class=\"lesson\""));
 
         // The agent of a lesson leads to the lessons of that agent alone.
         Assert.Contains(new LessonBrowser.Link($"{LessonsPage}?agent={scalp}", "Scalp"), lessons[1].Links);
 
-        Assert.Contains("<p>3 lessons, the most recently closed first. Page 1 of 1.</p>", page);
-        Assert.Contains(
-            "<p role=\"note\">The lesson of 1 closed position is not written yet. It is written within minutes of the result of the position.</p>",
+        Assert.Contains("3 lessons, the most recently closed first. Page 1 of 1.", page);
+        Assert.Matches(
+            "(?s)<div class=\"note[^\"]*\" role=\"note\">.*?<span>The lesson of 1 closed position is not written yet\\. It is written within minutes of the result of the position\\.</span>",
             page);
-        Assert.Contains(
-            "<p role=\"note\">1 closed position has no lesson: its model could not be called, or gave none that is valid. It is not asked again.</p>",
+        Assert.Matches(
+            "(?s)<div class=\"note[^\"]*\" role=\"note\">.*?<span>1 closed position has no lesson: its model could not be called, or gave none that is valid\\. It is not asked again\\.</span>",
             page);
+
+        // The agent is chosen above the lessons: every agent, or one of the user's by its name.
+        var offered = ExperienceBrowser.ChoicesOf(page, "agent");
+
+        Assert.Equal(string.Empty, offered[0]);
+        Assert.Equal(
+            new[] { swing.ToString(), scalp.ToString() }.Order(StringComparer.Ordinal),
+            offered.Skip(1).Order(StringComparer.Ordinal));
+        Assert.Equal(string.Empty, ExperienceBrowser.ChosenIn(page, "agent"));
 
         // It says what a lesson is, who writes it and under whose key, where it is recalled,
         // and what its user can do with it, in plain language (NFR-USA-2, NFR-SEC-8).
@@ -110,11 +129,10 @@ public class LessonPageTests
         Assert.Contains("Resetting the lessons of an agent deletes every one of them", page);
 
         // A lesson says its mode as a word: the page shows lessons of both modes, and has no badge.
-        Assert.DoesNotContain("mode-badge", page);
+        Assert.DoesNotContain("class=\"mode", page);
 
-        // It leads back to the other pages of experience and of the agents.
+        // It leads back to the experience screen. The bar of the page leads to the agents.
         Assert.Contains("<a href=\"/experience\">Experience</a>", page);
-        Assert.Contains("<a href=\"/agents\">Your agents</a>", page);
     }
 
     [Fact]
@@ -143,21 +161,31 @@ public class LessonPageTests
 
         // It leads to the page that resets the lessons of this agent, to the agent, and to the
         // lessons of every agent.
-        Assert.Contains($"<a href=\"/agents/{swing}/lessons/reset\">Reset the lessons of Swing</a>", page);
-        Assert.Contains($"<a href=\"/agents/{swing}/state\">State of the agent</a>", page);
+        Assert.Matches($"<a [^>]*href=\"/agents/{swing}/lessons/reset\"[^>]*>Reset the lessons of Swing</a>", page);
+        Assert.Matches($"<a [^>]*href=\"/agents/{swing}/state\"[^>]*>State of the agent</a>", page);
         Assert.Contains($"<a href=\"{LessonsPage}\">Lessons of all your agents</a>", page);
+
+        // The choice above the lessons holds the agent that the address names.
+        Assert.Equal(swing.ToString(), ExperienceBrowser.ChosenIn(page, "agent"));
 
         // An agent with no lesson says so, and is there all the same: its pages lead here.
         var none = AgentBrowser.Read(await client.PageAsync($"{LessonsPage}?agent={idle}"));
 
         Assert.Contains("<h1 id=\"lessons-heading\">Lessons of the agent Idle</h1>", none);
-        Assert.Contains("<p>This agent has no lesson.</p>", none);
+        Assert.Contains("<div class=\"empty\">This agent has no lesson.</div>", none);
         Assert.Empty(LessonBrowser.LessonsOn(none));
 
-        // The pages of an agent lead to its lessons, and the experience screen to all of them.
+        // The screen of an agent shows its lessons as one of its records, and leads from there
+        // to this page of them. The form of the agent leads to it too, and the experience screen
+        // to the lessons of every agent.
         var link = $"<a href=\"{LessonsPage}?agent={swing}\">Lessons of the agent</a>";
 
-        Assert.Contains(link, await client.PageAsync(AgentBrowser.AgentStatePage(swing)));
+        Assert.Matches(
+            $"<a class=\"tab\" href=\"{AgentBrowser.AgentStatePage(swing)}\\?tab=lessons\"[^>]*>Lessons</a>",
+            await client.PageAsync(AgentBrowser.AgentStatePage(swing)));
+        Assert.Contains(
+            $"<a class=\"btn btn-sm btn-ghost\" href=\"{LessonsPage}?agent={swing}\">All lessons, with their filters</a>",
+            await client.PageAsync($"{AgentBrowser.AgentStatePage(swing)}?tab=lessons"));
         Assert.Contains(link, await client.PageAsync(AgentBrowser.AgentPage(swing)));
         Assert.Contains($"<a href=\"{LessonsPage}\">Lessons from closed trades</a>", await client.PageAsync("/experience"));
     }
@@ -182,8 +210,8 @@ public class LessonPageTests
         Assert.Equal(
             Enumerable.Range(1, 25).Select(hour => $"Closed {hour} hours ago."),
             LessonBrowser.LessonsOn(first).Select(lesson => lesson.Parts["Takeaway"]));
-        Assert.Contains("<p>27 lessons, the most recently closed first. Page 1 of 2.</p>", first);
-        Assert.Contains($"<a href=\"{LessonsPage}?page=2\">Older lessons</a>", first);
+        Assert.Contains("27 lessons, the most recently closed first. Page 1 of 2.", first);
+        Assert.Matches($"<a [^>]*href=\"{Regex.Escape(LessonsPage)}\\?page=2\"[^>]*>Older lessons</a>", first);
         Assert.DoesNotContain("Newer lessons", first);
 
         // The second: the rest, and what leads back. The first page has an address with no page in it.
@@ -192,14 +220,14 @@ public class LessonPageTests
         Assert.Equal(
             ["Closed 26 hours ago.", "Closed 27 hours ago."],
             LessonBrowser.LessonsOn(second).Select(lesson => lesson.Parts["Takeaway"]));
-        Assert.Contains("<p>27 lessons, the most recently closed first. Page 2 of 2.</p>", second);
-        Assert.Contains($"<a href=\"{LessonsPage}\">Newer lessons</a>", second);
+        Assert.Contains("27 lessons, the most recently closed first. Page 2 of 2.", second);
+        Assert.Matches($"<a [^>]*href=\"{Regex.Escape(LessonsPage)}\"[^>]*>Newer lessons</a>", second);
         Assert.DoesNotContain("Older lessons", second);
 
         // The pages of the lessons of one agent keep the agent in their addresses.
         var ofAgent = AgentBrowser.Read(await client.PageAsync($"{LessonsPage}?agent={agent}"));
 
-        Assert.Contains($"<a href=\"{LessonsPage}?agent={agent}&page=2\">Older lessons</a>", ofAgent);
+        Assert.Matches($"<a [^>]*href=\"{Regex.Escape(LessonsPage)}\\?agent={agent}&page=2\"[^>]*>Older lessons</a>", ofAgent);
         Assert.Equal(2, LessonBrowser.LessonsOn(AgentBrowser.Read(await client.PageAsync($"{LessonsPage}?agent={agent}&page=2"))).Count);
     }
 
@@ -286,6 +314,7 @@ public class LessonPageTests
 
         // It stays on the page, says that it is recalled into no prompt, and can be enabled again.
         Assert.Equal("Disabled: it is recalled into no prompt.", shown.State);
+        Assert.False(shown.Used!.On);
         Assert.Equal(["Enable the BTCUSDT lesson of 17 November 2026, 07:20 UTC"], shown.Buttons);
         Assert.False((await application.Lessons.FindAsync(user.Id, lesson, Cancellation))!.Enabled);
 
@@ -326,9 +355,10 @@ public class LessonPageTests
 
         var deletePage = $"/agents/{agent}/lessons/{lesson}/delete";
 
-        // The page of the lessons leads to a page that asks once more.
-        Assert.Contains(
-            $"<a href=\"{deletePage}\">Delete the BTCUSDT lesson of 17 November 2026, 07:20 UTC</a>",
+        // The page of the lessons leads to a page that asks once more, by a link that is named
+        // after its lesson, and that opens the page over this one where scripts run.
+        Assert.Matches(
+            $"<a [^>]*href=\"{deletePage}\" data-modal aria-label=\"Delete the BTCUSDT lesson of 17 November 2026, 07:20 UTC\"[^>]*>Delete</a>",
             AgentBrowser.Read(await client.PageAsync(LessonsPage)));
 
         var asked = AgentBrowser.Read(await client.PageAsync(deletePage));
@@ -336,8 +366,8 @@ public class LessonPageTests
         // It says which lesson, what deleting it does, and that disabling it keeps it. It has
         // the badge of the agent's mode under its heading (FR-UI-3), and says the mode of the
         // lesson as a word.
-        Assert.Contains("<h1>Delete a lesson of the agent Swing</h1>", asked);
-        Assert.Matches($@"</h1>\s*<p>Mode: {Regex.Escape(AgentBrowser.Badge(TradingMode.Live))} ", asked);
+        Assert.Matches(DialogMarkup.Heading("Delete a lesson of the agent Swing"), asked);
+        Assert.Matches(DialogMarkup.BadgeAfterHeading(AgentBrowser.Badge(TradingMode.Live)), asked);
         Assert.DoesNotContain(AgentBrowser.Badge(TradingMode.Demo), asked);
         Assert.Contains("This deletes the lesson, at once and for good.", asked);
         Assert.Contains("To keep the lesson and leave it out of the prompts, disable it instead.", asked);
@@ -346,8 +376,8 @@ public class LessonPageTests
 
         Assert.Equal("The one that is deleted.", shown.Parts["Takeaway"]);
         Assert.Equal("Written from a trade in Demo. Closed 17 November 2026, 07:20 UTC.", shown.Of);
-        Assert.Contains($"<a href=\"{LessonsPage}?agent={agent}\">Keep the lesson</a>", asked);
-        Assert.Contains("<button type=\"submit\">Delete the lesson</button>", asked);
+        Assert.Matches(DialogMarkup.Link($"{LessonsPage}?agent={agent}", "Keep the lesson"), asked);
+        Assert.Matches(DialogMarkup.Button("Delete the lesson"), asked);
 
         // Reading the page deletes nothing.
         Assert.NotNull(await application.Lessons.FindAsync(user.Id, lesson, Cancellation));
@@ -404,15 +434,15 @@ public class LessonPageTests
         var asked = AgentBrowser.Read(await client.PageAsync(resetPage));
 
         // The page says how many lessons go, and what stays. It has the badge of the agent's mode.
-        Assert.Contains("<h1>Reset the lessons of the agent Swing</h1>", asked);
-        Assert.Matches($@"</h1>\s*<p>Mode: {Regex.Escape(AgentBrowser.Badge(TradingMode.Demo))} ", asked);
+        Assert.Matches(DialogMarkup.Heading("Reset the lessons of the agent Swing"), asked);
+        Assert.Matches(DialogMarkup.BadgeAfterHeading(AgentBrowser.Badge(TradingMode.Demo)), asked);
         Assert.Contains(
             "<p>This deletes the 2 lessons of this agent, at once and for good. The lesson of 1 closed position that is not written yet is " +
             "not written either. The agent recalls none of its own lessons from then on, and neither do your other agents. " +
             "The lessons of your other agents stay. It cannot be undone.</p>",
             asked);
-        Assert.Contains($"<a href=\"{LessonsPage}?agent={swing}\">Keep the lessons</a>", asked);
-        Assert.Contains("<button type=\"submit\">Reset the lessons</button>", asked);
+        Assert.Matches(DialogMarkup.Link($"{LessonsPage}?agent={swing}", "Keep the lessons"), asked);
+        Assert.Matches(DialogMarkup.Button("Reset the lessons"), asked);
 
         // Reading the page resets nothing.
         Assert.Equal(4, application.RowsOf(user.Id)["lessons"].Count);
@@ -423,7 +453,7 @@ public class LessonPageTests
         {
             Assert.Equal(HttpStatusCode.OK, reset.StatusCode);
             Assert.Equal($"{LessonsPage}?agent={swing}", reset.RequestMessage!.RequestUri!.PathAndQuery);
-            Assert.Contains("<p>This agent has no lesson.</p>", AgentBrowser.Read(await reset.Content.ReadAsStringAsync(Cancellation)));
+            Assert.Contains("<div class=\"empty\">This agent has no lesson.</div>", AgentBrowser.Read(await reset.Content.ReadAsStringAsync(Cancellation)));
         }
 
         // Every lesson of the agent is gone, with the one that waited. The lesson of the other
@@ -648,15 +678,27 @@ internal static partial class LessonBrowser
     /// <summary>What leads somewhere: where to, and what it says.</summary>
     internal sealed record Link(string Href, string Text);
 
+    /// <summary>The switch of a lesson: what it is called, and whether it is on.</summary>
+    internal sealed record Switch(string Name, bool On);
+
     /// <summary>A lesson as a page shows it.</summary>
     /// <param name="Heading">Its heading: what was traded, and how the trade ended.</param>
-    /// <param name="Of">The line under it: whose agent's it is, the mode of the trade, and when it was closed.</param>
+    /// <param name="Of">The line of it that says whose agent's it is, the mode of the trade, and when it was closed.</param>
     /// <param name="Parts">What it says, by the name of each part, in the order of the page.</param>
     /// <param name="State">Whether it is recalled.</param>
-    /// <param name="Buttons">What its buttons say.</param>
-    /// <param name="Links">What leads from it to another page.</param>
+    /// <param name="Buttons">What its buttons are called: by their names for a screen reader, or else by what they say.</param>
+    /// <param name="Links">What leads from it to another page, each by its name for a screen reader, or else by what it says.</param>
+    /// <param name="Tags">What it is about, where the page says that as small labels.</param>
+    /// <param name="Used">Its switch, where the page has one.</param>
     internal sealed record Shown(
-        string Heading, string Of, IReadOnlyDictionary<string, string> Parts, string State, IReadOnlyList<string> Buttons, IReadOnlyList<Link> Links);
+        string Heading,
+        string Of,
+        IReadOnlyDictionary<string, string> Parts,
+        string State,
+        IReadOnlyList<string> Buttons,
+        IReadOnlyList<Link> Links,
+        IReadOnlyList<string> Tags,
+        Switch? Used);
 
     /// <summary>
     /// The lessons on a page, in the order the page has them, each as a person reads it: what
@@ -667,23 +709,39 @@ internal static partial class LessonBrowser
         .. Article().Matches(Comment().Replace(page, string.Empty)).Select(article =>
         {
             var inside = article.Groups[1].Value;
+
+            // What a lesson says of itself is its paragraphs on the page that deletes it, and
+            // the plain parts of the row under its words on the page of the lessons.
             var paragraphs = Paragraph().Matches(inside).Select(paragraph => Text(paragraph.Groups[1].Value)).ToList();
+            var said = paragraphs.Count > 0 ? paragraphs : [.. Plain().Matches(inside).Select(plain => Text(plain.Groups[1].Value))];
+            var used = Check().Match(inside);
 
             return new Shown(
                 Text(Heading().Match(inside).Groups[1].Value),
-                paragraphs[0],
+                said[0],
                 new OrderedParts(Part().Matches(inside).Select(part => (Text(part.Groups[1].Value), Text(part.Groups[2].Value)))),
-                paragraphs[^1],
-                [.. Button().Matches(inside).Select(button => Text(button.Groups[1].Value))],
-                [.. Anchor().Matches(inside).Select(anchor => new Link(anchor.Groups[1].Value, Text(anchor.Groups[2].Value)))]);
+                said[^1],
+                [.. Button().Matches(inside).Select(button => NameOf(button.Groups[1].Value, button.Groups[2].Value))],
+                [.. Anchor().Matches(inside).Select(anchor => new Link(Attribute(anchor.Groups[1].Value, "href"), NameOf(anchor.Groups[1].Value, anchor.Groups[2].Value)))],
+                [.. Chip().Matches(inside).Select(chip => Text(chip.Groups[1].Value))],
+                used.Success ? new Switch(Attribute(used.Groups[1].Value, "aria-label"), Checked().IsMatch(used.Groups[1].Value)) : null);
         }),
     ];
+
+    /// <summary>What a control is called: by its name for a screen reader where it has one, and else by what it says.</summary>
+    private static string NameOf(string attributes, string content) =>
+        Attribute(attributes, "aria-label") is { Length: > 0 } name ? name : Text(content);
+
+    /// <summary>What an attribute of an element says, as a person reads it, or nothing where the element has none of that name.</summary>
+    private static string Attribute(string attributes, string name) =>
+        WebUtility.HtmlDecode(Regex.Match(attributes, $"\\b{Regex.Escape(name)}=\"([^\"]*)\"").Groups[1].Value);
 
     /// <summary>What markup says to a person: without its tags, with one space where it has many, and with its characters read.</summary>
     private static string Text(string markup) =>
         WebUtility.HtmlDecode(Space().Replace(Tag().Replace(markup, string.Empty), " ").Trim());
 
-    [GeneratedRegex("<article class=\"lesson\"[^>]*>(.*?)</article>", RegexOptions.Singleline)]
+    // A lesson is an article, on the page of the lessons and on the page that deletes one, whatever its look.
+    [GeneratedRegex("<article [^>]*>(.*?)</article>", RegexOptions.Singleline)]
     private static partial Regex Article();
 
     [GeneratedRegex("<!--.*?-->", RegexOptions.Singleline)]
@@ -698,10 +756,22 @@ internal static partial class LessonBrowser
     [GeneratedRegex("<dt>(.*?)</dt>\\s*<dd>(.*?)</dd>", RegexOptions.Singleline)]
     private static partial Regex Part();
 
-    [GeneratedRegex("<button type=\"submit\">(.*?)</button>", RegexOptions.Singleline)]
+    [GeneratedRegex("<span>(.*?)</span>", RegexOptions.Singleline)]
+    private static partial Regex Plain();
+
+    [GeneratedRegex("<span class=\"chip\">(.*?)</span>", RegexOptions.Singleline)]
+    private static partial Regex Chip();
+
+    [GeneratedRegex("<input\\b([^>]*type=\"checkbox\"[^>]*)>")]
+    private static partial Regex Check();
+
+    [GeneratedRegex("\\bchecked\\b")]
+    private static partial Regex Checked();
+
+    [GeneratedRegex("<button\\b([^>]*)>(.*?)</button>", RegexOptions.Singleline)]
     private static partial Regex Button();
 
-    [GeneratedRegex("<a href=\"([^\"]*)\">(.*?)</a>", RegexOptions.Singleline)]
+    [GeneratedRegex("<a\\b([^>]*)>(.*?)</a>", RegexOptions.Singleline)]
     private static partial Regex Anchor();
 
     [GeneratedRegex("<[a-z/][^>]*>")]

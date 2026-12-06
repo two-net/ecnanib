@@ -31,6 +31,19 @@ internal static class ForgeryRules
             "It checks the token itself, for a request that is signed in, as signing out does. A request that is not " +
             "signed in has no session to keep, and is told that nothing is left. SessionNoticeTests shows both.",
 
+        [WebUiModule.ThemePath] =
+            "It checks the token itself, for every request, a visitor's too: the button of the bar that changes the theme " +
+            "is a form of every page, and carries the token of its page. RequestForgeryTests and ThemeButtonTests show it.",
+
+        [WebUiModule.LivePath] =
+            "It checks the token itself, for every request: the button of the strip that pauses the pages is a form of " +
+            "every page of a user, and carries the token of its page. RequestForgeryTests and PauseButtonTests show it.",
+
+        [WebUiModule.NotificationsSeenPath] =
+            "It checks the token itself, for a request that is signed in: the bar sends the form that the frame holds for " +
+            "it, with the token of its page. A request that is not signed in has nothing to mark, and is answered with " +
+            "nothing. RequestForgeryTests and NotificationsSeenTests show both.",
+
         ["/_blazor"] = Circuit,
         ["/_blazor/negotiate"] = Circuit,
         ["/_blazor/disconnect/"] = Circuit,

@@ -4,15 +4,15 @@ using Ecnanib.Shared;
 using Ecnanib.WebUi.Animation;
 using Ecnanib.WebUi.Pages;
 using Ecnanib.WebUi.Pages.Agents;
-using Microsoft.AspNetCore.WebUtilities;
 
 namespace Ecnanib.WebUi.Live;
 
 /// <summary>
 /// What the parts of a page that follow what changes say, in one place: the steps of a cycle
-/// that runs, what each role of its team does (FR-ANI-1), the position of an agent, and the
-/// price that it is valued at (FR-NTF-2). Each is said in plain language, as words, and none
-/// relies on a colour (NFR-USA-2, FR-THM-5). See docs/live-updates.md.
+/// that runs, the position of an agent, and the price that it is valued at (FR-NTF-2). Each is
+/// said in plain language, as words, and none relies on a colour (NFR-USA-2, FR-THM-5). What
+/// the desk of an agent's team says is in DeskPages, and what stands beside the records of an
+/// agent on its screen in TerminalPages. See docs/live-updates.md.
 /// </summary>
 public static class LivePages
 {
@@ -24,13 +24,6 @@ public static class LivePages
 
     /// <summary>What a step that a cycle has left behind says.</summary>
     public static string StepDone => "done";
-
-    /// <summary>
-    /// What the screen of an agent says of its team while no cycle of the agent runs
-    /// (FR-RPT-2). The state of the agent, which the page says above it, says whether the team
-    /// is called at the next close.
-    /// </summary>
-    public static string AtRest => "The team is at rest: no cycle of the agent runs at the moment.";
 
     /// <summary>The heading of a cycle that runs, which says what started it.</summary>
     public static string Running(CycleKind kind) => kind == CycleKind.Test ? "A test cycle is running" : "A cycle is running";
@@ -63,50 +56,6 @@ public static class LivePages
 
     /// <summary>What the step that a cycle is at says: <c>now, since 15 November 2026, 09:20:07 UTC</c>.</summary>
     public static string StepNow(DateTimeOffset since, PageTimes times) => $"now, since {times.AtSecond(since)}";
-
-    /// <summary>The heading of a cycle that ended a moment ago, which says what started it.</summary>
-    public static string Ended(CycleKind kind) => kind == CycleKind.Test ? "A test cycle has ended" : "A cycle has ended";
-
-    /// <summary>What a cycle that ended a moment ago was for, and when it ended.</summary>
-    public static string EndedFor(RunningCycle cycle, DateTimeOffset endedAt, PageTimes times)
-    {
-        ArgumentNullException.ThrowIfNull(cycle);
-
-        var ended = $"It was for the candle that closed at {times.At(cycle.ClosedAt)}, and ended at {times.AtSecond(endedAt)}.";
-
-        return cycle.Kind == CycleKind.Test
-            ? $"{ended} You ran it as a test: it placed no orders. Its timeline shows the rest."
-            : $"{ended} Its timeline shows the rest.";
-    }
-
-    /// <summary>
-    /// What a role of the team does now, as a word (FR-ANI-1). The page says what each word
-    /// means above the team: see AgentReportPages.TeamExplained.
-    /// </summary>
-    public static string Describe(RoleState state) => state switch
-    {
-        RoleState.Waiting => "waiting",
-        RoleState.Working => "working",
-        RoleState.Done => "done",
-        RoleState.Failed => "failed",
-        _ => throw new ArgumentOutOfRangeException(nameof(state), state, "No such state of a role."),
-    };
-
-    /// <summary>The name that the stylesheet knows what a role does by: <c>role-working</c>.</summary>
-    public static string ClassOf(RoleState state) => state switch
-    {
-        RoleState.Waiting => "role-waiting",
-        RoleState.Working => "role-working",
-        RoleState.Done => "role-done",
-        RoleState.Failed => "role-failed",
-        _ => throw new ArgumentOutOfRangeException(nameof(state), state, "No such state of a role."),
-    };
-
-    /// <summary>
-    /// The names that the stylesheet knows a stage of the pipeline by: <c>pipeline-stage</c>,
-    /// with <c>stage-handed</c> once the work was handed to it.
-    /// </summary>
-    public static string StageClassOf(bool handed) => handed ? "pipeline-stage stage-handed" : "pipeline-stage";
 
     /// <summary>
     /// The open position of an agent in a sentence. On the Futures market it says the side: a
@@ -223,80 +172,6 @@ public static class LivePages
 
     /// <summary>The link that has a paused page follow again.</summary>
     public static string Resume => "Resume live updates";
-
-    /// <summary>
-    /// What a paused page adds where it shows prices: a price is read for a page that follows
-    /// it, and for no other, so a paused page may have none.
-    /// </summary>
-    public static string PausedPrices => "No price is read for a paused page, so a price may be said to be not known.";
-
-    /// <summary>What a page that is paused says of itself, beside the link that has it follow again: since when it is as it is.</summary>
-    public static string PausedAt(DateTimeOffset at, PageTimes times) =>
-        $"Live updates are paused. This page shows what was so at {times.AtSecond(at)}, and does not change by itself.";
-
-    /// <summary>
-    /// Whether an address asks for its page paused: true for <c>?live=paused</c>, and false for
-    /// an address that makes no such choice. Null for a choice that there is not, such as one
-    /// that is made twice or says anything else: such an address has no page, as an address
-    /// with a page number that is none has not.
-    /// </summary>
-    public static bool? PausedOf(IQueryCollection query)
-    {
-        ArgumentNullException.ThrowIfNull(query);
-
-        var said = query[PauseKey];
-
-        return said.Count switch
-        {
-            0 => false,
-            1 when string.IsNullOrEmpty(said[0]) => false,
-            1 when said[0] == Paused => true,
-            _ => null,
-        };
-    }
-
-    /// <summary>
-    /// The address of the page of a request, paused or following, with every other choice of
-    /// the address as it is: the page of a list, and what a filter chose.
-    /// </summary>
-    /// <param name="request">The request that the page is written for.</param>
-    /// <param name="paused">Whether the address is of the page paused.</param>
-    public static string AddressOf(HttpRequest request, bool paused)
-    {
-        ArgumentNullException.ThrowIfNull(request);
-
-        // The other choices, each written anew, so nothing of the request is written into the
-        // page as it came.
-        var others = request.Query
-            .Where(choice => !string.Equals(choice.Key, PauseKey, StringComparison.OrdinalIgnoreCase))
-            .SelectMany(choice => choice.Value.Select(value => KeyValuePair.Create(choice.Key, value)));
-
-        var query = QueryString.Create(others);
-
-        if (paused)
-        {
-            query = query.Add(PauseKey, Paused);
-        }
-
-        return request.PathBase.Add(request.Path).ToUriComponent() + query.ToUriComponent();
-    }
-
-    /// <summary>
-    /// An address of the page of a request, with the pause carried along when the request has
-    /// it: where a form of the page leads back to it, and the other pages of its list. So a
-    /// page that its user paused stays paused until they have it follow again, and what they do
-    /// on it does not have it follow behind their back. A link to another screen carries none.
-    /// </summary>
-    /// <param name="request">The request that the page is written for, or that its form was sent with.</param>
-    /// <param name="address">The address that is led to.</param>
-    public static string Kept(HttpRequest? request, string address)
-    {
-        ArgumentNullException.ThrowIfNull(address);
-
-        return request is not null && PausedOf(request.Query) == true
-            ? QueryHelpers.AddQueryString(address, PauseKey, Paused)
-            : address;
-    }
 
     /// <summary>What a part of a page says when it stopped following because of an error, with the reference of that error in the log (NFR-LOG-6).</summary>
     public static string Stopped(string reference) =>

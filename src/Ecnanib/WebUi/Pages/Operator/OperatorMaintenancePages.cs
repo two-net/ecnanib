@@ -113,6 +113,18 @@ public static class OperatorMaintenancePages
         return maintenance.UnderWay ? "Under way" : "Announced";
     }
 
+    /// <summary>
+    /// The names that the stylesheet knows the label of whether maintenance has started by:
+    /// <c>chip warn</c> for one that is under way, and <c>chip</c> for one that is announced.
+    /// The label says which it is in words (FR-THM-5).
+    /// </summary>
+    public static string StateClassOf(AnnouncedMaintenance maintenance)
+    {
+        ArgumentNullException.ThrowIfNull(maintenance);
+
+        return maintenance.UnderWay ? "chip warn" : "chip";
+    }
+
     /// <summary>Whether maintenance is left out of the availability, which it is when it was announced in advance.</summary>
     public static string LeftOut(AnnouncedMaintenance maintenance)
     {

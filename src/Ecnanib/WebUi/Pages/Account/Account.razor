@@ -4,94 +4,178 @@
 @using Ecnanib.Notifications
 @using Ecnanib.WebUi.Animation
 @using Ecnanib.WebUi.Themes
+@using Ecnanib.Experience
+@using Ecnanib.WebUi.Pages.Experience
 @inject ITwoFactor TwoFactorAuthentication
 @inject IEmailOptIn EmailOptIn
 
-@* The page of the account itself: what is set for it, with the way to each of its settings. Its texts are in AccountPages. *@
+@*
+    Rendered on the server for each request, and never interactive. The profile among the
+    preferences (FR-UI-2): the account itself. It says who is signed in and whether their
+    address is verified, with the button that signs out, and what is set for the account, with
+    the way to each of its sections. Under that it says what is stored about its user, with the
+    downloads of it (FR-ACC-6, FR-RPT-4), and leads to the page that deletes the account, which
+    asks once more. Its texts are in AccountPages.
+*@
 
 <PageTitle>@AccountPages.Title</PageTitle>
 
-<h1>@AccountPages.Title</h1>
+<PreferencesHead />
 
-<p>@AccountPages.SignedInAs(HttpContext?.User.Identity?.Name)</p>
+<div class="stack">
+    <section class="panel">
+        <div class="panel-h">
+            <h2>@AccountPages.Title</h2>
+        </div>
 
-<h2>@AccountPages.TwoFactorHeading</h2>
+        <div class="kcard">
+            <div class="kic"><Icon Of="IconName.Account" /></div>
 
-@if (_twoFactor is { IsOn: true })
-{
-    <p>@AccountPages.TwoFactorOn(_twoFactor.RecoveryCodesLeft, TwoFactorRules.RecoveryCodeCount)</p>
+            <div>
+                <div class="fw-5">@AccountPages.SignedInAs(HttpContext?.User.Identity?.Name)</div>
 
-    <p><a href="/account/two-factor">@AccountPages.ManageTwoFactorLink</a></p>
-}
-else
-{
-    <p>@AccountPages.TwoFactorOff</p>
+                <div class="row mt-6">
+                    @if (_addressVerified)
+                    {
+                        <span class="chip good"><Icon Of="IconName.Check" />@AccountPages.AddressVerified</span>
+                    }
+                    else
+                    {
+                        <span class="chip warn">@AccountPages.AddressNotVerified</span>
+                        <span class="fine">@AccountPages.VerifyAddress</span>
+                    }
+                </div>
+            </div>
 
-    <p><a href="/account/two-factor">@AccountPages.TurnOnTwoFactorLink</a></p>
-}
+            @* The form of the bar signs out: the button sends that form, and the page has no second one. *@
+            <div class="row jc-e">
+                <button class="btn" type="submit" form="@Screens.SignOutFormId">@Screens.SignOut</button>
+            </div>
+        </div>
 
-<h2>@AccountPages.KeysHeading</h2>
+        <div class="kcard">
+            <div class="kic"><Icon Of="IconName.Lock" /></div>
 
-<p>@AccountPages.KeysExplained</p>
+            <div>
+                <div class="fw-5">@AccountPages.TwoFactorHeading</div>
 
-<p><a href="@WebUiModule.KeysPath">@AccountPages.KeysLink</a></p>
+                @if (_twoFactor is { IsOn: true })
+                {
+                    <div class="fine">@AccountPages.TwoFactorOn(_twoFactor.RecoveryCodesLeft, TwoFactorRules.RecoveryCodeCount)</div>
 
-<h2>@AccountPages.NotificationsHeading</h2>
+                    <div class="row mt-8">
+                        <a class="btn btn-sm" href="@WebUiModule.TwoFactorPath">@AccountPages.ManageTwoFactorLink</a>
+                    </div>
+                }
+                else
+                {
+                    <div class="fine">@AccountPages.TwoFactorOff</div>
 
-<p>@AccountPages.NotificationsExplained <a href="@WebUiModule.NotificationsPath">@AccountPages.NotificationsLink</a>.</p>
+                    <div class="row mt-8">
+                        <a class="btn btn-sm" href="@WebUiModule.TwoFactorPath">@AccountPages.TurnOnTwoFactorLink</a>
+                    </div>
+                }
+            </div>
+        </div>
 
-@* A preference that is stored: whether the user is sent email for critical events (FR-NTF-3). It is chosen on a page of its own. *@
-@if (_emailOn)
-{
-    <p>@AccountPages.EmailOn</p>
+        <div class="kcard">
+            <div class="kic"><Icon Of="IconName.Key" /></div>
 
-    <p><a href="@WebUiModule.NotificationEmailPath">@AccountPages.ManageEmailLink</a></p>
-}
-else
-{
-    <p>@AccountPages.EmailOff</p>
+            <div>
+                <div class="fw-5">@AccountPages.KeysHeading</div>
+                <div class="fine">@AccountPages.KeysExplained</div>
 
-    <p><a href="@WebUiModule.NotificationEmailPath">@AccountPages.TurnOnEmailLink</a></p>
-}
+                <div class="row mt-8">
+                    <a class="btn btn-sm" href="@WebUiModule.KeysPath">@AccountPages.KeysLink</a>
+                </div>
+            </div>
+        </div>
 
-<h2>@AccountPages.AppearanceHeading</h2>
+        <div class="kcard">
+            <div class="kic"><Icon Of="IconName.Bell" /></div>
 
-@* Another preference that is stored: the theme of the account (FR-THM-3). It is chosen on a page of its own. *@
-<p>@AppearancePages.Stored(_theme)</p>
+            <div>
+                <div class="fw-5">@AccountPages.NotificationsHeading</div>
+                <div class="fine">@AccountPages.NotificationsExplained <a href="@WebUiModule.NotificationsPath">@AccountPages.NotificationsLink</a>.</div>
 
-@* And how much of the pages moves (FR-ANI-4), which is chosen on the same page. *@
-<p>@AppearancePages.Stored(_motion)</p>
+                @* A preference that is stored: whether the user is sent email for critical events (FR-NTF-3). It is chosen in a section of its own. *@
+                @if (_emailOn)
+                {
+                    <div class="fine">@AccountPages.EmailOn</div>
 
-@* And the time zone that the pages write a time in (NFR-USA-3), which is chosen there too. *@
-<p>@AppearancePages.Stored(_display)</p>
+                    <div class="row mt-8">
+                        <a class="btn btn-sm" href="@WebUiModule.NotificationEmailPath">@AccountPages.ManageEmailLink</a>
+                    </div>
+                }
+                else
+                {
+                    <div class="fine">@AccountPages.EmailOff</div>
 
-<p><a href="@WebUiModule.AppearancePath">@AccountPages.AppearanceLink</a></p>
+                    <div class="row mt-8">
+                        <a class="btn btn-sm" href="@WebUiModule.NotificationEmailPath">@AccountPages.TurnOnEmailLink</a>
+                    </div>
+                }
+            </div>
+        </div>
 
-<h2>@AccountPages.DataHeading</h2>
+        <div class="kcard">
+            <div class="kic"><Icon Of="IconName.Preferences" /></div>
 
-<p>@AccountPages.DataExplained</p>
+            <div>
+                <div class="fw-5">@AccountPages.AppearanceHeading</div>
 
-@* The other preference that is stored: whether the user left the board (FR-EXP-10). It is chosen on the board itself. *@
-<p>@AccountPages.BoardCounts <a href="@WebUiModule.BoardPath">@AccountPages.BoardLink</a>, @AccountPages.BoardExplained</p>
+                @* Further preferences that are stored: the theme of the account (FR-THM-3), how much of the pages moves (FR-ANI-4), and the time zone that they write a time in (NFR-USA-3). *@
+                <div class="fine">@AppearancePages.Stored(_theme)</div>
+                <div class="fine">@AppearancePages.Stored(_motion)</div>
+                <div class="fine">@AppearancePages.Stored(_display)</div>
 
-@* Marked as a download, so that the browser asks for the file once and does not try to show it as a page. *@
-<p><a href="@WebUiModule.ExportPath" download>@AccountPages.DownloadLink</a></p>
+                <div class="row mt-8">
+                    <a class="btn btn-sm" href="@WebUiModule.AppearancePath">@AccountPages.AppearanceLink</a>
+                </div>
+            </div>
+        </div>
+    </section>
 
-@* What the agents of the user traded and decided is not in that download: it is two files of its own (FR-RPT-4). *@
-<p>@ExportFiles.Explained</p>
+    <section class="panel">
+        <div class="panel-h">
+            <h2>@AccountPages.DataHeading</h2>
+        </div>
 
-<p><a href="@WebUiModule.TradesExportPath" download>@ExportFiles.TradesLink</a></p>
+        <div class="panel-b stack g-10">
+            <p>@AccountPages.DataExplained</p>
 
-<p><a href="@WebUiModule.DecisionsExportPath" download>@ExportFiles.DecisionsLink</a></p>
+            @* The other preference that is stored: whether the user left the board (FR-EXP-10). It is chosen on the board itself, which is the experience screen at its scope of the platform. *@
+            <p>@AccountPages.BoardCounts <a href="@ExperiencePages.PathOf(ExperienceView.Usual with { Scope = StrengthScope.Platform })">@AccountPages.BoardLink</a>, @AccountPages.BoardExplained</p>
 
-<h2>@AccountPages.DeleteTitle</h2>
+            @* What the agents of the user traded and decided is not in the download of the account: it is two files of its own (FR-RPT-4). *@
+            <p>@ExportFiles.Explained</p>
 
-<p>@AccountPages.DeleteExplained</p>
+            @* Each marked as a download, so that the browser asks for the file once and does not try to show it as a page. *@
+            <div class="row">
+                <a class="btn btn-sm" href="@WebUiModule.ExportPath" download>@AccountPages.DownloadLink</a>
+                <a class="btn btn-sm" href="@WebUiModule.TradesExportPath" download>@ExportFiles.TradesLink</a>
+                <a class="btn btn-sm" href="@WebUiModule.DecisionsExportPath" download>@ExportFiles.DecisionsLink</a>
+            </div>
+        </div>
+    </section>
 
-<p><a href="@WebUiModule.DeleteAccountPath">@AccountPages.DeleteTitle</a></p>
+    <section class="panel">
+        <div class="panel-h">
+            <h2>@AccountPages.DeleteTitle</h2>
+        </div>
+
+        <div class="kcard two">
+            <div>@AccountPages.DeleteExplained</div>
+
+            @* Left to the script of what opens over a page, and to the browser where no script runs: the navigation of the framework would take the link first, and open the page in place of the dialog. *@
+            <a class="btn btn-ghost btn-danger" href="@WebUiModule.DeleteAccountPath" data-enhance-nav="false" data-modal>@AccountPages.DeleteTitle</a>
+        </div>
+    </section>
+</div>
 
 @code {
     private TwoFactorState? _twoFactor;
+    private bool _addressVerified;
     private bool _emailOn;
     private Theme _theme;
     private Motion _motion;
@@ -105,6 +189,7 @@ else
         if (HttpContext is { } request)
         {
             _twoFactor = await TwoFactorAuthentication.StateAsync(request);
+            _addressVerified = _twoFactor.AddressVerified;
             _emailOn = (await EmailOptIn.StateAsync(request)).On;
 
             // The theme of the account, and how much of its pages moves, as this request was

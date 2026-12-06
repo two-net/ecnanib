@@ -17,7 +17,7 @@
     (FR-PRM-7). Which they are follows from the settings of the agent, and from nothing
     that is asked for here. The templates are the same for every user, and are the system's: the
     page has no form, and nothing that is posted at it is taken. A template is written as text,
-    like everything else on a page. The badge of the mode is under the heading (FR-UI-3). The
+    like everything else on a page. The badge of the mode is beside the heading (FR-UI-3). The
     page says what a provider is sent with the prompts, and under whose key and terms (NFR-SEC-8).
     Its texts are in AgentPages.
 *@
@@ -26,55 +26,92 @@
 {
     <PageTitle>@AgentPages.PromptsTitle(_agent.Name)</PageTitle>
 
-    <h1>@AgentPages.PromptsTitle(_agent.Name)</h1>
+    <PageHead Sub="@AgentPages.PromptsExplained">
+        <Crumb>
+            <a href="@WebUiModule.AgentsPath">@Screens.Agents.Name</a> / <a href="@WebUiModule.AgentStatePath(_agent.Id)">@_agent.Name</a>
+        </Crumb>
+        <Heading>
+            <div class="row">
+                <h1>@AgentPages.PromptsTitle(_agent.Name)</h1>
+                <ModeBadge Mode="@_agent.Mode" />
+            </div>
+        </Heading>
+        <ChildContent>
+            <a class="btn" href="@WebUiModule.AgentStatePath(_agent.Id)">@AgentPages.StateLink</a>
+            <a class="btn" href="@WebUiModule.AgentPath(_agent.Id)">@AgentPages.SettingsLink</a>
+        </ChildContent>
+    </PageHead>
 
-    <p>@AgentPages.ModeLabel <ModeBadge Mode="@_agent.Mode" /> @AgentPages.TradesIn(_agent.Mode)</p>
+    <div class="stack">
+        <div class="panel">
+            <div class="panel-b prose">
+                <p>@AgentPages.TradesIn(_agent.Mode)</p>
 
-    <p>@AgentPages.PromptsExplained</p>
+                <p>@AgentPages.PromptVersionsExplained</p>
 
-    <p>@AgentPages.PromptVersionsExplained</p>
+                @* What goes to a provider with these prompts, and under whose key and terms (NFR-SEC-8). *@
+                <p>@KeyPages.SentToProviders <a href="@WebUiModule.KeysPath">@AgentPages.KeysLink</a></p>
+            </div>
+        </div>
 
-    @* What goes to a provider with these prompts, and under whose key and terms (NFR-SEC-8). *@
-    <p>@KeyPages.SentToProviders <a href="@WebUiModule.KeysPath">@AgentPages.KeysLink</a></p>
+        <section class="panel" aria-labelledby="prompts-roles-heading">
+            <div class="panel-h">
+                <h2 id="prompts-roles-heading">@AgentPages.RolePromptsHeading</h2>
+                <span class="fine">@AgentPages.RolePromptsExplained</span>
+            </div>
 
-    <h2>@AgentPages.RolePromptsHeading</h2>
+            <div class="panel-b stack g-12">
+                @foreach (var role in AgentRoleRules.All)
+                {
+                    <PromptText Name="@AgentPages.Describe(role).Name" Template="@_templates.Roles[role]" />
+                }
+            </div>
+        </section>
 
-    <p>@AgentPages.RolePromptsExplained</p>
+        <section class="panel" aria-labelledby="prompts-market-heading">
+            <div class="panel-h">
+                <h2 id="prompts-market-heading">@AgentPages.MarketPromptHeading</h2>
+                <span class="fine">@AgentPages.MarketPromptExplained</span>
+            </div>
 
-    @foreach (var role in AgentRoleRules.All)
-    {
-        <PromptText Name="@AgentPages.Describe(role).Name" Template="@_templates.Roles[role]" />
-    }
+            <div class="panel-b">
+                <PromptText Name="@AgentPages.NameOf(_agent.Market)" Template="@_templates.Market" />
+            </div>
+        </section>
 
-    <h2>@AgentPages.MarketPromptHeading</h2>
+        <section class="panel" aria-labelledby="prompts-timeframe-heading">
+            <div class="panel-h">
+                <h2 id="prompts-timeframe-heading">@AgentPages.TimeframePromptHeading</h2>
+                <span class="fine">@AgentPages.TimeframePromptExplained</span>
+            </div>
 
-    <p>@AgentPages.MarketPromptExplained</p>
+            <div class="panel-b">
+                <PromptText Name="@_agent.Timeframe.Code()" Template="@_templates.Timeframe" />
+            </div>
+        </section>
 
-    <PromptText Name="@AgentPages.NameOf(_agent.Market)" Template="@_templates.Market" />
+        <section class="panel" aria-labelledby="prompts-profile-heading">
+            <div class="panel-h">
+                <h2 id="prompts-profile-heading">@AgentPages.ProfilePromptHeading</h2>
+                <span class="fine">@AgentPages.ProfilePromptExplained</span>
+            </div>
 
-    <h2>@AgentPages.TimeframePromptHeading</h2>
+            <div class="panel-b">
+                <PromptText Name="@_templates.Profile.Subject" Template="@_templates.Profile" />
+            </div>
+        </section>
 
-    <p>@AgentPages.TimeframePromptExplained</p>
+        <section class="panel" aria-labelledby="prompts-lesson-heading">
+            <div class="panel-h">
+                <h2 id="prompts-lesson-heading">@AgentPages.LessonPromptHeading</h2>
+                <span class="fine">@AgentPages.LessonPromptExplained <a href="@WebUiModule.LessonsOfAgentPath(_agent.Id)">@LessonPages.OfAgentLink</a></span>
+            </div>
 
-    <PromptText Name="@_agent.Timeframe.Code()" Template="@_templates.Timeframe" />
-
-    <h2>@AgentPages.ProfilePromptHeading</h2>
-
-    <p>@AgentPages.ProfilePromptExplained</p>
-
-    <PromptText Name="@_templates.Profile.Subject" Template="@_templates.Profile" />
-
-    <h2>@AgentPages.LessonPromptHeading</h2>
-
-    <p>@AgentPages.LessonPromptExplained <a href="@WebUiModule.LessonsOfAgentPath(_agent.Id)">@LessonPages.OfAgentLink</a></p>
-
-    <PromptText Name="@AgentPages.LessonPromptName" Template="@_templates.Lesson" />
-
-    <p><a href="@WebUiModule.AgentStatePath(_agent.Id)">@AgentPages.StateLink</a></p>
-
-    <p><a href="@WebUiModule.AgentPath(_agent.Id)">@AgentPages.SettingsLink</a></p>
-
-    <p><a href="@WebUiModule.AgentsPath">@AgentPages.BackToAgents</a></p>
+            <div class="panel-b">
+                <PromptText Name="@AgentPages.LessonPromptName" Template="@_templates.Lesson" />
+            </div>
+        </section>
+    </div>
 }
 
 @code {

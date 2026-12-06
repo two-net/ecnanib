@@ -42,12 +42,17 @@ public static class AgentsModule
         services.AddSingleton<IModelDependents, AgentModelDependents>();
 
         // What starts a cycle asks which agents run, of every user, when a candle closes, and
-        // whether an agent still runs when the turn of its cycle comes (FR-CYC-1).
+        // whether an agent still runs when the turn of its cycle comes (FR-CYC-1). How many run
+        // is a number for the operator status screen, with nothing of any user (FR-OPS-2).
         services.AddSingleton<IRunningAgents, RunningAgents>();
 
         // What runs a test cycle asks for the agent of its user, in whatever state, with its
         // team and with what keeps the team from working (FR-CYC-12).
         services.AddSingleton<IAgentTeams, AgentTeams>();
+
+        // What the bar of a page asks, which names the agents that its user was told about,
+        // also where it is written over the connection of the page (FR-NTF-1).
+        services.AddSingleton<IAgentNames, AgentNames>();
 
         // What whatever places the orders of an agent asks: whether the agent may still open a
         // position, as the entry is written, and that it wait for its user when its position is

@@ -57,11 +57,14 @@ public sealed record RoleRecommendations(
     int Damping,
     IReadOnlyDictionary<Role, IReadOnlyList<ScoredModel>> Scored)
 {
-    /// <summary>The scored models of each role on a market and a timeframe, from the slices of a user in each mode.</summary>
+    /// <summary>
+    /// The scored models of each role on a market and a timeframe, from the slices of each mode:
+    /// those of a user, or those of the platform-wide board, which the same rule reads alike.
+    /// </summary>
     /// <param name="market">The market.</param>
     /// <param name="timeframe">The timeframe.</param>
-    /// <param name="live">The slices of the user in Live.</param>
-    /// <param name="demo">The slices of the user in Demo.</param>
+    /// <param name="live">The slices in Live: of the user, or of the board.</param>
+    /// <param name="demo">The slices in Demo, of the same.</param>
     /// <param name="selectable">The models that the user's own keys can use now.</param>
     public static RoleRecommendations Of(
         Market market, Timeframe timeframe, RoleStrengthView live, RoleStrengthView demo, IReadOnlyCollection<SelectableModel> selectable)
@@ -161,6 +164,31 @@ public sealed record RoleRecommendations(
         var current = Of(role, currentModelId)?.Score ?? 0m;
 
         return strongest.Score > current ? strongest : null;
+    }
+
+    /// <summary>
+    /// The recommended team of an agent, as far as it differs from the team that the agent has:
+    /// each role that is recommended another model than it has, with that model, in the order of
+    /// the roles (FR-TEAM-4). A role that is to stay as it is is not among them, so it is empty
+    /// when there is nothing to apply. Each role is asked by <see cref="RecommendedFor"/>, so a
+    /// page and what applies the team say the same.
+    /// </summary>
+    /// <param name="given">The roles of the agent that have a model, each with it. A role that is not among them has none.</param>
+    public IReadOnlyDictionary<Role, ScoredModel> RecommendedTeam(IReadOnlyList<AgentRoleView> given)
+    {
+        ArgumentNullException.ThrowIfNull(given);
+
+        var team = new Dictionary<Role, ScoredModel>();
+
+        foreach (var role in AgentRoleRules.All)
+        {
+            if (RecommendedFor(role, given.FirstOrDefault(held => held.Role == role)?.ModelId) is { } strongest)
+            {
+                team[role] = strongest;
+            }
+        }
+
+        return team;
     }
 
     private IReadOnlyList<ScoredModel> ScoredIn(Role role) => Scored.GetValueOrDefault(role, []);

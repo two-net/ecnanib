@@ -184,7 +184,7 @@ public class UsagePageTests
         Assert.Equal([["Claude", "2", "0", "3000", "300", "0", "0.01 USD"]], ExperienceBrowser.RowsOf(page, ByProvider));
 
         // It leads to the state of the agent, and to the usage of every agent over the same period.
-        Assert.Contains($"<a href=\"/agents/{ether}/state\">State of the agent</a>", page);
+        Assert.Matches($"<a [^>]*href=\"/agents/{ether}/state\"[^>]*>State of the agent</a>", page);
         Assert.Contains("<a href=\"/usage?period=7\">AI usage of all your agents</a>", page);
 
         // The longest period reaches the call of 40 days ago as well, and the form sends a
@@ -298,11 +298,14 @@ public class UsagePageTests
         Assert.Matches(link, await client.PageAsync("/account"));
         Assert.Matches(link, await client.PageAsync(UsagePage));
 
-        // The page of the state of an agent leads to the usage of that agent alone.
+        // The screen of an agent leads to the usage of that agent alone, from the count of
+        // its calls among the figures beside its records.
         var agent = await application.GiveAgentAsync(user.Id, Now.AddDays(-9), name: "Swing");
+        var figures = TerminalMarkup.Open(await client.PageAsync(AgentBrowser.AgentStatePage(agent)))
+            .QuerySelector("#a-side section[aria-labelledby='side-figures'] dl")!;
 
-        Assert.Contains(
-            $"<a href=\"/usage?agent={agent}\">AI usage of the agent</a>", await client.PageAsync(AgentBrowser.AgentStatePage(agent)));
+        Assert.Equal($"/usage?agent={agent}", Assert.Single(figures.QuerySelectorAll("dd a")).GetAttribute("href"));
+        Assert.Contains(("AI calls, 90 days", "0"), TerminalMarkup.FiguresOf(figures));
     }
 
     [Theory]

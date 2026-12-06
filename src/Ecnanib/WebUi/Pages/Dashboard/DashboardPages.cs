@@ -16,6 +16,166 @@ namespace Ecnanib.WebUi.Pages.Dashboard;
 /// </summary>
 public static class DashboardPages
 {
+    /// <summary>What the page says under its heading: that nothing of one mode is with anything of the other (FR-BIN-11).</summary>
+    public static string Sub => "Demo and Live results are kept apart and never combined.";
+
+    /// <summary>The name of the choice between the two modes, as a screen reader says it.</summary>
+    public static string ModeChoice => "Mode";
+
+    /// <summary>The name of the choice of a mode in the address of the page: <c>?mode=live</c>. Without it the page is of Demo.</summary>
+    public const string ModeKey = "mode";
+
+    /// <summary>What that choice says for Live.</summary>
+    public const string LiveWord = "live";
+
+    /// <summary>The address of the dashboard of a mode.</summary>
+    public static string PathOf(TradingMode mode) =>
+        mode == TradingMode.Live ? $"{WebUiModule.DashboardPath}?{ModeKey}={LiveWord}" : WebUiModule.DashboardPath;
+
+    /// <summary>
+    /// The mode that an address asks for: Demo without a choice, Live for <c>?mode=live</c>, and
+    /// null for a choice that there is not, which has no page.
+    /// </summary>
+    public static TradingMode? ModeOf(IQueryCollection query)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+
+        var said = query[ModeKey];
+
+        return said.Count switch
+        {
+            0 => TradingMode.Demo,
+            1 when said[0] == LiveWord => TradingMode.Live,
+            _ => null,
+        };
+    }
+
+    /// <summary>The name of the figure of the equity of all agents of a mode.</summary>
+    public static string EquityStat => "Equity";
+
+    /// <summary>The name of the figure of what they made in the UTC day.</summary>
+    public static string TodayStat => "Today";
+
+    /// <summary>The name of the figure of how many of them hold a position.</summary>
+    public static string PositionsStat => "Open positions";
+
+    /// <summary>The name of the figure of how many of them run.</summary>
+    public static string RunningStat => "Running agents";
+
+    /// <summary>How many agents a mode has, under their equity: <c>4 Demo agents</c>.</summary>
+    public static string AgentsOf(int agents, TradingMode mode) =>
+        $"{agents.ToString(CultureInfo.InvariantCulture)} {AgentPages.NameOf(mode)} agent{(agents == 1 ? string.Empty : "s")}";
+
+    /// <summary>What the agents made today as a share of what they were worth as the UTC day began, with its arrow.</summary>
+    public static string SinceDayBegan(decimal percent) => $"{Amounts.Arrow(percent)}{Amounts.Percent(percent)} since the UTC day began";
+
+    /// <summary>What the open positions were entered for, together, under how many there are.</summary>
+    public static string PositionValue(string amount) => $"{amount} position value";
+
+    /// <summary>What the page says under that figure while no agent holds a position.</summary>
+    public static string NoneOpen => "None open";
+
+    /// <summary>How many of the agents of a mode run: <c>3 of 4</c>.</summary>
+    public static string RunningOf(int running, int agents) =>
+        $"{running.ToString(CultureInfo.InvariantCulture)} of {agents.ToString(CultureInfo.InvariantCulture)}";
+
+    /// <summary>What the page says under that figure while every agent runs.</summary>
+    public static string AllRunning => "All running";
+
+    /// <summary>What it says while some do not.</summary>
+    public static string SomeNotRunning => "Some are not running";
+
+    /// <summary>What it says while the global halt is on (FR-OPS-3).</summary>
+    public static string HaltOn => "Global halt is on";
+
+    /// <summary>What an agent made of its capital, on its card, with its arrow: <c>▼ −$263.96 (−5.3%) since start</c>.</summary>
+    public static string SinceStart(decimal made, decimal percent, string asset) =>
+        $"{Amounts.Arrow(made)}{Amounts.SignedMoney(made, asset)} ({Amounts.Percent(percent, 1)}) since start";
+
+    /// <summary>What a card says of an agent that runs and holds nothing.</summary>
+    public static string NoOpenPosition => "No open position";
+
+    /// <summary>
+    /// What a card says of the position of its agent: its side, its quantity in the asset that
+    /// was bought or sold, and what it would make now, when the price is known:
+    /// <c>Long 0.513 ETH, +$5.67</c>.
+    /// </summary>
+    public static string Holding(OpenPosition position, decimal? unrealized)
+    {
+        ArgumentNullException.ThrowIfNull(position);
+
+        var held = $"{(position.Side == PositionSide.Long ? "Long" : "Short")} {AgentPages.Number(position.Quantity)} {BaseOf(position.Symbol, position.QuoteAsset)}";
+
+        return unrealized is { } made ? $"{held}, {Amounts.SignedMoney(made, position.QuoteAsset)}" : held;
+    }
+
+    /// <summary>The asset that a symbol trades, which is the symbol without the asset that it is priced in: <c>ETH</c> of <c>ETHUSDT</c>.</summary>
+    public static string BaseOf(string symbol, string quoteAsset) =>
+        symbol.EndsWith(quoteAsset, StringComparison.Ordinal) && symbol.Length > quoteAsset.Length ? symbol[..^quoteAsset.Length] : symbol;
+
+    /// <summary>What the page says in place of the cards while its user has no agent in a mode, before the link that creates one.</summary>
+    public static string NoAgentsYet(TradingMode mode) => $"No {AgentPages.NameOf(mode)} agents yet.";
+
+    /// <summary>The link that creates an agent, after that sentence, for Demo.</summary>
+    public static string CreateOne => "Create one";
+
+    /// <summary>What ends the sentence that the link is the last words of.</summary>
+    public static string Stop => ".";
+
+    /// <summary>What stands between two figures that are in different assets, which are never added (FR-RPT-1).</summary>
+    public static string Between => " · ";
+
+    /// <summary>A figure with the asset that it is in, where the figures of a mode are in several: <c>$300.00 USDC</c>.</summary>
+    public static string InAsset(string figure, string asset) =>
+        figure.EndsWith(asset, StringComparison.Ordinal) ? figure : $"{figure} {asset}";
+
+    /// <summary>The asset that a mode without an agent says its figures in: there is nothing, and nothing is zero.</summary>
+    public static string AssetOfNothing => "USDT";
+
+    /// <summary>What follows that sentence for Live: how an agent comes to be in Live (FR-AGT-7).</summary>
+    public static string LiveStartsInDemo => "New agents start in Demo. Switch one to Live from its settings.";
+
+    /// <summary>
+    /// Why a cycle ended as it did, in a line, beside how it ended: what the Strategist gave as
+    /// its reason, or which role gave no valid answer, or why no entry was placed. Nothing for a
+    /// cycle that says none of these, as one whose calls are kept no longer.
+    /// </summary>
+    public static string? Why(CycleReason? reason) => reason switch
+    {
+        null => null,
+        { Rationale: { Length: > 0 } rationale } => rationale,
+        { Failed: { } role } => NoAnswerFrom(role),
+        { NoEntry: { } none } => CyclePages.Explain(none),
+        _ => null,
+    };
+
+    /// <summary>What the line says of a cycle that ended without a decision because a role gave no valid answer.</summary>
+    public static string NoAnswerFrom(Role role) => $"The {AgentPages.Describe(role).Name} gave no valid answer.";
+
+    /// <summary>What the page says in place of the recent decisions while there are none.</summary>
+    public static string NoDecisionsYet => "No decisions yet.";
+
+    /// <summary>What the page says in place of the alerts while there are none.</summary>
+    public static string NoAlertsYet => "No alerts. Halts, key problems, and retired models appear here.";
+
+    /// <summary>The link of an alert to the screen of the agent that it is about.</summary>
+    public static string Open => "Open";
+
+    /// <summary>That link for a screen reader, which reads it without its alert.</summary>
+    public static string OpenAgent(string agentName) => $"Open {agentName}";
+
+    /// <summary>What the small line on a card shows, in words.</summary>
+    public static string TrendOf(string agentName) => $"Equity trend of {agentName}";
+
+    /// <summary>The name that the stylesheet knows how a decision ended by, for its label, or none for a cycle that held.</summary>
+    public static string? ChipClassOf(CycleOutcome outcome) => outcome switch
+    {
+        CycleOutcome.Approved or CycleOutcome.Reduced => "chip acc",
+        CycleOutcome.Unreviewed => "chip good",
+        CycleOutcome.Hold => "chip",
+        _ => "chip warn",
+    };
+
     /// <summary>The name of the dashboard, in its heading and in the bar at the top.</summary>
     public static string Title => "Dashboard";
 

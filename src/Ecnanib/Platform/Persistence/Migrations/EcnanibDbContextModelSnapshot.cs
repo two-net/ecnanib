@@ -628,6 +628,10 @@ namespace Ecnanib.Platform.Persistence.Migrations
                         .HasColumnType("integer")
                         .HasColumnName("added");
 
+                    b.Property<Guid?>("BatchId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("batch_id");
+
                     b.Property<string>("Cause")
                         .IsRequired()
                         .HasColumnType("text")
@@ -665,6 +669,9 @@ namespace Ecnanib.Platform.Persistence.Migrations
 
                     b.HasKey("Id")
                         .HasName("pk_catalog_sync_runs");
+
+                    b.HasIndex("BatchId")
+                        .HasDatabaseName("ix_catalog_sync_runs_batch_id");
 
                     b.HasIndex("Provider", "StartedAt")
                         .HasDatabaseName("ix_catalog_sync_runs_provider_started_at");
@@ -1112,6 +1119,10 @@ namespace Ecnanib.Platform.Persistence.Migrations
                         .HasColumnType("boolean")
                         .HasColumnName("fills_recorded");
 
+                    b.Property<int?>("Leverage")
+                        .HasColumnType("integer")
+                        .HasColumnName("leverage");
+
                     b.Property<string>("Market")
                         .IsRequired()
                         .HasColumnType("text")
@@ -1240,9 +1251,21 @@ namespace Ecnanib.Platform.Persistence.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("funding_due_at");
 
+                    b.Property<int?>("Leverage")
+                        .HasColumnType("integer")
+                        .HasColumnName("leverage");
+
+                    b.Property<decimal?>("LiquidationPrice")
+                        .HasColumnType("numeric")
+                        .HasColumnName("liquidation_price");
+
                     b.Property<decimal?>("MadeAtExchange")
                         .HasColumnType("numeric")
                         .HasColumnName("made_at_exchange");
+
+                    b.Property<DateTimeOffset?>("MarginReadAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("margin_read_at");
 
                     b.Property<string>("Market")
                         .IsRequired()
@@ -1754,6 +1777,10 @@ namespace Ecnanib.Platform.Persistence.Migrations
                     b.Property<Guid>("CycleId")
                         .HasColumnType("uuid")
                         .HasColumnName("cycle_id");
+
+                    b.Property<decimal?>("EntryPrice")
+                        .HasColumnType("numeric")
+                        .HasColumnName("entry_price");
 
                     b.Property<int?>("Leverage")
                         .HasColumnType("integer")
@@ -2335,6 +2362,26 @@ namespace Ecnanib.Platform.Persistence.Migrations
                         .HasDatabaseName("ix_notifications_created_at_all");
 
                     b.ToTable("notifications", (string)null);
+                });
+
+            modelBuilder.Entity("Ecnanib.Notifications.NotificationMute", b =>
+                {
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("user_id");
+
+                    b.Property<string>("Category")
+                        .HasColumnType("text")
+                        .HasColumnName("category");
+
+                    b.Property<DateTimeOffset>("MutedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("muted_at");
+
+                    b.HasKey("UserId", "Category")
+                        .HasName("pk_notification_mutes");
+
+                    b.ToTable("notification_mutes", (string)null);
                 });
 
             modelBuilder.Entity("Ecnanib.Platform.Availability.MaintenanceWindow", b =>
@@ -2955,6 +3002,16 @@ namespace Ecnanib.Platform.Persistence.Migrations
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired()
                         .HasConstraintName("fk_notifications_users_user_id");
+                });
+
+            modelBuilder.Entity("Ecnanib.Notifications.NotificationMute", b =>
+                {
+                    b.HasOne("Ecnanib.Accounts.User", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_notification_mutes_users_user_id");
                 });
 #pragma warning restore 612, 618
         }

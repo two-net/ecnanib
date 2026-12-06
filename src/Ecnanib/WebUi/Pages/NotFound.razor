@@ -8,8 +8,14 @@
 
 <PageTitle>@HomePages.NotFoundTitle</PageTitle>
 
-<h1>@HomePages.NotFoundTitle</h1>
+<PageHead Title="@HomePages.NotFoundTitle" />
 
-<p>@HomePages.NotFound</p>
+<section class="panel narrow">
+    <div class="panel-b stack">
+        <p>@HomePages.NotFound</p>
 
-<p><a href="@WebUiModule.HomePath">@HomePages.BackToStart</a></p>
+        <div class="row jc-e">
+            <a class="btn" href="@WebUiModule.HomePath">@HomePages.BackToStart</a>
+        </div>
+    </div>
+</section>

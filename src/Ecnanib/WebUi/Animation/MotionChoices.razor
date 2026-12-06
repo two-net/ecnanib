@@ -2,30 +2,77 @@
 @using Ecnanib.WebUi.Pages.Account
 
 @*
-    The choice of how much of the pages moves, as the page of the appearance offers it: System
-    and Reduced, one under another, each with what it means below it (FR-ANI-4). It is the
-    fields of a form and no form itself, as the choice of a theme is: the page around it has the
-    form. The one that is chosen now is ticked. Its texts are in AppearancePages.
+    The choice of how much of the pages moves, as the page of the appearance offers it: System,
+    Reduced, and Full, side by side, with what the one that is chosen means under them
+    (FR-ANI-4). It is the fields of a form and no form itself: the page around it has the form,
+    and each choice is a button that sends it. Its texts are in AppearancePages.
+
+    What the choice means is written for each case, and all but one is hidden, as with the
+    theme: the server knows what is chosen, and not what the device asks, so for System the
+    script of the frame shows in its place what the device asks now. See shell.js.
+
+    Under it stands an example ticket with a button that stamps it, so that its user sees what
+    the choice does: the stamp lands as the pages move. The button is of the page alone and
+    sends nothing. It holds the stamps that it sets, one after another: see prefs.js.
 *@
 
-<fieldset>
-    <legend>@AppearancePages.MotionLegend</legend>
+@* In a part of its own, so that it is as wide as its choices and no wider. *@
+<div>
+    <div class="seg" role="group" aria-label="@AppearancePages.MotionLegend">
+        @foreach (var motion in AppearancePages.MotionChoices)
+        {
+            <button type="submit" name="@AppearancePages.MotionField" value="@PageMotion.WordOf(motion)" aria-pressed="@Pressed(motion)">@AppearancePages.NameOf(motion)</button>
+        }
+    </div>
+</div>
 
-    @foreach (var motion in AppearancePages.MotionChoices)
-    {
-        var word = PageMotion.WordOf(motion);
+<p class="fine" data-says="motion">
+    <span data-case="system" hidden="@(Chosen != Motion.System)">@AppearancePages.MotionFollowsDevice</span>
+    <span data-case="system-reduce" hidden>@AppearancePages.MotionFollowsDeviceNow(reduced: true)</span>
+    <span data-case="system-full" hidden>@AppearancePages.MotionFollowsDeviceNow(reduced: false)</span>
+    <span data-case="reduce" hidden="@(Chosen != Motion.Reduced)">@AppearancePages.Explain(Motion.Reduced)</span>
+    <span data-case="full" hidden="@(Chosen != Motion.Full)">@AppearancePages.Explain(Motion.Full)</span>
+</p>
 
-        <div class="choice">
-            <input id="motion-@(word)" type="radio" name="@AppearancePages.MotionField" value="@word" required
-                   checked="@(motion == Chosen)" aria-describedby="motion-@(word)-hint" />
-            <label for="motion-@(word)">@AppearancePages.NameOf(motion)</label>
-            <p id="motion-@(word)-hint" class="field-hint">@AppearancePages.Explain(motion)</p>
+<div class="row ai-e g-16">
+    <div class="tkw demo-tk">
+        <div class="ticket" id="@TicketId">
+            <div class="tk-h">
+                <b>@AppearancePages.SampleSide</b>
+                <span>@AppearancePages.SampleTicket</span>
+            </div>
+
+            <div class="tk-g">
+                @foreach (var (label, figure) in AppearancePages.SampleFigures)
+                {
+                    <span>@label</span>
+                    <b>@figure</b>
+                }
+            </div>
         </div>
-    }
-</fieldset>
+    </div>
+
+    <button class="btn" type="button" data-stamps="@TicketId">
+        @AppearancePages.StampIt
+
+        @* The stamps, in the order that the button sets them. A browser shows none of them where they stand. *@
+        <template>
+            <span class="stamp hit">@AppearancePages.StampApproved</span>
+            <span class="stamp hit">@AppearancePages.StampReduced</span>
+            <span class="stamp hit bad">@AppearancePages.StampVetoed</span>
+            <span class="stamp hit good">@AppearancePages.StampFilled</span>
+        </template>
+    </button>
+</div>
 
 @code {
+    /// <summary>The id of the example ticket, which the button that stamps it names.</summary>
+    public const string TicketId = "p-tk";
+
     /// <summary>What is chosen now.</summary>
     [Parameter, EditorRequired]
     public Motion Chosen { get; set; }
+
+    // What a button says of itself to a screen reader, and to the stylesheet: whether it is the one that is chosen.
+    private string Pressed(Motion motion) => motion == Chosen ? "true" : "false";
 }

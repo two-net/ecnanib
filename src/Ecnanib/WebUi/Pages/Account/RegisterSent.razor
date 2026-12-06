@@ -8,8 +8,19 @@
 
 <PageTitle>@AccountPages.CheckYourEmail</PageTitle>
 
-<h1>@AccountPages.CheckYourEmail</h1>
+<PageHead Title="@AccountPages.CheckYourEmail" />
 
-<p>@RegistrationPages.SentExplained</p>
+<section class="panel narrow">
+    <div class="panel-b stack">
+        <p>@RegistrationPages.SentExplained</p>
 
-<p>@RegistrationPages.LinkWorksFor((int)EmailVerification.LinkLifetime.TotalHours) <a href="/register">@RegistrationPages.RegisterAgainLink</a> @RegistrationPages.GetNewOne</p>
+        <div class="note">
+            <Icon Of="IconName.Info" />
+            <span>@RegistrationPages.LinkWorksFor((int)EmailVerification.LinkLifetime.TotalHours)</span>
+        </div>
+
+        <div class="row jc-e">
+            <a class="btn" href="/register">@RegistrationPages.RegisterAgain</a>
+        </div>
+    </div>
+</section>

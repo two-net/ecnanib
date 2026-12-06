@@ -2,11 +2,12 @@
 
 @*
     The badge of the mode of an agent: Demo or Live (FR-UI-3). Every page of an agent shows it
-    under its heading, and the list shows it for each agent. It says the mode as a word, and does
-    not rely on its colour. Its look is in app.css: a page carries no style of its own.
+    beside its heading, and a list shows it for each agent. It says the mode as a word, in
+    capitals as a label is written, and does not rely on its colour (FR-THM-5). Its look is the
+    reference design's, in app.css.
 *@
 
-<span class="mode-badge @(Mode == TradingMode.Live ? "mode-live" : "mode-demo")">@AgentPages.NameOf(Mode)</span>
+<span class="@AgentPages.BadgeClassOf(Mode)">@AgentPages.NameOf(Mode).ToUpperInvariant()</span>
 
 @code {
     /// <summary>The mode that the badge says.</summary>

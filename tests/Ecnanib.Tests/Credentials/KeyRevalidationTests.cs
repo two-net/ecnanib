@@ -129,7 +129,10 @@ public class KeyRevalidationTests
 
         using var client = application.CreateClient();
         await client.SignInAsync(Ada);
-        Assert.Equal(2, CountOf(await client.PageAsync(KeysPage), "Not checked yet. It is checked within the hour."));
+        var neverChecked = await client.PageAsync(KeysPage);
+
+        Assert.Equal(2, KeyBrowser.Cards(neverChecked).Count(card => KeyBrowser.LabelsOn(card.Markup)[0] == "Not checked yet"));
+        Assert.Equal(2, CountOf(neverChecked, "<span class=\"fine\">It is checked within the hour.</span>"));
 
         await application.CheckKeysAsync(clock.GetUtcNow());
 
@@ -197,8 +200,12 @@ public class KeyRevalidationTests
         Assert.Equal(encrypted, StoredAiCredential.Of(application.Database, user.Id, "claude").EncryptedValue);
         await client.SignInAsync(Ada);
         var list = KeyBrowser.Read(await client.PageAsync(KeysPage));
-        Assert.Contains("Not valid: Claude refused it on 13 November 2026, 09:20 UTC. Nothing can use it until Claude takes it again.", list);
-        Assert.Contains("Not valid: Binance refused it on 13 November 2026, 09:20 UTC.", list);
+        Assert.Equal(2, KeyBrowser.Cards(list).Count(card => KeyBrowser.LabelsOn(card.Markup)[0] == "Failed validation"));
+        Assert.Equal(2, CountOf(list, "<span class=\"fine\">checked 13 November 2026, 09:20 UTC</span>"));
+        Assert.Contains(
+            "Claude refused it. Nothing can use it until Claude takes it again: replace it with a working key.",
+            KeyBrowser.CardOf(list, "Claude key"));
+        Assert.Equal(1, CountOf(list, "Binance refused it. Nothing can use it until Binance takes it again: replace it with a working key."));
 
         Assert.Equal(
             [
@@ -328,7 +335,7 @@ public class KeyRevalidationTests
 
         // The list has the place empty again.
         await client.SignInAsync(Ada);
-        Assert.Contains("<a href=\"/account/keys/binance/live\">Add a Live key</a>", await client.PageAsync(KeysPage));
+        Assert.Matches(KeyBrowser.Link("/account/keys/binance/live", "Add key for Binance Live", "Add key"), await client.PageAsync(KeysPage));
     }
 
     [Fact]
@@ -561,11 +568,11 @@ public class KeyRevalidationTests
         application.Providers.BinanceAnswer = (_, _) => StandInProviders.TakenInLive with { FuturesTrading = false };
         var (_, before) = await client.StoreExchangeKeyAsync("live", Keys.BinanceApi, Keys.BinanceSecret);
         Assert.Contains("Spot trading: allowed. Futures trading: not allowed.", before);
-        Assert.Contains("<button type=\"submit\">Check the Live key again</button>", before);
-        Assert.Contains("<button type=\"submit\">Check the Claude key again</button>", before);
+        Assert.Matches(KeyBrowser.ValidateButton("Binance Live key"), before);
+        Assert.Matches(KeyBrowser.ValidateButton("Claude key"), before);
 
         // There is a button for each stored key, and none where no key is stored.
-        Assert.Equal(2, CountOf(before, "<button type=\"submit\">Check the "));
+        Assert.Equal(2, CountOf(before, ">Validate</button>"));
         var asked = application.Providers.Asked.Count;
 
         // The user turns Futures on at Binance, and has the key checked: no proof is asked for
@@ -575,9 +582,10 @@ public class KeyRevalidationTests
         var (path, after) = await client.CheckExchangeKeyAsync("live");
 
         Assert.Equal(KeysPage, path);
-        Assert.Contains("<p class=\"form-done\" role=\"status\">The Binance key for Live was checked again, and is valid.</p>", after);
+        Assert.Contains("<p class=\"form-done\" role=\"status\">The Binance Live key is valid. It was checked with a read-only call.</p>", after);
         Assert.Contains("Spot trading: allowed. Futures trading: allowed.", after);
-        Assert.Contains("Valid: Binance took it on 12 November 2026, 09:50 UTC.", after);
+        Assert.Equal("Valid", KeyBrowser.LabelsOn(KeyBrowser.CardOf(after, "Binance Live key"))[0]);
+        Assert.Contains("checked 12 November 2026, 09:50 UTC", KeyBrowser.CardOf(after, "Binance Live key"));
         Assert.Equal(new AskedKey("Live", Keys.BinanceApi, Keys.BinanceSecret), Assert.Single(application.Providers.Asked.Skip(asked)));
 
         // The key of an AI provider that was revoked is found out the same way.
@@ -585,8 +593,11 @@ public class KeyRevalidationTests
         var (_, refused) = await client.CheckAiKeyAsync("claude");
 
         Assert.Contains(
-            "<p class=\"form-done\" role=\"status\">The Claude key was checked again, and was refused. Nothing can use it until it is taken again.</p>", refused);
-        Assert.Contains("Not valid: Claude refused it on 12 November 2026, 09:50 UTC.", KeyBrowser.Read(refused));
+            "<p class=\"form-error\" role=\"alert\">The Claude key failed validation. Nothing can use it until it is taken again: " +
+            "replace it with a working key.</p>",
+            refused);
+        Assert.Equal("Failed validation", KeyBrowser.LabelsOn(KeyBrowser.CardOf(refused, "Claude key"))[0]);
+        Assert.Contains("checked 12 November 2026, 09:50 UTC", KeyBrowser.CardOf(refused, "Claude key"));
         Assert.Equal(("Invalid", Morning.AddMinutes(30)), StatusOfAiKey(application, ada.Id));
 
         // It is the key of the user who pressed the button: Grace's is not asked about, and is as it was.
@@ -595,7 +606,7 @@ public class KeyRevalidationTests
 
         // Pressed again at once, it asks nobody.
         var (_, tooSoon) = await client.CheckAiKeyAsync("claude");
-        Assert.Contains("<p class=\"form-done\" role=\"status\">The Claude key was checked less than a minute ago. Try again in a moment.</p>", tooSoon);
+        Assert.Contains("<p class=\"form-error\" role=\"alert\">The Claude key was checked less than a minute ago. Try again in a moment.</p>", tooSoon);
         Assert.Equal(asked + 2, application.Providers.Asked.Count);
 
         // A provider that gives no answer leaves the key as it was, and the page says so.
@@ -603,18 +614,19 @@ public class KeyRevalidationTests
         clock.Set(Morning.AddMinutes(35));
         var (_, noAnswer) = await client.CheckExchangeKeyAsync("live");
         Assert.Contains(
-            "<p class=\"form-done\" role=\"status\">The Binance key for Live could not be checked: no answer came. It is as it was. Try again in a moment.</p>",
+            "<p class=\"form-error\" role=\"alert\">The Binance Live key could not be checked: no answer came. It is as it was. Try again in a moment.</p>",
             noAnswer);
-        Assert.Contains("Valid: Binance took it on 12 November 2026, 09:50 UTC.", noAnswer);
+        Assert.Equal("Valid", KeyBrowser.LabelsOn(KeyBrowser.CardOf(noAnswer, "Binance Live key"))[0]);
+        Assert.Contains("checked 12 November 2026, 09:50 UTC", KeyBrowser.CardOf(noAnswer, "Binance Live key"));
 
         // A key that can withdraw by now is deleted, and the page says why.
         application.Providers.BinanceAnswer = (_, _) => StandInProviders.TakenInLive with { CanWithdraw = true };
         clock.Set(Morning.AddMinutes(40));
         var (_, deleted) = await client.CheckExchangeKeyAsync("live");
 
-        Assert.Contains("<p class=\"form-done\" role=\"status\">Binance reports that the Binance key for Live can withdraw.", deleted);
+        Assert.Contains("<p class=\"form-error\" role=\"alert\">Binance reports that the Binance Live key can withdraw.", deleted);
         Assert.Contains("so the key was deleted.", deleted);
-        Assert.Contains("<a href=\"/account/keys/binance/live\">Add a Live key</a>", deleted);
+        Assert.Matches(KeyBrowser.Link("/account/keys/binance/live", "Add key for Binance Live", "Add key"), deleted);
         Assert.Empty(StoredExchangeCredential.All(application.Database));
         Assert.Equal("KeyRejected", StoredAuditEvent.All(application.Database)[^1].Action);
     }

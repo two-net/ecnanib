@@ -47,9 +47,38 @@ public interface IRoleStrengths
     /// <param name="cancellationToken">Cancels the read.</param>
     Task<RoleStrengthView> OfModelAsync(
         Guid userId, Guid modelId, TrackRecordFilter filter, TradingMode mode, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// The strength of every model in one role, in one mode, each as one row: pooled over every
+    /// market where none is chosen, and over every timeframe where none is. With both chosen, a
+    /// row is the slice of that market and timeframe.
+    /// </summary>
+    /// <remarks>
+    /// <b>A pooled row is an extension of the strength score of the specification,</b> which is
+    /// per market and timeframe (FR-EXP-4), and a screen labels it as one. Its measure is worked
+    /// out from the samples of all its slices together, and not from their measures, and the
+    /// formula and the minimum sample are those of a slice. Every sample counts, however old.
+    /// Nothing recommends from a pooled row: a recommendation is of one market and one timeframe.
+    /// </remarks>
+    /// <param name="userId">The user who is signed in.</param>
+    /// <param name="role">The role.</param>
+    /// <param name="market">The market, or null for every market together.</param>
+    /// <param name="timeframe">The timeframe, or null for every timeframe together.</param>
+    /// <param name="mode">The mode whose samples count.</param>
+    /// <param name="cancellationToken">Cancels the read.</param>
+    /// <returns>
+    /// One row for each model that has a sample in the role, by provider and then by identifier.
+    /// Never by score: nothing is ranked.
+    /// </returns>
+    Task<IReadOnlyList<ModelStrength>> OfRoleAsync(
+        Guid userId, Role role, Market? market, Timeframe? timeframe, TradingMode mode, CancellationToken cancellationToken);
 }
 
-/// <summary>The strength scores of a user's models, in one mode, with what a screen says beside them.</summary>
+/// <summary>
+/// The strength scores of a user's models, in one mode, with what a screen says beside them. The
+/// platform-wide board answers the same record, of the slices that enough users and samples
+/// contribute to, and says none of what is left out: see <see cref="IBoardStrengths"/>.
+/// </summary>
 /// <param name="Mode">The mode whose samples the slices are of: one, and never both (FR-BIN-11).</param>
 /// <param name="MinSamples">The sample size below which a slice has no score: <c>Experience:MinSamples</c>.</param>
 /// <param name="Damping">The constant of the formula: <c>Experience:Damping</c>.</param>
@@ -96,16 +125,53 @@ public sealed record RoleStrength(
         ArgumentNullException.ThrowIfNull(model);
         ArgumentNullException.ThrowIfNull(measure);
 
-        var enough = StrengthScore.IsEnough(measure.Samples, minSamples);
-
         return new RoleStrength(
             model,
             role,
             market,
             timeframe,
             measure,
-            enough,
-            enough && measure.Value is { } value ? StrengthScore.Of(value, measure.Samples, damping) : null);
+            StrengthScore.IsEnough(measure.Samples, minSamples),
+            StrengthScore.OfMeasure(measure, minSamples, damping));
+    }
+}
+
+/// <summary>
+/// The strength of one model in one role, pooled over whatever was left open: every market,
+/// every timeframe, or both. It is an extension of the strength score of the specification,
+/// which is per market and timeframe (FR-EXP-4), and is labelled as one wherever it is shown.
+/// See "Pooled over markets and timeframes" in docs/experience.md.
+/// </summary>
+/// <param name="Model">The model, as the catalog has it.</param>
+/// <param name="Role">The role.</param>
+/// <param name="Measure">
+/// The measure of the role, worked out from the samples of every slice that is pooled, taken
+/// together, with their number. It is not the mean of the measures of the slices.
+/// </param>
+/// <param name="Enough">Whether the pooled sample is the minimum sample. A row that has not shows "not enough data".</param>
+/// <param name="Score">
+/// The strength score of the pooled measure, by the formula of a slice, or null: for a row below
+/// the minimum sample, and for one whose measure cannot be said.
+/// </param>
+public sealed record ModelStrength(CatalogModel Model, Role Role, RoleMeasure Measure, bool Enough, decimal? Score)
+{
+    /// <summary>The row of a pooled measure: with its score where its sample is enough, and without one otherwise.</summary>
+    /// <param name="model">The model.</param>
+    /// <param name="role">The role.</param>
+    /// <param name="measure">The measure of the role, from the samples that are pooled.</param>
+    /// <param name="minSamples">The sample size below which a row has no score: <c>Experience:MinSamples</c>.</param>
+    /// <param name="damping">The constant of the formula: <c>Experience:Damping</c>.</param>
+    public static ModelStrength Of(CatalogModel model, Role role, RoleMeasure measure, int minSamples, int damping)
+    {
+        ArgumentNullException.ThrowIfNull(model);
+        ArgumentNullException.ThrowIfNull(measure);
+
+        return new ModelStrength(
+            model,
+            role,
+            measure,
+            StrengthScore.IsEnough(measure.Samples, minSamples),
+            StrengthScore.OfMeasure(measure, minSamples, damping));
     }
 }
 
@@ -117,14 +183,17 @@ internal sealed class RoleStrengths(
     ExperienceSettings settings,
     TimeProvider clock) : IRoleStrengths
 {
-    private static readonly Role[] Analysts = [Role.MarketAnalyst, Role.SentimentAnalyst];
-    private static readonly Role[] Traders = [Role.Strategist, Role.RiskManager];
+    /// <summary>The roles that are measured by their calls.</summary>
+    internal static readonly Role[] Analysts = [Role.MarketAnalyst, Role.SentimentAnalyst];
+
+    /// <summary>The roles that are measured by plans: the ones that were executed, and for the Risk Manager the ones that it vetoed.</summary>
+    internal static readonly Role[] Traders = [Role.Strategist, Role.RiskManager];
 
     public Task<RoleStrengthView> OfUserAsync(Guid userId, TrackRecordFilter filter, TradingMode mode, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(filter);
 
-        return OfAsync(userId, modelId: null, filter, mode, cancellationToken);
+        return SlicesAsync(userId, modelId: null, filter, mode, cancellationToken);
     }
 
     public Task<RoleStrengthView> OfModelAsync(
@@ -133,176 +202,176 @@ internal sealed class RoleStrengths(
         ArgumentNullException.ThrowIfNull(filter);
 
         // The page of a model says every role.
-        return OfAsync(userId, modelId, filter with { Role = null }, mode, cancellationToken);
+        return SlicesAsync(userId, modelId, filter with { Role = null }, mode, cancellationToken);
     }
 
-    private async Task<RoleStrengthView> OfAsync(
+    public async Task<IReadOnlyList<ModelStrength>> OfRoleAsync(
+        Guid userId, Role role, Market? market, Timeframe? timeframe, TradingMode mode, CancellationToken cancellationToken)
+    {
+        // Every sample counts, however old, as for a recommendation.
+        var read = await ReadAsync(
+            userId, modelId: null, new TrackRecordFilter(role, market, timeframe, Mode: null, TrackPeriod.AllTime), mode, cancellationToken);
+
+        // Pooled from the raw numbers of the slices that the choice leaves, and never from
+        // their measures. With a market and a timeframe chosen, that is one slice.
+        return StrengthRows.Pooled(read.Samples.ByModel(), await models.ByIdAsync(cancellationToken), settings);
+    }
+
+    private async Task<RoleStrengthView> SlicesAsync(
         Guid userId, Guid? modelId, TrackRecordFilter filter, TradingMode mode, CancellationToken cancellationToken)
     {
-        var from = filter.Period.Start(clock.GetUtcNow());
-        var measures = new Dictionary<Slice, RoleMeasure>();
-        var (callsAwaiting, callsWithoutCandles, tradesOpen, tradesWithoutResult) = (0, 0, 0, 0);
-
-        bool Asked(Role role) => filter.Role is null || filter.Role == role;
-
-        // The closed trades of the mode with a result in R: what a plan that was executed
-        // produced, for the model that made it and for the model that approved it.
-        var executed = Traders.Any(Asked)
-            ? (await sources.OfUserAsync(userId, from, cancellationToken))
-                .Where(trade => trade.Mode == mode
-                    && trade.Result?.ResultInR is not null
-                    && (filter.Market is null || trade.Market == filter.Market)
-                    && (filter.Timeframe is null || trade.Timeframe == filter.Timeframe))
-                .ToList()
-            : [];
-
-        IEnumerable<(Slice Slice, decimal R)> ExecutedFor(Role role) =>
-            from trade in executed
-            from held in trade.Roles
-            where held.Role == role && (modelId is null || held.ModelId == modelId)
-            select (new Slice(held.ModelId, role, trade.Market, trade.Timeframe), trade.Result!.ResultInR!.Value);
-
-        await using (var context = await contexts.CreateDbContextAsync(cancellationToken))
-        {
-            // The reads agree with each other: a row that is scored meanwhile is counted once.
-            await using var snapshot = await context.BeginSnapshotAsync(cancellationToken);
-
-            if (Analysts.Any(Asked))
-            {
-                var calls = context.Set<AnalystCall>().AsNoTracking().OwnedBy(userId).Where(call => call.Mode == mode);
-
-                if (from is { } start)
-                {
-                    calls = calls.Where(call => call.ClosedAt >= start);
-                }
-
-                if (filter.Role is { } role)
-                {
-                    calls = calls.Where(call => call.Role == role);
-                }
-
-                if (filter.Market is { } market)
-                {
-                    calls = calls.Where(call => call.Market == market);
-                }
-
-                if (filter.Timeframe is { } timeframe)
-                {
-                    calls = calls.Where(call => call.Timeframe == timeframe);
-                }
-
-                if (modelId is { } model)
-                {
-                    calls = calls.Where(call => call.ModelId == model);
-                }
-
-                // An agent of a short timeframe makes a call every quarter hour, so the calls
-                // are counted by the database, and not handed over one by one.
-                var counted = await calls
-                    .GroupBy(call => new { call.ModelId, call.Role, call.Market, call.Timeframe, call.Outcome })
-                    .Select(slice => new { slice.Key, Calls = slice.Count() })
-                    .ToListAsync(cancellationToken);
-
-                callsAwaiting = counted.Where(slice => slice.Key.Outcome is null).Sum(slice => slice.Calls);
-                callsWithoutCandles = counted.Where(slice => slice.Key.Outcome == CallOutcome.NoCandles).Sum(slice => slice.Calls);
-
-                foreach (var slice in counted
-                    .Where(slice => slice.Key.Outcome is CallOutcome.Matched or CallOutcome.Missed)
-                    .GroupBy(slice => new Slice(slice.Key.ModelId, slice.Key.Role, slice.Key.Market, slice.Key.Timeframe)))
-                {
-                    measures[slice.Key] = RoleMeasures.OfAnalyst(
-                        slice.Where(scored => scored.Key.Outcome == CallOutcome.Matched).Sum(scored => scored.Calls),
-                        slice.Where(scored => scored.Key.Outcome == CallOutcome.Missed).Sum(scored => scored.Calls));
-                }
-            }
-
-            if (Asked(Role.Strategist))
-            {
-                foreach (var slice in ExecutedFor(Role.Strategist).GroupBy(result => result.Slice, result => result.R))
-                {
-                    measures[slice.Key] = RoleMeasures.OfStrategist([.. slice]);
-                }
-            }
-
-            if (Asked(Role.RiskManager))
-            {
-                var trades = context.Set<ShadowTrade>().AsNoTracking().OwnedBy(userId).Where(trade => trade.Mode == mode);
-
-                if (from is { } start)
-                {
-                    trades = trades.Where(trade => trade.ClosedAt >= start);
-                }
-
-                if (filter.Market is { } market)
-                {
-                    trades = trades.Where(trade => trade.Market == market);
-                }
-
-                if (filter.Timeframe is { } timeframe)
-                {
-                    trades = trades.Where(trade => trade.Timeframe == timeframe);
-                }
-
-                if (modelId is { } model)
-                {
-                    trades = trades.Where(trade => trade.ModelId == model);
-                }
-
-                // A veto is rare beside a call, so the shadow trades are handed over as they are.
-                var shadows = await trades
-                    .Select(trade => new { trade.ModelId, trade.Market, trade.Timeframe, trade.Outcome, trade.ResultInR })
-                    .ToListAsync(cancellationToken);
-
-                tradesOpen = shadows.Count(trade => trade.Outcome is null);
-                tradesWithoutResult = shadows.Count(trade => trade.Outcome is not null && trade.ResultInR is null);
-
-                var approved = ExecutedFor(Role.RiskManager).ToLookup(result => result.Slice, result => result.R);
-                var vetoed = shadows
-                    .Where(trade => trade.ResultInR is not null)
-                    .ToLookup(
-                        trade => new Slice(trade.ModelId, Role.RiskManager, trade.Market, trade.Timeframe),
-                        trade => trade.ResultInR!.Value);
-
-                foreach (var slice in approved.Select(side => side.Key).Union(vetoed.Select(side => side.Key)))
-                {
-                    measures[slice] = RoleMeasures.OfRiskManager([.. approved[slice]], [.. vetoed[slice]]);
-                }
-            }
-        }
+        var read = await ReadAsync(userId, modelId, filter, mode, cancellationToken);
 
         // A model says its provider, and its name. A model of the catalog is never deleted
         // (FR-CAT-5), so the one that held a role is found there for good.
-        var catalog = (await models.ListAsync(cancellationToken))
-            .SelectMany(provider => provider.Models)
-            .ToDictionary(model => model.Id);
-
         return new RoleStrengthView(
             mode,
             settings.MinSamples,
             settings.Damping,
-            [
-                .. measures
-                    .Where(slice => slice.Value.Samples > 0 && catalog.ContainsKey(slice.Key.ModelId))
-                    .Select(slice => RoleStrength.Of(
-                        catalog[slice.Key.ModelId],
-                        slice.Key.Role,
-                        slice.Key.Market,
-                        slice.Key.Timeframe,
-                        slice.Value,
-                        settings.MinSamples,
-                        settings.Damping))
-                    .OrderBy(slice => slice.Model.Provider.Value, StringComparer.Ordinal)
-                    .ThenBy(slice => slice.Model.Identifier, StringComparer.Ordinal)
-                    .ThenBy(slice => slice.Role)
-                    .ThenBy(slice => slice.Market)
-                    .ThenBy(slice => slice.Timeframe),
-            ],
-            callsAwaiting,
-            callsWithoutCandles,
-            tradesOpen,
-            tradesWithoutResult);
+            StrengthRows.Slices(read.Samples.BySlice(), await models.ByIdAsync(cancellationToken), settings),
+            read.CallsAwaiting,
+            read.CallsWithoutCandles,
+            read.ShadowTradesOpen,
+            read.ShadowTradesWithoutResult);
     }
 
-    /// <summary>What a slice is of: one model in one role, on one market and one timeframe.</summary>
-    private readonly record struct Slice(Guid ModelId, Role Role, Market Market, Timeframe Timeframe);
+    /// <summary>
+    /// Reads the samples of one user in one mode that a filter counts, as raw numbers by slice,
+    /// with how many are left out. A slice and a pooled row are both worked out from what this
+    /// answers, so both are of the same numbers.
+    /// </summary>
+    private async Task<Read> ReadAsync(
+        Guid userId, Guid? modelId, TrackRecordFilter filter, TradingMode mode, CancellationToken cancellationToken)
+    {
+        var from = filter.Period.Start(clock.GetUtcNow());
+        var samples = new StrengthSamples();
+        var (callsAwaiting, callsWithoutCandles, tradesOpen, tradesWithoutResult) = (0, 0, 0, 0);
+
+        bool Asked(Role role) => filter.Role is null || filter.Role == role;
+
+        if (Traders.Any(Asked))
+        {
+            // The closed trades of the mode with a result in R: what a plan that was executed
+            // produced, for the model that made it and for the model that approved it.
+            foreach (var trade in await sources.OfUserAsync(userId, from, cancellationToken))
+            {
+                if (trade.Mode != mode || trade.Result?.ResultInR is not { } resultInR || !CountedTrades.Matches(trade, filter))
+                {
+                    continue;
+                }
+
+                foreach (var held in trade.Roles)
+                {
+                    if (Traders.Contains(held.Role) && Asked(held.Role) && (modelId is null || held.ModelId == modelId))
+                    {
+                        samples.AddExecuted(new StrengthSlice(held.ModelId, held.Role, trade.Market, trade.Timeframe), userId, resultInR);
+                    }
+                }
+            }
+        }
+
+        await using var context = await contexts.CreateDbContextAsync(cancellationToken);
+
+        // The reads agree with each other: a row that is scored meanwhile is counted once.
+        await using var snapshot = await context.BeginSnapshotAsync(cancellationToken);
+
+        if (Analysts.Any(Asked))
+        {
+            var calls = context.Set<AnalystCall>().AsNoTracking().OwnedBy(userId).Where(call => call.Mode == mode);
+
+            if (from is { } start)
+            {
+                calls = calls.Where(call => call.ClosedAt >= start);
+            }
+
+            if (filter.Role is { } role)
+            {
+                calls = calls.Where(call => call.Role == role);
+            }
+
+            if (filter.Market is { } market)
+            {
+                calls = calls.Where(call => call.Market == market);
+            }
+
+            if (filter.Timeframe is { } timeframe)
+            {
+                calls = calls.Where(call => call.Timeframe == timeframe);
+            }
+
+            if (modelId is { } model)
+            {
+                calls = calls.Where(call => call.ModelId == model);
+            }
+
+            // An agent of a short timeframe makes a call every quarter hour, so the calls
+            // are counted by the database, and not handed over one by one.
+            var counted = await calls
+                .GroupBy(call => new { call.ModelId, call.Role, call.Market, call.Timeframe, call.Outcome })
+                .Select(slice => new { slice.Key, Calls = slice.Count() })
+                .ToListAsync(cancellationToken);
+
+            callsAwaiting = counted.Where(slice => slice.Key.Outcome is null).Sum(slice => slice.Calls);
+            callsWithoutCandles = counted.Where(slice => slice.Key.Outcome == CallOutcome.NoCandles).Sum(slice => slice.Calls);
+
+            foreach (var slice in counted.Where(slice => slice.Key.Outcome is CallOutcome.Matched or CallOutcome.Missed))
+            {
+                samples.AddCalls(
+                    new StrengthSlice(slice.Key.ModelId, slice.Key.Role, slice.Key.Market, slice.Key.Timeframe),
+                    userId,
+                    matched: slice.Key.Outcome == CallOutcome.Matched ? slice.Calls : 0,
+                    missed: slice.Key.Outcome == CallOutcome.Missed ? slice.Calls : 0);
+            }
+        }
+
+        if (Asked(Role.RiskManager))
+        {
+            var trades = context.Set<ShadowTrade>().AsNoTracking().OwnedBy(userId).Where(trade => trade.Mode == mode);
+
+            if (from is { } start)
+            {
+                trades = trades.Where(trade => trade.ClosedAt >= start);
+            }
+
+            if (filter.Market is { } market)
+            {
+                trades = trades.Where(trade => trade.Market == market);
+            }
+
+            if (filter.Timeframe is { } timeframe)
+            {
+                trades = trades.Where(trade => trade.Timeframe == timeframe);
+            }
+
+            if (modelId is { } model)
+            {
+                trades = trades.Where(trade => trade.ModelId == model);
+            }
+
+            // A veto is rare beside a call, so the shadow trades are handed over as they are:
+            // in the order of their closes, so that the same rows always add up in the same way.
+            var shadows = await trades
+                .OrderBy(trade => trade.ClosedAt)
+                .ThenBy(trade => trade.CycleId)
+                .Select(trade => new { trade.ModelId, trade.Market, trade.Timeframe, trade.Outcome, trade.ResultInR })
+                .ToListAsync(cancellationToken);
+
+            tradesOpen = shadows.Count(trade => trade.Outcome is null);
+            tradesWithoutResult = shadows.Count(trade => trade.Outcome is not null && trade.ResultInR is null);
+
+            foreach (var trade in shadows)
+            {
+                if (trade.ResultInR is { } resultInR)
+                {
+                    samples.AddVetoed(new StrengthSlice(trade.ModelId, Role.RiskManager, trade.Market, trade.Timeframe), userId, resultInR);
+                }
+            }
+        }
+
+        return new Read(samples, callsAwaiting, callsWithoutCandles, tradesOpen, tradesWithoutResult);
+    }
+
+    /// <summary>What was read for one answer: the samples, and how many were left out, each by why.</summary>
+    private sealed record Read(
+        StrengthSamples Samples, int CallsAwaiting, int CallsWithoutCandles, int ShadowTradesOpen, int ShadowTradesWithoutResult);
 }

@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.RegularExpressions;
 using Ecnanib.Accounts;
 using Ecnanib.Agents;
 using Ecnanib.ExchangeGateway;
@@ -32,8 +33,9 @@ public class AgentModeSwitchTests
 
     private const string AskedTemplate = "User {UserId} is asked to confirm who they are before {Action}";
 
-    private const string LiveButton = "<button type=\"submit\">Switch the agent to Live</button>";
-    private const string DemoButton = "<button type=\"submit\">Switch the agent to Demo</button>";
+    // The buttons of the two pages that switch the mode, as patterns: see DialogMarkup.
+    private static readonly string LiveButton = DialogMarkup.Button("Switch to Live");
+    private static readonly string DemoButton = DialogMarkup.Button("Switch to Demo");
 
     private static readonly DateTimeOffset Morning = new(2026, 11, 12, 9, 0, 0, TimeSpan.Zero);
 
@@ -56,30 +58,36 @@ public class AgentModeSwitchTests
         var livePage = AgentBrowser.SwitchToLivePage(agent.Id);
         var statePage = AgentBrowser.AgentStatePage(agent.Id);
 
-        // A new agent is in Demo. The page of its state and the page of its settings lead to
-        // the page that switches it.
+        // A new agent is in Demo, which its screen says beside its name. The page of its
+        // settings leads to the page that switches it.
         Assert.Equal("Demo", agent.Mode);
-        Assert.Contains($"<a href=\"{livePage}\">Switch the agent to Live</a>", await client.PageAsync(statePage));
-        Assert.Contains($"<a href=\"{livePage}\">Switch the agent to Live</a>", await client.PageAsync(AgentBrowser.AgentPage(agent.Id)));
+        Assert.Equal("DEMO", TerminalMarkup.ModeOn(TerminalMarkup.Open(await client.PageAsync(statePage))));
+
+        var toLive = AgentBrowser.Elements(await client.PageAsync(AgentBrowser.AgentPage(agent.Id))).QuerySelector($"main a[href='{livePage}'][data-modal]")!;
+
+        Assert.Equal(("Live", "Switch the agent to Live"), (toLive.TextContent, toLive.GetAttribute("aria-label")));
 
         // The page says what is at stake, and has a box for the confirmation, which is not
         // ticked for its user. Opening it switches nothing.
         clock.Set(Morning.AddMinutes(5));
         var page = AgentBrowser.Read(await client.PageAsync(livePage));
 
-        Assert.Contains("<h1>Switch the agent Swing to Live</h1>", page);
+        Assert.Matches(DialogMarkup.Heading("Switch this agent to Live?"), page);
 
-        // The state of the agent stays as it is, and the page says what that state means (NFR-USA-2).
-        Assert.Contains(
-            $"Its state stays as it is: <strong>Draft</strong>. {AgentPages.Explain(AgentState.Draft)} It trades with real money only once you start it.</p>",
+        // It names the agent, whose state stays as it is, and says what that state means (NFR-USA-2).
+        Assert.Matches(
+            "<strong>Live trades with real funds.</strong> In Live Swing trades in your real Binance account, with your Binance key " +
+            @"for Live. Its state stays as it is:\s*<strong>Draft</strong>. " +
+            Regex.Escape($"{AgentPages.Explain(AgentState.Draft)} It trades with real money only once you start it."),
             AgentBrowser.Read(page));
-        Assert.All(AgentPages.LiveRisks, risk => Assert.Contains($"<li>{risk}</li>", page));
+        Assert.All(AgentPages.LiveRisks, risk => Assert.Contains($"<p>{risk}</p>", page));
         Assert.Contains("<a href=\"/legal/risk-disclosure\" target=\"_blank\" rel=\"noopener\">risk disclosure (opens in a new tab)</a>", page);
         Assert.Contains("<input id=\"live-risk\" name=\"Risk\" type=\"checkbox\" required value=\"confirmed\"", page);
         Assert.DoesNotContain(" checked", page);
-        Assert.Contains("I understand that in Live this agent trades with real money in my Binance account", page);
-        Assert.Contains(LiveButton, page);
-        Assert.Contains($"<a href=\"{statePage}\">Keep the agent in Demo</a>", page);
+        Assert.Matches(DialogMarkup.Label("live-risk", "I understand the risk and want this agent to trade Live."), page);
+        Assert.Contains("The switch is recorded in the audit trail.", page);
+        Assert.Matches(LiveButton, page);
+        Assert.Matches(DialogMarkup.Link(statePage, "Keep Demo"), page);
         Assert.Equal("Demo", StoredAgent.All(application.Database).Single().Mode);
 
         // With the box ticked, the agent is in Live. The answer is the page of its state, by a
@@ -98,8 +106,12 @@ public class AgentModeSwitchTests
             Morning.AddMinutes(5).UtcDateTime,
             application.Database.Scalar<DateTime>($"SELECT live_considered_at FROM users WHERE id = '{user.Id}'"));
 
-        Assert.Contains($"<p>Mode: {AgentBrowser.Badge(TradingMode.Live)} The agent trades <code>BTCUSDT</code> on Spot in your real Binance account.</p>", state);
-        Assert.Contains($"<a href=\"{AgentBrowser.SwitchToDemoPage(agent.Id)}\">Switch the agent to Demo</a>", state);
+        // Its screen says the mode beside its name, and where its orders go from now on, at
+        // the station of the exchange.
+        var screen = TerminalMarkup.Open(state);
+
+        Assert.Equal("LIVE", TerminalMarkup.ModeOn(screen));
+        Assert.Equal("Binance Spot, Live", TerminalMarkup.Said(screen.QuerySelector("#a-desk .st[data-r='EX'] .st-id")));
 
         // The exchange was asked which symbols the market has in Live, where the agent trades now.
         Assert.Contains((Market.Spot, TradingMode.Live), market.Asked);
@@ -126,7 +138,7 @@ public class AgentModeSwitchTests
 
         Assert.Contains("<p role=\"status\">This agent is in Live.</p>", again);
         Assert.DoesNotContain("type=\"checkbox\"", again);
-        Assert.DoesNotContain(LiveButton, again);
+        Assert.DoesNotMatch(LiveButton, again);
     }
 
     [Fact]
@@ -144,7 +156,7 @@ public class AgentModeSwitchTests
 
         // The proof that the key was stored with holds until just before its time is up.
         clock.Set(Morning + ReauthenticationRules.HoldsFor - TimeSpan.FromSeconds(1));
-        Assert.Contains(LiveButton, await client.PageAsync(livePage));
+        Assert.Matches(LiveButton, await client.PageAsync(livePage));
 
         // After that, being signed in is not enough: the page sends the user to prove who they
         // are, and shows nothing of itself.
@@ -152,8 +164,8 @@ public class AgentModeSwitchTests
         var (asked, shown) = await client.OpenAsync(livePage);
 
         Assert.Equal($"{ConfirmPage}?returnUrl={Uri.EscapeDataString(livePage)}", asked);
-        Assert.Contains("<h1>Confirm that it is you</h1>", shown);
-        Assert.DoesNotContain(LiveButton, shown);
+        Assert.Matches("<h1[^>]*>Confirm that it is you</h1>", shown);
+        Assert.DoesNotMatch(LiveButton, shown);
 
         // A form that is posted all the same, with the box ticked, switches nothing: the switch
         // itself asks for the proof, whatever the page did.
@@ -176,7 +188,7 @@ public class AgentModeSwitchTests
         var (back, form) = await client.ConfirmIdentityAsync(page: asked);
 
         Assert.Equal(livePage, back);
-        Assert.Contains(LiveButton, form);
+        Assert.Matches(LiveButton, form);
 
         // And the agent is switched.
         await client.SwitchToLiveAsync(agent.Id);
@@ -205,7 +217,7 @@ public class AgentModeSwitchTests
         Assert.Equal(livePage, path);
         Assert.Contains($"<p id=\"live-risk-error\" class=\"field-error\">{AgentPages.ConfirmRiskFirst}</p>", answer);
         Assert.Contains("aria-invalid=\"true\"", answer);
-        Assert.Contains(LiveButton, answer);
+        Assert.Matches(LiveButton, answer);
         Assert.Equal("Demo", StoredAgent.All(application.Database).Single().Mode);
 
         // What confirms is the value of the box, and nothing else that a form may bring.
@@ -241,14 +253,15 @@ public class AgentModeSwitchTests
         var onSpot = StoredAgent.Named(application.Database, "On Spot").Id;
         var onFutures = StoredAgent.Named(application.Database, "On Futures").Id;
 
-        // No Live key: the page says so, leads to the keys, and has no form.
+        // No Live key: the page says so, as a note, leads to the keys, and has no form.
         var noKey = AgentBrowser.Read(await client.PageAsync(AgentBrowser.SwitchToLivePage(onSpot)));
 
-        Assert.Contains(
-            "<p class=\"form-error\" role=\"alert\">No Binance key is stored for Live. Add one, and switch the agent then.</p>", noKey);
-        Assert.Contains($"<a href=\"{KeyBrowser.KeysPage}\">Your keys</a>", noKey);
+        Assert.Matches(
+            "<div class=\"note warn\" role=\"alert\">.*?<span>No Binance key is stored for Live. Add one, and switch the agent then.</span>\\s*</div>",
+            noKey.ReplaceLineEndings(" "));
+        Assert.Matches(DialogMarkup.Link(KeyBrowser.KeysPage, "Open API keys"), noKey);
         Assert.DoesNotContain("type=\"checkbox\"", noKey);
-        Assert.DoesNotContain(LiveButton, noKey);
+        Assert.DoesNotMatch(LiveButton, noKey);
 
         // A form that is posted all the same switches nothing, and is told the same.
         var token = Browser.AntiforgeryTokenIn(noKey);
@@ -256,8 +269,9 @@ public class AgentModeSwitchTests
             AgentBrowser.SwitchToLivePage(onSpot), AgentBrowser.SwitchToLiveForm, token, AgentBrowser.RiskConfirmed);
 
         Assert.Equal(AgentBrowser.SwitchToLivePage(onSpot), path);
-        Assert.Contains("No Binance key is stored for Live.", refused);
-        Assert.DoesNotContain(LiveButton, refused);
+        // A form that was sent is told so as what it was not taken for.
+        Assert.Matches(DialogMarkup.Error("No Binance key is stored for Live. Add one, and switch the agent then."), refused);
+        Assert.DoesNotMatch(LiveButton, refused);
 
         // A Live key that trades on Spot only: the agent on Futures stays in Demo, and the page
         // names the permission that the key lacks. The agent on Spot is not kept by it.
@@ -269,8 +283,8 @@ public class AgentModeSwitchTests
         var noPermission = AgentBrowser.Read(await client.PageAsync(AgentBrowser.SwitchToLivePage(onFutures)));
 
         Assert.Contains("Your Binance key for Live lacks the Futures trading permission, which this agent's market needs.", noPermission);
-        Assert.DoesNotContain(LiveButton, noPermission);
-        Assert.Contains(LiveButton, await client.PageAsync(AgentBrowser.SwitchToLivePage(onSpot)));
+        Assert.DoesNotMatch(LiveButton, noPermission);
+        Assert.Matches(LiveButton, await client.PageAsync(AgentBrowser.SwitchToLivePage(onSpot)));
 
         await client.PostAsync(
             AgentBrowser.SwitchToLivePage(onFutures), AgentBrowser.SwitchToLiveForm, token, AgentBrowser.RiskConfirmed);
@@ -285,7 +299,7 @@ public class AgentModeSwitchTests
         var notValid = AgentBrowser.Read(await client.PageAsync(AgentBrowser.SwitchToLivePage(onSpot)));
 
         Assert.Contains("Your Binance key for Live is not valid: Binance did not take it when it was last checked.", notValid);
-        Assert.DoesNotContain(LiveButton, notValid);
+        Assert.DoesNotMatch(LiveButton, notValid);
 
         await client.PostAsync(AgentBrowser.SwitchToLivePage(onSpot), AgentBrowser.SwitchToLiveForm, token, AgentBrowser.RiskConfirmed);
 
@@ -321,12 +335,13 @@ public class AgentModeSwitchTests
         {
             var page = AgentBrowser.Read(await client.PageAsync(AgentBrowser.SwitchToLivePage(agent)));
 
-            Assert.Contains($"<p class=\"form-error\" role=\"alert\">This agent is {inWords}. {AgentPages.ModeLocked}</p>", page);
-            Assert.DoesNotContain(LiveButton, page);
+            Assert.Contains($"<span>This agent is {inWords}. {AgentPages.ModeLocked}</span>", page);
+            Assert.DoesNotMatch(LiveButton, page);
 
+            // The screen of the agent leads to no switch: the mode is switched from its settings.
             var state = await client.PageAsync(AgentBrowser.AgentStatePage(agent));
 
-            Assert.Contains($"<p role=\"note\">{AgentPages.ModeLocked}</p>", state);
+            Assert.Empty(TerminalMarkup.Open(state).QuerySelectorAll($"main a[href='{AgentBrowser.SwitchToLivePage(agent)}']"));
             Assert.DoesNotContain("Switch the agent to Live", state);
 
             var (_, refused) = await client.PostAsync(
@@ -385,8 +400,8 @@ public class AgentModeSwitchTests
         var lacks = AgentBrowser.Read(await client.PageAsync(AgentBrowser.SwitchToLivePage(solana)));
 
         Assert.Contains("Spot does not have SOLUSDT in Live.", lacks);
-        Assert.Contains($"<a href=\"{AgentBrowser.AgentPage(solana)}\">Settings of the agent</a>", lacks);
-        Assert.DoesNotContain(LiveButton, lacks);
+        Assert.Matches(DialogMarkup.Link(AgentBrowser.AgentPage(solana), "Settings of the agent"), lacks);
+        Assert.DoesNotMatch(LiveButton, lacks);
 
         var (_, refused) = await client.PostAsync(
             AgentBrowser.SwitchToLivePage(solana), AgentBrowser.SwitchToLiveForm, token, AgentBrowser.RiskConfirmed);
@@ -413,7 +428,7 @@ public class AgentModeSwitchTests
         var unknown = AgentBrowser.Read(await client.PageAsync(AgentBrowser.SwitchToLivePage(solana)));
 
         Assert.Contains("Binance gave no answer about which symbols Spot has in Live", unknown);
-        Assert.DoesNotContain(LiveButton, unknown);
+        Assert.DoesNotMatch(LiveButton, unknown);
 
         await client.PostAsync(AgentBrowser.SwitchToLivePage(solana), AgentBrowser.SwitchToLiveForm, token, AgentBrowser.RiskConfirmed);
 
@@ -482,19 +497,25 @@ public class AgentModeSwitchTests
         // one that switches it to Live.
         var state = await client.PageAsync(statePage);
 
-        Assert.Contains($"<a href=\"{demoPage}\">Switch the agent to Demo</a>", state);
+        Assert.Equal("LIVE", TerminalMarkup.ModeOn(TerminalMarkup.Open(state)));
         Assert.DoesNotContain("Switch the agent to Live", state);
-        Assert.Contains($"<a href=\"{demoPage}\">Switch the agent to Demo</a>", await client.PageAsync(AgentBrowser.AgentPage(agent)));
+
+        var settings = AgentBrowser.Elements(await client.PageAsync(AgentBrowser.AgentPage(agent)));
+        var toDemo = settings.QuerySelector($"main a[href='{demoPage}'][data-modal]")!;
+
+        Assert.Equal(("Demo", "Switch the agent to Demo"), (toDemo.TextContent, toDemo.GetAttribute("aria-label")));
+        Assert.Empty(settings.QuerySelectorAll($"main a[href='{AgentBrowser.SwitchToLivePage(agent)}']"));
 
         // The page asks once more, and takes neither a box nor a proof.
         clock.Set(Morning.AddMinutes(30));
         var (address, page) = await client.OpenAsync(demoPage);
 
         Assert.Equal(demoPage, address);
-        Assert.Contains("<h1>Switch the agent Swing to Demo</h1>", page);
-        Assert.Contains(DemoButton, page);
+        Assert.Matches(DialogMarkup.Heading("Switch this agent to Demo?"), page);
+        Assert.Contains("In Demo Swing trades in Binance's test environment", AgentBrowser.Read(page));
+        Assert.Matches(DemoButton, page);
         Assert.DoesNotContain("type=\"checkbox\"", page);
-        Assert.Contains($"<a href=\"{statePage}\">Keep the agent in Live</a>", page);
+        Assert.Matches(DialogMarkup.Link(statePage, "Keep Live"), page);
         Assert.Equal("Live", StoredAgent.Named(application.Database, "Swing").Mode);
 
         var before = StoredAgent.Named(application.Database, "Swing");
@@ -524,7 +545,7 @@ public class AgentModeSwitchTests
         var locked = AgentBrowser.Read(await client.PageAsync(AgentBrowser.SwitchToDemoPage(running)));
 
         Assert.Contains($"This agent is running. {AgentPages.ModeLocked}", locked);
-        Assert.DoesNotContain(DemoButton, locked);
+        Assert.DoesNotMatch(DemoButton, locked);
 
         await client.PostAsync(AgentBrowser.SwitchToDemoPage(running), AgentBrowser.SwitchToDemoForm, token);
 
@@ -632,9 +653,8 @@ public class AgentModeSwitchTests
         var (list, refused) = await client.CloneAgentAsync(solana);
 
         Assert.Equal(AgentBrowser.AgentsPage, list);
-        Assert.Contains(
-            "<p class=\"form-error\" role=\"alert\">A copy is made in Demo, and the market of this agent does not have its symbol " +
-            "there. Nothing was copied.</p>",
+        Assert.Matches(
+            DialogMarkup.Error("A copy is made in Demo, and the market of this agent does not have its symbol there. Nothing was copied."),
             refused);
         Assert.DoesNotContain(StoredAgent.All(application.Database), agent => agent.Name == "Copy of Solana");
 

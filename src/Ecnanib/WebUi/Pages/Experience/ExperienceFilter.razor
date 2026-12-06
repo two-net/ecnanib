@@ -4,74 +4,65 @@
 
 @*
     The filter of a track record: role, market, timeframe, mode, and period (FR-EXP-2). A page
-    is not interactive, so the form is sent with its button, and by an address: it asks for
-    something to be shown and changes nothing, so the choices are in the address of the page,
-    which can be kept and sent on. A choice that is left as it starts is not made. The mode has
-    no choice of both: Demo and Live are never added up (FR-EXP-9, FR-BIN-11). Its texts are in
-    ExperiencePages.
+    is not interactive, so the form is sent by an address: it asks for something to be shown and
+    changes nothing, so the choices are in the address of the page, which can be kept and sent
+    on. The script of the frame sends it as soon as a choice changes, and a browser whose
+    scripts have not run has a button for it. A choice that is left as it starts is not made.
+    The mode has no choice of both: Demo and Live are never added up (FR-EXP-9, FR-BIN-11).
+
+    Each choice says by itself what it chooses among, so its name is for a screen reader alone,
+    as in the reference design (NFR-USA-1). Its texts are in ExperiencePages.
 *@
 
-<h2 id="experience-filter-heading">@ExperiencePages.FilterHeading</h2>
-
-<form method="get" action="@Action" class="experience-filter" aria-labelledby="experience-filter-heading">
+<form class="xh" method="get" action="@Action" data-auto aria-label="@ExperiencePages.FilterHeading">
     @if (WithRole)
     {
-        <div class="field">
-            <label for="filter-role">@ExperiencePages.RoleLabel</label>
-            <select id="filter-role" name="@ExperiencePages.RoleKey">
-                <option value="">@ExperiencePages.AnyRole</option>
-                @foreach (var role in Enum.GetValues<Role>())
-                {
-                    <option value="@ExperiencePages.Token(role)" selected="@(Filter.Role == role)">@ExperiencePages.NameOf(role)</option>
-                }
-            </select>
-        </div>
+        <label class="visually-hidden" for="filter-role">@ExperiencePages.RoleLabel</label>
+        <select class="in w-auto" id="filter-role" name="@ExperiencePages.RoleKey">
+            <option value="">@ExperiencePages.AnyRole</option>
+            @foreach (var role in Enum.GetValues<Role>())
+            {
+                <option value="@ExperiencePages.Token(role)" selected="@(Filter.Role == role)">@ExperiencePages.NameOf(role)</option>
+            }
+        </select>
     }
 
-    <div class="field">
-        <label for="filter-market">@ExperiencePages.MarketLabel</label>
-        <select id="filter-market" name="@ExperiencePages.MarketKey">
-            <option value="">@ExperiencePages.AnyMarket</option>
-            @foreach (var market in Enum.GetValues<Market>())
-            {
-                <option value="@ExperiencePages.Token(market)" selected="@(Filter.Market == market)">@AgentPages.NameOf(market)</option>
-            }
-        </select>
-    </div>
+    <label class="visually-hidden" for="filter-market">@ExperiencePages.MarketLabel</label>
+    <select class="in w-auto" id="filter-market" name="@ExperiencePages.MarketKey">
+        <option value="">@ExperiencePages.AnyMarket</option>
+        @foreach (var market in Enum.GetValues<Market>())
+        {
+            <option value="@ExperiencePages.Token(market)" selected="@(Filter.Market == market)">@AgentPages.NameOf(market)</option>
+        }
+    </select>
 
-    <div class="field">
-        <label for="filter-timeframe">@ExperiencePages.TimeframeLabel</label>
-        <select id="filter-timeframe" name="@ExperiencePages.TimeframeKey">
-            <option value="">@ExperiencePages.AnyTimeframe</option>
-            @foreach (var timeframe in Timeframes.All)
-            {
-                <option value="@timeframe.Code()" selected="@(Filter.Timeframe == timeframe)">@AgentPages.Describe(timeframe)</option>
-            }
-        </select>
-    </div>
+    <label class="visually-hidden" for="filter-timeframe">@ExperiencePages.TimeframeLabel</label>
+    <select class="in w-auto" id="filter-timeframe" name="@ExperiencePages.TimeframeKey">
+        <option value="">@ExperiencePages.AnyTimeframe</option>
+        @foreach (var timeframe in Timeframes.All)
+        {
+            <option value="@timeframe.Code()" selected="@(Filter.Timeframe == timeframe)">@AgentPages.Describe(timeframe)</option>
+        }
+    </select>
 
-    <div class="field">
-        <label for="filter-mode">@ExperiencePages.ModeLabel</label>
-        <select id="filter-mode" name="@ExperiencePages.ModeKey">
-            <option value="">@ExperiencePages.LiveWhereEnough</option>
-            @foreach (var mode in Enum.GetValues<TradingMode>())
-            {
-                <option value="@ExperiencePages.Token(mode)" selected="@(Filter.Mode == mode)">@AgentPages.NameOf(mode)</option>
-            }
-        </select>
-    </div>
+    <label class="visually-hidden" for="filter-mode">@ExperiencePages.ModeLabel</label>
+    <select class="in w-auto" id="filter-mode" name="@ExperiencePages.ModeKey">
+        <option value="">@ExperiencePages.LiveWhereEnough</option>
+        @foreach (var mode in Enum.GetValues<TradingMode>())
+        {
+            <option value="@ExperiencePages.Token(mode)" selected="@(Filter.Mode == mode)">@AgentPages.NameOf(mode)</option>
+        }
+    </select>
 
-    <div class="field">
-        <label for="filter-period">@ExperiencePages.PeriodLabel</label>
-        <select id="filter-period" name="@ExperiencePages.PeriodKey">
-            @foreach (var period in TrackPeriods.All)
-            {
-                <option value="@ExperiencePages.Token(period)" selected="@(Filter.Period == period)">@ExperiencePages.Describe(period)</option>
-            }
-        </select>
-    </div>
+    <label class="visually-hidden" for="filter-period">@ExperiencePages.PeriodLabel</label>
+    <select class="in w-auto" id="filter-period" name="@ExperiencePages.PeriodKey">
+        @foreach (var period in TrackPeriods.All)
+        {
+            <option value="@ExperiencePages.Token(period)" selected="@(Filter.Period == period)">@ExperiencePages.Describe(period)</option>
+        }
+    </select>
 
-    <button type="submit">@ExperiencePages.Show</button>
+    <noscript><button class="btn" type="submit">@ExperiencePages.Show</button></noscript>
 </form>
 
 @code {

@@ -1,13 +1,17 @@
 @page "/agents/new"
 @page "/agents/{Id:guid}"
 @attribute [Authorize]
+@using System.Globalization
 @using Ecnanib.Agents
 @using Ecnanib.Catalog
+@using Ecnanib.DecisionEngine
 @using Ecnanib.Experience
 @using Ecnanib.Platform.Settings
 @using Ecnanib.Shared
 @using Ecnanib.WebUi.Pages.Experience
 @inject IStoredAgents Agents
+@inject ISizingEstimates Sizes
+@inject IPromptTemplates Templates
 @inject TradingSettings Trading
 @inject ExperienceSettings Experience
 @inject NavigationManager Navigation
@@ -17,446 +21,633 @@
     form post. The page creates an agent, or changes the one that its path names, which is one
     of the user of the session. What is entered is held to the rules by CreateAsync and
     SaveAsync, on the server: the risk settings to the hard bounds of the configuration file,
-    and the symbol to the symbols that the chosen market has (FR-AGT-6, FR-RSK-2). The list of
-    symbols follows the market with a press of a button, which stores nothing. The form is on
-    the page whenever one is posted: a form that is not there cannot be answered. The badge of
-    the mode is under the heading: a new agent is in Demo, and the form offers no choice of the
-    mode, which is switched on a page of its own (FR-AGT-7). A change to the capital, to a risk
-    setting, to the model of a role, or to whether the roles are reassigned automatically is
-    asked about once more for an agent in Live before it is stored (FR-UI-3). Its texts are in
-    AgentPages.
+    and the symbol to the symbols that the chosen market has (FR-AGT-6, FR-RSK-2). The form is
+    on the page whenever one is posted: a form that is not there cannot be answered. Its texts
+    are in AgentPages.
+
+    The form has three parts, as the reference design has them: the basics, the team, and the
+    capital with the risk settings. The badge of the mode is beside the heading (FR-UI-3). A
+    new agent is in Demo, and the form offers no choice of the mode: it is switched on a page
+    of its own, which the other mode of the two leads to, over this page where its scripts run
+    (FR-AGT-7). A change to the capital, to a risk setting, to the model of a role, or to
+    whether the roles are reassigned automatically is asked about once more for an agent in
+    Live before it is stored (FR-UI-3).
+
+    What follows from a choice follows on the server, and nothing is worked out by a script.
+    The buttons that are named Show store nothing: the form comes back as it was entered, with
+    the symbols and the prompts of the market that is chosen now, the candidates of the market
+    and the timeframe, the models of the providers of the roles, and what the Risk Guard would
+    size. A market and a timeframe are chosen with such a button each, which names what it
+    chooses. A field that something follows from names the button that its form is sent by
+    when it changes (data-follows): the script of the frame sends it, and without a script its
+    user presses the button. Such an answer is put into the page as it stands (data-enhance),
+    so the keyboard stays where it is. A button that may store leaves the page instead
+    (formtarget): what it is answered with opens as a page does, with the focus on the first
+    field that was refused, or on what asks once more (NFR-USA-1).
 
     Each of the four roles of the team has a choice of a provider and a choice of a model
     (FR-AGT-5, FR-TEAM-1). On a new agent the providers are those of the default mapping of the
     configuration file, four different ones (FR-TEAM-2, FR-TEAM-3). The models that a role is
     offered are those of its provider that the user's own key can use, and that can be selected
-    at all (FR-CAT-6, FR-CAT-9): the list follows the provider with a press of a button, which
-    stores nothing, as the symbols follow the market. A provider may hold more than one role,
-    and the form warns of it where it shows the providers (FR-TEAM-5).
+    at all (FR-CAT-6, FR-CAT-9). A provider may hold more than one role, and the form warns of
+    it under the roles (FR-TEAM-5).
 
-    Under each role is its strongest candidate by measured strength, on the market and the
-    timeframe that the form holds, with which data its score is of and whether the role is
-    recommended it (FR-TEAM-4, FR-EXP-4, FR-EXP-9). One button saves the form with the
-    recommended models in the roles: they are put in the fields of the roles before the form is
-    answered, so everything that holds a form holds it, and an agent in Live is asked about once
-    more with them in the form. The form carries what it recommended when it was shown, and the
-    button stores that or nothing: where what is recommended now is something else, the form
-    comes back with it. Any role is given another model as before. A box turns on that
-    the service reassigns the roles by the same rule on its own (FR-TEAM-10).
+    Beside the model of each role is the strength score that the model has in the role, on the
+    market and the timeframe that the form holds, with which data the score is of, and under
+    each role is its strongest candidate and whether the role is recommended it (FR-TEAM-4,
+    FR-EXP-4, FR-EXP-9). One button saves the form with the recommended models in the roles:
+    they are put in the fields of the roles before the form is answered, so everything that
+    holds a form holds it, and an agent in Live is asked about once more with them in the form.
+    The form carries what it recommended when it was shown, and the button stores that or
+    nothing: where what is recommended now is something else, the form comes back with it. Any
+    role is given another model as before. A switch turns on that the service reassigns the
+    roles by the same rule on its own (FR-TEAM-10).
+
+    Under the risk settings the form says what they come to: the size that the Risk Guard
+    itself computes for an example entry, from the capital and the settings as they are entered
+    (FR-RSK-5). The example is said as one, and where the exchange gave no market data the
+    form says that, and no figure. See "What the Risk Guard would size" in docs/risk-guard.md.
+
+    The form of a new agent starts with the market and the symbol that its address names, when
+    the market has the symbol: a row of the list of the markets leads here so. A form that is
+    stored is answered with the list of the agents, which says once that it is. See "The form"
+    in docs/agents.md.
 *@
 
 @if (_found)
 {
     <PageTitle>@Title</PageTitle>
 
-    <h1>@Title</h1>
-
-    <p>@AgentPages.ModeLabel <ModeBadge Mode="@_mode" /> @AgentPages.TradesIn(_mode)</p>
-
-    @if (_agent is null)
-    {
-        <p>@AgentPages.NewAgentInDemo</p>
-    }
-    else if (!_agent.StructureCanChange)
-    {
-        <p role="note">@AgentPages.ModeLocked</p>
-    }
-    else if (_agent.Mode == TradingMode.Demo)
-    {
-        <p><a href="@WebUiModule.SwitchAgentToLivePath(_agent.Id)">@AgentPages.SwitchToLive</a></p>
-    }
-    else
-    {
-        <p><a href="@WebUiModule.SwitchAgentToDemoPath(_agent.Id)">@AgentPages.SwitchToDemo</a></p>
-    }
-
-    @if (_notNow is not null)
-    {
-        <p role="status">@_notNow</p>
-    }
-
-    @if (_notSaved is not null)
-    {
-        <p class="form-error" role="alert">@_notSaved</p>
-    }
-
-    @if (_agent is not null)
-    {
-        @* The state is changed on a page of its own: this form changes settings, and no state. *@
-        <p>@AgentPages.StateLabel <strong>@AgentPages.Describe(_agent.State)</strong>. @AgentPages.Explain(_agent.State) <a href="@WebUiModule.AgentStatePath(_agent.Id)">@AgentPages.StateLink</a></p>
-
-        @* What the roles of the agent are told is read on a page of its own, and edited nowhere (FR-PRM-7). *@
-        <p><a href="@WebUiModule.AgentPromptsPath(_agent.Id)">@AgentPages.PromptsLink</a></p>
-
-        @* What the closed trades of the agent taught is read, and managed, on a page of the lessons (FR-EXP-8). *@
-        <p><a href="@WebUiModule.LessonsOfAgentPath(_agent.Id)">@Ecnanib.WebUi.Pages.Experience.LessonPages.OfAgentLink</a></p>
-    }
-
-    @if (_showForm)
-    {
-        <form method="post" @formname="@AgentPages.SaveForm" @onsubmit="SaveAsync">
-            <AntiforgeryToken />
-
-            <div class="field">
-                <label for="agent-name">@AgentPages.Label(AgentField.Name)</label>
-                <input id="agent-name" name="Name" type="text" value="@NameEntry" autocomplete="off" required
-                       maxlength="@AgentRules.MaximumNameLength"
-                       aria-invalid="@Invalid(AgentField.Name)" aria-describedby="@Described(AgentField.Name, "agent-name")" autofocus="@Focused("agent-name")" />
-                <p id="agent-name-hint" class="field-hint">@AgentPages.Explain(AgentField.Name)</p>
-                @if (Problem(AgentField.Name) is { } nameProblem)
-                {
-                    <p id="agent-name-error" class="field-error">@nameProblem</p>
-                }
-            </div>
-
-            @if (_structureCanChange)
+    <PageHead>
+        <Crumb>
+            @if (_agent is null)
             {
-                <div class="field">
-                    <label for="agent-market">@AgentPages.Label(AgentField.Market)</label>
-                    <select id="agent-market" name="Market" required
-                            aria-invalid="@Invalid(AgentField.Market)" aria-describedby="@Described(AgentField.Market, "agent-market")" autofocus="@Focused("agent-market")">
-                        @foreach (var market in Enum.GetValues<Market>())
-                        {
-                            <option value="@market" selected="@(market == _market)">@AgentPages.NameOf(market)</option>
-                        }
-                    </select>
-                    <p id="agent-market-hint" class="field-hint">@AgentPages.Explain(AgentField.Market)</p>
-                    @if (Problem(AgentField.Market) is { } marketProblem)
-                    {
-                        <p id="agent-market-error" class="field-error">@marketProblem</p>
-                    }
-
-                    @* Stores nothing: the form comes back with the symbols of the market that is chosen now. *@
-                    <button type="submit" name="Show" value="@AgentPages.ShowSymbols" formnovalidate>@AgentPages.ShowSymbolsButton</button>
-                </div>
-
-                <div class="field">
-                    <label for="agent-symbol">@AgentPages.SymbolLabel(_market)</label>
-                    <select id="agent-symbol" name="Symbol" required
-                            aria-invalid="@Invalid(AgentField.Symbol)"
-                            aria-describedby="@PageFields.DescribedBy(PageFields.ErrorOf("agent-symbol", _problems.ContainsKey(AgentField.Symbol)), _symbolsKnown ? null : "agent-symbol-note", "agent-symbol-hint")"
-                            autofocus="@Focused("agent-symbol")">
-                        @foreach (var symbol in _offered)
-                        {
-                            <option value="@symbol.Symbol" selected="@(symbol.Symbol == SymbolEntry)">@AgentPages.Describe(symbol)</option>
-                        }
-                    </select>
-                    <p id="agent-symbol-hint" class="field-hint">@AgentPages.SymbolsOf(_market)</p>
-                    @if (!_symbolsKnown)
-                    {
-                        <p id="agent-symbol-note" role="note">@AgentPages.SymbolsNotOffered(_market)</p>
-                    }
-                    @if (Problem(AgentField.Symbol) is { } symbolProblem)
-                    {
-                        <p id="agent-symbol-error" class="field-error">@symbolProblem</p>
-                    }
-                </div>
-
-                <div class="field">
-                    <label for="agent-timeframe">@AgentPages.Label(AgentField.Timeframe)</label>
-                    <select id="agent-timeframe" name="Timeframe" required
-                            aria-invalid="@Invalid(AgentField.Timeframe)" aria-describedby="@Described(AgentField.Timeframe, "agent-timeframe")" autofocus="@Focused("agent-timeframe")">
-                        <option value="" selected="@(Timeframes.WithCode(TimeframeEntry) is null)">@AgentPages.ChooseTimeframe</option>
-                        @foreach (var timeframe in Timeframes.All)
-                        {
-                            <option value="@timeframe.Code()" selected="@(timeframe.Code() == TimeframeEntry)">@AgentPages.Describe(timeframe)</option>
-                        }
-                    </select>
-                    <p id="agent-timeframe-hint" class="field-hint">@AgentPages.Explain(AgentField.Timeframe)</p>
-                    @if (Problem(AgentField.Timeframe) is { } timeframeProblem)
-                    {
-                        <p id="agent-timeframe-error" class="field-error">@timeframeProblem</p>
-                    }
-                </div>
-            }
-            else if (_agent is not null)
-            {
-                @* Shown as they are stored, and not offered for a change. The form still brings them. *@
-                <input type="hidden" name="Market" value="@_agent.Market" />
-                <input type="hidden" name="Symbol" value="@_agent.Symbol" />
-                <input type="hidden" name="Timeframe" value="@_agent.Timeframe.Code()" />
-
-                <p>@AgentPages.Label(AgentField.Market): <strong>@AgentPages.NameOf(_agent.Market)</strong>. @AgentPages.Label(AgentField.Symbol): <strong>@_agent.Symbol</strong>. @AgentPages.Label(AgentField.Timeframe): <strong>@_agent.Timeframe.Code()</strong>.</p>
-
-                <p role="note">@AgentPages.StructureLocked</p>
-            }
-
-            <div class="field">
-                <label for="agent-capital">@AgentPages.Label(AgentField.AllocatedCapital)</label>
-                <input id="agent-capital" name="AllocatedCapital" type="text" inputmode="decimal" value="@CapitalEntry" autocomplete="off" required
-                       aria-invalid="@Invalid(AgentField.AllocatedCapital)" aria-describedby="@Described(AgentField.AllocatedCapital, "agent-capital")" autofocus="@Focused("agent-capital")" />
-                <p id="agent-capital-hint" class="field-hint">@AgentPages.Explain(AgentField.AllocatedCapital)</p>
-                @if (Problem(AgentField.AllocatedCapital) is { } capitalProblem)
-                {
-                    <p id="agent-capital-error" class="field-error">@capitalProblem</p>
-                }
-            </div>
-
-            <fieldset>
-                <legend>@AgentPages.RiskLegend</legend>
-
-                <p>@AgentPages.RiskExplained</p>
-
-                <div class="field">
-                    <label for="agent-risk-per-trade">@AgentPages.Label(AgentField.RiskPerTradePercent)</label>
-                    <input id="agent-risk-per-trade" name="RiskPerTradePercent" type="text" inputmode="decimal" value="@RiskPerTradeEntry" autocomplete="off" required
-                           aria-invalid="@Invalid(AgentField.RiskPerTradePercent)" aria-describedby="@Described(AgentField.RiskPerTradePercent, "agent-risk-per-trade")" autofocus="@Focused("agent-risk-per-trade")" />
-                    <p id="agent-risk-per-trade-hint" class="field-hint">@AgentPages.Explain(AgentField.RiskPerTradePercent) @AgentPages.Within(Trading.Aggressive.RiskPerTradePercent)</p>
-                    @if (Problem(AgentField.RiskPerTradePercent) is { } riskPerTradeProblem)
-                    {
-                        <p id="agent-risk-per-trade-error" class="field-error">@riskPerTradeProblem</p>
-                    }
-                </div>
-
-                <div class="field">
-                    <label for="agent-reward-to-risk">@AgentPages.Label(AgentField.MinRewardToRisk)</label>
-                    <input id="agent-reward-to-risk" name="MinRewardToRisk" type="text" inputmode="decimal" value="@RewardToRiskEntry" autocomplete="off" required
-                           aria-invalid="@Invalid(AgentField.MinRewardToRisk)" aria-describedby="@Described(AgentField.MinRewardToRisk, "agent-reward-to-risk")" autofocus="@Focused("agent-reward-to-risk")" />
-                    <p id="agent-reward-to-risk-hint" class="field-hint">@AgentPages.Explain(AgentField.MinRewardToRisk) @AgentPages.Within(Trading.Aggressive.MinRewardToRisk)</p>
-                    @if (Problem(AgentField.MinRewardToRisk) is { } rewardToRiskProblem)
-                    {
-                        <p id="agent-reward-to-risk-error" class="field-error">@rewardToRiskProblem</p>
-                    }
-                </div>
-
-                <div class="field">
-                    <label for="agent-leverage-cap">@AgentPages.Label(AgentField.LeverageCap)</label>
-                    <input id="agent-leverage-cap" name="LeverageCap" type="text" inputmode="numeric" value="@LeverageCapEntry" autocomplete="off" required
-                           aria-invalid="@Invalid(AgentField.LeverageCap)" aria-describedby="@Described(AgentField.LeverageCap, "agent-leverage-cap")" autofocus="@Focused("agent-leverage-cap")" />
-                    <p id="agent-leverage-cap-hint" class="field-hint">@AgentPages.Explain(AgentField.LeverageCap) @AgentPages.Within(Trading.Aggressive.LeverageCap)</p>
-                    @if (Problem(AgentField.LeverageCap) is { } leverageCapProblem)
-                    {
-                        <p id="agent-leverage-cap-error" class="field-error">@leverageCapProblem</p>
-                    }
-                </div>
-
-                <div class="field">
-                    <label for="agent-liquidation-buffer">@AgentPages.Label(AgentField.LiquidationBuffer)</label>
-                    <input id="agent-liquidation-buffer" name="LiquidationBuffer" type="text" inputmode="decimal" value="@LiquidationBufferEntry" autocomplete="off" required
-                           aria-invalid="@Invalid(AgentField.LiquidationBuffer)" aria-describedby="@Described(AgentField.LiquidationBuffer, "agent-liquidation-buffer")" autofocus="@Focused("agent-liquidation-buffer")" />
-                    <p id="agent-liquidation-buffer-hint" class="field-hint">@AgentPages.Explain(AgentField.LiquidationBuffer) @AgentPages.Within(Trading.Aggressive.LiquidationBuffer)</p>
-                    @if (Problem(AgentField.LiquidationBuffer) is { } liquidationBufferProblem)
-                    {
-                        <p id="agent-liquidation-buffer-error" class="field-error">@liquidationBufferProblem</p>
-                    }
-                </div>
-
-                <div class="field">
-                    <label for="agent-daily-loss">@AgentPages.Label(AgentField.DailyLossPercent)</label>
-                    <input id="agent-daily-loss" name="DailyLossPercent" type="text" inputmode="decimal" value="@DailyLossEntry" autocomplete="off" required
-                           aria-invalid="@Invalid(AgentField.DailyLossPercent)" aria-describedby="@Described(AgentField.DailyLossPercent, "agent-daily-loss")" autofocus="@Focused("agent-daily-loss")" />
-                    <p id="agent-daily-loss-hint" class="field-hint">@AgentPages.Explain(AgentField.DailyLossPercent) @AgentPages.Within(Trading.Aggressive.DailyLossPercent)</p>
-                    @if (Problem(AgentField.DailyLossPercent) is { } dailyLossProblem)
-                    {
-                        <p id="agent-daily-loss-error" class="field-error">@dailyLossProblem</p>
-                    }
-                </div>
-
-                <div class="field">
-                    <label for="agent-drawdown">@AgentPages.Label(AgentField.DrawdownPercent)</label>
-                    <input id="agent-drawdown" name="DrawdownPercent" type="text" inputmode="decimal" value="@DrawdownEntry" autocomplete="off" required
-                           aria-invalid="@Invalid(AgentField.DrawdownPercent)" aria-describedby="@Described(AgentField.DrawdownPercent, "agent-drawdown")" autofocus="@Focused("agent-drawdown")" />
-                    <p id="agent-drawdown-hint" class="field-hint">@AgentPages.Explain(AgentField.DrawdownPercent) @AgentPages.Within(Trading.Aggressive.DrawdownPercent)</p>
-                    @if (Problem(AgentField.DrawdownPercent) is { } drawdownProblem)
-                    {
-                        <p id="agent-drawdown-error" class="field-error">@drawdownProblem</p>
-                    }
-                </div>
-
-                <div class="field">
-                    <label for="agent-entry-distance">@AgentPages.Label(AgentField.MaxEntryDistancePercent)</label>
-                    <input id="agent-entry-distance" name="MaxEntryDistancePercent" type="text" inputmode="decimal" value="@EntryDistanceEntry" autocomplete="off" required
-                           aria-invalid="@Invalid(AgentField.MaxEntryDistancePercent)" aria-describedby="@Described(AgentField.MaxEntryDistancePercent, "agent-entry-distance")" autofocus="@Focused("agent-entry-distance")" />
-                    <p id="agent-entry-distance-hint" class="field-hint">@AgentPages.Explain(AgentField.MaxEntryDistancePercent) @AgentPages.Within(Trading.Aggressive.MaxEntryDistancePercent)</p>
-                    @if (Problem(AgentField.MaxEntryDistancePercent) is { } entryDistanceProblem)
-                    {
-                        <p id="agent-entry-distance-error" class="field-error">@entryDistanceProblem</p>
-                    }
-                </div>
-
-                @* The limits that the specification fixes: said, and never asked for (FR-RSK-2). *@
-                <p>@AgentPages.FixedLimitsIntro</p>
-                <ul>
-                    @foreach (var limit in AgentPages.FixedLimitsExplained)
-                    {
-                        <li>@limit</li>
-                    }
-                </ul>
-
-                @* And the one that goes by the timeframe, which the configuration file has (FR-CYC-9). *@
-                <p>@AgentPages.StaleLimitExplained(Trading.StaleSeconds)</p>
-            </fieldset>
-
-            <fieldset class="agent-roles">
-                <legend>@AgentPages.RolesLegend</legend>
-
-                <p>@AgentPages.RolesExplained</p>
-
-                @* Said with the choices that mark the models that search live: it may add provider charges (FR-CYC-3). *@
-                <p>@AgentPages.LiveSearchExplained</p>
-
-                @* Said of the providers that the form holds now, so before a reduced team is saved (FR-TEAM-5). *@
-                @foreach (var warning in Warnings())
-                {
-                    <p class="form-warning" role="note">@warning</p>
-                }
-
-                @* What a candidate is, the formula of its score, and what the figures cannot tell (FR-TEAM-4, FR-EXP-4, FR-EXP-11). *@
-                <p>@AgentPages.StrengthExplained</p>
-
-                <p>@ExperiencePages.StrengthFormula(Experience.Damping) @ExperiencePages.EnoughExplained(Experience.MinSamples)</p>
-
-                <p role="note">@ExperiencePages.PastResults @ExperiencePages.SmallSamples(Experience.MinSamples) @ExperiencePages.DemoDiffers</p>
-
-                @if (_recommendations is { } scores)
-                {
-                    <p><a href="@ExperiencePages.Path(TrackRecordFilter.None with { Market = scores.Market, Timeframe = scores.Timeframe })">@AgentPages.StrengthsLink</a></p>
-                }
-                else
-                {
-                    <p role="note">@AgentPages.CandidatesNeedTimeframe</p>
-                }
-
-                @foreach (var role in AgentRoleRules.All)
-                {
-                    var (name, job) = AgentPages.Describe(role);
-                    var id = AgentPages.IdOf(role);
-                    var provider = ProviderOf(role);
-                    var models = ModelsOf(role);
-                    var chosen = ModelIdEntry(role) is { } chosenId ? models.FirstOrDefault(model => model.Id == chosenId) : null;
-
-                    // What the page says under the two choices of the role. Each choice names what is
-                    // said of it, so a screen reader reads that out with the choice (NFR-USA-1).
-                    var notSelectable = models.Any(model => !Selectable(role, model));
-                    var withoutLiveSearch = role == Role.SentimentAnalyst && chosen is { LiveSearch: false } && Selectable(role, chosen);
-                    var nothingOffered = provider is null ? null : AgentPages.Says(provider);
-
-                    <div class="field">
-                        <h2>@name</h2>
-
-                        <p id="agent-@(id)-hint" class="field-hint">@job</p>
-
-                        <label for="agent-@(id)-provider">@AgentPages.ProviderLabel(role)</label>
-                        <select id="agent-@(id)-provider" name="@AgentPages.ProviderField(role)"
-                                aria-describedby="@PageFields.DescribedBy(nothingOffered is null ? null : $"agent-{id}-offered", $"agent-{id}-hint")">
-                            @foreach (var offered in _choices.Providers)
-                            {
-                                <option value="@offered.Provider.Value" selected="@(offered.Provider == provider?.Provider)">@offered.Name</option>
-                            }
-                        </select>
-
-                        <label for="agent-@(id)-model">@AgentPages.ModelLabel(role)</label>
-                        <select id="agent-@(id)-model" name="@AgentPages.ModelField(role)"
-                                aria-invalid="@Invalid(role)"
-                                aria-describedby="@PageFields.DescribedBy(
-                                                      PageFields.ErrorOf($"agent-{id}-model", _roleProblems.ContainsKey(role)),
-                                                      notSelectable ? $"agent-{id}-unselectable" : null,
-                                                      withoutLiveSearch ? $"agent-{id}-search" : null,
-                                                      _recommendations is null ? null : $"agent-{id}-candidate",
-                                                      $"agent-{id}-hint")"
-                                autofocus="@Focused($"agent-{id}-model")">
-                            <option value="" selected="@(chosen is null)">@AgentPages.ChooseModel</option>
-                            @foreach (var model in models)
-                            {
-                                <option value="@model.Id" selected="@(model == chosen)">@(Selectable(role, model) ? AgentPages.Describe(model) : AgentPages.DescribeUnselectable(model))</option>
-                            }
-                        </select>
-
-                        @if (notSelectable)
-                        {
-                            <p id="agent-@(id)-unselectable" role="note">@AgentPages.ModelNotSelectableNow</p>
-                        }
-
-                        @* A note, and no warning: the role runs with such a model. A model that cannot be selected now has its own. *@
-                        @if (withoutLiveSearch)
-                        {
-                            <p id="agent-@(id)-search" role="note">@AgentPages.SentimentWithoutLiveSearch</p>
-                        }
-
-                        @if (nothingOffered is not null)
-                        {
-                            <p id="agent-@(id)-offered" role="note">@nothingOffered <a href="@WebUiModule.KeysPath">@AgentPages.KeysLink</a></p>
-                        }
-
-                        @* Against the model that the role has as it is stored, whatever the form holds: the rule of the service is the same. *@
-                        @if (_recommendations is { } recommendations)
-                        {
-                            <p id="agent-@(id)-candidate" class="role-candidate">@AgentPages.CandidateOf(recommendations, role, StoredModelOf(role))</p>
-                        }
-
-                        @if (Problem(role) is { } roleProblem)
-                        {
-                            <p id="agent-@(id)-model-error" class="field-error">@roleProblem</p>
-                        }
-                    </div>
-                }
-
-                @* Stores nothing: the form comes back with the models of the providers that are chosen now. *@
-                <button type="submit" name="Show" value="@AgentPages.ShowModels" formnovalidate>@AgentPages.ShowModelsButton</button>
-
-                @* Stores nothing: the form comes back with the candidates of the market and the timeframe that are chosen now. *@
-                <button type="submit" name="Show" value="@AgentPages.ShowCandidates" formnovalidate>@AgentPages.ShowCandidatesButton</button>
-
-                <div class="field">
-                    @* Not ticked for its user: an agent opts in (FR-TEAM-10). *@
-                    <input id="agent-reassigns-roles" name="@AgentPages.ReassignsRolesField" type="checkbox" value="@AgentPages.ReassignsRolesOn"
-                           checked="@ReassignsRoles" aria-describedby="agent-reassigns-roles-hint" />
-                    <label for="agent-reassigns-roles">@AgentPages.ReassignsRolesLabel</label>
-                    <p id="agent-reassigns-roles-hint" class="field-hint">@AgentPages.ReassignsRolesExplained(Trading.RoleReassignmentDays)</p>
-                    @if (_agent?.RolesReassignedAt is { } reassignedAt)
-                    {
-                        <p role="note">@AgentPages.RolesLastReassigned(reassignedAt, Trading.RoleReassignmentDays, Times)</p>
-                    }
-                </div>
-            </fieldset>
-
-            @if (_confirmLive)
-            {
-                @*
-                    Asked once more: nothing is stored until this button is pressed. It is a warning,
-                    and no error. It stands at the foot of a long form, so it asks for the focus
-                    itself when the page opens, and the browser brings it into view (NFR-USA-1).
-                *@
-                <p class="form-warning" role="alert" tabindex="-1" autofocus>@AgentPages.ConfirmSaveForLive</p>
-
-                <button type="submit" name="Confirm" value="@AgentPages.ConfirmLive">@AgentPages.SaveForLive</button>
+                <a href="@WebUiModule.AgentsPath">@Screens.Agents.Name</a>
             }
             else
             {
-                <button type="submit">@(_agent is null ? AgentPages.CreateButton : AgentPages.SaveButton)</button>
-
-                @if (_recommendations is not null)
+                <text><a href="@WebUiModule.AgentsPath">@Screens.Agents.Name</a> / <a href="@WebUiModule.AgentStatePath(_agent.Id)">@_agent.Name</a></text>
+            }
+        </Crumb>
+        <Heading>
+            <div class="row">
+                <h1>@Title</h1>
+                <ModeBadge Mode="@_mode" />
+                @if (_agent is not null)
                 {
-                    @if (Recommended().Count > 0)
-                    {
-                        @* Said of the team that the button below saves, so before it is saved (FR-TEAM-5). *@
-                        @foreach (var warning in RecommendedWarnings())
+                    <StatePill State="@_agent.State" />
+                }
+            </div>
+
+            @if (_agent is null)
+            {
+                <p class="sub">@AgentPages.CreateExplained</p>
+            }
+            else
+            {
+                @* The state is changed on the screen of the agent: this form changes settings, and no state. What its closed trades taught is read on a page of the lessons (FR-EXP-8). *@
+                <p class="sub">@AgentPages.Explain(_agent.State) <a href="@WebUiModule.AgentStatePath(_agent.Id)">@AgentPages.StateLink</a> · <a href="@WebUiModule.LessonsOfAgentPath(_agent.Id)">@LessonPages.OfAgentLink</a></p>
+            }
+        </Heading>
+    </PageHead>
+
+    <div class="stack">
+        @if (_notNow is not null)
+        {
+            <div class="note" role="status"><Icon Of="IconName.Info" /><span>@_notNow</span></div>
+        }
+
+        @if (_notSaved is not null)
+        {
+            <p class="form-error" role="alert">@_notSaved</p>
+        }
+
+        @if (_showForm)
+        {
+            // The agent whose market, symbol, and timeframe cannot be changed now, or none: they are shown as they are stored.
+            var stored = _structureCanChange ? null : _agent;
+            var locked = stored is not null;
+            var market = stored?.Market ?? _market;
+            var timeframe = stored is null ? Timeframes.WithCode(TimeframeEntry?.Trim()) : stored.Timeframe;
+            var warnings = Warnings();
+            var recommended = Recommended();
+            var recommendedWarnings = recommended.Count > 0 ? RecommendedWarnings() : [];
+
+            <form class="stack" method="post" @formname="@AgentPages.SaveForm" @onsubmit="SaveAsync" data-enhance>
+                <AntiforgeryToken />
+
+                <section class="panel">
+                    <div class="panel-h">
+                        <h2>@AgentPages.BasicsHeading</h2>
+                        @if (locked)
                         {
-                            <p class="form-warning recommended-team" role="note">@AgentPages.OfRecommendedTeam(warning)</p>
+                            <span class="chip warn"><Icon Of="IconName.Lock" />@AgentPages.Locked(stored!.State)</span>
+                        }
+                    </div>
+
+                    <div class="panel-b form-grid">
+                        @if (locked)
+                        {
+                            @* Said in full, where the chip beside the heading says it in a few words (FR-AGT-8). *@
+                            <div class="note span-all" id="agent-locked" role="note"><Icon Of="IconName.Lock" /><span>@AgentPages.StructureLocked</span></div>
                         }
 
-                        @* What the form recommends now, which the button saves: a recommendation that is another by then is shown first, and not stored. *@
-                        <input type="hidden" name="@AgentPages.RecommendedField" value="@AgentPages.RecommendedAs(_recommendations, Recommended())" />
+                        <div class="fld">
+                            <label for="agent-name">@AgentPages.Label(AgentField.Name)</label>
+                            <input class="in" id="agent-name" name="Name" type="text" value="@NameEntry" autocomplete="off" required
+                                   maxlength="@AgentRules.MaximumNameLength" placeholder="@AgentPages.NamePlaceholder"
+                                   aria-invalid="@Invalid(AgentField.Name)" aria-describedby="@Described(AgentField.Name, "agent-name")" autofocus="@Focused("agent-name")" />
+                            <span class="hint" id="agent-name-hint">@AgentPages.Explain(AgentField.Name)</span>
+                            @if (Problem(AgentField.Name) is { } nameProblem)
+                            {
+                                <p id="agent-name-error" class="field-error">@nameProblem</p>
+                            }
+                        </div>
 
-                        @* One action (FR-TEAM-4): the form is saved with the recommended model in each role that has one. *@
-                        <button type="submit" name="@AgentPages.ApplyField" value="@AgentPages.ApplyRecommended">@(_agent is null ? AgentPages.CreateRecommendedButton : AgentPages.SaveRecommendedButton)</button>
+                        <div class="fld">
+                            <span class="lab" id="agent-mode-label">@AgentPages.ModeHeading</span>
+
+                            @*
+                                The mode that the agent is in is the button that is pressed, and the
+                                other one leads to the page that switches it. The button changes
+                                nothing: it shows the form again. It is the first button of the form
+                                that sends it, so it is what Enter presses in a field, and nothing
+                                is stored or chosen by that.
+                            *@
+                            <div class="seg" role="group" aria-labelledby="agent-mode-label" aria-describedby="agent-mode-hint">
+                                @foreach (var mode in Enum.GetValues<TradingMode>())
+                                {
+                                    @if (mode == _mode)
+                                    {
+                                        <button type="submit" name="@AgentPages.ShowField" value="@AgentPages.ShowMode" aria-pressed="@Pressed(true)" formnovalidate
+                                                autofocus="@Focused("agent-mode")">@AgentPages.NameOf(mode)</button>
+                                    }
+                                    else if (_agent is not null && _structureCanChange)
+                                    {
+                                        <a href="@(mode == TradingMode.Live ? WebUiModule.SwitchAgentToLivePath(_agent.Id) : WebUiModule.SwitchAgentToDemoPath(_agent.Id))"
+                                           aria-label="@(mode == TradingMode.Live ? AgentPages.SwitchToLive : AgentPages.SwitchToDemo)" data-modal>@AgentPages.NameOf(mode)</a>
+                                    }
+                                    else
+                                    {
+                                        <button type="button" aria-pressed="@Pressed(false)" disabled>@AgentPages.NameOf(mode)</button>
+                                    }
+                                }
+                            </div>
+
+                            @if (_agent is null)
+                            {
+                                <span class="hint" id="agent-mode-hint">@AgentPages.NewAgentInDemo</span>
+                            }
+                            else if (locked)
+                            {
+                                <span class="hint" id="agent-mode-hint">@AgentPages.TradesIn(_mode) @AgentPages.ModeLocked</span>
+                            }
+                            else if (_mode == TradingMode.Demo)
+                            {
+                                <span class="hint" id="agent-mode-hint">@AgentPages.TradesIn(_mode) @AgentPages.LiveNeeds</span>
+                            }
+                            else
+                            {
+                                <span class="hint" id="agent-mode-hint">@AgentPages.TradesIn(_mode)</span>
+                            }
+                        </div>
+
+                        <fieldset class="fld" aria-invalid="@Invalid(AgentField.Market, locked)" aria-describedby="@Described(AgentField.Market, "agent-market", locked)">
+                            <legend>@AgentPages.Label(AgentField.Market)</legend>
+
+                            @* A button names the market that it chooses, and stores nothing: the form comes back with the symbols, the prompts, and the candidates of that market. *@
+                            <div class="seg" id="agent-market">
+                                @foreach (var offered in Enum.GetValues<Market>())
+                                {
+                                    <button type="submit" name="@AgentPages.ShowField" value="@offered" aria-pressed="@Pressed(offered == market)" formnovalidate
+                                            disabled="@locked" autofocus="@(offered == market && Focused("agent-market"))">@AgentPages.NameOf(offered)</button>
+                                }
+                            </div>
+
+                            @* The market that is chosen, which the form brings: for an agent that is locked, the one that it has. *@
+                            <input type="hidden" name="Market" value="@market" />
+
+                            <span class="hint" id="agent-market-hint">@AgentPages.Explain(market) @AgentPages.Explain(AgentField.Market)</span>
+                            @if (!locked && Problem(AgentField.Market) is { } marketProblem)
+                            {
+                                <p id="agent-market-error" class="field-error">@marketProblem</p>
+                            }
+                        </fieldset>
+
+                        <div class="fld">
+                            <label for="agent-symbol">@AgentPages.Label(AgentField.Symbol)</label>
+
+                            @if (locked)
+                            {
+                                @* Shown as it is stored, and not offered for a change. The form still brings it. *@
+                                <select class="in" id="agent-symbol" disabled aria-describedby="agent-symbol-hint">
+                                    <option value="@stored!.Symbol" selected>@stored.Symbol</option>
+                                </select>
+                                <input type="hidden" name="Symbol" value="@stored.Symbol" />
+                            }
+                            else
+                            {
+                                <select class="in" id="agent-symbol" name="Symbol" required data-follows="@AgentPages.FollowsSizing"
+                                        aria-invalid="@Invalid(AgentField.Symbol)"
+                                        aria-describedby="@PageFields.DescribedBy(PageFields.ErrorOf("agent-symbol", _problems.ContainsKey(AgentField.Symbol)), _symbolsKnown ? null : "agent-symbol-note", "agent-symbol-hint")"
+                                        autofocus="@Focused("agent-symbol")">
+                                    @foreach (var symbol in _offered)
+                                    {
+                                        <option value="@symbol.Symbol" selected="@(symbol.Symbol == SymbolEntry)">@symbol.Symbol</option>
+                                    }
+                                </select>
+                            }
+
+                            <span class="hint" id="agent-symbol-hint">@AgentPages.SymbolsOf(market)</span>
+                            @if (!locked && !_symbolsKnown)
+                            {
+                                <div class="note warn" id="agent-symbol-note" role="note"><Icon Of="IconName.Warning" /><span>@AgentPages.SymbolsNotOffered(market)</span></div>
+                            }
+                            @if (!locked && Problem(AgentField.Symbol) is { } symbolProblem)
+                            {
+                                <p id="agent-symbol-error" class="field-error">@symbolProblem</p>
+                            }
+                        </div>
+
+                        <fieldset class="fld" aria-invalid="@Invalid(AgentField.Timeframe, locked)" aria-describedby="@Described(AgentField.Timeframe, "agent-timeframe", locked)">
+                            <legend>@AgentPages.Label(AgentField.Timeframe)</legend>
+
+                            @*
+                                A button names the timeframe that it chooses, and stores nothing. None is
+                                pressed on a new agent: its timeframe is for its user to choose. Where the
+                                focus is due here and none is pressed, the first of them takes it.
+                            *@
+                            <div class="seg" id="agent-timeframe">
+                                @foreach (var offered in Timeframes.All)
+                                {
+                                    <button type="submit" name="@AgentPages.ShowField" value="@offered.Code()" aria-pressed="@Pressed(offered == timeframe)" formnovalidate
+                                            disabled="@locked"
+                                            autofocus="@(Focused("agent-timeframe") && offered == (timeframe ?? Timeframes.All[0]))">@offered.Code()</button>
+                                }
+                            </div>
+
+                            <input type="hidden" name="Timeframe" value="@timeframe?.Code()" />
+
+                            <span class="hint" id="agent-timeframe-hint">@AgentPages.Explain(AgentField.Timeframe)</span>
+                            @if (!locked && Problem(AgentField.Timeframe) is { } timeframeProblem)
+                            {
+                                <p id="agent-timeframe-error" class="field-error">@timeframeProblem</p>
+                            }
+                        </fieldset>
+
+                        @* What the market and the timeframe tell every role: read here, and edited nowhere (FR-PRM-4, FR-PRM-7). *@
+                        <div class="fld">
+                            <span class="lab">@AgentPages.PromptSetLabel</span>
+
+                            @if (_templates is not null && timeframe is { } prompted)
+                            {
+                                <PromptText Name="@AgentPages.MarketPromptName(market)" Template="@_templates.Market" />
+                                <PromptText Name="@AgentPages.TimeframePromptName(prompted)" Template="@_templates.Timeframe" />
+
+                                @if (_agent is null)
+                                {
+                                    <span class="hint">@AgentPages.PromptSetExplained</span>
+                                }
+                                else
+                                {
+                                    <span class="hint">@AgentPages.PromptSetExplained <a href="@WebUiModule.AgentPromptsPath(_agent.Id)">@AgentPages.PromptsLink</a></span>
+                                }
+                            }
+                            else if (_agent is null)
+                            {
+                                <span class="hint">@AgentPages.PromptSetNeedsTimeframe</span>
+                            }
+                            else
+                            {
+                                <span class="hint">@AgentPages.PromptSetNeedsTimeframe <a href="@WebUiModule.AgentPromptsPath(_agent.Id)">@AgentPages.PromptsLink</a></span>
+                            }
+                        </div>
+                    </div>
+                </section>
+
+                <section class="panel">
+                    <div class="panel-h">
+                        <h2>@AgentPages.TeamHeading</h2>
+
+                        @if (!_confirmLive && _recommendations is not null && recommended.Count > 0)
+                        {
+                            @* What the form recommends now, which the button saves: a recommendation that is another by then is shown first, and not stored. *@
+                            <input type="hidden" name="@AgentPages.RecommendedField" value="@AgentPages.RecommendedAs(_recommendations, recommended)" />
+
+                            @* One action (FR-TEAM-4): the form is saved with the recommended model in each role that has one. *@
+                            <button class="btn btn-sm" type="submit" name="@AgentPages.ApplyField" value="@AgentPages.ApplyRecommended" formtarget="_top"
+                                    aria-describedby="@(recommendedWarnings.Count > 0 ? "agent-recommended-says" : null)">@(_agent is null ? AgentPages.CreateRecommendedButton : AgentPages.SaveRecommendedButton)</button>
+                        }
+                    </div>
+
+                    <div class="panel-b stack g-12" id="agent-team">
+                        @foreach (var role in AgentRoleRules.All)
+                        {
+                            var (name, job) = AgentPages.Describe(role);
+                            var id = AgentPages.IdOf(role);
+                            var provider = ProviderOf(role);
+                            var models = ModelsOf(role);
+                            var chosen = ModelIdEntry(role) is { } chosenId ? models.FirstOrDefault(model => model.Id == chosenId) : null;
+                            var scored = _recommendations?.Of(role, chosen?.Id);
+
+                            // What the page says under the two choices of the role. Each choice names what is
+                            // said of it, so a screen reader reads that out with the choice (NFR-USA-1).
+                            var notSelectable = models.Any(model => !Selectable(role, model));
+                            var withoutLiveSearch = role == Role.SentimentAnalyst && chosen is { LiveSearch: false } && Selectable(role, chosen);
+                            var nothingOffered = provider is null ? null : AgentPages.Says(provider);
+
+                            <div class="trow">
+                                <div class="row nw ai-s">
+                                    @if (provider is not null)
+                                    {
+                                        <ProviderChip Provider="@provider.Provider" Model="@(chosen is null ? provider.Name : AgentPages.NameOf(chosen.Identifier, chosen.DisplayName))" Small="true" />
+                                    }
+
+                                    <div>
+                                        <b>@name</b>
+                                        <div class="fine" id="agent-@(id)-hint">@job</div>
+                                    </div>
+                                </div>
+
+                                <select class="in" id="agent-@(id)-provider" name="@AgentPages.ProviderField(role)" aria-label="@AgentPages.ProviderLabel(role)" data-follows="@AgentPages.FollowsModels"
+                                        aria-describedby="@PageFields.DescribedBy(nothingOffered is null ? null : $"agent-{id}-offered", $"agent-{id}-hint")">
+                                    @foreach (var offered in _choices.Providers)
+                                    {
+                                        <option value="@offered.Provider.Value" selected="@(offered.Provider == provider?.Provider)">@offered.Name</option>
+                                    }
+                                </select>
+
+                                <select class="in" id="agent-@(id)-model" name="@AgentPages.ModelField(role)" aria-label="@AgentPages.ModelLabel(role)" data-follows="@AgentPages.FollowsModels"
+                                        aria-invalid="@Invalid(role)"
+                                        aria-describedby="@PageFields.DescribedBy(
+                                                              PageFields.ErrorOf($"agent-{id}-model", _roleProblems.ContainsKey(role)),
+                                                              notSelectable ? $"agent-{id}-unselectable" : null,
+                                                              withoutLiveSearch ? $"agent-{id}-search" : null,
+                                                              $"agent-{id}-strength",
+                                                              _recommendations is null ? null : $"agent-{id}-candidate",
+                                                              $"agent-{id}-hint")"
+                                        autofocus="@Focused($"agent-{id}-model")">
+                                    <option value="" selected="@(chosen is null)">@AgentPages.ChooseModel</option>
+                                    @foreach (var model in models)
+                                    {
+                                        <option value="@model.Id" selected="@(model == chosen)">@(Selectable(role, model) ? AgentPages.Describe(model) : AgentPages.DescribeUnselectable(model))</option>
+                                    }
+                                </select>
+
+                                @* The strength of the model that the form holds for the role, with the data that it is of (FR-EXP-4, FR-EXP-9). *@
+                                <div class="str" id="agent-@(id)-strength">
+                                    @if (_recommendations is null)
+                                    {
+                                        <span class="chip">@AgentPages.NoTimeframeYet</span>
+                                    }
+                                    else if (chosen is null)
+                                    {
+                                        <span class="chip">@AgentPages.NoModelYet</span>
+                                    }
+                                    else if (scored is null)
+                                    {
+                                        <span class="chip">@AgentPages.NoStrengthYet</span>
+                                    }
+                                    else
+                                    {
+                                        <span class="@AgentPages.ChipClassOf(scored.Score)">@AgentPages.StrengthOf(scored)</span>
+                                        <div class="fine">@AgentPages.StrengthBasis(scored.Basis)</div>
+                                    }
+                                </div>
+
+                                @if (notSelectable || withoutLiveSearch || nothingOffered is not null || _recommendations is not null || _roleProblems.ContainsKey(role))
+                                {
+                                    <div class="span-all stack g-6">
+                                        @if (Problem(role) is { } roleProblem)
+                                        {
+                                            <p id="agent-@(id)-model-error" class="field-error">@roleProblem</p>
+                                        }
+
+                                        @if (notSelectable)
+                                        {
+                                            <div class="note warn" id="agent-@(id)-unselectable" role="note"><Icon Of="IconName.Warning" /><span>@AgentPages.ModelNotSelectableNow</span></div>
+                                        }
+
+                                        @* A note, and no warning: the role runs with such a model. A model that cannot be selected now has its own. *@
+                                        @if (withoutLiveSearch)
+                                        {
+                                            <div class="note" id="agent-@(id)-search" role="note"><Icon Of="IconName.Info" /><span>@AgentPages.SentimentWithoutLiveSearch</span></div>
+                                        }
+
+                                        @if (nothingOffered is not null)
+                                        {
+                                            <div class="note" id="agent-@(id)-offered" role="note"><Icon Of="IconName.Key" /><span>@nothingOffered <a href="@WebUiModule.KeysPath">@AgentPages.KeysLink</a></span></div>
+                                        }
+
+                                        @* Against the model that the role has as it is stored, whatever the form holds: the rule of the service is the same. *@
+                                        @if (_recommendations is { } recommendations)
+                                        {
+                                            <p id="agent-@(id)-candidate" class="role-candidate fine">@AgentPages.CandidateOf(recommendations, role, StoredModelOf(role))</p>
+                                        }
+                                    </div>
+                                }
+                            </div>
+                        }
+
+                        @* Said of the providers that the form holds now, so before a reduced team is saved (FR-TEAM-5). *@
+                        @if (warnings.Count > 0)
+                        {
+                            <div class="stack g-12" id="agent-team-says">
+                                @foreach (var warning in warnings)
+                                {
+                                    <div class="@(warning.Warns ? "note warn" : "note")" role="note"><Icon Of="@(warning.Warns ? IconName.Warning : IconName.Info)" /><span>@warning.Says</span></div>
+                                }
+                            </div>
+                        }
+
+                        @if (_recommendations is null)
+                        {
+                            <div class="note" role="note"><Icon Of="IconName.Info" /><span>@AgentPages.CandidatesNeedTimeframe</span></div>
+                        }
+                        else if (!_confirmLive && recommended.Count > 0)
+                        {
+                            @* Said of the team that the button above saves, so before it is saved (FR-TEAM-5). The button names it. *@
+                            @if (recommendedWarnings.Count > 0)
+                            {
+                                <div class="stack g-12" id="agent-recommended-says">
+                                    @foreach (var warning in recommendedWarnings)
+                                    {
+                                        <div class="@(warning.Warns ? "note warn" : "note")" role="note"><Icon Of="@(warning.Warns ? IconName.Warning : IconName.Info)" /><span>@AgentPages.OfRecommendedTeam(warning.Says)</span></div>
+                                    }
+                                </div>
+                            }
+                        }
+                        else if (!_confirmLive)
+                        {
+                            <div class="note" id="agent-recommended-none" role="note"><Icon Of="IconName.Info" /><span>@AgentPages.NothingRecommended</span></div>
+                        }
+
+                        <div class="row nw ai-s">
+                            @* Not turned on for its user: an agent opts in (FR-TEAM-10). *@
+                            <input class="sw" id="agent-reassigns-roles" name="@AgentPages.ReassignsRolesField" type="checkbox" value="@AgentPages.ReassignsRolesOn"
+                                   checked="@ReassignsRoles" aria-describedby="agent-reassigns-roles-hint" />
+
+                            <div>
+                                <label class="fw-5" for="agent-reassigns-roles">@AgentPages.ReassignsRolesLabel</label>
+                                <div class="fine" id="agent-reassigns-roles-hint">@AgentPages.ReassignsRolesExplained(Trading.RoleReassignmentDays)</div>
+                                @if (_agent?.RolesReassignedAt is { } reassignedAt)
+                                {
+                                    <div class="fine" id="agent-roles-reassigned" role="note">@AgentPages.RolesLastReassigned(reassignedAt, Trading.RoleReassignmentDays, Times)</div>
+                                }
+                            </div>
+                        </div>
+
+                        <div class="@(_recommendations is null ? "row jc-e" : "row jc-sb")">
+                            @* Where every score is: the experience screen, for the market and the timeframe that the form holds. *@
+                            @if (_recommendations is { } scores)
+                            {
+                                <a href="@ExperiencePages.Path(TrackRecordFilter.None with { Market = scores.Market, Timeframe = scores.Timeframe })">@AgentPages.StrengthsLink</a>
+                            }
+
+                            @* Stores nothing: the form comes back with the models of the providers that are chosen now, and with the strength of each model that is chosen. *@
+                            <button class="btn btn-sm btn-ghost" type="submit" name="@AgentPages.ShowField" value="@AgentPages.ShowModels" formnovalidate>@AgentPages.ShowModelsButton</button>
+                        </div>
+                    </div>
+
+                    @* What the roles are, what live search costs (FR-CYC-3), what a candidate is, the formula of its score, and what the figures cannot tell (FR-TEAM-4, FR-EXP-4, FR-EXP-11). *@
+                    <div class="pf stack g-6 fine" id="agent-team-explained">
+                        <p>@AgentPages.RolesExplained</p>
+                        <p>@AgentPages.LiveSearchExplained</p>
+                        <p>@AgentPages.StrengthExplained</p>
+                        <p>@ExperiencePages.StrengthFormula(Experience.Damping) @ExperiencePages.EnoughExplained(Experience.MinSamples)</p>
+                        <p role="note">@ExperiencePages.PastResults @ExperiencePages.SmallSamples(Experience.MinSamples) @ExperiencePages.DemoDiffers</p>
+                    </div>
+                </section>
+
+                <section class="panel">
+                    <div class="panel-h">
+                        <h2>@AgentPages.RiskHeading</h2>
+                        <span class="chip">@AgentPages.ProfileChip</span>
+                    </div>
+
+                    <div class="panel-b form-grid" id="agent-risk">
+                        <div class="fld">
+                            <label for="agent-capital">@AgentPages.CapitalLabel(stored?.QuoteAsset ?? QuoteAsset)</label>
+                            <input class="in num" id="agent-capital" name="AllocatedCapital" type="text" inputmode="decimal" value="@CapitalEntry" autocomplete="off" required
+                                   data-follows="@AgentPages.FollowsSizing"
+                                   aria-invalid="@Invalid(AgentField.AllocatedCapital)" aria-describedby="@Described(AgentField.AllocatedCapital, "agent-capital")" autofocus="@Focused("agent-capital")" />
+                            <span class="hint" id="agent-capital-hint">@AgentPages.Explain(AgentField.AllocatedCapital)</span>
+                            @if (Problem(AgentField.AllocatedCapital) is { } capitalProblem)
+                            {
+                                <p id="agent-capital-error" class="field-error">@capitalProblem</p>
+                            }
+                        </div>
+
+                        @*
+                            The seven risk settings of an agent, each a slider within its hard
+                            bounds (FR-RSK-2). The figure beside a slider says what it is at: the
+                            server writes it, and the script of the frame as the slider moves.
+                        *@
+                        @foreach (var (field, id, name) in RiskFields)
+                        {
+                            var slider = SliderOf(field);
+
+                            <div class="fld">
+                                <div class="rng">
+                                    <label for="@id">@AgentPages.Label(field)</label>
+                                    <output for="@id" data-places="@slider.Places" data-after="@slider.After">@FigureOf(field, slider)</output>
+                                </div>
+
+                                <input type="range" id="@id" name="@name" min="@AgentPages.Number(slider.Lowest)" max="@AgentPages.Number(slider.Highest)" step="@AgentPages.Number(slider.Step)"
+                                       value="@EntryOf(field)" data-follows="@AgentPages.FollowsSizing"
+                                       aria-invalid="@Invalid(field)" aria-describedby="@Described(field, id)" autofocus="@Focused(id)" />
+                                <span class="hint" id="@(id)-hint">@AgentPages.Explain(field) @WithinOf(field)</span>
+                                @if (Problem(field) is { } problem)
+                                {
+                                    <p id="@(id)-error" class="field-error">@problem</p>
+                                }
+                            </div>
+                        }
+
+                        @* What the settings come to, as the Risk Guard itself sizes an example entry (FR-RSK-5). It is said anew whenever the form is shown. *@
+                        <div class="@(_sizingWarns ? "note warn span-all" : "note span-all")" id="agent-sizing" role="status">
+                            <Icon Of="@(_sizingWarns ? IconName.Warning : IconName.Info)" />
+                            <span><strong class="strong">@AgentPages.SizingHeading</strong> @_sizing</span>
+                        </div>
+
+                        <div class="row jc-e span-all">
+                            @* Stores nothing: the form comes back with the size for the settings that it holds now. *@
+                            <button class="btn btn-sm btn-ghost" id="agent-sizing-show" type="submit" name="@AgentPages.ShowField" value="@AgentPages.ShowSizing" formnovalidate
+                                    autofocus="@Focused("agent-sizing-show")">@AgentPages.ShowSizingButton</button>
+                        </div>
+                    </div>
+
+                    <div class="pf stack g-6 fine" id="agent-risk-explained">
+                        <p>@AgentPages.RiskExplained</p>
+
+                        @* The limits that the specification fixes: said, and never asked for (FR-RSK-2). *@
+                        <p>@AgentPages.FixedLimitsIntro</p>
+                        <ul>
+                            @foreach (var limit in AgentPages.FixedLimitsExplained)
+                            {
+                                <li>@limit</li>
+                            }
+                        </ul>
+
+                        @* And the one that goes by the timeframe, which the configuration file has (FR-CYC-9). *@
+                        <p>@AgentPages.StaleLimitExplained(Trading.StaleSeconds)</p>
+                    </div>
+                </section>
+
+                @if (_confirmLive)
+                {
+                    @*
+                        Asked once more: nothing is stored until this button is pressed. It is a warning,
+                        and no error. It stands at the foot of a long form, so it asks for the focus
+                        itself when the page opens, and the browser brings it into view (NFR-USA-1).
+                    *@
+                    <p class="form-warning" role="alert" tabindex="-1" autofocus>@AgentPages.ConfirmSaveForLive</p>
+                }
+
+                <div class="row jc-e">
+                    <a class="btn" href="@(_agent is null ? WebUiModule.AgentsPath : WebUiModule.AgentStatePath(_agent.Id))">@AgentPages.CancelEdit</a>
+
+                    @if (_confirmLive)
+                    {
+                        <button class="btn btn-primary" type="submit" name="Confirm" value="@AgentPages.ConfirmLive" formtarget="_top">@AgentPages.SaveForLive</button>
                     }
                     else
                     {
-                        <p role="note">@AgentPages.NothingRecommended</p>
+                        <button class="btn btn-primary" type="submit" formtarget="_top">@(_agent is null ? AgentPages.CreateButton : AgentPages.SaveButton)</button>
                     }
-                }
-            }
-        </form>
-    }
-
-    <p><a href="@WebUiModule.AgentsPath">@AgentPages.BackToAgents</a></p>
+                </div>
+            </form>
+        }
+    </div>
 }
 
 @code {
     /// <summary>The times of the page: every time is written in its time zone (NFR-USA-3). See docs/times.md.</summary>
     [CascadingParameter]
     private PageTimes Times { get; set; } = PageTimes.Utc;
+
+    // The highest value that the slider of a factor reaches, unless the form holds a higher one:
+    // a factor has a floor, and no highest value of its own (SRS Appendix B).
+    private const decimal FactorReach = 10m;
+
+    // The fewest stops that a slider has, and the steps that it may move in, the largest first.
+    // The last is the two places that a setting is stored with.
+    private const int FewestStops = 20;
+
+    private static readonly decimal[] Steps = [1m, 0.5m, 0.25m, 0.1m, 0.05m, 0.01m];
+
+    // The risk settings in the order of the specification (SRS Appendix B), each with the id of
+    // its slider and the name that the form brings it under.
+    private static readonly (AgentField Field, string Id, string Name)[] RiskFields =
+    [
+        (AgentField.RiskPerTradePercent, "agent-risk-per-trade", "RiskPerTradePercent"),
+        (AgentField.MinRewardToRisk, "agent-reward-to-risk", "MinRewardToRisk"),
+        (AgentField.LeverageCap, "agent-leverage-cap", "LeverageCap"),
+        (AgentField.LiquidationBuffer, "agent-liquidation-buffer", "LiquidationBuffer"),
+        (AgentField.DailyLossPercent, "agent-daily-loss", "DailyLossPercent"),
+        (AgentField.DrawdownPercent, "agent-drawdown", "DrawdownPercent"),
+        (AgentField.MaxEntryDistancePercent, "agent-entry-distance", "MaxEntryDistancePercent"),
+    ];
 
     private AgentView? _agent;
     private bool _found;
@@ -470,6 +661,9 @@
     private IReadOnlyDictionary<Role, RoleProblem> _roleProblems = new Dictionary<Role, RoleProblem>();
     private RoleChoices _choices = new([], new Dictionary<Role, AiProviderCode>());
     private RoleRecommendations? _recommendations;
+    private TemplatesInUse? _templates;
+    private string _sizing = AgentPages.SizingNeeds;
+    private bool _sizingWarns;
     private bool _recommendationChanged;
     private string? _notNow;
     private string? _notSaved;
@@ -481,6 +675,17 @@
 
     [CascadingParameter]
     private HttpContext? HttpContext { get; set; }
+
+    /// <summary>
+    /// The market that the form of a new agent starts with, when its address names one: a row
+    /// of the list of the markets leads here with its market and its pair.
+    /// </summary>
+    [SupplyParameterFromQuery(Name = AgentPages.MarketKey)]
+    private string? MarketPreset { get; set; }
+
+    /// <summary>The symbol that the form of a new agent starts with, in the same way.</summary>
+    [SupplyParameterFromQuery(Name = AgentPages.SymbolKey)]
+    private string? SymbolPreset { get; set; }
 
     [SupplyParameterFromForm(Name = "Name")]
     private string? NameEntry { get; set; }
@@ -545,8 +750,10 @@
     private string? RiskManagerModelEntry { get; set; }
 
     /// <summary>
-    /// The button that shows the symbols of the chosen market, or the one that shows the models
-    /// of the chosen providers, when that is what was pressed. Either stores nothing.
+    /// The button that shows the form again and stores nothing, when that is what was pressed:
+    /// the button of a market or of a timeframe, which names what it chooses, the one of the
+    /// models of the chosen providers, the one of the size, or the one of the mode that the
+    /// agent is in. See <see cref="AgentPages.ShowField"/>.
     /// </summary>
     [SupplyParameterFromForm]
     private string? Show { get; set; }
@@ -571,8 +778,8 @@
     private string? RecommendedEntry { get; set; }
 
     /// <summary>
-    /// The box that turns on that the service reassigns the roles by strength, when it is
-    /// ticked (FR-TEAM-10). A box that is not ticked brings nothing.
+    /// The switch that turns on that the service reassigns the roles by strength, when it is
+    /// on (FR-TEAM-10). A switch that is off brings nothing.
     /// </summary>
     [SupplyParameterFromForm(Name = "ReassignsRoles")]
     private string? ReassignsRolesEntry { get; set; }
@@ -580,6 +787,9 @@
     private bool ReassignsRoles => string.Equals(ReassignsRolesEntry, AgentPages.ReassignsRolesOn, StringComparison.Ordinal);
 
     private string Title => _agent is null ? AgentPages.CreateTitle : AgentPages.SettingsTitle(_agent.Name);
+
+    /// <summary>The asset that the symbol which the form holds is priced in, which the capital is in. Nothing while the form holds no symbol that it offers.</summary>
+    private string? QuoteAsset => _offered.FirstOrDefault(symbol => symbol.Symbol == SymbolEntry)?.QuoteAsset;
 
     protected override async Task OnInitializedAsync()
     {
@@ -611,7 +821,16 @@
         {
             // A form was posted, and is answered by SaveAsync, with what it brought.
             _showForm = true;
+            Choose();
             await OfferSymbolsAsync(request);
+
+            if (Show is not null)
+            {
+                // Shown again, the form holds a symbol that it offers: the first of another
+                // market, as the choice of a browser does.
+                HoldAnOfferedSymbol();
+            }
+
             _choices = await Agents.RoleChoicesAsync(request);
             await RecommendAsync(request);
 
@@ -664,6 +883,8 @@
             DailyLossEntry = AgentPages.Number(defaults.DailyLossPercent.Default);
             DrawdownEntry = AgentPages.Number(defaults.DrawdownPercent.Default);
             EntryDistanceEntry = AgentPages.Number(defaults.MaxEntryDistancePercent.Default);
+
+            await PresetAsync(request);
         }
         else
         {
@@ -684,6 +905,7 @@
 
         _showForm = true;
         await OfferSymbolsAsync(request);
+        HoldAnOfferedSymbol();
         _choices = await Agents.RoleChoicesAsync(request);
         await RecommendAsync(request);
 
@@ -699,6 +921,8 @@
                 (has?.Provider ?? _choices.Defaults.GetValueOrDefault(role)).Value,
                 has?.ModelId.ToString());
         }
+
+        await SayBesideAsync(request);
     }
 
     private async Task SaveAsync()
@@ -712,13 +936,16 @@
         {
             // Another button: nothing is stored, and the form is back with the symbols of the
             // market that is chosen now, with the models of the providers that are chosen now,
-            // and with everything else as it was entered.
+            // with what the Risk Guard would size, and with everything else as it was entered.
+            await SayBesideAsync(request);
+
             return;
         }
 
         if (_recommendationChanged)
         {
             _notSaved = AgentPages.RecommendationChanged;
+            await SayBesideAsync(request);
 
             return;
         }
@@ -746,15 +973,27 @@
         switch (result.Outcome)
         {
             case SaveAgentOutcome.Saved:
-                // The page that lists the agents as they are now. A reload of it stores nothing again.
+                // The page that lists the agents as they are now, which says once that the
+                // agent is stored. A reload of it stores nothing again.
+                if (_agent is null)
+                {
+                    Flash.Say(request, Tone.Good, AgentPages.CreatedNotice, AgentPages.CreatedNoticeBody);
+                }
+                else
+                {
+                    Flash.Say(request, Tone.Good, AgentPages.SavedNotice, AgentPages.SavedNoticeBody);
+                }
+
                 Navigation.NavigateTo(WebUiModule.AgentsPath);
-                break;
+
+                return;
 
             case SaveAgentOutcome.NotFound:
                 // The agent was deleted, on another browser, since the form was shown.
                 _found = false;
                 Navigation.NotFound();
-                break;
+
+                return;
 
             case SaveAgentOutcome.Invalid:
                 _problems = result.Problems;
@@ -783,6 +1022,53 @@
                 _confirmLive = true;
                 break;
         }
+
+        // Nothing was stored, and the form is back as it was entered.
+        await SayBesideAsync(request);
+    }
+
+    /// <summary>
+    /// Takes what the button of a market or of a timeframe chose into the form: such a button
+    /// names what it chooses, and stores nothing. The buttons of an agent whose market and
+    /// timeframe cannot be changed are not offered, and one that is sent all the same chooses
+    /// nothing.
+    /// </summary>
+    private void Choose()
+    {
+        if (!_structureCanChange)
+        {
+            return;
+        }
+
+        if (AgentRules.MarketNamed(Show) is { } market)
+        {
+            MarketEntry = market.ToString();
+        }
+        else if (Timeframes.WithCode(Show) is { } timeframe)
+        {
+            TimeframeEntry = timeframe.Code();
+        }
+    }
+
+    /// <summary>
+    /// Starts the form of a new agent with the market and the symbol that its address names,
+    /// when the market is one and has the symbol where a new agent trades. Anything else is
+    /// left as the form starts without it: an address is no form, and is told nothing.
+    /// </summary>
+    private async Task PresetAsync(HttpContext request)
+    {
+        if (AgentRules.MarketNamed(MarketPreset) is not { } market || string.IsNullOrEmpty(SymbolPreset))
+        {
+            return;
+        }
+
+        var there = (await Agents.SymbolsAsync(_mode, request.RequestAborted)).Single(symbols => symbols.Market == market);
+
+        if (there.Symbols.Any(symbol => string.Equals(symbol.Symbol, SymbolPreset, StringComparison.Ordinal)))
+        {
+            MarketEntry = market.ToString();
+            SymbolEntry = SymbolPreset;
+        }
     }
 
     /// <summary>
@@ -806,23 +1092,210 @@
     }
 
     /// <summary>
+    /// Has the form hold the first symbol that it offers, where it holds none of them: that is
+    /// the one that the choice of a browser shows, and brings when the form is sent. So the
+    /// capital names the asset of the symbol that is shown, and the size is of that symbol.
+    /// </summary>
+    private void HoldAnOfferedSymbol()
+    {
+        if (_structureCanChange && _offered.Count > 0 && _offered.All(symbol => symbol.Symbol != SymbolEntry))
+        {
+            SymbolEntry = _offered[0].Symbol;
+        }
+    }
+
+    /// <summary>
     /// The models that have a strength score in each role, on the market and the timeframe that
     /// the form holds now: those of the agent when the form is first shown. A score is of one
-    /// market and one timeframe, so there is none to show while no timeframe is chosen.
+    /// market and one timeframe, so there is none to show while no timeframe is chosen. The
+    /// scores are of what the user's own agents did.
     /// </summary>
     private async Task RecommendAsync(HttpContext request)
     {
         _recommendations = Timeframes.WithCode(TimeframeEntry?.Trim()) is { } timeframe
-            ? await Agents.RoleRecommendationsAsync(request, _market, timeframe)
+            ? await Agents.RoleRecommendationsAsync(request, _market, timeframe, StrengthScope.Own)
             : null;
+    }
+
+    /// <summary>
+    /// What the form says beside its fields when it is shown: the prompts that follow from the
+    /// market and the timeframe that it holds, and what the Risk Guard would size for the
+    /// capital and the risk settings that it holds. A form that is stored says neither, so
+    /// neither is asked for before the form is answered.
+    /// </summary>
+    private async Task SayBesideAsync(HttpContext request)
+    {
+        var market = _structureCanChange ? _market : _agent!.Market;
+        var timeframe = _structureCanChange ? Timeframes.WithCode(TimeframeEntry?.Trim()) : _agent!.Timeframe;
+        var symbol = _structureCanChange ? _offered.FirstOrDefault(offered => offered.Symbol == SymbolEntry) : new SymbolChoice(_agent!.Symbol, _agent.QuoteAsset);
+
+        // The templates are the service's, and are asked for by no owner.
+        _templates = timeframe is { } prompted ? await Templates.InUseAsync(market, prompted, request.RequestAborted) : null;
+
+        if (timeframe is not { } chosen || symbol is null || Held() is not { } held)
+        {
+            _sizing = AgentPages.SizingNeeds;
+            _sizingWarns = false;
+
+            return;
+        }
+
+        // The size is the Risk Guard's own, for an example entry in the environment that the
+        // agent trades in: nothing here computes one (FR-RSK-5).
+        var estimate = await Sizes.OfAsync(market, _mode, symbol.Symbol, chosen, held.Capital, held.Risk, request.RequestAborted);
+
+        _sizingWarns = estimate.Outcome != SizingEstimateOutcome.Sized;
+        _sizing = estimate.Outcome == SizingEstimateOutcome.NoMarketData
+            ? AgentPages.NoMarketDataToSize(symbol.Symbol, chosen)
+            : AgentPages.Sized(estimate, market, symbol.Symbol, chosen, symbol.QuoteAsset, held.Risk.RiskPerTradePercent);
+    }
+
+    /// <summary>
+    /// The capital and the risk settings that the form holds, as the figures that the Risk
+    /// Guard sizes by, or nothing where one of them is not a figure that its setting takes:
+    /// nothing is sized for settings that would not be stored. What is wrong with one is said
+    /// by the service when the form is saved, and not here.
+    /// </summary>
+    private (decimal Capital, AgentRisk Risk)? Held()
+    {
+        var bounds = Trading.Aggressive;
+
+        if (Figure(CapitalEntry, AgentRules.CapitalDecimals, 0m, AgentRules.MaximumCapital) is not { } capital
+            || capital <= 0m
+            || Figure(RiskPerTradeEntry, AgentRules.PercentDecimals, bounds.RiskPerTradePercent.Minimum, bounds.RiskPerTradePercent.Maximum) is not { } riskPerTrade
+            || Figure(RewardToRiskEntry, AgentRules.FactorDecimals, bounds.MinRewardToRisk.Minimum, AggressiveSettings.HighestFactor) is not { } rewardToRisk
+            || Figure(LeverageCapEntry, 0, bounds.LeverageCap.Minimum, bounds.LeverageCap.Maximum) is not { } leverageCap
+            || Figure(LiquidationBufferEntry, AgentRules.FactorDecimals, bounds.LiquidationBuffer.Minimum, AggressiveSettings.HighestFactor) is not { } liquidationBuffer
+            || Figure(DailyLossEntry, AgentRules.PercentDecimals, bounds.DailyLossPercent.Minimum, bounds.DailyLossPercent.Maximum) is not { } dailyLoss
+            || Figure(DrawdownEntry, AgentRules.PercentDecimals, bounds.DrawdownPercent.Minimum, bounds.DrawdownPercent.Maximum) is not { } drawdown
+            || Figure(EntryDistanceEntry, AgentRules.PercentDecimals, bounds.MaxEntryDistancePercent.Minimum, bounds.MaxEntryDistancePercent.Maximum) is not { } entryDistance)
+        {
+            return null;
+        }
+
+        return (capital, new AgentRisk(riskPerTrade, rewardToRisk, (int)leverageCap, liquidationBuffer, dailyLoss, drawdown, entryDistance));
+    }
+
+    /// <summary>
+    /// What was entered as a figure, when it is one that a setting takes: digits and at most
+    /// one decimal point, with no more places than the setting has, and within its bounds.
+    /// </summary>
+    private static decimal? Figure(string? entered, int places, decimal lowest, decimal highest) =>
+        decimal.TryParse((entered ?? string.Empty).Trim(), NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var figure)
+        && decimal.Round(figure, places) == figure
+        && figure >= lowest
+        && figure <= highest
+            ? figure
+            : null;
+
+    /// <summary>What the form holds for a risk setting, as it was entered.</summary>
+    private string? EntryOf(AgentField field) => field switch
+    {
+        AgentField.RiskPerTradePercent => RiskPerTradeEntry,
+        AgentField.MinRewardToRisk => RewardToRiskEntry,
+        AgentField.LeverageCap => LeverageCapEntry,
+        AgentField.LiquidationBuffer => LiquidationBufferEntry,
+        AgentField.DailyLossPercent => DailyLossEntry,
+        AgentField.DrawdownPercent => DrawdownEntry,
+        AgentField.MaxEntryDistancePercent => EntryDistanceEntry,
+        _ => null,
+    };
+
+    /// <summary>
+    /// The slider of a risk setting: from its lowest to its highest value (FR-RSK-2), in a step
+    /// that the value which the form holds is on, so that a slider never moves a setting by
+    /// being shown. A factor has a floor and no highest value of its own: its slider reaches
+    /// <see cref="FactorReach"/>, and the highest that a factor takes where the form holds more.
+    /// </summary>
+    private Slider SliderOf(AgentField field)
+    {
+        var bounds = Trading.Aggressive;
+
+        return field switch
+        {
+            AgentField.RiskPerTradePercent => OfShare(bounds.RiskPerTradePercent),
+            AgentField.MinRewardToRisk => OfFactor(bounds.MinRewardToRisk, string.Empty),
+            AgentField.LeverageCap => new Slider(bounds.LeverageCap.Minimum, bounds.LeverageCap.Maximum, 1m, 0, AgentPages.LeverageMark),
+            AgentField.LiquidationBuffer => OfFactor(bounds.LiquidationBuffer, "×"),
+            AgentField.DailyLossPercent => OfShare(bounds.DailyLossPercent),
+            AgentField.DrawdownPercent => OfShare(bounds.DrawdownPercent),
+            AgentField.MaxEntryDistancePercent => OfShare(bounds.MaxEntryDistancePercent),
+            _ => throw new ArgumentOutOfRangeException(nameof(field), field, "The setting has no slider."),
+        };
+
+        Slider OfShare(Bounded<decimal> within)
+        {
+            var held = Figure(EntryOf(field), AgentRules.PercentDecimals, within.Minimum, within.Maximum);
+            var step = StepOf(within.Minimum, within.Maximum, within.Default, held);
+
+            return new Slider(within.Minimum, within.Maximum, step, Amounts.PlacesOf(step), "%");
+        }
+
+        Slider OfFactor(Floored<decimal> floor, string after)
+        {
+            var held = Figure(EntryOf(field), AgentRules.FactorDecimals, floor.Minimum, AggressiveSettings.HighestFactor);
+            var reach = Math.Max(floor.Default, held ?? floor.Minimum) > FactorReach ? AggressiveSettings.HighestFactor : FactorReach;
+            var step = StepOf(floor.Minimum, reach, floor.Default, held);
+
+            return new Slider(floor.Minimum, reach, step, Amounts.PlacesOf(step), after);
+        }
+    }
+
+    /// <summary>
+    /// The step of a slider: the largest of <see cref="Steps"/> that gives it
+    /// <see cref="FewestStops"/> stops or more, and that its highest value, its default, and
+    /// the value that the form holds are each a whole number of steps above its lowest.
+    /// </summary>
+    private static decimal StepOf(decimal lowest, decimal highest, decimal standard, decimal? held)
+    {
+        foreach (var step in Steps)
+        {
+            if ((highest - lowest) / step >= FewestStops && OnStep(highest) && OnStep(standard) && (held is not { } value || OnStep(value)))
+            {
+                return step;
+            }
+
+            bool OnStep(decimal value) => (value - lowest) % step == 0m;
+        }
+
+        return Steps[^1];
+    }
+
+    /// <summary>
+    /// What the figure beside a slider says as the page is written: the value that the form
+    /// holds, as the script of the frame writes it when the slider moves. Nothing where the
+    /// form holds no value that the slider can be at: the field says what is wrong with it.
+    /// </summary>
+    private string? FigureOf(AgentField field, Slider slider) =>
+        Figure(EntryOf(field), AgentRules.PercentDecimals, slider.Lowest, slider.Highest) is { } held
+            ? Amounts.Number(held, slider.Places) + slider.After
+            : null;
+
+    /// <summary>The bounds of a risk setting and its default, as the hint under its slider says them.</summary>
+    private string WithinOf(AgentField field)
+    {
+        var bounds = Trading.Aggressive;
+
+        return field switch
+        {
+            AgentField.RiskPerTradePercent => AgentPages.Within(bounds.RiskPerTradePercent),
+            AgentField.MinRewardToRisk => AgentPages.Within(bounds.MinRewardToRisk),
+            AgentField.LeverageCap => AgentPages.Within(bounds.LeverageCap),
+            AgentField.LiquidationBuffer => AgentPages.Within(bounds.LiquidationBuffer),
+            AgentField.DailyLossPercent => AgentPages.Within(bounds.DailyLossPercent),
+            AgentField.DrawdownPercent => AgentPages.Within(bounds.DrawdownPercent),
+            AgentField.MaxEntryDistancePercent => AgentPages.Within(bounds.MaxEntryDistancePercent),
+            _ => throw new ArgumentOutOfRangeException(nameof(field), field, "The setting has no bounds."),
+        };
     }
 
     /// <summary>The model that a role has as it is stored, which a new agent has none of.</summary>
     private Guid? StoredModelOf(Role role) => _agent?.Roles.FirstOrDefault(given => given.Role == role)?.ModelId;
 
     /// <summary>
-    /// The roles that are recommended another model than they have, each with that model
-    /// (FR-TEAM-4): its strongest candidate, when it scores above the model that the role has.
+    /// The roles that are recommended another model than they have, each with that model, in
+    /// the order of the roles (FR-TEAM-4): its strongest candidate, when it scores above the
+    /// model that the role has. The rule is the one that applies a recommended team elsewhere.
     /// </summary>
     private IReadOnlyList<(Role Role, ScoredModel Model)> Recommended()
     {
@@ -831,16 +1304,9 @@
             return [];
         }
 
-        var recommended = new List<(Role, ScoredModel)>();
-        foreach (var role in AgentRoleRules.All)
-        {
-            if (recommendations.RecommendedFor(role, StoredModelOf(role)) is { } model)
-            {
-                recommended.Add((role, model));
-            }
-        }
+        var team = recommendations.RecommendedTeam(_agent?.Roles ?? []);
 
-        return recommended;
+        return [.. AgentRoleRules.All.Where(team.ContainsKey).Select(role => (role, team[role]))];
     }
 
     /// <summary>
@@ -858,11 +1324,14 @@
     private string? Problem(AgentField field) =>
         _problems.TryGetValue(field, out var problem) ? AgentPages.Says(field, problem, Trading.Aggressive) : null;
 
-    private string? Invalid(AgentField field) => _problems.ContainsKey(field) ? "true" : null;
+    private string? Invalid(AgentField field, bool locked = false) => !locked && _problems.ContainsKey(field) ? "true" : null;
 
     /// <summary>What a field is described by: what says why it was refused, where it was, and then its hint.</summary>
-    private string? Described(AgentField field, string id) =>
-        PageFields.DescribedBy(PageFields.ErrorOf(id, _problems.ContainsKey(field)), id + "-hint");
+    private string? Described(AgentField field, string id, bool locked = false) =>
+        PageFields.DescribedBy(PageFields.ErrorOf(id, !locked && _problems.ContainsKey(field)), id + "-hint");
+
+    // What a button says of itself to a screen reader, and to the stylesheet: whether it is the one that is chosen.
+    private static string Pressed(bool chosen) => chosen ? "true" : "false";
 
     // The fields of the form in its order, each with the id of its control.
     private static readonly (AgentField Field, string Id, bool OfStructure)[] FieldIds =
@@ -884,24 +1353,37 @@
     /// <summary>
     /// The id of the control that has the focus when the page opens (NFR-USA-1), or nothing, and
     /// the heading of the page or what it says above the form has it. After a button that shows
-    /// something and stores nothing, it is the choice that the button filled anew, so the
-    /// keyboard is where the form was left and not at its top. After a form that was refused,
-    /// it is the first field that was refused, in the order of the form. A form that is asked
-    /// about once more says so in a part that takes the focus itself.
+    /// something and stores nothing, it is the button that was pressed, or the choice that it
+    /// filled anew, so the keyboard is where the form was left and not at its top. After a form
+    /// that was refused, it is the first field that was refused, in the order of the form: the
+    /// roles stand between the timeframe and the capital. A form that is asked about once more
+    /// says so in a part that takes the focus itself. Where the scripts of the page run, a
+    /// button that stores nothing is answered into the page as it stands, and the focus stays
+    /// where it is.
     /// </summary>
     private string? FocusOnOpen
     {
         get
         {
-            var firstModel = $"agent-{AgentPages.IdOf(AgentRoleRules.All.First())}-model";
-
             switch (Show)
             {
-                case AgentPages.ShowSymbols:
-                    return "agent-symbol";
+                case AgentPages.ShowMode:
+                    return "agent-mode";
 
-                case AgentPages.ShowModels or AgentPages.ShowCandidates:
-                    return firstModel;
+                case AgentPages.ShowModels:
+                    return $"agent-{AgentPages.IdOf(AgentRoleRules.All.First())}-model";
+
+                case AgentPages.ShowSizing:
+                    return "agent-sizing-show";
+
+                case not null when _structureCanChange && AgentRules.MarketNamed(Show) is not null:
+                    return "agent-market";
+
+                case not null when _structureCanChange && Timeframes.WithCode(Show) is not null:
+                    return "agent-timeframe";
+
+                case not null:
+                    return null;
             }
 
             if (_notSaved is not null || _confirmLive)
@@ -909,15 +1391,22 @@
                 return null;
             }
 
+            var ofRole = AgentRoleRules.All.Where(_roleProblems.ContainsKey).Select(role => $"agent-{AgentPages.IdOf(role)}-model").FirstOrDefault();
+
             foreach (var (setting, id, ofStructure) in FieldIds)
             {
+                if (setting == AgentField.AllocatedCapital && ofRole is not null)
+                {
+                    return ofRole;
+                }
+
                 if (_problems.ContainsKey(setting) && (_structureCanChange || !ofStructure))
                 {
                     return id;
                 }
             }
 
-            return AgentRoleRules.All.Where(_roleProblems.ContainsKey).Select(role => $"agent-{AgentPages.IdOf(role)}-model").FirstOrDefault();
+            return ofRole;
         }
     }
 
@@ -1044,16 +1533,17 @@
     /// <summary>
     /// What the form warns of for the providers that it holds for the roles now (FR-TEAM-5): a
     /// provider that holds more than one role, and the Strategist and the Risk Manager on the
-    /// same one.
+    /// same one. The first is said as something to know, and the second as something to look
+    /// at, as the reference design has them.
     /// </summary>
-    private IReadOnlyList<string> Warnings() => WarningsOf(ProvidersHeld());
+    private IReadOnlyList<(string Says, bool Warns)> Warnings() => WarningsOf(ProvidersHeld());
 
     /// <summary>
     /// What the form warns of for the team that the button of the recommended team would save
     /// (FR-TEAM-5): the providers that the form holds, with the provider of the recommended model
     /// in each role that has one. Strength may give two roles to one provider.
     /// </summary>
-    private IReadOnlyList<string> RecommendedWarnings()
+    private IReadOnlyList<(string Says, bool Warns)> RecommendedWarnings()
     {
         var providers = ProvidersHeld();
         foreach (var (role, model) in Recommended())
@@ -1079,23 +1569,29 @@
         return providers;
     }
 
-    private IReadOnlyList<string> WarningsOf(Dictionary<Role, AiProviderCode> providers)
+    private IReadOnlyList<(string Says, bool Warns)> WarningsOf(Dictionary<Role, AiProviderCode> providers)
     {
         var warned = AgentRoleRules.WarningsOf(providers);
-        var warnings = new List<string>();
+        var warnings = new List<(string Says, bool Warns)>();
 
         if (warned.Reduced)
         {
-            warnings.Add(AgentPages.ReducedTeam([.. warned.Repeated.Select(NameOf)]));
+            warnings.Add((AgentPages.ReducedTeam([.. warned.Repeated.Select(NameOf)]), false));
         }
 
         if (warned.StrategistAndRiskManager is { } both)
         {
-            warnings.Add(AgentPages.SameProviderReviews(NameOf(both)));
+            warnings.Add((AgentPages.SameProviderReviews(NameOf(both)), true));
         }
 
         return warnings;
 
         string NameOf(AiProviderCode provider) => _choices.Of(provider)?.Name ?? provider.Value;
     }
+
+    /// <summary>
+    /// A slider of a risk setting: its lowest and its highest value, the step that it moves in,
+    /// and how the figure beside it is written: with how many places, and what after them.
+    /// </summary>
+    private sealed record Slider(decimal Lowest, decimal Highest, decimal Step, int Places, string After);
 }

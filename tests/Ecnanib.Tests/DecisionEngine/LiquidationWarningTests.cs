@@ -15,7 +15,8 @@ namespace Ecnanib.Tests.DecisionEngine;
 /// user when a position approaches liquidation. It never adds margin on its own (FR-BIN-F5). A
 /// position approaches liquidation when no more than a share of the way from its entry to the
 /// price that the exchange liquidates it at is left, which the configuration file says: a
-/// quarter, in the file of the tests. See "The margin of a position" in docs/orders.md.
+/// quarter, in the file of the tests. Each check stores that price with the position, and when
+/// it was read, for the screen of the agent. See "The margin of a position" in docs/orders.md.
 /// </summary>
 public class LiquidationWarningTests
 {
@@ -236,6 +237,60 @@ public class LiquidationWarningTests
     }
 
     [Fact]
+    public async Task The_price_that_the_exchange_liquidates_a_position_at_is_stored_with_when_it_was_read()
+    {
+        using var application = new OrdersApplication();
+        var providers = application.Application.Providers;
+        var (agent, opened) = await OpenAsync(application, GuardCases.OpenLongOnFutures);
+
+        // A position that was opened a moment ago says none: nothing has read its margin yet.
+        Assert.Equal((null, null), (opened.LiquidationPrice, opened.MarginReadAt));
+
+        // Each check stores what the exchange said, and when: far from the price, and near it.
+        var first = application.Clock.GetUtcNow();
+        providers.FuturesPosition = _ => HeldPositions.Long(mark: 60000m, liquidation: 50000m);
+        await application.WatchAsync();
+
+        Assert.Equal((50000m, first), await MarginOfAsync(application, agent));
+
+        // Its user took margin away at Binance: the next check says the new price, which the
+        // position approaches. What its user is told is the price that is stored.
+        var second = first.AddMinutes(4);
+        application.Clock.Set(second);
+        providers.FuturesPosition = _ => HeldPositions.Long(mark: 58400m, liquidation: 58000m);
+        await application.WatchAsync();
+
+        Assert.Equal((58000m, second), await MarginOfAsync(application, agent));
+        Assert.Contains("Binance liquidates it at 58000", Assert.Single(await application.NotificationsOfAsync(agent.UserId)).Content, StringComparison.Ordinal);
+
+        // A read that the exchange does not answer, and an account that does not hold the
+        // position as the records say, change nothing: what was last read stays, with its time.
+        foreach (var answer in new[] { ExchangeFuturesPosition.Without(ExchangeCallOutcome.TimedOut), StandInProviders.NoPosition, HeldPositions.Short(mark: 60000m) })
+        {
+            application.Clock.Set(application.Clock.GetUtcNow().AddMinutes(4));
+            providers.FuturesPosition = _ => answer;
+            await application.WatchAsync();
+
+            Assert.Equal((58000m, second), await MarginOfAsync(application, agent));
+        }
+
+        // An exchange that names no liquidation price says that there is none, as of then.
+        var last = application.Clock.GetUtcNow().AddMinutes(4);
+        application.Clock.Set(last);
+        providers.FuturesPosition = _ => HeldPositions.Long(mark: 60000m, liquidation: null);
+        await application.WatchAsync();
+
+        Assert.Equal((null, last), await MarginOfAsync(application, agent));
+
+        // Nothing else of the position was written for it.
+        var now = Assert.Single(await application.PositionsOfAsync(agent.Id));
+
+        Assert.Equal(
+            (opened.Quantity, opened.EntryPrice, opened.StopLoss, opened.TakeProfit, opened.Leverage, (DateTimeOffset?)null),
+            (now.Quantity, now.EntryPrice, now.StopLoss, now.TakeProfit, now.Leverage, now.ClosedAt));
+    }
+
+    [Fact]
     public async Task No_margin_is_added_to_a_position_that_approaches_liquidation_and_nothing_else_is_changed_at_the_exchange()
     {
         using var application = new OrdersApplication();
@@ -266,6 +321,14 @@ public class LiquidationWarningTests
             (position.Quantity, position.StopLoss, position.TakeProfit, (DateTimeOffset?)null),
             (now.Quantity, now.StopLoss, now.TakeProfit, now.ClosedAt));
         Assert.Equal(AgentState.Running, (await application.AgentAsync(agent.Id)).State);
+    }
+
+    /// <summary>What the open position of an agent says of its margin, as it is stored: the price that it is liquidated at, and when that was read.</summary>
+    private static async Task<(decimal? LiquidationPrice, DateTimeOffset? ReadAt)> MarginOfAsync(OrdersApplication application, Agent agent)
+    {
+        var position = Assert.Single(await application.PositionsOfAsync(agent.Id));
+
+        return (position.LiquidationPrice, position.MarginReadAt);
     }
 
     /// <summary>Gives a new user an agent of the Futures market that opens a position, and gives both as they are stored.</summary>

@@ -84,6 +84,18 @@ public sealed record ProviderCatalog(
 /// Whether the configuration file says that the model can search live (FR-CYC-3). It says so of
 /// the model, and allows nothing: a model that cannot be selected may search live all the same.
 /// </param>
+/// <param name="FirstSeenAt">
+/// When the sync started that first found the model in the provider's list (FR-CAT-4). What
+/// reads the catalog always says it: it is the earliest time there is only in a model that was
+/// made without one, as a test makes it.
+/// </param>
+/// <param name="MissedSyncs">
+/// How many syncs in a row, up to the latest, the provider's list lacked the model: 0 for a
+/// model that the latest sync found. A model is marked unavailable by it, once it has missed as
+/// many as <c>CatalogSync:MissedSyncsBeforeUnavailable</c> of the configuration file says
+/// (FR-CAT-5), and with the keys of users only once no key has listed it for long enough as
+/// well. It goes on counting after the model is marked.
+/// </param>
 public sealed record CatalogModel(
     Guid Id,
     AiProviderCode Provider,
@@ -98,4 +110,6 @@ public sealed record CatalogModel(
     AiModelStatus Status,
     DateTimeOffset LastSeenAt,
     bool Selectable,
-    bool LiveSearch);
+    bool LiveSearch,
+    DateTimeOffset FirstSeenAt = default,
+    int MissedSyncs = 0);

@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Ecnanib.Accounts;
 using Ecnanib.Agents;
+using Ecnanib.ExchangeGateway;
 using Ecnanib.Shared;
 using Ecnanib.Tests.Accounts;
 using Ecnanib.Tests.BackgroundWork;
@@ -53,27 +54,60 @@ public class AgentPageTests
         // The list is empty, says how many agents an account can have, and leads to the form.
         var empty = await client.PageAsync(AgentsPage);
 
-        Assert.Contains("Your agents</h1>", empty);
-        Assert.Contains("<p>You have no agent yet.</p>", empty);
-        Assert.Contains("<p>You have 0 of 7 agents.</p>", empty);
-        Assert.Contains("<a href=\"/agents/new\">Create an agent</a>", empty);
+        Assert.Contains("<h1>Agents</h1>", empty);
+        Assert.Contains("No agents yet. <a href=\"/agents/new\">Create one</a>.", empty);
+        Assert.Contains("Up to 7 agents per user.", empty);
+        Assert.Matches("(?s)<a class=\"btn btn-primary\" href=\"/agents/new\">.*?New agent</a>", empty);
 
         // The form starts from the defaults of the one profile, as the file has them, on the
         // Spot market, with the symbols that it has. The timeframe is for the user to choose.
         var form = await client.PageAsync(NewAgentPage);
+        var parts = AgentBrowser.Elements(form);
 
-        Assert.Contains("<h1>Create an agent</h1>", form);
+        Assert.Matches(DialogMarkup.Heading("New agent"), form);
+        Assert.Contains("One symbol, one market, one timeframe, and a team of four models.", form);
         Assert.Equal(
             ("1.5", "1.75", "4", "2.5", "5", "20", "0.8"),
             (ValueOf(form, "RiskPerTradePercent"), ValueOf(form, "MinRewardToRisk"), ValueOf(form, "LeverageCap"),
                 ValueOf(form, "LiquidationBuffer"), ValueOf(form, "DailyLossPercent"), ValueOf(form, "DrawdownPercent"),
                 ValueOf(form, "MaxEntryDistancePercent")));
         Assert.Equal(["BTCUSDT", "SOLUSDT"], AgentBrowser.SymbolsOfferedOn(form));
-        Assert.Contains("<option value=\"Spot\" selected>Spot</option>", form);
-        Assert.Contains("<option value selected>Choose a timeframe</option>", form);
-        Assert.Contains($"<p>Mode: {AgentBrowser.Badge(TradingMode.Demo)} The agent trades in Binance's test environment, with no real funds.</p>", AgentBrowser.Read(form));
-        Assert.Contains("<p>A new agent is in Demo. You can switch it to Live once it is created.</p>", form);
+
+        // Spot is the market that is pressed, and the form brings it. No timeframe is pressed,
+        // and the form brings none.
+        Assert.Equal(("Spot", "Spot"), (AgentBrowser.PressedOn(form, "agent-market"), ValueOf(form, "Market")));
+        Assert.Equal((null, null), (AgentBrowser.PressedOn(form, "agent-timeframe"), ValueOf(form, "Timeframe")));
+        Assert.Equal(["15m", "1H", "4H", "1D"], parts.QuerySelectorAll("#agent-timeframe button[name='Show']").Select(button => button.GetAttribute("value")));
+
+        // The badge of Demo is beside the heading. Of the two modes Demo is the one that is
+        // pressed, and Live cannot be: the form has no field for the mode (FR-AGT-7).
+        Assert.Matches(DialogMarkup.BadgeAfterHeading(AgentBrowser.Badge(TradingMode.Demo)), form);
+        Assert.Equal("New agents start in Demo. Live needs a Binance Live key and your confirmation.", parts.QuerySelector("#agent-mode-hint")!.TextContent);
+        Assert.Equal(
+            [("Demo", "true", false), ("Live", "false", true)],
+            parts.QuerySelectorAll("[aria-labelledby='agent-mode-label'] button")
+                .Select(mode => (mode.TextContent, mode.GetAttribute("aria-pressed"), mode.HasAttribute("disabled"))));
         Assert.DoesNotContain("name=\"Mode\"", form);
+        Assert.Empty(parts.QuerySelectorAll("main a[data-modal]"));
+
+        // Every risk setting is a slider within its hard bounds, with the figure that it is at
+        // beside it (FR-RSK-2). The slider of a factor, which has a floor only, reaches 10.
+        Assert.Equal(
+            [
+                ("RiskPerTradePercent", "0.25", "4", "0.05", "1.50%"),
+                ("MinRewardToRisk", "1.25", "10", "0.25", "1.75"),
+                ("LeverageCap", "2", "8", "1", "4x"),
+                ("LiquidationBuffer", "1.75", "10", "0.25", "2.50×"),
+                ("DailyLossPercent", "1", "12", "0.5", "5.0%"),
+                ("DrawdownPercent", "8", "40", "1", "20%"),
+                ("MaxEntryDistancePercent", "0.2", "2", "0.05", "0.80%"),
+            ],
+            parts.QuerySelectorAll("#agent-risk input[type='range']").Select(slider => (
+                slider.GetAttribute("name"),
+                slider.GetAttribute("min"),
+                slider.GetAttribute("max"),
+                slider.GetAttribute("step"),
+                parts.QuerySelector($"output[for='{slider.Id}']")!.TextContent)));
 
         // Every risk setting says what it is, with its bounds and its default (NFR-USA-2).
         Assert.Contains("From 0.25 to 4 percent. The default is 1.5.", form);
@@ -82,18 +116,25 @@ public class AgentPageTests
         Assert.Contains("1.75 or higher. The default is 2.5.", form);
 
         // What it is stands under its field, before the bounds, as the text classes say it.
-        Assert.All(
-            RiskSettings,
-            setting => Assert.Contains($"class=\"field-hint\">{AgentPages.Explain(setting)} ", AgentBrowser.Read(form)));
+        var hints = parts.QuerySelectorAll("#agent-risk .fld .hint").Select(hint => hint.TextContent).ToList();
+
+        Assert.All(RiskSettings, setting => Assert.Contains(hints, hint => hint.StartsWith($"{AgentPages.Explain(setting)} ", StringComparison.Ordinal)));
 
         // They are the settings of the one profile, and the form names it (FR-RSK-1).
         Assert.Contains("Every agent trades the one profile, Aggressive.", form);
+        Assert.Equal("Aggressive profile", parts.QuerySelector("#agent-risk")!.ParentElement!.QuerySelector(".panel-h .chip")!.TextContent);
+
+        // The capital names the asset that the symbol which is shown is priced in.
+        Assert.Equal("Allocated capital, USDT", parts.QuerySelector("label[for='agent-capital']")!.TextContent);
+
+        // With no timeframe and no capital there is nothing to size, and the form says what it takes.
+        Assert.Equal($"{AgentPages.SizingHeading} {AgentPages.SizingNeeds}", AgentBrowser.SizingOn(form));
 
         // The four roles of the team are named, each with what it does (FR-TEAM-1). What a role
         // is given is shown in AgentRoleTests.
-        Assert.All(
-            new[] { "Market Analyst", "Sentiment Analyst", "Strategist", "Risk Manager" },
-            role => Assert.Contains($"<h2>{role}</h2>", form));
+        Assert.Equal(
+            ["Market Analyst", "Sentiment Analyst", "Strategist", "Risk Manager"],
+            parts.QuerySelectorAll("#agent-team .trow b").Select(role => role.TextContent));
         Assert.Contains("Combines both reports, recalled lessons, and the current position into a trade plan.", form);
 
         clock.Set(Morning.AddMinutes(5));
@@ -111,16 +152,22 @@ public class AgentPageTests
             drawdown: "30",
             entryDistance: "1.2"));
 
-        // The answer is the list, with the agent on it: a draft, in Demo.
+        // The answer is the list, with the agent on it: a draft, in Demo. The list says once
+        // that the agent is stored.
         Assert.Equal(AgentsPage, path);
+        Assert.Contains("<b>Agent saved as a draft</b>", list);
+        Assert.Contains("<span>Start it when you are ready.</span>", list);
 
         var agent = Assert.Single(StoredAgent.All(application.Database));
 
-        Assert.Contains($"<th scope=\"row\"><a href=\"/agents/{agent.Id}\">Swing on Bitcoin</a></th>", list);
+        // Its name leads to its screen, with the badge of its mode beside it, and "Edit" to its settings.
+        Assert.Contains(
+            $"<th scope=\"row\"><a class=\"fw-5\" href=\"/agents/{agent.Id}/state\">Swing on Bitcoin</a> {AgentBrowser.Badge(TradingMode.Demo)}</th>", list);
+        Assert.Contains($"<a class=\"btn btn-sm\" href=\"/agents/{agent.Id}\" aria-label=\"Edit Swing on Bitcoin\">Edit</a>", list);
         Assert.All(
-            new[] { $"<td>{AgentBrowser.Badge(TradingMode.Demo)}</td>", "<td>Futures</td>", "<td><code>BTCUSDT</code></td>", "<td>4H</td>", "<td>2500.5 USDT</td>", "<td>Draft</td>" },
+            new[] { "<td>BTCUSDT, Futures</td>", "<td>4H</td>", ">$<data class=\"figure\" value=\"2500.50\">2,500.50</data></td>", "<i></i>Draft</span>" },
             cell => Assert.Contains(cell, list));
-        Assert.Contains("<p>You have 1 of 7 agents.</p>", list);
+        Assert.Contains("Up to 7 agents per user.", list);
 
         // The row holds what was entered, with the name trimmed, and belongs to who is signed in.
         Assert.Equal(
@@ -183,17 +230,38 @@ public class AgentPageTests
             [.. AgentBrowser.Entry(name: "Typed so far", market: "Futures", symbol: "SOLUSDT", timeframe: "15m"), ("Show", "symbols")]);
 
         Assert.Equal(NewAgentPage, path);
-        Assert.Contains(">Symbol on Futures</label>", shown);
+        Assert.Contains("The symbols that Futures has. An agent trades one symbol.", shown);
         Assert.Equal("Typed so far", ValueOf(shown, "Name"));
-        Assert.Contains("<option value=\"Futures\" selected>Futures</option>", shown);
-        Assert.Contains("<option value=\"15m\" selected>", shown);
+        Assert.Equal(("Futures", "Futures"), (AgentBrowser.PressedOn(shown, "agent-market"), ValueOf(shown, "Market")));
+        Assert.Equal(("15m", "15m"), (AgentBrowser.PressedOn(shown, "agent-timeframe"), ValueOf(shown, "Timeframe")));
         Assert.DoesNotContain("class=\"field-error\"", shown);
         Assert.Empty(StoredAgent.All(application.Database));
 
         // The exchange has ETHUSDT on both markets, and the file does not list it: it is not
-        // offered. Each symbol says what it is priced in.
+        // offered. The capital says what the symbol that is shown is priced in.
         Assert.Equal(["BTCUSDT"], AgentBrowser.SymbolsOfferedOn(shown));
-        Assert.Contains("BTCUSDT, priced in USDT</option>", shown);
+        Assert.Equal("Allocated capital, USDT", AgentBrowser.Elements(shown).QuerySelector("label[for='agent-capital']")!.TextContent);
+
+        // The button of a market names the market that it chooses, and stores nothing either: a
+        // form that holds Spot and is sent by the button of Futures comes back with Futures,
+        // and with the symbols of Futures. So does the button of a timeframe.
+        var (_, chosen) = await client.SubmitAsync(
+            NewAgentPage,
+            AgentBrowser.SaveForm,
+            [.. AgentBrowser.Entry(name: "Typed so far", market: "Spot", symbol: "SOLUSDT", timeframe: "15m"), ("Show", "Futures")]);
+
+        Assert.Equal(("Futures", "Futures", "15m"), (AgentBrowser.PressedOn(chosen, "agent-market"), ValueOf(chosen, "Market"), ValueOf(chosen, "Timeframe")));
+        Assert.Equal(["BTCUSDT"], AgentBrowser.SymbolsOfferedOn(chosen));
+        Assert.Equal("Typed so far", ValueOf(chosen, "Name"));
+
+        var (_, onFourHours) = await client.SubmitAsync(
+            NewAgentPage,
+            AgentBrowser.SaveForm,
+            [.. AgentBrowser.Entry(name: "Typed so far", market: "Spot", symbol: "SOLUSDT", timeframe: "15m"), ("Show", "4H")]);
+
+        Assert.Equal(("Spot", "4H", "4H"), (AgentBrowser.PressedOn(onFourHours, "agent-market"), AgentBrowser.PressedOn(onFourHours, "agent-timeframe"), ValueOf(onFourHours, "Timeframe")));
+        Assert.Equal(["BTCUSDT", "SOLUSDT"], AgentBrowser.SymbolsOfferedOn(onFourHours));
+        Assert.Empty(StoredAgent.All(application.Database));
 
         // A symbol that the chosen market lacks is refused on the server, whatever the form offered.
         var (refusedAt, refused) = await client.CreateAgentAsync(AgentBrowser.Entry(market: "Futures", symbol: "SOLUSDT"));
@@ -364,31 +432,31 @@ public class AgentPageTests
         await client.SignInAsync(Ada);
 
         // The form says both in plain language, and that they cannot be changed (NFR-USA-2).
-        var form = AgentBrowser.Read(await client.PageAsync(NewAgentPage));
+        var form = AgentBrowser.Elements(await client.PageAsync(NewAgentPage));
+        var said = form.QuerySelectorAll("#agent-risk-explained p, #agent-risk-explained li").Select(part => part.TextContent).ToList();
 
-        Assert.Contains("<p>Two more limits are fixed. They are the same for every agent, and cannot be changed:</p>", form);
-        Assert.Contains("<li>On Spot, a position is worth at most 100 percent of the agent's equity.</li>", form);
-        Assert.Contains("<li>An agent has no more than 1 position open at a time.</li>", form);
+        Assert.Contains("Two more limits are fixed. They are the same for every agent, and cannot be changed:", said);
+        Assert.Contains("On Spot, a position is worth at most 100 percent of the agent's equity.", said);
+        Assert.Contains("An agent has no more than 1 position open at a time.", said);
 
         // And the stale limit, which goes by the timeframe and is of the configuration file
         // (FR-CYC-9): what it is, what a decision past it still does, and the limit of each.
         Assert.Contains(
-            "<p>One more limit goes by the timeframe, and cannot be changed either: the stale limit. A decision that the team " +
+            "One more limit goes by the timeframe, and cannot be changed either: the stale limit. A decision that the team " +
             "completes later than this after its candle closed opens no position, and can still close one or tighten its " +
-            "protection: 100 seconds on 15m, 200 seconds on 1H, 400 seconds on 4H, and 800 seconds on 1D.</p>",
-            form);
+            "protection: 100 seconds on 15m, 200 seconds on 1H, 400 seconds on 4H, and 800 seconds on 1D.",
+            said);
 
-        // The risk settings have a field for each of the seven that are an agent's, in the
-        // order of the specification, and for nothing else: neither of the two is asked for.
-        var settings = Regex.Match(form, "<legend>Risk settings</legend>.*?</fieldset>", RegexOptions.Singleline);
-
-        Assert.True(settings.Success, $"The page has no risk settings:{Environment.NewLine}{form}");
+        // The risk settings have a slider for each of the seven that are an agent's, in the
+        // order of the specification. Beside them the part holds the capital, and a field for
+        // nothing else: neither of the two is asked for.
         Assert.Equal(
             [
-                "RiskPerTradePercent", "MinRewardToRisk", "LeverageCap", "LiquidationBuffer", "DailyLossPercent", "DrawdownPercent",
-                "MaxEntryDistancePercent",
+                "AllocatedCapital", "RiskPerTradePercent", "MinRewardToRisk", "LeverageCap", "LiquidationBuffer", "DailyLossPercent",
+                "DrawdownPercent", "MaxEntryDistancePercent",
             ],
-            Regex.Matches(settings.Value, " name=\"([^\"]+)\"").Select(field => field.Groups[1].Value));
+            form.QuerySelectorAll("#agent-risk input").Select(field => field.GetAttribute("name")));
+        Assert.Equal(7, form.QuerySelectorAll("#agent-risk input[type='range']").Length);
 
         // A form that brings them all the same stores what a form without them stores.
         Assert.Equal(AgentsPage, (await client.CreateAgentAsync(AgentBrowser.Entry(name: "As offered"))).Path);
@@ -544,13 +612,16 @@ public class AgentPageTests
         // The page of the agent holds what is stored, and offers the symbols of its market.
         var editor = await client.PageAsync(AgentBrowser.AgentPage(agent.Id));
 
-        Assert.Contains("<h1>Settings of the agent Swing</h1>", editor);
+        Assert.Matches(DialogMarkup.Heading("Edit Swing"), editor);
         Assert.Equal(("Swing", "1000", "1.5", "4"), (ValueOf(editor, "Name"), ValueOf(editor, "AllocatedCapital"), ValueOf(editor, "RiskPerTradePercent"), ValueOf(editor, "LeverageCap")));
         Assert.Equal(("1.75", "2.5"), (ValueOf(editor, "MinRewardToRisk"), ValueOf(editor, "LiquidationBuffer")));
-        Assert.Contains("<option value=\"Spot\" selected>Spot</option>", editor);
+        Assert.Equal(("Spot", "1H"), (AgentBrowser.PressedOn(editor, "agent-market"), AgentBrowser.PressedOn(editor, "agent-timeframe")));
         Assert.Contains("<option value=\"SOLUSDT\" selected>", editor);
-        Assert.Contains("<option value=\"1H\" selected>", editor);
-        Assert.Contains("<button type=\"submit\">Save the agent</button>", editor);
+        Assert.Matches(DialogMarkup.Button("Save changes"), editor);
+
+        // The page leads back to the list, and to the screen of the agent, where it is left without saving.
+        Assert.Matches(DialogMarkup.Link(AgentsPage, "Agents"), editor);
+        Assert.Matches(DialogMarkup.Link(AgentBrowser.AgentStatePage(agent.Id), "Cancel"), editor);
 
         // A draft is changed in everything: its market, its symbol, and its timeframe as well.
         clock.Set(Morning.AddMinutes(20));
@@ -569,7 +640,8 @@ public class AgentPageTests
             entryDistance: "0.2"));
 
         Assert.Equal(AgentsPage, path);
-        Assert.Contains($"<a href=\"/agents/{agent.Id}\">Position</a>", list);
+        Assert.Contains($"<a class=\"fw-5\" href=\"/agents/{agent.Id}/state\">Position</a>", list);
+        Assert.Contains("<b>Changes saved</b>", list);
 
         // The same row, with the new settings. It is the agent it was: a draft in Demo, created when it was.
         Assert.Equal(
@@ -608,17 +680,26 @@ public class AgentPageTests
         var id = await application.GiveAgentAsync(user.Id, Morning, name: "Active", state: state);
         var stored = Row(application, id);
 
-        // The page shows the three as they are, says why, and offers no choice of them.
+        // The page shows the three as they are, says why, and offers no choice of them: no
+        // button of a market or of a timeframe can be pressed, and the symbol cannot be chosen.
+        // The form still brings them as they are stored.
         var editor = await client.PageAsync(AgentBrowser.AgentPage(id));
+        var parts = AgentBrowser.Elements(editor);
 
-        Assert.Contains("<p>Market: <strong>Spot</strong>. Symbol: <strong>BTCUSDT</strong>. Timeframe: <strong>1H</strong>.</p>", editor);
-        Assert.Contains($"<p role=\"note\">{AgentPages.StructureLocked}</p>", editor);
-        Assert.All(
-            new[] { "agent-market", "agent-symbol", "agent-timeframe" },
-            choice => Assert.DoesNotContain($"<select id=\"{choice}\"", editor));
+        Assert.Equal(("Spot", "1H"), (AgentBrowser.PressedOn(editor, "agent-market"), AgentBrowser.PressedOn(editor, "agent-timeframe")));
+        Assert.All(parts.QuerySelectorAll("#agent-market button, #agent-timeframe button"), button => Assert.True(button.HasAttribute("disabled")));
+        Assert.True(parts.QuerySelector("select#agent-symbol")!.HasAttribute("disabled"));
+        Assert.Equal(["BTCUSDT"], AgentBrowser.SymbolsOfferedOn(editor));
+        Assert.Equal(("Spot", "BTCUSDT", "1H"), (ValueOf(editor, "Market"), ValueOf(editor, "Symbol"), ValueOf(editor, "Timeframe")));
+        Assert.Contains(AgentPages.StructureLocked, parts.QuerySelector("#agent-locked")!.TextContent);
+        Assert.Equal("Stop the agent to change mode, market, symbol, or timeframe", parts.QuerySelector(".panel-h .chip.warn")!.TextContent.Trim());
+
+        // Neither can its mode be switched: neither of the two leads to a page that switches it.
+        Assert.DoesNotContain($"href=\"{AgentBrowser.SwitchToLivePage(id)}\"", editor);
+        Assert.Contains(AgentPages.ModeLocked, parts.QuerySelector("#agent-mode-hint")!.TextContent);
 
         // The models of its roles are offered all the same: they change in any state (FR-AGT-8).
-        Assert.Contains("<select id=\"agent-strategist-model\"", editor);
+        Assert.False(parts.QuerySelector("select#agent-strategist-model")!.HasAttribute("disabled"));
 
         // A form that brings another market, symbol, or timeframe all the same is refused on
         // the server, each of them, and nothing of it is stored, the rest of the form included.
@@ -670,8 +751,15 @@ public class AgentPageTests
         Assert.Contains($"Nothing was saved. {AgentPages.StructureLocked}", answer);
         Assert.Equal(stored, Row(application, holding));
 
+        // It is stopped already, so the page says what to do first in other words.
+        Assert.Contains(
+            "Close its position and orders to change mode, market, symbol, or timeframe",
+            await client.PageAsync(AgentBrowser.AgentPage(holding)));
+
         // The stopped agent that has none is changed like a draft.
-        Assert.Contains("<select id=\"agent-market\"", await client.PageAsync(AgentBrowser.AgentPage(flat)));
+        Assert.All(
+            AgentBrowser.Elements(await client.PageAsync(AgentBrowser.AgentPage(flat))).QuerySelectorAll("#agent-market button, #agent-timeframe button"),
+            button => Assert.False(button.HasAttribute("disabled")));
         Assert.Equal(
             AgentsPage,
             (await client.SaveAgentAsync(flat, AgentBrowser.Entry(name: "Closed", market: "Futures", symbol: "BTCUSDT", timeframe: "15m"))).Path);
@@ -694,7 +782,7 @@ public class AgentPageTests
         var swing = Assert.Single(StoredAgent.All(application.Database));
 
         // The list has a button for each agent, named after it.
-        Assert.Contains("<button type=\"submit\">Copy Swing</button>", await client.PageAsync(AgentsPage));
+        Assert.Contains("<button class=\"btn btn-sm btn-ghost\" type=\"submit\" aria-label=\"Clone Swing\">Clone</button>", await client.PageAsync(AgentsPage));
 
         // The answer is the page of the copy, where it is given a name of its own.
         clock.Set(Morning.AddMinutes(10));
@@ -703,7 +791,7 @@ public class AgentPageTests
         var copy = StoredAgent.Named(application.Database, "Copy of Swing");
 
         Assert.Equal(AgentBrowser.AgentPage(copy.Id), path);
-        Assert.Contains("<h1>Settings of the agent Copy of Swing</h1>", editor);
+        Assert.Matches(DialogMarkup.Heading("Edit Copy of Swing"), editor);
 
         // It has the settings of the agent, and is an agent of its own: created now.
         Assert.Equal(
@@ -760,14 +848,15 @@ public class AgentPageTests
         var (_, list) = await client.CreateAgentAsync(AgentBrowser.Entry(name: "Second"));
 
         // The list says that the account is full, and no longer leads to the form.
-        Assert.Contains("<p>You have 2 of 2 agents.</p>", list);
-        Assert.Contains($"<p role=\"status\">{limit}</p>", list);
-        Assert.DoesNotContain("Create an agent", list);
+        Assert.Contains("Up to 2 agents per user.", list);
+        Assert.Matches($"(?s)<div class=\"note mb-12\" role=\"status\">.*?<span>{Regex.Escape(limit)}</span></div>", list);
+        Assert.DoesNotContain("New agent", list);
+        Assert.DoesNotContain("href=\"/agents/new\"", list);
 
         // The page of the form says the same, and has no form.
         var page = await client.PageAsync(NewAgentPage);
 
-        Assert.Contains($"<p role=\"status\">{limit}</p>", page);
+        Assert.Matches($"(?s)<div class=\"note\" role=\"status\">.*?<span>{Regex.Escape(limit)}</span></div>", page);
         Assert.DoesNotContain("name=\"Name\"", page);
 
         // A form that is posted all the same creates nothing, whatever it brings.
@@ -785,7 +874,7 @@ public class AgentPageTests
         var (copiedAt, notCopied) = await client.CloneAgentAsync(first.Id);
 
         Assert.Equal(AgentsPage, copiedAt);
-        Assert.Contains($"<p class=\"form-error\" role=\"alert\">{limit}</p>", notCopied);
+        Assert.Contains($"<p class=\"form-error mb-12\" role=\"alert\">{limit}</p>", notCopied);
         Assert.Equal(["First", "Second"], StoredAgent.Of(application.Database, user.Id).Select(agent => agent.Name));
 
         // The limit is on what a user has: once an agent is deleted, another is created.
@@ -807,13 +896,14 @@ public class AgentPageTests
         await client.SignInAsync(Ada);
         var list = await client.PageAsync(AgentsPage);
 
-        Assert.Contains($"<p role=\"status\">{AgentPages.VerifyFirst}</p>", list);
-        Assert.DoesNotContain("Create an agent", list);
+        Assert.Matches($"(?s)<div class=\"note mb-12\" role=\"status\">.*?<span>{Regex.Escape(AgentPages.VerifyFirst)}</span></div>", list);
+        Assert.DoesNotContain("New agent", list);
+        Assert.DoesNotContain("href=\"/agents/new\"", list);
 
         // The page of the form says the same, and has no form.
         var page = await client.PageAsync(NewAgentPage);
 
-        Assert.Contains($"<p role=\"status\">{AgentPages.VerifyFirst}</p>", page);
+        Assert.Matches($"(?s)<div class=\"note\" role=\"status\">.*?<span>{Regex.Escape(AgentPages.VerifyFirst)}</span></div>", page);
         Assert.DoesNotContain("name=\"Name\"", page);
 
         // The form is posted all the same, as something that is not a page of the application
@@ -836,7 +926,7 @@ public class AgentPageTests
     [Fact]
     public async Task A_user_deletes_an_agent_for_good()
     {
-        const string button = "<button type=\"submit\">Delete the agent</button>";
+        const string button = "<button class=\"btn btn-danger\" type=\"submit\">Delete the agent</button>";
 
         var exposure = new StandInExposure();
         using var application = AgentsApplication.With(new StandInMarketData(), new TestClock(Morning), exposure);
@@ -848,15 +938,17 @@ public class AgentPageTests
         var swing = StoredAgent.Named(application.Database, "Swing");
 
         // The list leads to a page that asks once more, and offers to keep the agent.
-        Assert.Contains($"<a href=\"/agents/{swing.Id}/delete\">Delete Swing</a>", await client.PageAsync(AgentsPage));
+        Assert.Contains(
+            $"<a class=\"btn btn-sm btn-ghost btn-danger\" href=\"/agents/{swing.Id}/delete\" data-modal aria-label=\"Delete Swing\">Delete</a>",
+            await client.PageAsync(AgentsPage));
 
         var (address, page) = await client.OpenAsync(AgentBrowser.DeleteAgentPage(swing.Id));
 
         Assert.Equal(AgentBrowser.DeleteAgentPage(swing.Id), address);
-        Assert.Contains("<h1>Delete the agent Swing</h1>", page);
+        Assert.Contains("<h1 class=\"modal-h\" id=\"modal-h\">Delete the agent Swing</h1>", page);
         Assert.Contains("at once and for good", page);
         Assert.Contains(button, page);
-        Assert.Contains("<a href=\"/agents\">Keep the agent</a>", page);
+        Assert.Contains("<a class=\"btn\" href=\"/agents\" data-close>Keep the agent</a>", page);
         Assert.Equal(2, StoredAgent.All(application.Database).Count);
 
         // The button deletes the agent, and no other. The answer is the list.
@@ -938,8 +1030,8 @@ public class AgentPageTests
 
         var list = await client.PageAsync(AgentsPage);
 
-        Assert.Contains("<p>You have no agent yet.</p>", list);
-        Assert.Contains("<p>You have 0 of 7 agents.</p>", list);
+        Assert.Contains("No agents yet.", list);
+        Assert.Contains("Up to 7 agents per user.", list);
         Assert.DoesNotContain("Grace", AgentBrowser.Read(list));
 
         // The pages of an agent of Grace are not found for her, as those of an agent that does
@@ -1264,8 +1356,8 @@ public class AgentPageTests
     [Fact]
     public async Task The_bar_at_the_top_leads_a_signed_in_user_to_their_agents()
     {
-        // The layout marks its elements for its own styles, so the link carries more than its address.
-        const string link = "<a href=\"/agents\"[^>]*>Agents</a>";
+        // The link of the bar holds its mark, its name, and how many agents its user has.
+        const string link = "(?s)<header.*?<a [^>]*href=\"/agents\"[^>]*>.*?Agents.*?</a>.*?</header>";
 
         using var application = AgentsApplication.With(new StandInMarketData());
         using var client = application.CreateClient();
@@ -1378,6 +1470,289 @@ public class AgentPageTests
         Assert.Null(StoredUser.Of(application.Database, Ada));
         Assert.Empty(StoredAgent.All(application.Database));
     }
+
+    [Fact]
+    public async Task The_form_says_what_the_Risk_Guard_would_size_for_the_settings_that_it_holds()
+    {
+        // The exchange says a price of 60000, and closed candles that each span 400: so the
+        // example stop-loss is 1.5 times 400 below the price, at 59400, which is 1 percent.
+        var market = new StandInMarketData { Price = 60000m, Candles = (_, _, _, _) => Even(price: 60000m, range: 400m) };
+        using var application = AgentsApplication.With(market, new TestClock(Morning));
+        using var client = application.CreateClient();
+        await application.RegisterVerifiedAsync(Ada);
+        await client.SignInAsync(Ada);
+
+        Task<string> ShownAsync(params (string Name, string Value)[] entry) => SizedAsync(client, entry);
+
+        // On Futures, 1.5 percent of 10000 is 150, and 150 over 600 is 0.25, worth 15000: that
+        // takes a leverage of 2. The note says the example, what the position is worth, and
+        // what is lost at the stop-loss, and that the size is the Risk Guard's own (FR-RSK-5).
+        var onFutures = AgentBrowser.SizingOn(await ShownAsync(
+            AgentBrowser.Entry(market: "Futures", symbol: "BTCUSDT", timeframe: "1H", capital: "10000", riskPerTrade: "1.5", leverageCap: "4")));
+
+        Assert.Equal(
+            "What the Risk Guard would size. With an example 1H stop of 1.00% on BTCUSDT, 1.5 times the average true range of " +
+            "14 candles below the last price of $60,000.00, a full-risk plan becomes a $15,000.00 position at 2x leverage. " +
+            "A stop-out costs about $150.00. The Risk Guard computed this size itself, as it sizes an order: no model chooses " +
+            "a quantity or a leverage. The stop-loss is an example, and the plan of a cycle names its own.",
+            onFutures);
+
+        // It asked for what a cycle of the agent would be handed: the closed candles of its own
+        // timeframe, on its market, in the environment that a new agent trades in.
+        Assert.Equal([(Market.Futures, TradingMode.Demo, "BTCUSDT", CandleInterval.OneHour)], market.AskedCandles);
+
+        // On Spot the equity buys 0.166, worth 9960: the note says that less is lost than the
+        // risk per trade, and that the equity capped the position. It names no leverage.
+        var onSpot = AgentBrowser.SizingOn(await ShownAsync(
+            AgentBrowser.Entry(market: "Spot", symbol: "BTCUSDT", timeframe: "4H", capital: "10000", riskPerTrade: "1.5")));
+
+        Assert.Contains(
+            "With an example 4H stop of 1.00% on BTCUSDT, 1.5 times the average true range of 14 candles below the last price of " +
+            "$60,000.00, a full-risk plan becomes a $9,960.00 position. A stop-out costs about $99.60, less than the 1.5% target " +
+            "because the position is capped by the agent's equity.",
+            onSpot);
+        Assert.DoesNotContain("leverage.", onSpot[..onSpot.IndexOf("The Risk Guard computed", StringComparison.Ordinal)]);
+
+        // On Futures, 4 percent would buy 0.666, worth 39960, and twice the equity buys 0.333:
+        // the leverage cap capped the position.
+        Assert.Contains(
+            "a full-risk plan becomes a $19,980.00 position at 2x leverage. A stop-out costs about $199.80, less than the 4% " +
+            "target because the position is capped by the leverage cap.",
+            AgentBrowser.SizingOn(await ShownAsync(
+                AgentBrowser.Entry(market: "Futures", symbol: "BTCUSDT", timeframe: "1H", capital: "10000", riskPerTrade: "4", leverageCap: "2"))));
+
+        // A capital of 10 comes to less than one step of the symbol. The note says so as a
+        // warning: the Risk Guard rejects such an entry, and raises no quantity to a minimum.
+        var tooSmall = await ShownAsync(AgentBrowser.Entry(market: "Spot", symbol: "BTCUSDT", timeframe: "1H", capital: "10"));
+
+        Assert.Contains(
+            "a full-risk plan comes to no quantity at all: less than the smallest order that Binance takes in BTCUSDT. The Risk " +
+            "Guard rejects such an entry, and never raises a quantity to a minimum.",
+            AgentBrowser.SizingOn(tooSmall));
+        Assert.NotNull(AgentBrowser.Elements(tooSmall).QuerySelector("#agent-sizing.note.warn[role='status']"));
+
+        // Nothing is sized for settings that would not be stored, and nothing is asked for them:
+        // a risk per trade outside its bounds, a capital that is no number, and no timeframe.
+        var asked = market.AskedCandles.Count;
+
+        foreach (var entry in new[]
+        {
+            AgentBrowser.Entry(timeframe: "1H", capital: "10000", riskPerTrade: "9"),
+            AgentBrowser.Entry(timeframe: "1H", capital: "a lot"),
+            AgentBrowser.Entry(timeframe: "", capital: "10000"),
+        })
+        {
+            Assert.Equal($"{AgentPages.SizingHeading} {AgentPages.SizingNeeds}", AgentBrowser.SizingOn(await ShownAsync(entry)));
+        }
+
+        Assert.Equal(asked, market.AskedCandles.Count);
+
+        // Where the exchange gives no market data, the note says that, and no figure.
+        market.Price = null;
+
+        var without = AgentBrowser.SizingOn(await ShownAsync(AgentBrowser.Entry(timeframe: "1H", capital: "10000")));
+
+        Assert.Equal(
+            "What the Risk Guard would size. Binance gave no market data for BTCUSDT on 1H candles just now, so there is no " +
+            "example to size, and nothing is estimated. Try again in a moment.",
+            without);
+        Assert.DoesNotContain("$", without);
+
+        // The form of an agent that is stored says it for what the agent has, as it opens.
+        market.Price = 60000m;
+
+        Assert.Equal(AgentsPage, (await client.CreateAgentAsync(AgentBrowser.Entry(market: "Futures", timeframe: "1H", capital: "10000"))).Path);
+
+        var agent = Assert.Single(StoredAgent.All(application.Database));
+
+        Assert.Contains(
+            "a full-risk plan becomes a $15,000.00 position at 2x leverage.",
+            AgentBrowser.SizingOn(await client.PageAsync(AgentBrowser.AgentPage(agent.Id))));
+
+        // Showing a size stored nothing, and led to no check, no cycle, and no order.
+        Assert.All(
+            new[] { "risk_checks", "decision_cycles", "orders", "positions" },
+            table => Assert.Equal(0, application.Database.Scalar<long>($"SELECT count(*) FROM {table}")));
+    }
+
+    [Theory]
+    [InlineData("?market=Futures&symbol=BTCUSDT", "Futures", "BTCUSDT")]
+    [InlineData("?market=Spot&symbol=SOLUSDT", "Spot", "SOLUSDT")]
+    [InlineData("?market=futures&symbol=BTCUSDT", "Futures", "BTCUSDT")]
+    [InlineData("?market=Futures&symbol=SOLUSDT", "Spot", "BTCUSDT")]
+    [InlineData("?market=Margin&symbol=BTCUSDT", "Spot", "BTCUSDT")]
+    [InlineData("?market=Futures&symbol=DOGEUSDT", "Spot", "BTCUSDT")]
+    [InlineData("?market=Futures", "Spot", "BTCUSDT")]
+    [InlineData("?symbol=SOLUSDT", "Spot", "BTCUSDT")]
+    public async Task The_form_of_a_new_agent_starts_with_the_market_and_the_symbol_that_its_address_names_when_the_market_has_the_symbol(
+        string address, string market, string symbol)
+    {
+        using var application = AgentsApplication.With(new StandInMarketData(), new TestClock(Morning));
+        using var client = application.CreateClient();
+        await application.RegisterVerifiedAsync(Ada);
+        await client.SignInAsync(Ada);
+
+        // A row of the list of the markets leads to the form with its market and its pair. Both
+        // are taken together, when the market is one and has the symbol where a new agent
+        // trades. Anything else is ignored: the form is as it is without them, and says nothing.
+        using var answer = await client.GetAsync(NewAgentPage + address, TestContext.Current.CancellationToken);
+        var form = await answer.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.OK, answer.StatusCode);
+        Assert.Equal((market, market), (AgentBrowser.PressedOn(form, "agent-market"), ValueOf(form, "Market")));
+        Assert.Equal(symbol, AgentBrowser.SymbolChosenOn(form));
+        Assert.Contains(symbol, AgentBrowser.SymbolsOfferedOn(form));
+        Assert.Empty(ErrorsOn(form));
+        Assert.DoesNotContain("class=\"form-error\"", form);
+
+        // Nothing else of the form follows from the address: no timeframe is chosen, and nothing is stored.
+        Assert.Null(AgentBrowser.PressedOn(form, "agent-timeframe"));
+        Assert.Empty(StoredAgent.All(application.Database));
+    }
+
+    [Fact]
+    public async Task What_follows_from_a_choice_is_shown_by_a_button_that_stores_nothing_and_only_a_button_that_may_store_leaves_the_page()
+    {
+        using var application = AgentsApplication.With(new StandInMarketData(), new TestClock(Morning));
+        using var client = application.CreateClient();
+        var user = await application.RegisterVerifiedAsync(Ada);
+        await client.SignInAsync(Ada);
+        var live = await application.GiveAgentAsync(user.Id, Morning, name: "In Live", state: AgentState.Running, mode: TradingMode.Live);
+
+        var asked = await client.SaveAgentAsync(live, AgentBrowser.Entry(name: "In Live", capital: "2000"));
+
+        foreach (var page in new[] { await client.PageAsync(NewAgentPage), await client.PageAsync(AgentBrowser.AgentPage(live)), asked.Page })
+        {
+            var form = AgentBrowser.Elements(page).QuerySelector("main form")!;
+            var buttons = form.QuerySelectorAll("button[type='submit']");
+
+            // The form is answered into the page as it stands, where its scripts run.
+            Assert.True(form.HasAttribute("data-enhance"));
+
+            // The first button that sends the form is the one of the mode that the agent is in,
+            // which shows the form again: it is what Enter presses in a field, and stores nothing.
+            Assert.Equal(("Show", "mode"), (buttons[0].GetAttribute("name"), buttons[0].GetAttribute("value")));
+
+            // A button that shows the form again takes it as it is entered, and stays on the
+            // page. Every other button may store, and leaves the page: its answer opens as a
+            // page does, with the focus where the form puts it.
+            Assert.All(buttons, button =>
+            {
+                if (button.GetAttribute("name") == "Show")
+                {
+                    Assert.True(button.HasAttribute("formnovalidate"));
+                    Assert.False(button.HasAttribute("formtarget"));
+                }
+                else
+                {
+                    Assert.Equal("_top", button.GetAttribute("formtarget"));
+                }
+            });
+
+            // A field that something follows from names the button that its form is sent by,
+            // and the form has that button: a field that named none would have the form saved.
+            var following = form.QuerySelectorAll("[data-follows]");
+
+            // The symbol of an agent that runs cannot be chosen, so nothing follows from it.
+            Assert.Equal(
+                form.QuerySelector("select[name='Symbol']") is null ? Following[1..] : Following,
+                following.Select(field => field.GetAttribute("name")));
+            Assert.All(following, field =>
+            {
+                var named = field.GetAttribute("data-follows")!.Split('=');
+
+                Assert.NotNull(form.QuerySelector($"button[type='submit'][name='{named[0]}'][value='{named[1]}']"));
+            });
+        }
+
+        // The form of an agent in Live that is asked about once more has the one button that
+        // says so, and no other that stores.
+        Assert.Equal(
+            ["Save for Live"],
+            AgentBrowser.Elements(asked.Page).QuerySelectorAll("main form button[type='submit']:not([name='Show'])").Select(button => button.TextContent));
+    }
+
+    [Fact]
+    public async Task A_slider_is_on_the_value_that_the_agent_has_so_that_showing_the_form_moves_no_setting()
+    {
+        using var application = AgentsApplication.With(new StandInMarketData(), new TestClock(Morning));
+        using var client = application.CreateClient();
+        await application.RegisterVerifiedAsync(Ada);
+        await client.SignInAsync(Ada);
+
+        // A form that is not the page's brings values between the steps of the sliders, and a
+        // factor above what its slider reaches: each is within its bounds, and is stored.
+        Assert.Equal(
+            AgentsPage,
+            (await client.CreateAgentAsync(AgentBrowser.Entry(riskPerTrade: "1.33", minRewardToRisk: "12.5", dailyLoss: "5.25", drawdown: "20.5"))).Path);
+
+        var agent = Assert.Single(StoredAgent.All(application.Database));
+        var editor = AgentBrowser.Elements(await client.PageAsync(AgentBrowser.AgentPage(agent.Id)));
+
+        (string? Lowest, string? Highest, string? Step, string? Value, string Figure) SliderOf(string name)
+        {
+            var slider = editor.QuerySelector($"input[type='range'][name='{name}']")!;
+
+            return (slider.GetAttribute("min"), slider.GetAttribute("max"), slider.GetAttribute("step"), slider.GetAttribute("value"),
+                editor.QuerySelector($"output[for='{slider.Id}']")!.TextContent);
+        }
+
+        // Each slider moves in a step that the value is on, so a browser shows the value as it
+        // is, and brings it back as it is. The slider of the factor reaches the highest that a
+        // factor takes.
+        Assert.Equal(("0.25", "4", "0.01", "1.33", "1.33%"), SliderOf("RiskPerTradePercent"));
+        Assert.Equal(("1.25", "100", "0.25", "12.5", "12.50"), SliderOf("MinRewardToRisk"));
+        Assert.Equal(("1", "12", "0.25", "5.25", "5.25%"), SliderOf("DailyLossPercent"));
+        Assert.Equal(("8", "40", "0.5", "20.5", "20.5%"), SliderOf("DrawdownPercent"));
+
+        // The others are as they are on a new form.
+        Assert.Equal(("1.75", "10", "0.25", "2.5", "2.50×"), SliderOf("LiquidationBuffer"));
+        Assert.Equal(("2", "8", "1", "4", "4x"), SliderOf("LeverageCap"));
+
+        // The figure beside a slider says how the script of the frame writes it as the slider moves.
+        Assert.Equal(
+            [("2", "%"), ("2", ""), ("0", "x"), ("2", "×"), ("2", "%"), ("1", "%"), ("2", "%")],
+            editor.QuerySelectorAll("#agent-risk output").Select(figure => (figure.GetAttribute("data-places"), figure.GetAttribute("data-after") ?? string.Empty)));
+    }
+
+    // The fields that something of the form follows from, in the order of the form: the symbol,
+    // the provider and the model of each role, the capital, and the seven risk settings.
+    private static readonly string[] Following =
+    [
+        "Symbol", "MarketAnalystProvider", "MarketAnalystModel", "SentimentAnalystProvider", "SentimentAnalystModel",
+        "StrategistProvider", "StrategistModel", "RiskManagerProvider", "RiskManagerModel", "AllocatedCapital",
+        "RiskPerTradePercent", "MinRewardToRisk", "LeverageCap", "LiquidationBuffer", "DailyLossPercent", "DrawdownPercent",
+        "MaxEntryDistancePercent",
+    ];
+
+    /// <summary>The form that creates an agent, shown again with what was entered by the button of the size, which stores nothing.</summary>
+    private static async Task<string> SizedAsync(HttpClient client, (string Name, string Value)[] entry)
+    {
+        var (path, page) = await client.SubmitAsync(NewAgentPage, AgentBrowser.SaveForm, [.. entry, ("Show", "sizing")]);
+
+        Assert.Equal(NewAgentPage, path);
+
+        return page;
+    }
+
+    /// <summary>
+    /// A reading of closed candles that are all alike: each opens and closes at a price, and
+    /// spans a range around it. So the true range of each is that range, and so is their average.
+    /// </summary>
+    private static ExchangeCandles Even(decimal price, decimal range, int candles = 30) =>
+        new(
+            ExchangeCallOutcome.Succeeded,
+            [
+                .. Enumerable.Range(0, candles).Select(candle => new ExchangeCandle(
+                    Morning.AddHours(candle - candles - 1),
+                    Morning.AddHours(candle - candles),
+                    Open: price,
+                    High: price + (range / 2m),
+                    Low: price - (range / 2m),
+                    Close: price,
+                    Volume: 100m)),
+            ],
+            Morning);
 
     /// <summary>The value that a page has in the field of a name, or null when the field has none.</summary>
     private static string? ValueOf(string page, string field)

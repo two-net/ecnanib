@@ -1,126 +1,233 @@
 ﻿@inherits LayoutComponentBase
 @using Ecnanib.Accounts
+@using Ecnanib.Agents
+@using Ecnanib.Platform.LiveUpdates
 @using Ecnanib.WebUi.Pages.Legal
+@using Ecnanib.WebUi.Pages.Notifications
+@using Ecnanib.WebUi.Pages.Usage
 @using Microsoft.AspNetCore.Diagnostics
 @inject IRegistration Registration
+@inject IAgentNames Agents
+@inject IGlobalHaltSwitch Halt
+@inject ILiveSignals Live
+@inject ILogger<MainLayout> Logger
 @inject NavigationManager Navigation
 
 @*
     The frame of every page (FR-UI-1, FR-UI-2): a link past the bar, the bar at the top, the
-    content, and at the foot the legal documents and whose service this is. It is rendered on the server for each request
-    and needs no script: on a narrow screen the navigation opens and closes with an element that
-    the browser itself opens and closes. The one script of the application is for what moves in
-    the content, and is named by the page around the frame: see docs/motion.md. Its look is in app.css. See docs/layout.md. The theme
-    that it is written in is said by the page around it: see App.razor.
+    strip under it, the content, and at the foot the legal documents and whose service this is.
+    On a narrow screen the navigation of the bar is at the foot of the screen instead, with the
+    pages that it has no room for behind a button. It is rendered on the server for each
+    request. Its look is the reference design's, in app.css. See docs/layout.md. The theme that
+    it is written in is said by the page around it: see App.razor.
+
+    Three parts of it follow what changes, over the connection of the page (FR-NTF-2): what the
+    bar shows of the notifications, the prices of the strip, and the notices that pop up at the
+    foot. They are the same parts on every page, and none of them asks its page for anything, so
+    a page with a field loses nothing that was typed into it. See docs/live-updates.md.
+
+    What opens over a page is the browser's own: the notifications, the account, and the further
+    pages are parts that pop up, which open and close without a script, also by keyboard.
 *@
 
 @* The first link of a page. The browser follows it by itself, so that what a keyboard reaches next is in the content. *@
-<a class="skip-link" href="@(Here)#@Screens.ContentId" data-enhance-nav="false">@Screens.SkipLink</a>
+<a class="skip-link" href="@(_here)#@Screens.ContentId" data-enhance-nav="false">@Screens.SkipLink</a>
 
-<header class="site-bar">
-    <a class="site-name" href="@WebUiModule.HomePath">@Screens.SiteName</a>
+@* What gives a stamp on a ticket its uneven ink. It draws nothing by itself. *@
+<svg class="defs" width="0" height="0" aria-hidden="true" focusable="false">
+    <defs>
+        <filter id="ink" x="-10%" y="-25%" width="120%" height="150%">
+            <feTurbulence type="fractalNoise" baseFrequency="0.85" numOctaves="2" seed="3" result="n" />
+            <feDisplacementMap in="SourceGraphic" in2="n" scale="2.2" xChannelSelector="R" yChannelSelector="G" />
+        </filter>
+    </defs>
+</svg>
 
-    <AuthorizeView>
-        <Authorized>
-            @* With how many the user has not read, which it asks for itself. On a narrow screen it stays in the bar. *@
-            <NotificationsLink />
+<header class="bar">
+    <div class="wrap bar-in">
+        <a class="brand" href="@WebUiModule.HomePath" aria-label="@Screens.BrandLabel"><Brand /></a>
 
-            @*
-                On a narrow screen this opens and closes who is signed in and the navigation, and the
-                browser does that by itself, also by keyboard. On a wide screen the stylesheet shows
-                what it holds whether it is open or not, and hides what opens it.
-            *@
-            <details class="site-menu">
-                <summary>@Screens.Menu</summary>
+        <AuthorizeView>
+            <Authorized>
+                <nav class="nav" id="nav" aria-label="@Screens.MainNavigation">
+                    @foreach (var screen in Screens.Bar)
+                    {
+                        <ScreenLink To="screen" Count="@(screen == Screens.Agents ? _agents : null)" />
+                    }
 
-                <div class="site-user">
-                    <span>@context.User.Identity?.Name</span>
-
-                    @* Posted to an endpoint of its own, so the button works on every page. *@
-                    <form id="@Screens.SignOutFormId" method="post" action="@WebUiModule.SignOutPath">
-                        <AntiforgeryToken />
-                        <button type="submit">@Screens.SignOut</button>
-                    </form>
-                </div>
-
-                <nav class="site-nav" aria-label="@Screens.MainNavigation">
-                    <ul>
-                        @foreach (var screen in Screens.Bar)
-                        {
-                            <li><ScreenLink To="screen" /></li>
-                        }
-
-                        @* Asked of the policy that the screen itself requires, so the link is shown to whom the screen opens for. *@
-                        <AuthorizeView Policy="@OperatorAccess.Policy" Context="anOperator">
-                            <li><ScreenLink To="Screens.OperatorStatus" /></li>
-                        </AuthorizeView>
-                    </ul>
+                    @* Asked of the policy that the screen itself requires, so the link is shown to whom the screen opens for. *@
+                    <AuthorizeView Policy="@OperatorAccess.Policy" Context="anOperator">
+                        <ScreenLink To="Screens.OperatorStatus" />
+                    </AuthorizeView>
                 </nav>
-            </details>
-        </Authorized>
-        <NotAuthorized>
-            <nav class="site-nav" aria-label="@Screens.MainNavigation">
-                <ul>
-                    <li><a href="@SessionAuthentication.SignInPath" aria-current="@Current(SessionAuthentication.SignInPath)">@Screens.SignIn</a></li>
+
+                <div class="top-r">
+                    <ThemeButton Here="@_here" />
+
+                    @* With how many the user has not read, and the newest of them: written again as one is raised. *@
+                    <LiveUpdates Part="@BellPart" Shows="LiveShows.Notifications" Since="@_since" />
+
+                    <button class="btn btn-ic btn-ghost" id="@AccountButtonId" type="button" popovertarget="@AccountPopId" aria-label="@Screens.AccountButton">
+                        <Icon Of="IconName.Account" />
+                    </button>
+                </div>
+            </Authorized>
+            <NotAuthorized>
+                <div class="top-r">
+                    <ThemeButton Here="@_here" />
+
+                    <a class="btn btn-sm" href="@SessionAuthentication.SignInPath" aria-current="@Current(SessionAuthentication.SignInPath)">@Screens.SignIn</a>
 
                     @if (Registration.IsOpen)
                     {
-                        <li><a href="@WebUiModule.RegisterPath" aria-current="@Current(WebUiModule.RegisterPath)">@Screens.Register</a></li>
+                        <a class="btn btn-sm btn-primary" href="@WebUiModule.RegisterPath" aria-current="@Current(WebUiModule.RegisterPath)">@Screens.Register</a>
                     }
-                </ul>
-            </nav>
-        </NotAuthorized>
-    </AuthorizeView>
+                </div>
+            </NotAuthorized>
+        </AuthorizeView>
+    </div>
 </header>
 
-@* What every page says of maintenance that is announced, while any is (NFR-REL-6). It asks for that itself. *@
-<MaintenanceNotice />
-
-@* What the link at the top leads to. It takes the focus then, and is no stop of the keyboard otherwise. *@
-<main id="@Screens.ContentId" tabindex="-1">
-    @if (Screens.IsOfSettings(Path))
-    {
+<div class="strip">
+    <div class="wrap strip-in">
         <AuthorizeView>
             <Authorized>
-                <SettingsNav />
+                @*
+                    What pauses the pages, and has them follow again (NFR-USA-1): a form with one
+                    button, as the button of the theme is, so it works without a script. See DeviceLive.
+                *@
+                <div class="simctl" role="group" aria-label="@Screens.LiveGroup">
+                    <form method="post" action="@WebUiModule.LivePath">
+                        <AntiforgeryToken />
+                        <input type="hidden" name="@WebUiModule.ReturnField" value="@_here" />
+
+                        @if (_paused)
+                        {
+                            <button class="btn btn-ic" id="@LiveButtonId" type="submit" name="@DeviceLive.Field" value="@DeviceLive.Following" aria-label="@Screens.ResumeLive">
+                                <Icon Of="IconName.Play" />
+                            </button>
+                        }
+                        else
+                        {
+                            <button class="btn btn-ic" id="@LiveButtonId" type="submit" name="@DeviceLive.Field" value="@DeviceLive.Paused" aria-label="@Screens.PauseLive">
+                                <Icon Of="IconName.Pause" />
+                            </button>
+                        }
+                    </form>
+                </div>
             </Authorized>
         </AuthorizeView>
+
+        @* The prices of the strip, with where they are from and when they were read. *@
+        <StripPrices />
+    </div>
+</div>
+
+<div class="wrap pg">
+    @if (_halted)
+    {
+        @* What every page says while the global halt is on (FR-OPS-3). *@
+        <div class="banner" id="halt-banner" role="status">
+            <Icon Of="IconName.Halt" />
+            <span>@Screens.GlobalHaltOn</span>
+
+            <AuthorizeView Policy="@OperatorAccess.Policy">
+                <a class="btn btn-sm" href="@WebUiModule.OperatorStatusPath">@Screens.OpenOperator</a>
+            </AuthorizeView>
+        </div>
     }
 
-    @Body
-</main>
+    @* What every page says of maintenance that is announced, while any is (NFR-REL-6). It asks for that itself. *@
+    <MaintenanceNotice />
 
-<footer class="site-footer">
-    <nav aria-label="@Screens.LegalNavigation">
-        <ul>
+    @* What the link at the top leads to. It takes the focus then, and is no stop of the keyboard otherwise. *@
+    <main id="@Screens.ContentId" class="view-in" tabindex="-1">
+        @Body
+    </main>
+
+    <footer class="foot">
+        <nav aria-label="@Screens.LegalNavigation">
             @foreach (var document in Screens.Legal)
             {
-                <li><a href="@LegalPages.PathOf(document)" aria-current="@Current(LegalPages.PathOf(document))">@LegalPages.TitleOf(document)</a></li>
+                <a href="@LegalPages.PathOf(document)" aria-current="@Current(LegalPages.PathOf(document))">@LegalPages.TitleOf(document)</a>
             }
-        </ul>
-    </nav>
+        </nav>
 
-    @*
-        Where a visitor chooses how the pages look on their device (FR-THM-3). A user chooses
-        for their account, among the settings, which the bar leads to.
-    *@
-    <AuthorizeView>
-        <NotAuthorized>
-            <nav aria-label="@Screens.DeviceNavigation">
-                <ul>
-                    <li><ScreenLink To="Screens.DeviceAppearance" /></li>
-                </ul>
+        <p>@Screens.RiskInShort</p>
+
+        @*
+            Whose service this is, on every page (NFR-LEG-4): it is not the exchange's and not an AI
+            provider's, and names them only to say which they are. A sentence, with no link in it.
+            See docs/legal.md.
+        *@
+        <p class="site-independence">@Screens.Independence</p>
+    </footer>
+</div>
+
+<AuthorizeView>
+    <Authorized>
+        @* The navigation of a narrow screen, at its foot: the first screens of the bar, and a button for the others. *@
+        <nav class="bnav" id="bnav" aria-label="@Screens.BottomNavigation">
+            @foreach (var screen in Screens.Bar.Take(Screens.AtTheFoot))
+            {
+                <ScreenLink To="screen" Drawn="true" />
+            }
+
+            <button type="button" id="@MoreButtonId" popovertarget="@MorePopId" aria-label="@Screens.MorePages">
+                <Icon Of="IconName.More" />
+                <span>@Screens.More</span>
+            </button>
+        </nav>
+
+        <div class="pop up" id="@MorePopId" popover role="dialog" aria-label="@Screens.MorePages">
+            <nav class="menu" aria-label="@Screens.MorePages">
+                @foreach (var screen in Screens.Bar.Skip(Screens.AtTheFoot))
+                {
+                    <ScreenLink To="screen" Drawn="true" />
+                }
+
+                <AuthorizeView Policy="@OperatorAccess.Policy" Context="anOperator">
+                    <ScreenLink To="Screens.OperatorStatus" Drawn="true" />
+                </AuthorizeView>
+
+                <ScreenLink To="Screens.Start" Drawn="true" />
             </nav>
-        </NotAuthorized>
-    </AuthorizeView>
+        </div>
 
-    @*
-        Whose service this is, on every page (NFR-LEG-4): it is not the exchange's and not an AI
-        provider's, and names them only to say which they are. A sentence, with no link in it.
-        See docs/legal.md.
-    *@
-    <p class="site-independence">@Screens.Independence</p>
-</footer>
+        @* What the account of the user leads to, behind its button in the bar: who is signed in, and what signs out. *@
+        <div class="pop" id="@AccountPopId" popover role="dialog" aria-label="@Screens.AccountMenu">
+            <div class="panel-h">
+                <span class="fw-5">@context.User.Identity?.Name</span>
+            </div>
+
+            <nav class="menu" aria-label="@Screens.AccountMenu">
+                <a href="@WebUiModule.AccountPath">@Screens.Profile.Name</a>
+                <a href="@WebUiModule.UsagePath">@UsagePages.Title</a>
+                <a href="@WebUiModule.NotificationsPath">@NotificationPages.Title</a>
+
+                @* Posted to an endpoint of its own, so the button works on every page. *@
+                <form id="@Screens.SignOutFormId" method="post" action="@WebUiModule.SignOutPath">
+                    <AntiforgeryToken />
+                    <button type="submit">@Screens.SignOut</button>
+                </form>
+            </nav>
+        </div>
+
+        @*
+            What marks the notifications as read that their user was shown, when they open them in
+            the bar: the script of the frame sends it, with the newest that was listed. See shell.js.
+        *@
+        <form id="@SeenFormId" method="post" action="@WebUiModule.NotificationsSeenPath" hidden>
+            <AntiforgeryToken />
+            <input type="hidden" name="@NotificationPages.ThroughField" />
+        </form>
+    </Authorized>
+</AuthorizeView>
+
+@* Where the notices of a page pop up, and where a dialog opens over it. *@
+<Notices />
+
+<div id="@ModalRootId" data-permanent></div>
 
 @*
     What a screen reader is told while a page that was asked for is on its way for long
@@ -141,30 +248,91 @@
 </div>
 
 @code {
+    /// <summary>The name that the part of the bar which shows the notifications is told apart by, on every page.</summary>
+    public const string BellPart = "bell";
+
+    /// <summary>The id of the button of the bar that opens what the account leads to.</summary>
+    public const string AccountButtonId = "account-btn";
+
+    /// <summary>The id of what that button opens.</summary>
+    public const string AccountPopId = "account-pop";
+
+    /// <summary>The id of the button of the strip that pauses the pages and has them follow again.</summary>
+    public const string LiveButtonId = "sim-toggle";
+
+    /// <summary>The id of the button at the foot of a narrow screen that opens the further pages.</summary>
+    public const string MoreButtonId = "more-btn";
+
+    /// <summary>The id of what that button opens.</summary>
+    public const string MorePopId = "more-pop";
+
+    /// <summary>The id of the form that marks the notifications as read which their user opened.</summary>
+    public const string SeenFormId = "seen";
+
+    /// <summary>The id of the part that a dialog opens in, over the page.</summary>
+    public const string ModalRootId = "modal-root";
+
+    // The address of the page that is open, with what follows its question mark.
+    private string _here = WebUiModule.HomePath;
+
+    private int? _agents;
+    private bool _halted;
+    private bool _paused;
+    private long _since;
+
     /// <summary>The path of the page that is open.</summary>
     private string Path => Screens.PathOf(Navigation.Uri);
 
     [CascadingParameter]
     private HttpContext? HttpContext { get; set; }
 
+    protected override async Task OnInitializedAsync()
+    {
+        _here = Here();
+
+        if (HttpContext is not { } request)
+        {
+            return;
+        }
+
+        _paused = DeviceLive.IsPaused(request.Request);
+
+        // From here on what its user is told is followed: before anything of the frame is read.
+        _since = Live.Mark();
+
+        // The frame is on the page of an error as well, so what cannot be read fails no page:
+        // the frame is then without it.
+        try
+        {
+            _halted = (await Halt.StateAsync(request.RequestAborted)).On;
+
+            // Asked for the user of the session, and only where there is one.
+            if (SignedInUser.IdOf(request) is { } userId)
+            {
+                _agents = (await Agents.OfUserAsync(userId, request.RequestAborted)).Count;
+            }
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            Logger.LogWarning(error, "The frame of a page could not read what it shows of the agents and of the global halt");
+        }
+    }
+
     /// <summary>
     /// The address of the page that is open, with what follows its question mark. A link to a
     /// part of a page names the page too, because the pages share one base address.
     /// </summary>
-    private string Here
+    private string Here()
     {
-        get
+        // An address that has no page, or none for its user, is answered by the page that says
+        // so. The address of the browser is still the one that was asked for.
+        if (HttpContext?.Features.Get<IStatusCodeReExecuteFeature>() is { } asked)
         {
-            // An address that has no page, or none for its user, is answered by the page that says
-            // so. The address of the browser is still the one that was asked for.
-            if (HttpContext?.Features.Get<IStatusCodeReExecuteFeature>() is { } asked)
-            {
-                return new PathString(asked.OriginalPathBase).Add(new PathString(asked.OriginalPath)).ToUriComponent()
-                    + asked.OriginalQueryString;
-            }
-
-            return new Uri(Navigation.Uri, UriKind.Absolute).PathAndQuery;
+            return new PathString(asked.OriginalPathBase).Add(new PathString(asked.OriginalPath)).ToUriComponent()
+                + asked.OriginalQueryString;
         }
+
+        return new Uri(Navigation.Uri, UriKind.Absolute).PathAndQuery;
     }
 
     /// <summary>What a link of a visitor says about the page that is open: see <see cref="Screens.CurrentOf"/>.</summary>

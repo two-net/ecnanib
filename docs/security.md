@@ -47,7 +47,9 @@ Every cookie the application sets is `Secure` and `HttpOnly`, and at least `Same
 | `__Host-ecnanib-session` | The token of a session. See "Sessions" in [accounts.md](accounts.md). | `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, no expiry |
 | `__Host-ecnanib-sign-in` | The token of a sign-in that waits for a code, from the page that took the password to the page that takes the code. It is set only for an account with two-factor authentication, and taken back when the code is accepted. See "Signing in with a code" in [accounts.md](accounts.md). | `Secure`, `HttpOnly`, `SameSite=Strict`, `Path=/`, no expiry |
 | `__Host-ecnanib-antiforgery` | One half of the token against request forgery that every form carries. | `Secure`, `HttpOnly`, `SameSite=Strict`, `Path=/`, no expiry |
-| `__Host-ecnanib-theme` | The theme that a visitor chose for their device: `dark` or `light`. It is set only by the page that a visitor chooses on, says nothing of who they are, and is read by the server alone. See "The cookie of a visitor" in [themes.md](themes.md). | `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, kept for one year |
+| `__Host-ecnanib-theme` | The theme that a visitor chose for their device: `dark` or `light`. It is set by the button of the bar that changes the theme and by the page that a visitor chooses on, says nothing of who they are, and is read by the server alone. See "The cookie of a visitor" in [themes.md](themes.md). | `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, kept for one year |
+| `__Host-ecnanib-live` | That the pages of a device are paused, and change no more by themselves: `paused`. It is set by the button of the strip that pauses the pages, taken back by the same button, says nothing of who uses the device, and is read by the server alone, which writes a paused page without the part that makes a connection. See "Pausing" in [live-updates.md](live-updates.md). | `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, kept for one year |
+| `__Host-ecnanib-said` | What a form leaves for the page that the browser is sent to after it, to be said once in a notice at the foot of that page: how it is to be taken, and its words, which are words of the application. The page takes it back as it writes them. A page that is asked for to show a part of it leaves it for the page that is shown, and what is no notice of the application says nothing. | `Secure`, `HttpOnly`, `SameSite=Strict`, `Path=/`, kept for one minute |
 | `__Host-ecnanib-time-zone` | The time zone that a device said as its user signed in, by its name, such as `Europe/Berlin`. It is set by the page of the sign-in when the password was right, and by the page of the appearance, says nothing of who the user is, and is read by the server alone, which writes the times of a page in it. What names no time zone is not kept. See "The device" in [times.md](times.md). | `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, kept for one year |
 
 The `__Host-` prefix makes a browser refuse a cookie unless it was set over TLS, for the whole host, and without a domain. So a site on another subdomain of the same domain cannot plant any of these cookies.
@@ -76,13 +78,32 @@ default-src 'self'; script-src 'self' 'nonce-<nonce>'; style-src 'self'; connect
 object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
 ```
 
-- **Scripts and styles are files of the application.** A page carries no `<style>` element, no `style` attribute, no event handler such as `onclick`, and no script of its own: a browser would refuse each. What a page needs of them goes into a file under `wwwroot`, or beside its component. The application has three scripts of its own. `wwwroot/motion.js` is for what moves on a page: it makes no request, and writes no markup and no style. See "The script" in [motion.md](motion.md). `wwwroot/session.js` is for the notice before a session ends: it asks the server at two addresses that the page names, reads no cookie, and writes no markup and no style either. See "The notice before a session ends" in [accounts.md](accounts.md). `wwwroot/times.js` says the time zone of the device: it writes what the browser says into a hidden field of a form, makes no request, reads no cookie, and writes no time. See "The script" in [times.md](times.md).
+- **Scripts, styles, and fonts are files of the application.** A page carries no `<style>` element, no `style` attribute, no event handler such as `onclick`, and no script of its own: a browser would refuse each. What a page needs of them goes into a file under `wwwroot`, or beside its component. A size that follows a figure, such as how far a meter is filled, is written by a script from the figure that the page says: a script may set a style, and a page may not carry one. The fonts are files of this site too, which `default-src 'self'` lets a stylesheet load: see [dependencies.md](dependencies.md).
+- **The scripts are listed, and every one is held to the same rules.** `ScriptRules` in `tests/Ecnanib.Tests/Scripts` lists them: `motion.js`, `session.js`, `times.js`, `shell.js`, `overlays.js`, `charts.js`, and `desk.js` in `wwwroot`, and the script of the dialog that rejoins the server, beside its component. Every page names each as a module, by an address of this site, after the script of the framework, and the application serves no script that is not listed. See "The scripts of a page".
 - **The one script that is written into a page is the framework's import map.** It carries the nonce: 16 random bytes, new for every answer, so text that reaches a page cannot know it. `App.razor` reads it with `BrowserDefenses.NonceOf`.
 - **One place says it.** By itself the framework says `X-Frame-Options: SAMEORIGIN` on a page with a form, and `frame-ancestors 'self'` on a page. Both are turned off, in `TransportSecurity` and in `WebUiModule`, and the headers above are the last word on every answer.
 - **The connection of a page that follows what changes is to this host,** which `connect-src 'self'` allows: see "The connection of a page". What is written over it is text of the application's own components, encoded as every page is, and the styles of it are in `wwwroot/app.css`.
 - **In the Development environment** `connect-src` also names `ws://localhost:*` and `wss://localhost:*`, which `dotnet watch` connects to when it reloads a page.
 
 `BrowserDefenseTests` holds each kind of answer to the four headers. It also opens every page of the application, as a visitor and as a user, and fails for one that carries what the policy refuses. The pages are found by their routes, so a page that is added later is among them.
+
+### The scripts of a page
+
+A page works without its scripts: the server writes every page whole, and its forms and links do what they say. The scripts do in the browser what the reference design does there, from what the page wrote. `ScriptRuleTests` reads each as it is written and as the application serves it, and holds it to `ScriptRules`.
+
+| Rule | How |
+|---|---|
+| A script runs no text as code. | No `eval`, and no `new Function`: the policy of the answer refuses both, and no script asks for them. |
+| A script writes no markup from text. | No `innerHTML`, `outerHTML`, `insertAdjacentHTML`, and no `document.write`: text that reached a script would become elements. A script writes text as text, sets attributes, and moves elements that are there. |
+| The one markup that a script brings into a page is a page of this application. | `overlays.js` shows a dialog over the page that a link to it is on: it asks for the page of the dialog, at the address of the link, and shows the part of it that the server marked as the dialog. What it shows is markup that the server wrote for that page, encoded as every page is, and the policy of the answer holds for it as for the page around it. |
+| A page has one connection to the server. | No script opens a `WebSocket` or an `EventSource`, sends a beacon, starts a worker, or loads another script with `import()` or `require()` (NFR-ARC-6). The connection of a page that follows what changes is the framework's: see "The connection of a page". |
+| No script polls. | None calls `setInterval`. What is done after a wait is done once. |
+| Only the scripts that are listed send something. | `ScriptRules.Sending`: `session.js` asks how long the session has left and says that its user is still there, `shell.js` sends the form of the theme and the form that marks the notifications as read, and `overlays.js` asks for the page of a dialog and sends its form. Each sends to where the page says, in a form, a link, or an attribute, and with the token of the page where it changes something. No other script calls `fetch`. |
+| No script holds an address. | Neither a path of this site nor an address with a host: so a script cannot be made to send anywhere but where a page of the application says. |
+| A script keeps nothing on the device, and reads no cookie. | No `localStorage`, `sessionStorage`, or `indexedDB`, and every cookie is `HttpOnly`. What is kept is kept by the server. |
+| A script holds no words. | See "The scripts and the stylesheets" in [texts.md](texts.md). |
+
+A planted script in `ScriptRuleTests` breaks each of these once, and is found.
 
 ### Injection
 
@@ -103,7 +124,7 @@ The application starts no process, and builds no file path from a request. `Inje
 | A page writes what a person typed as text. | Razor encodes everything a page writes. The one way around it is a `MarkupString`, and every member of it is among the methods that no code may call, in `ComponentRules.cs`. |
 | A script that reaches a page all the same is not run. | The policy: no script in a page without the nonce, none from another site, no event handler, and no text run as code. |
 | A script could not read a cookie. | Every cookie is `HttpOnly`. See "Cookies". |
-| A link cannot lead a user from the application to another site. | `returnUrl` is followed only when it is a path of this application. See "Signing in" in [accounts.md](accounts.md). |
+| A link cannot lead a user from the application to another site. | `returnUrl` is followed only when it is a path of this application. See "Signing in" in [accounts.md](accounts.md). The two buttons of the frame, which say which page they were pressed on, are answered the same way: anything but a path of this application leads to the start page. |
 | What the application serves is not taken for a page. | `nosniff`, and the export of a user's data, and their trades and decisions as CSV, are sent as files to keep. |
 
 `BrowserDefenseTests` types markup into the sign-in form, and registers an address that holds markup: an address may. Both come back as text, on the form and in the bar that names the user.
@@ -113,26 +134,42 @@ The application starts no process, and builds no file path from a request. `Inje
 | Rule | How |
 |---|---|
 | A form is taken only with the token of a page that the application served to the same browser. | Every form carries `<AntiforgeryToken />`. The token is in two halves, one in the form and one in the cookie `__Host-ecnanib-antiforgery`, and it is made for the user the page showed. The framework refuses a form that is posted to a page without it, with status 400, before the page sees the form. |
-| An endpoint that is not a page has the check, or says why it need not. | [`ForgeryRules.cs`](../tests/Ecnanib.Tests/Security/ForgeryRules.cs) lists the endpoints that take more than a read without the framework's check, each with why. Today they are `/sign-out` and `/session/stay`, each of which checks the token itself for a request that is signed in, and the connection of a page that follows what changes, which the framework makes: see "The connection of a page". |
+| An endpoint that is not a page has the check, or says why it need not. | [`ForgeryRules.cs`](../tests/Ecnanib.Tests/Security/ForgeryRules.cs) lists the endpoints that take more than a read without the framework's check, each with why: see "The endpoints that are no pages". |
 | A request that another site makes does not carry the session. | The session cookie is `SameSite=Lax`. A browser sends it when the user follows a link from another site, and not with a form that another site posts or a connection that it opens. |
 | Opening a link does nothing that a user would have to ask for. | The link of an email shows a page with a button, and the button is a form. See "Verifying the address" in [accounts.md](accounts.md). |
 
 `RequestForgeryTests` posts each form that a visitor can post, without the token and with a wrong one, and with the token of another browser: nothing is stored and nothing is sent. The forms of signed-in users have such a test beside what they do. A test holds the endpoints to `ForgeryRules`: an endpoint that is added later, and takes a post without the check, fails it until it is listed.
 
+#### The endpoints that are no pages
+
+A page has the check by the framework. An endpoint that is no page has it only when it says so, and each of these checks the token itself:
+
+| Endpoint | What posts to it | The check |
+|---|---|---|
+| `/sign-out` | The button that signs out, in the frame of every page of a user. | For a request that is signed in. One that is not has nothing to protect, and its page may be older than its session. |
+| `/session/stay` | The button of the notice before a session ends, by `session.js`. | For a request that is signed in, as signing out. One that is not has no session to keep, and is told that nothing is left. |
+| `/theme` | The button of the bar that changes the theme, in the frame of every page: by the browser, or by `shell.js` without leaving the page. | For every request, a visitor's too. See "The button of the bar" in [themes.md](themes.md). |
+| `/live` | The button of the strip that pauses the pages and has them follow again, in the frame of every page of a user. | For every request. See "Pausing" in [live-updates.md](live-updates.md). |
+| `/notifications/seen` | `shell.js`, when a user opens the notifications in the bar: the form that the frame holds for it, with the newest notification that the bar listed. | For a request that is signed in. One that is not has nothing to mark, and is answered with nothing. |
+| `/_blazor` and what is under it | The connection of a page that follows what changes, which the framework makes. | None: see "The connection of a page". |
+
+`RequestForgeryTests` posts to `/theme`, to `/live`, and to `/notifications/seen` without the token and with a wrong one, as a user and, for the first two, as a visitor: each answers with status 400, the theme of the account is as it was, the device is sent no cookie, and no notification is read. With the token of its page the same request is taken. `ThemeButtonTests`, `PauseButtonTests`, and `NotificationsSeenTests` hold what the three do, and `SignInPageTests` and `SessionNoticeTests` what signing out and staying signed in do.
+
 ### The connection of a page
 
-A page that follows what changes makes a connection to the application, under `/_blazor`, over which the application writes to it: see [live-updates.md](live-updates.md). It is the one thing of a page that is not a request and its answer.
+A page of a user makes a connection to the application, under `/_blazor`, over which the application writes to it: see [live-updates.md](live-updates.md). It is the one thing of a page that is not a request and its answer. Every page of a user has parts that are written over it, in its frame: what the bar shows of the notifications, and the prices of the strip. A page that follows what changes has its own beside them. A page of a visitor makes none, and neither does a page of a device whose pages are paused: see "The strip" in [layout.md](layout.md).
 
 | Rule | How |
 |---|---|
 | A connection is made only for what the application put into a page. | The framework seals the part that a page is to connect for into the page, with what the part is to show, and takes a connection for nothing else: not for a part that a script made up, and not with other values than the page was written with. |
 | Another site cannot make one for a user. | The session cookie is `SameSite=Lax`, and a browser does not send it with a connection that another site opens. And a site that could not read a page of this application has no sealed part to connect for. |
-| Nothing is changed over it. | The part of a page that is written over the connection has no field and no button. Every form of a page is posted to the server, with the token of the page, as before. |
+| Nothing is changed over it. | No form is sent over the connection: every form of a page is posted to the server, with the token of the page, as before. What a part with a connection takes from its user is what to show, and nothing that is stored: the list of the markets is searched as its user types into its one field, which is the field of a form that the address answers where no connection is made. The buttons of the bell open and close what it lists, which the browser does by itself, and what marks the notifications as read is a form of the frame. |
+| What is written over it for everyone holds nothing of a user. | The prices of the strip, the list of the markets, and the market of an agent's pair are public market data of Binance, which the market watch shares among every page that is open. What is of a user on such a part is read by its page, for each request, and handed to it: see [markets.md](markets.md). |
 | What is written over it is the user's own. | It is asked for by owner, for the user that the connection was signed in as: see [ownership.md](ownership.md). |
 | A connection does not outlive its session. | What writes over it asks whether the session still stands, and stops when it does not: see "The session of a connection" in [accounts.md](accounts.md). |
 | An error of it is recorded as every other. | Under a reference, which the page says: see "Unhandled errors" in [logging.md](logging.md). |
 
-`LivePageTests` holds the pages to one such part each, with no field. `LiveFeedTests` and `ConnectedSessionTests` hold what is written, and when it stops.
+`LivePageTests` holds which pages have such a part, and `PauseButtonTests` and `MarketsPageTests` that a page of a visitor and a page of a paused device make no connection. `LiveFeedTests` and `ConnectedSessionTests` hold what is written, and when it stops.
 
 ### Clickjacking
 

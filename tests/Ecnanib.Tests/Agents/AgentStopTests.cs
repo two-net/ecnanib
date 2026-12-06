@@ -18,7 +18,9 @@ public class AgentStopTests
 {
     private const string Ada = "ada@example.com";
 
-    private const string StopButton = "<button type=\"submit\">Stop the agent</button>";
+    // The button of the page that stops an agent, as a pattern: see DialogMarkup.
+    private static readonly string StopButton = DialogMarkup.Button("Stop");
+
     // It has an id, which the choice below it names: so it is read out with the choice.
     private const string ChooseFirst = "<p class=\"form-error\" role=\"alert\" id=\"stop-position-error\">This agent has an open position. Choose what happens to it.</p>";
 
@@ -34,14 +36,20 @@ public class AgentStopTests
         // The page names both choices, each with what it means, and has made neither.
         var page = AgentBrowser.Read(await client.PageAsync(AgentBrowser.StopAgentPage(agent)));
 
-        Assert.Contains("<legend>The agent has an open position. What happens to it?</legend>", page);
-        Assert.Contains("<label for=\"stop-close\">Close the position at market</label>", page);
-        Assert.Contains("<label for=\"stop-keep\">Keep the position with its protective orders</label>", page);
+        Assert.Matches(DialogMarkup.Heading("Stop Holding?"), page);
+        Assert.Matches(
+            "<legend[^>]*>This agent has an open position. Close it at market now, or keep it with its protective orders resting on the exchange.</legend>",
+            page);
+        Assert.Matches(DialogMarkup.Label("stop-close", "Close the position at market"), page);
+        Assert.Matches(DialogMarkup.Label("stop-keep", "Keep the position with its protective orders"), page);
         Assert.Contains("The position is closed now, at the market price", page);
         Assert.Contains("The position stays open at Binance with its stop-loss and take-profit orders", page);
         Assert.Equal(2, CountOf(page, "type=\"radio\" name=\"Position\""));
         Assert.DoesNotContain("checked", page);
-        Assert.Contains(StopButton, page);
+        Assert.Matches(StopButton, page);
+
+        // What leads back stops nothing.
+        Assert.Matches(DialogMarkup.Link(AgentBrowser.AgentStatePage(agent), "Cancel"), page);
 
         // A form that brings no choice stops nothing: the choice is the user's, and is not made
         // for them. The form comes back, and says so.
@@ -51,7 +59,7 @@ public class AgentStopTests
         Assert.Equal(AgentBrowser.StopAgentPage(agent), path);
         Assert.Contains(ChooseFirst, answer);
         Assert.Contains("type=\"radio\" name=\"Position\"", answer);
-        Assert.Contains(StopButton, answer);
+        Assert.Matches(StopButton, answer);
 
         // Nor does one that brings something else in place of a choice.
         var (_, again) = await client.StopAgentAsync(agent, "liquidate");
@@ -75,18 +83,20 @@ public class AgentStopTests
         exposure.OnClose = closed => stateAtClose.Add(StoredAgent.All(application.Database).Single(stored => stored.Id == closed).State);
 
         var (path, page) = await client.StopAgentAsync(agent, AgentPages.ClosePosition);
+        var screen = TerminalMarkup.Open(page);
 
-        // The answer is the page of the agent's state, which says what was chosen.
+        // The answer is the screen of the agent, which says what was chosen.
         Assert.Equal(AgentBrowser.AgentStatePage(agent), path);
         Assert.Equal(("Stopped", "UserStoppedClosingPosition", Morning.AddMinutes(5)), AgentControlTests.StateOf(application, agent));
-        Assert.Contains("<p>You stopped the agent, and chose to close its position at market.</p>", page);
+        Assert.Equal("Stopped", TerminalMarkup.StateOn(screen));
+        Assert.Contains("You stopped the agent, and chose to close its position at market.", TerminalMarkup.WhyOn(screen));
 
         // It was asked for once, of what keeps positions, for this agent.
         Assert.Equal([agent], exposure.Closes);
         Assert.Equal(["Stopped"], stateAtClose);
 
         // The position is gone, and with it the control that closes one.
-        Assert.DoesNotContain(AgentPages.ClosePositionNow, page);
+        Assert.DoesNotContain(ClosePosition(agent), TerminalMarkup.ControlsOn(screen));
 
         // The stop is recorded, and the close with it: it is a manual close (NFR-LOG-7).
         var events = StoredAuditEvent.All(application.Database)
@@ -116,23 +126,22 @@ public class AgentStopTests
         using var browser = client;
 
         var (path, page) = await client.StopAgentAsync(agent, AgentPages.KeepPosition);
+        var screen = TerminalMarkup.Open(page);
 
         Assert.Equal(AgentBrowser.AgentStatePage(agent), path);
         Assert.Equal(("Stopped", "UserStoppedKeepingPosition", Morning.AddMinutes(5)), AgentControlTests.StateOf(application, agent));
+        Assert.Equal("Stopped", TerminalMarkup.StateOn(screen));
         Assert.Contains(
-            "<p>You stopped the agent, and chose to keep its position with its stop-loss and take-profit orders.</p>", page);
+            "You stopped the agent, and chose to keep its position with its stop-loss and take-profit orders.", TerminalMarkup.WhyOn(screen));
 
         // Nothing was asked of what keeps positions: the position stays as it is.
         Assert.Empty(exposure.Closes);
         Assert.DoesNotContain(StoredAuditEvent.All(application.Database), recorded => recorded.Action == "AgentPositionCloseRequested");
         Assert.Single(StoredAuditEvent.All(application.Database), recorded => recorded.Action == "AgentStopped");
 
-        // It can be closed at any time: the page of the stopped agent and the list lead to the
-        // control that closes it (FR-AGT-12).
-        var close = $"<a href=\"{AgentBrowser.ClosePositionPage(agent)}\">";
-
-        Assert.Contains($"{close}{AgentPages.ClosePositionNow}</a>", page);
-        Assert.Contains($"{close}{AgentPages.ClosePositionNow} for Holding</a>", await client.PageAsync(AgentBrowser.AgentsPage));
+        // It can be closed at any time: the screen of the stopped agent leads to the control
+        // that closes it, which asks once more on a page of its own (FR-AGT-12).
+        Assert.Contains(ClosePosition(agent), TerminalMarkup.ControlsOn(screen));
 
         // While it has the position, the agent is neither given another market nor deleted (FR-AGT-8).
         Assert.Contains(AgentPages.StructureLocked, await client.PageAsync(AgentBrowser.AgentPage(agent)));
@@ -158,8 +167,8 @@ public class AgentStopTests
         Assert.Equal(AgentBrowser.StopAgentPage(agent), path);
         Assert.Equal(("Stopped", "UserStoppedClosingPosition", Morning.AddMinutes(5)), AgentControlTests.StateOf(application, agent));
         Assert.Contains($"<p class=\"form-error\" role=\"alert\">The agent is stopped. {AgentPages.NotClosed}</p>", page);
-        Assert.Contains($"<a href=\"{AgentBrowser.ClosePositionPage(agent)}\">{AgentPages.ClosePositionNow}</a>", page);
-        Assert.DoesNotContain(StopButton, page);
+        Assert.Matches(DialogMarkup.Link(AgentBrowser.ClosePositionPage(agent), AgentPages.ClosePositionNow), page);
+        Assert.DoesNotMatch(StopButton, page);
         Assert.Equal([agent], exposure.Closes);
 
         // The log says so, as a warning, by ids.
@@ -253,13 +262,22 @@ public class AgentStopTests
         // open with its protective orders (SRS 3.3).
         var (_, paused) = await client.PauseAgentAsync(agent);
 
+        var screen = TerminalMarkup.Open(paused);
+
         Assert.Equal(("Paused", "UserPaused", Morning.AddMinutes(5)), AgentControlTests.StateOf(application, agent));
         Assert.Empty(exposure.Closes);
-        Assert.Contains(AgentPages.Explain(AgentState.Paused), AgentBrowser.Read(paused));
+        Assert.Equal("Paused", TerminalMarkup.StateOn(screen));
+        Assert.Contains("You paused the agent.", TerminalMarkup.WhyOn(screen));
+
+        // What being paused means is said under the changes of its state (NFR-USA-2).
+        Assert.Contains(
+            (AgentPages.Describe(AgentState.Paused), AgentPages.Explain(AgentState.Paused)),
+            TerminalMarkup.FiguresOf(
+                TerminalMarkup.Open(await client.PageAsync(TerminalMarkup.Tab(agent, "changes"))).QuerySelector("#state-meanings dl")));
 
         // The position is still the agent's, and can be closed at any time. So when it is
         // resumed: the team manages the position again.
-        Assert.Contains($"<a href=\"{AgentBrowser.ClosePositionPage(agent)}\">{AgentPages.ClosePositionNow}</a>", paused);
+        Assert.Contains(ClosePosition(agent), TerminalMarkup.ControlsOn(screen));
 
         await client.ResumeAgentAsync(agent);
 
@@ -290,6 +308,10 @@ public class AgentStopTests
 
         return (application, client, exposure, user.Id, agent.Id);
     }
+
+    /// <summary>The control of the screen of an agent that leads to the page which closes its open position, and asks once more there.</summary>
+    private static Control ClosePosition(Guid agentId) =>
+        new("Close position now", ControlKind.AsksFirst, AgentBrowser.ClosePositionPage(agentId));
 
     private static int CountOf(string page, string text) => page.Split(text).Length - 1;
 }

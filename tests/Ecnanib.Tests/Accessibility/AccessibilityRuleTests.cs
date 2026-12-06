@@ -19,14 +19,38 @@ public partial class AccessibilityRuleTests
     {
         var listed = AccessibilityRules.States.Select(state => state.Route).ToHashSet(StringComparer.Ordinal);
 
+        // An address that moved shows nothing itself: what it leads to has the states.
         var unlisted = Routes()
-            .Where(route => !listed.Contains(route))
+            .Where(route => !listed.Contains(route) && !AccessibilityRules.Moved.ContainsKey(route))
             .Select(route =>
                 $"The page at {route} has no state in AccessibilityRules.States, so nothing checks it. " +
                 "Add each state of it that looks different to a user.")
             .ToList();
 
         Assert.True(unlisted.Count == 0, string.Join(Environment.NewLine, unlisted));
+    }
+
+    [Fact]
+    public void An_address_that_moved_is_one_that_there_is_and_leads_to_a_page_on_the_list()
+    {
+        var routes = Routes().ToHashSet(StringComparer.Ordinal);
+        var listed = AccessibilityRules.States.Select(state => state.Route).ToHashSet(StringComparer.Ordinal);
+
+        Assert.All(AccessibilityRules.Moved, moved =>
+        {
+            Assert.True(routes.Contains(moved.Key), $"AccessibilityRules.Moved lists {moved.Key}, and the application answers no such address any more.");
+            Assert.False(listed.Contains(moved.Key), $"{moved.Key} is listed as an address that moved, and has a state as well. It is one or the other.");
+
+            // Where it leads is a page that has its states, and one of them is at that very address.
+            var leadsTo = moved.Value.LeadsTo;
+
+            Assert.True(
+                listed.Contains(leadsTo.Split('?')[0]),
+                $"{moved.Key} is listed as leading to {leadsTo}, which is no page with a state in AccessibilityRules.States.");
+            Assert.True(
+                AccessibilityRules.States.Any(state => state.Path == leadsTo || (state.Path is null && state.Route == leadsTo)),
+                $"{moved.Key} is listed as leading to {leadsTo}, and no state of AccessibilityRules.States is at that address.");
+        });
     }
 
     [Fact]
@@ -146,11 +170,11 @@ public partial class AccessibilityRuleTests
         Assert.All(AccessibilityRules.NotOfTheUser, field => Assert.False(
             string.IsNullOrWhiteSpace(field.Value), $"The field {field.Key} is listed as no password of the user without a word of why."));
 
-        Assert.All(AccessibilityRules.WithoutOutline, selector => Assert.False(
-            string.IsNullOrWhiteSpace(selector.Value), $"{selector.Key} is listed as without an outline without a word of why."));
+        Assert.All(AccessibilityRules.TitlesForAPointer, selector => Assert.False(
+            string.IsNullOrWhiteSpace(selector.Value), $"{selector.Key} is listed as a mark with a title for a pointer without a word of why."));
 
-        Assert.All(AccessibilityRules.ControlBorders, selector => Assert.False(
-            string.IsNullOrWhiteSpace(selector.Value), $"{selector.Key} is listed as the line of a control without a word of why."));
+        Assert.All(AccessibilityRules.Moved, address => Assert.False(
+            string.IsNullOrWhiteSpace(address.Value.Why), $"{address.Key} is listed as an address that moved without a word of why."));
 
         // Each rule of the markup is named once, and says what it serves and what holds.
         Assert.Equal(AccessibilityRules.Markup.Count, AccessibilityRules.Markup.Select(rule => rule.Id).Distinct().Count());

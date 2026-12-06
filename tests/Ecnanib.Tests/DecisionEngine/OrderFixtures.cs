@@ -1329,6 +1329,9 @@ internal sealed class StandInFundingTimes : IExchangeMarketData
     public Task<ExchangeSymbols> GetSymbolsAsync(Market market, TradingMode mode, CancellationToken cancellationToken) =>
         Gateway.GetSymbolsAsync(market, mode, cancellationToken);
 
+    public Task<ExchangeTicker> GetTickerAsync(Market market, TradingMode mode, string symbol, CancellationToken cancellationToken) =>
+        Gateway.GetTickerAsync(market, mode, symbol, cancellationToken);
+
     public Task<ExchangeOpenInterest> GetOpenInterestAsync(TradingMode mode, string symbol, CancellationToken cancellationToken) =>
         Gateway.GetOpenInterestAsync(mode, symbol, cancellationToken);
 

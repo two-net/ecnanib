@@ -1,4 +1,5 @@
 using System.Globalization;
+using Ecnanib.Experience;
 using Ecnanib.Notifications;
 using Ecnanib.Platform.Persistence;
 using Ecnanib.Platform.Settings;
@@ -125,8 +126,10 @@ internal sealed class RoleReassignments(
 
         if (!recommended.TryGetValue((userId, market, timeframe), out var recommendations))
         {
+            // By the scores of the owner of the agent, and never by those of the board: what
+            // the service does on its own goes by what the user's own agents did.
             recommended[(userId, market, timeframe)] = recommendations =
-                await roles.RecommendationsAsync(userId, market, timeframe, cancellationToken);
+                await roles.RecommendationsAsync(userId, market, timeframe, StrengthScope.Own, cancellationToken);
         }
 
         if (Changes(recommendations, await AgentRoles.OfAgentAsync(context, userId, agentId, cancellationToken)).Count == 0)

@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Security.Claims;
 using System.Security.Cryptography;
+using System.Text.RegularExpressions;
 using Ecnanib.Accounts;
 using Ecnanib.Tests.BackgroundWork;
 using Ecnanib.Tests.Logging;
@@ -65,7 +66,7 @@ public class ReauthenticationTests
         var (asked, page) = await client.OpenAsync(SensitiveActions.PathOf(action));
 
         Assert.Equal($"{ConfirmPage}?returnUrl={Uri.EscapeDataString(SensitiveActions.PathOf(action))}", asked);
-        Assert.Contains("<h1>Confirm that it is you</h1>", page);
+        Assert.Matches("<h1[^>]*>Confirm that it is you</h1>", page);
         Assert.Empty(actions.Done);
         Assert.Null(Assert.Single(StoredSession.All(application.Database)).ReauthenticatedAt);
 
@@ -468,6 +469,43 @@ public class ReauthenticationTests
 
         Assert.Equal("/account", (await client.OpenAsync($"{ConfirmPage}?returnUrl=%2Faccount")).Address);
         Assert.Equal("/", (await client.OpenAsync(ConfirmPage)).Address);
+    }
+
+    [Theory]
+    [InlineData("/account/keys/ai/claude", "/account/keys")]
+    [InlineData("/account/delete", "/account")]
+    [InlineData("/agents/0f8fad5b-d9cb-469f-a165-70867728950e/live", "/agents")]
+    [InlineData("/sensitive/DeleteAccount", "/dashboard")]
+    [InlineData("//evil.example/account/keys/ai/claude", "/dashboard")]
+    [InlineData(null, "/dashboard")]
+    public async Task The_page_is_written_as_a_dialog_and_its_way_out_is_the_screen_of_the_action(string? returnUrl, string back)
+    {
+        using var application = new AccountsApplication();
+        using var client = application.CreateClient();
+        await application.RegisterVerifiedAsync(Ada);
+        await client.SignInAsync(Ada);
+
+        var page = await client.PageAsync(SessionAuthentication.PageWith(ConfirmPage, returnUrl));
+
+        // The part that is shown over a page whose link asks for it: named by its heading, which
+        // is the one first heading of the page, with what it asks and its form inside.
+        var dialog = Assert.Single(Regex.Matches(page, "<section [^>]*data-dialog[^>]*>.*?</section>", RegexOptions.Singleline)).Value;
+
+        Assert.Matches("^<section [^>]*aria-labelledby=\"modal-h\"", dialog);
+        Assert.Matches("<h1 [^>]*id=\"modal-h\"[^>]*>Confirm that it is you</h1>", dialog);
+        Assert.Single(Regex.Matches(page, "<h1\\b"));
+        Assert.Contains("holds for 10 minutes", dialog);
+        Assert.Contains("name=\"_handler\" value=\"confirm-identity\"", dialog);
+        Assert.Contains("name=\"Password\"", dialog);
+        Assert.Matches("<button [^>]*type=\"submit\"[^>]*>Confirm</button>", dialog);
+
+        // What confirms nothing puts a dialog away, and leads a browser without one to the screen
+        // that the action is a part of: the action itself would send its user here again. It is
+        // one of the screens of the application, whatever the address says.
+        var cancel = Assert.Single(Regex.Matches(dialog, "<a [^>]*>Cancel</a>")).Value;
+
+        Assert.Contains($" href=\"{back}\"", cancel);
+        Assert.Contains(" data-close", cancel);
     }
 
     [Theory]

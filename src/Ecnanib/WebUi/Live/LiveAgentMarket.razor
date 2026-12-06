@@ -1,0 +1,39 @@
+@using Ecnanib.DecisionEngine
+@using Ecnanib.WebUi.Pages.Agents
+
+@*
+    The market of an agent on its screen, as a part that follows it (FR-NTF-2, FR-RPT-2): what
+    stands around TerminalMarket and takes an error of it, as LiveIsland does for the other
+    parts of a page. The screen writes it twice, once for the bar of the pair and once for the
+    chart with the order book and the trades, and says when each is given a connection.
+*@
+
+<LiveErrors>
+    <TerminalMarket Of="@Of" Part="@Part" Lines="@Lines" Marks="@Marks" Fills="@Fills" TimeZone="@TimeZone" />
+</LiveErrors>
+
+@code {
+    /// <summary>The market of the agent.</summary>
+    [Parameter, EditorRequired]
+    public TerminalMarketView Of { get; set; } = default!;
+
+    /// <summary>Which part of it is shown.</summary>
+    [Parameter, EditorRequired]
+    public TerminalPart Part { get; set; }
+
+    /// <summary>The lines of the open position, for the chart.</summary>
+    [Parameter]
+    public ChartLines? Lines { get; set; }
+
+    /// <summary>The marks of the closed trades, for the chart.</summary>
+    [Parameter]
+    public ChartMark[] Marks { get; set; } = [];
+
+    /// <summary>The latest executions of the agent, which the trades of the market show among them.</summary>
+    [Parameter]
+    public AgentFill[] Fills { get; set; } = [];
+
+    /// <summary>The name of the time zone of the page, which travels with the part to its connection (NFR-USA-3).</summary>
+    [Parameter]
+    public string? TimeZone { get; set; }
+}

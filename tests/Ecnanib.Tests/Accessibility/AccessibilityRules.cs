@@ -45,7 +45,10 @@ internal abstract record Reach
     public static readonly Reach Opened = new Get();
 
     /// <summary>The page is opened at its path, and a form of it is answered.</summary>
-    /// <param name="form">The name of the form.</param>
+    /// <param name="form">
+    /// The name of the form, or, of a form that is posted to an address of its own, that
+    /// address: the choice of a theme and the button of the strip that pauses the pages.
+    /// </param>
     /// <param name="fields">What is entered, in place of what the form holds. A field that names a button of the form presses it.</param>
     public static Reach Answered(string form, params (string Name, string Value)[] fields) => new Post(null, form, fields);
 
@@ -92,8 +95,8 @@ internal sealed record MarkupRule(string Id, string Criterion, string Holds);
 /// What every screen is held to for accessibility (NFR-USA-1), in one place: the states of the
 /// screens, the rules that the markup of each state keeps to, and the exceptions. This file is
 /// the source of truth: <c>docs/accessibility.md</c> explains it, and
-/// <see cref="AccessibilityRuleTests"/>, <see cref="AccessibilityMarkupTests"/>, and
-/// <see cref="AccessibilityStyleTests"/> enforce it.
+/// <see cref="AccessibilityRuleTests"/> and <see cref="AccessibilityMarkupTests"/> enforce it.
+/// What the stylesheets are held to for a keyboard is in <see cref="AccessibilityStyleRules"/>.
 /// </summary>
 /// <remarks>
 /// A screen is more than its page as it opens: it looks different with nothing to show, with a
@@ -161,13 +164,15 @@ internal static class AccessibilityRules
     [
         // The start page.
         new("/", "start page", Who.Visitor, Reach.Opened, "main a[href='/register']",
-            "The landing page of a visitor: what the service is, the team as an illustration, and the ways to register and to sign in."),
+            "The landing page of a visitor: what the service is, the desk of the team of a new agent as an illustration, " +
+            "and the ways to register and to sign in, under a bar that has the button of the theme and the two ways in."),
         new("/", "of a user", Who.User, Reach.Opened, "main a[href='/dashboard']",
-            "A user has the bar of a user, with the menu and the count of notifications, and is shown the way to the dashboard."),
+            "A user has the bar of a user, with the navigation, the notifications and the account behind their buttons, the " +
+            "strip that pauses the pages, and the navigation at the foot of a narrow screen. The desk is the one of an agent " +
+            "of theirs, at work or at rest, with a mark for each rule of the Risk Guard."),
 
-        // Nothing on the page is there only when registration is closed: it lacks the link to
-        // register, here and in the bar, which a selector of what there is cannot say.
-        new("/", "registration closed", Who.Visitor, Reach.Opened, "main .team-illustration",
+        // The sentence that says so stands in place of the link to register, here and in the bar.
+        new("/", "registration closed", Who.Visitor, Reach.Opened, "main .hero > p.fine",
             "With registration closed, the page says so in place of the link, and the bar leads to the sign-in alone.",
             In: World.RegistrationClosed),
 
@@ -179,24 +184,27 @@ internal static class AccessibilityRules
         new("/not-found", "not for this user", Who.User, Reach.InPlaceOf("/operator"), "main a[href='/']",
             "It is shown to a user in place of a screen that is for operators, under the bar of a user."),
 
-        new("/Error", "itself", Who.Visitor, Reach.Opened, "main > h1 + p",
+        new("/Error", "itself", Who.Visitor, Reach.Opened, "main .panel.narrow .panel-b p",
             "The page that says something went wrong."),
 
-        // The appearance of a visitor. The last state puts the theme back, so the pages of the
-        // visitor after it are as their device is set.
-        new("/appearance", "choice", Who.Visitor, Reach.Opened, "main input[name='Theme']",
-            "A group of three choices, each with what it means under it."),
-        new("/appearance", "saved dark", Who.Visitor, Reach.Answered("theme", ("Theme", "dark")), "html[data-theme='dark']",
+        // The appearance of a visitor. The choice of a theme is posted to the address that the
+        // button of the bar is posted to, and a browser whose scripts run answers it in place.
+        // The last state puts the theme back, so the pages of the visitor after it are as
+        // their device is set.
+        new("/appearance", "choice", Who.Visitor, Reach.Opened, "main button[name='Theme']",
+            "A group of three buttons, of which the one that holds says so, and what the choice means under them."),
+        new("/appearance", "saved dark", Who.Visitor, Reach.Answered("/theme", ("Theme", "dark")), "html[data-theme='dark']",
             "The page comes back in the theme that was chosen: every colour of it is the dark one."),
-        new("/appearance", "back to system", Who.Visitor, Reach.Answered("theme", ("Theme", "system")), "main input#theme-system[checked]",
+        new("/appearance", "back to system", Who.Visitor, Reach.Answered("/theme", ("Theme", "system")),
+            "main button[name='Theme'][value='system'][aria-pressed='true']",
             "The page comes back as the device is set, after a theme was chosen."),
 
-        new("/legal/terms", "the document", Who.Visitor, Reach.Opened, "main > h1 + p",
-            "A legal document: a heading, its version, and its text."),
-        new("/legal/privacy", "the document", Who.Visitor, Reach.Opened, "main > h1 + p",
-            "A legal document: a heading, its version, and its text."),
-        new("/legal/risk-disclosure", "the document", Who.Visitor, Reach.Opened, "main > h1 + p",
-            "A legal document: a heading, its version, and its text."),
+        new("/legal/terms", "the document", Who.Visitor, Reach.Opened, "main .panel.sheet .prose",
+            "A legal document: a heading, its version, and its text on a sheet."),
+        new("/legal/privacy", "the document", Who.Visitor, Reach.Opened, "main .panel.sheet .prose",
+            "A legal document: a heading, its version, and its text on a sheet."),
+        new("/legal/risk-disclosure", "the document", Who.Visitor, Reach.Opened, "main .panel.sheet .prose",
+            "A legal document: a heading, its version, and its text on a sheet."),
 
         // Signing in. The page that asks for a code is among the states of two-factor authentication.
         new("/sign-in", "form", Who.Visitor, Reach.Opened, "main input[name='Password']",
@@ -226,7 +234,9 @@ internal static class AccessibilityRules
             "main select#country[aria-invalid='true'] option[value='AQ'][selected]",
             "A form that is in order but for where its visitor lives: the list alone is marked as wrong, keeps what was chosen, " +
             "and says that the service is not offered there."),
-        new("/register", "closed", Who.Visitor, Reach.Opened, "main > h1 + p",
+
+        // The sentence stands in the panel itself: the form, where there is one, is what the panel holds.
+        new("/register", "closed", Who.Visitor, Reach.Opened, "main .panel.narrow > div.panel-b > p",
             "With registration closed, the page has a sentence in place of the form.", In: World.RegistrationClosed),
         new("/register/sent", "the page", Who.Visitor, Reach.Opened, "main a[href='/register']",
             "What a visitor is told after registering."),
@@ -258,72 +268,78 @@ internal static class AccessibilityRules
         new("/account/deleted", "the page", Who.Visitor, Reach.Opened, "main p[role='status']",
             "What a visitor is told once their account is gone."),
 
-        // The settings.
+        // The preferences.
         new("/account", "profile", Who.User, Reach.Opened, "main a[href='/account/two-factor']",
-            "The first page of the settings, under their navigation: sections with a link each."),
+            "A section of the preferences, under the heading of the preferences and the navigation of their sections: a card " +
+            "for each part of the account with a link, the data of the user with its downloads, and what deletes the account."),
 
         // Before the newcomer proves who they are, which the page of a key then asks of them.
         new("/confirm-identity", "form", Who.Newcomer, Reach.Opened, "main input#password",
-            "The form that asks for the password again, before a sensitive action."),
+            "The dialog that asks for the password again, before a sensitive action, as a page of its own."),
         new("/confirm-identity", "wrong password", Who.Newcomer, Reach.Answered("confirm-identity", ("Password", "not the password")),
             "main input#password[aria-invalid='true']",
             "The field is marked as wrong, with its message under it."),
 
-        new("/account/keys", "none", Who.Newcomer, Reach.Opened, "main ul.keys a[href='/account/keys/ai/claude']",
-            "Every provider and environment says that no key is stored, with a link to add one."),
+        new("/account/keys", "none", Who.Newcomer, Reach.Opened, "main #p-keys a[href='/account/keys/ai/claude']",
+            "A card for every provider and environment, which says that no key is stored, with a link that adds one."),
         new("/account/keys", "verify first", Who.Unverified, Reach.Opened, "main p[role='status']",
             "A user whose address is not verified is told so, and offered no link to add a key."),
-        new("/account/keys", "keys", Who.User, Reach.Opened, "main ul.keys code",
-            "A stored key has its last characters, its usage, two links, a button, and a warning where it works from any address."),
+        new("/account/keys", "keys", Who.User, Reach.Opened, "main #p-keys .km",
+            "A stored key has its last characters, its state, its usage, two links, a button, and a warning where it works from any address."),
         new("/account/keys", "a key was checked", Who.User, Reach.Answered("check-ai-claude"), "main p[role='status']",
             "The answer of a button of the list says what the provider said, above the list."),
 
         // The newcomer is sent to prove who they are, and from there to the page.
         new("/account/keys/ai/{Provider}", "first key", Who.Newcomer,
             Reach.AnsweredFrom("/account/keys/ai/claude", "confirm-identity", ("Password", Password)), "main input#api-key",
-            "The form of one field for a key, with a hint under it.", Path: "/account/keys/ai/claude"),
+            "The dialog of one field for a key, with a hint under it.", Path: "/account/keys/ai/claude"),
         new("/account/keys/ai/{Provider}", "not a key", Who.Newcomer, Reach.Answered("store-key", ("ApiKey", "short")),
             "main input#api-key[aria-invalid='true']",
             "The field is marked as wrong, with its message beside its hint.", Path: "/account/keys/ai/claude"),
-        new("/account/keys/ai/{Provider}", "replace", Who.User, Reach.Opened, "main p code",
-            "With a key stored, the page says which, above the form.", Path: "/account/keys/ai/claude"),
+        new("/account/keys/ai/{Provider}", "replace", Who.User, Reach.Opened, "main .modal-b p code",
+            "With a key stored, the dialog says which, above its field.", Path: "/account/keys/ai/claude"),
         new("/account/keys/ai/{Provider}/delete", "the page", Who.User, Reach.Opened, "main input[name='_handler'][value='delete-key']",
-            "The page that asks once more before a key is deleted.", Path: "/account/keys/ai/claude/delete"),
+            "The dialog that asks once more before a key is deleted.", Path: "/account/keys/ai/claude/delete"),
 
         new("/account/keys/binance/{Environment}", "first key", Who.Newcomer, Reach.Opened, "main input#secret-key",
-            "The form of two fields for the keys of Binance, with the addresses that the service calls from.",
+            "The dialog of two fields for the keys of Binance, with the addresses that the service calls from.",
             Path: "/account/keys/binance/demo"),
         new("/account/keys/binance/{Environment}", "both refused", Who.Newcomer,
             Reach.Answered("store-key", ("ApiKey", "short"), ("SecretKey", "short")), "main input#secret-key[aria-invalid='true']",
             "Both fields are marked as wrong, each with its message.", Path: "/account/keys/binance/demo"),
-        new("/account/keys/binance/{Environment}", "stored", Who.User, Reach.Opened, "main p code",
-            "With keys stored, the page says which, above the form.", Path: "/account/keys/binance/live"),
+        new("/account/keys/binance/{Environment}", "stored", Who.User, Reach.Opened, "main .modal-b p code",
+            "With keys stored, the dialog says which, above its fields.", Path: "/account/keys/binance/live"),
         new("/account/keys/binance/{Environment}/delete", "the page", Who.User, Reach.Opened,
             "main input[name='_handler'][value='delete-key']",
-            "The page that asks once more before the keys of an environment are deleted.", Path: "/account/keys/binance/demo/delete"),
+            "The dialog that asks once more before the keys of an environment are deleted.", Path: "/account/keys/binance/demo/delete"),
 
         new("/account/two-factor", "verify first", Who.Unverified, Reach.Opened, "main p[role='status']",
             "A user whose address is not verified is told so, in place of the setup."),
 
         // The newcomer saves, so that the pages of the user keep their theme.
-        new("/account/appearance", "three forms", Who.User, Reach.Opened, "main input[name='Times']",
-            "Three groups of choices, each in a form with a button of its own: the theme, how much moves, and the time zone."),
-        new("/account/appearance", "saved dark", Who.Newcomer, Reach.Answered("theme", ("Theme", "dark")), "html[data-theme='dark']",
+        new("/account/appearance", "three choices", Who.User, Reach.Opened, "main button[name='Times']",
+            "Three panels, each with a group of buttons that save as they are pressed: the theme, how much moves, with a ticket " +
+            "to stamp as a sample, and the time zone."),
+        new("/account/appearance", "saved dark", Who.Newcomer, Reach.Answered("/theme", ("Theme", "dark")), "html[data-theme='dark']",
             "The page comes back in the theme that was chosen: every colour of a page of a user is the dark one."),
-        new("/account/appearance", "back to system", Who.Newcomer, Reach.Answered("theme", ("Theme", "system")),
-            "main input#theme-system[checked]",
+        new("/account/appearance", "back to system", Who.Newcomer, Reach.Answered("/theme", ("Theme", "system")),
+            "main button[name='Theme'][value='system'][aria-pressed='true']",
             "The page comes back as the device is set, after a theme was chosen."),
-        new("/account/appearance", "saved UTC", Who.Newcomer, Reach.Answered("times", ("Times", "utc")), "main input#times-utc[checked]",
+        new("/account/appearance", "saved UTC", Who.Newcomer, Reach.Answered("times", ("Times", "utc")),
+            "main button[name='Times'][value='utc'][aria-pressed='true']",
             "The page comes back with UTC chosen for the times of the pages."),
         new("/account/appearance", "back to this device", Who.Newcomer, Reach.Answered("times", ("Times", "device")),
-            "main input#times-device[checked]",
+            "main button[name='Times'][value='device'][aria-pressed='true']",
             "The page comes back with the time zone of the device chosen, after UTC was."),
 
         new("/account/notifications", "off", Who.User, Reach.Opened, "main input[name='_handler'][value='email-on']",
-            "The list of the critical events, and the button that turns the email on."),
+            "A switch for each kind of notification, of which the one for email is off, and the list of the critical events."),
         new("/account/notifications", "turned on", Who.Newcomer, Reach.Answered("email-on"), "main input[name='_handler'][value='email-off']",
-            "The page comes back with the address that is sent to, and the button that turns the email off."),
-        new("/account/notifications", "not verified", Who.Unverified, Reach.Opened, "main p[role='note']",
+            "The page comes back with the address that is sent to, and the switch of the email on."),
+        new("/account/notifications", "a kind turned off", Who.Newcomer, Reach.Answered("notify-off-catalog"),
+            "main input[name='_handler'][value='notify-on-catalog']",
+            "The page comes back with the switch of one kind of notification off."),
+        new("/account/notifications", "not verified", Who.Unverified, Reach.Opened, "main [role='note']",
             "A user whose address is not verified is told that it is sent nothing."),
 
         // The newcomer has proved who they are by now, and has no agent. The user has agents
@@ -341,20 +357,35 @@ internal static class AccessibilityRules
         // The dashboard.
         new("/dashboard", "setup checklist", Who.Newcomer, Reach.Opened, "main .setup-checklist",
             "A first-time user has the checklist with its steps, and no agent in either mode."),
-        new("/dashboard", "Demo and Live with data", Who.User, Reach.Opened, "main .dashboard-positions",
-            "Both modes with figures, a table of positions, cards of agents, a table of decisions, and alerts with a button each."),
-        new("/dashboard", "paused", Who.User, Reach.Opened, "main .live-pause a[href$='/dashboard']",
-            "A page that follows, paused by its user: it says since when it is as it is, leads back to the page that follows, and makes no connection.",
-            Path: "/dashboard?live=paused"),
+        new("/dashboard", "Demo with data", Who.User, Reach.Opened, "main #d-cards a.acard",
+            "The figures of Demo, a card for each agent with the drawing of its equity and the marks of its team, the latest " +
+            "decisions, and the alerts with a button each."),
+        new("/dashboard", "Live", Who.User, Reach.Opened, "main #d-mode a[aria-current='page'][href$='mode=live']",
+            "The other mode, which the choice at the head of the page leads to: the figures and the agents of Live.",
+            Path: "/dashboard?mode=live"),
+
+        // The markets.
+        new("/markets", "Spot", Who.User, Reach.Opened, "main #m-market a[href='/markets'][aria-current='page']",
+            "The pairs of Spot as a table that scrolls by itself: each with its price, its change with an arrow, a drawing of its " +
+            "trend, the agents that trade it, and a link that starts an agent on it. Above it the choice of the market, and a search."),
+        new("/markets", "Futures", Who.User, Reach.Opened, "main #m-market a[href='/markets?market=futures'][aria-current='page']",
+            "The pairs of the other market, with the funding rate of each as one column more.", Path: "/markets?market=futures"),
+        new("/markets", "sorted", Who.User, Reach.Opened, "main th[aria-sort='ascending'] a",
+            "The table in the order of a column that its heading was followed for, which the heading says to a screen reader and with a mark.",
+            Path: "/markets?sort=price&dir=asc"),
+        new("/markets", "a search with no match", Who.User, Reach.Opened, "main #m-body .empty",
+            "A search that no pair matches has a sentence in place of the rows, and keeps what was searched for in its field.",
+            Path: "/markets?q=ZZZ"),
 
         // The agents.
-        new("/agents", "none", Who.Newcomer, Reach.Opened, "main a[href='/agents/new']",
+        new("/agents", "none", Who.Newcomer, Reach.Opened, "main .empty a[href='/agents/new']",
             "A user without an agent has a sentence in place of the table."),
         new("/agents", "table", Who.User, Reach.Opened, "main table",
-            "A table that scrolls by itself, with links and a form in each row, and what the states mean under it."),
+            "A table that scrolls by itself, with the marks of the team, the state as a pill, and links and forms in each row."),
 
-        new("/agents/new", "form", Who.User, Reach.Opened, "main select#agent-market",
-            "The longest form: fields, a group of risk settings, and a group of roles with two choices each."),
+        new("/agents/new", "form", Who.User, Reach.Opened, "main #agent-market button[aria-pressed='true']",
+            "The longest form, in three panels: fields and groups of buttons that choose, the four roles with two lists each and " +
+            "what each is offered, a switch, and seven sliders that say their figure beside them."),
         new("/agents/new", "no model without a key", Who.Newcomer, Reach.Opened, "main form a[href='/account/keys']",
             "Without a key, each role says that no model is offered, with a link to the keys."),
         new("/agents/new", "every field refused", Who.User,
@@ -362,16 +393,16 @@ internal static class AccessibilityRules
             "main input#agent-name[aria-invalid='true']",
             "Fields of the form and its roles are marked as wrong, each with its message."),
         new("/agents/new", "other market's symbols", Who.User, Reach.Answered("save-agent", ("Market", "Futures"), ("Show", "symbols")),
-            "main select#agent-market option[value='Futures'][selected]",
+            "main #agent-market button[value='Futures'][aria-pressed='true']",
             "A button that stores nothing brings the form back with the symbols of the market that was chosen."),
-        new("/agents/new", "candidates", Who.User, Reach.Answered("save-agent", ("Timeframe", "1H"), ("Show", "candidates")),
-            "main .role-candidate",
-            "With a timeframe, each role says its strongest candidate, and the form may offer the recommended team."),
+        new("/agents/new", "with a timeframe", Who.User, Reach.Answered("save-agent", ("Timeframe", "1H"), ("Show", "candidates")),
+            "main button[name='Apply'][value='recommended']",
+            "With a timeframe, each role says the strength of its model, and the form names the prompt set and may offer the recommended team."),
 
-        new("/agents/{Id:guid}", "draft", Who.User, Reach.Opened, "main select#agent-market",
+        new("/agents/{Id:guid}", "draft", Who.User, Reach.Opened, "main select#agent-symbol[name='Symbol']",
             "The form of an agent that there is, with every field open, and the links to its other pages.", Path: "/agents/{DraftAgent}"),
-        new("/agents/{Id:guid}", "running, locked", Who.User, Reach.Opened, "main input[type='hidden'][name='Market']",
-            "An agent that runs has its market, symbol, and timeframe as text, with a note in place of the fields."),
+        new("/agents/{Id:guid}", "running, locked", Who.User, Reach.Opened, "main #agent-locked",
+            "An agent that runs has its market, symbol, and timeframe as they are, with a note that says why they do not change."),
         new("/agents/{Id:guid}", "asked once more for Live", Who.User, Reach.Answered("save-agent", ("AllocatedCapital", "2000")),
             "main button[name='Confirm']",
             "A change to an agent in Live comes back with a question at the foot of the form, and another button.",
@@ -380,53 +411,82 @@ internal static class AccessibilityRules
             "main input#agent-capital[aria-invalid='true']",
             "A field of a form that is otherwise in order is marked as wrong.", Path: "/agents/{DraftAgent}"),
 
-        new("/agents/{Id:guid}/state", "Demo with everything", Who.User, Reach.Opened, "main svg.equity-chart",
-            "The screen of an agent: notifications, the team, a position, controls, figures, a curve, trades, decisions, and changes."),
-        new("/agents/{Id:guid}/state", "trades page 2", Who.User, Reach.Opened, "main nav.lesson-pages a[href$='/state']",
-            "The second page of the trades, which the pager leads back from.", Path: "/agents/{Agent}/state?trades=2"),
-        new("/agents/{Id:guid}/state", "a cycle runs", Who.User, Reach.Opened, "main .cycle-step-now",
-            "While a cycle runs, the team is shown at work, with the steps that the cycle has come to.",
+        // The screen of an agent, part by part of its records.
+        new("/agents/{Id:guid}/state", "Demo with everything", Who.User, Reach.Opened, "main #a-tab details.dec",
+            "The screen of an agent: its head with the controls, its notifications, the market of its pair, the desk of its team, " +
+            "the chart with the order book and the trades of the market, its position, its figures, and its limits, and the " +
+            "decisions, each a part that opens."),
+        new("/agents/{Id:guid}/state", "open orders", Who.User, Reach.Opened, "main #a-tabs a[aria-current='page'][href$='tab=orders']",
+            "The orders that rest on the exchange, as a table.", Path: "/agents/{Agent}/state?tab=orders"),
+        new("/agents/{Id:guid}/state", "order history", Who.User, Reach.Opened,
+            "main #a-tabs a[aria-current='page'][href$='tab=order-history']",
+            "The orders that are over, as a table.", Path: "/agents/{Agent}/state?tab=order-history"),
+        new("/agents/{Id:guid}/state", "trades", Who.User, Reach.Opened, "main #a-tab nav a[href$='trades=2']",
+            "The closed trades as a table, and the pager under it.", Path: "/agents/{Agent}/state?tab=trades"),
+        new("/agents/{Id:guid}/state", "trades page 2", Who.User, Reach.Opened, "main #a-tab nav a[href$='tab=trades']",
+            "The second page of the trades, which the pager leads back from.", Path: "/agents/{Agent}/state?tab=trades&trades=2"),
+        new("/agents/{Id:guid}/state", "performance", Who.User, Reach.Opened, "main #a-tab #a-eqc",
+            "The curve of the equity, which a script draws, with its figures as a list under it.",
+            Path: "/agents/{Agent}/state?tab=performance"),
+        new("/agents/{Id:guid}/state", "prompts", Who.User, Reach.Opened, "main #a-tab .pb pre",
+            "The prompts of a role as long texts, and the choice of the role.", Path: "/agents/{Agent}/state?tab=prompts"),
+        new("/agents/{Id:guid}/state", "lessons", Who.User, Reach.Opened, "main #a-tab article.lesson",
+            "The lessons of the agent, each an article with a switch and a link.", Path: "/agents/{Agent}/state?tab=lessons"),
+        new("/agents/{Id:guid}/state", "state changes", Who.User, Reach.Opened, "main #a-tab caption#changes-caption",
+            "The changes of the state as a table, and what the states mean behind a part that opens.",
+            Path: "/agents/{Agent}/state?tab=changes"),
+        new("/agents/{Id:guid}/state", "a cycle runs", Who.User, Reach.Opened, "main .desk .st.is-work",
+            "While a cycle runs, the desk shows the team at work: which station is done, which works, and what each says.",
             Path: "/agents/{BusyAgent}/state"),
-        new("/agents/{Id:guid}/state", "a cycle runs, paused", Who.User, Reach.Opened, "main [data-live='paused'] .cycle-step-now",
-            "The same screen paused: the team and the position are written once, as they were then, and nothing of them moves or changes.",
-            Path: "/agents/{BusyAgent}/state?live=paused"),
         new("/agents/{Id:guid}/state", "Live, stopped", Who.User, Reach.Opened, "main a[href$='/confirm/start']",
             "An agent in Live has links in place of the forms of its controls, and the badge of Live.",
             Path: "/agents/{LiveAgent}/state"),
         new("/agents/{Id:guid}/state", "draft, nothing recorded", Who.User, Reach.Opened, "main input[name='_handler'][value='start-agent']",
-            "A draft has the form that starts it, and a sentence where its curve, its trades, and its decisions would be.",
+            "A draft has the form that starts it, an empty desk, and a sentence where its decisions would be.",
             Path: "/agents/{DraftAgent}/state"),
+
+        // Pages that their user paused: the button of the strip pauses every page of the
+        // device, so the three states stand together, and the last has the pages follow again.
+        new("/dashboard", "paused", Who.User, Reach.Answered("/live", ("Live", "paused")), "div.strip button[name='Live'][value='following']",
+            "Pages that their user paused: the strip says since when they are as they are, its button has them follow again, " +
+            "and no part of the page makes a connection."),
+        new("/agents/{Id:guid}/state", "a cycle runs, paused", Who.User, Reach.Opened, "main [data-live='paused'] .desk .st.is-work",
+            "The same screen paused: the desk, the market, and the position are written once, as they were then, and nothing of them moves or changes.",
+            Path: "/agents/{BusyAgent}/state"),
+        new("/dashboard", "follows again", Who.User, Reach.Answered("/live", ("Live", "following")), "div.strip button[name='Live'][value='paused']",
+            "The pages follow again, and the button of the strip pauses them."),
 
         new("/agents/{Id:guid}/confirm/{Control}", "asks once more", Who.User, Reach.Opened,
             "main input[name='_handler'][value='start-agent']",
-            "The page that asks once more before an agent in Live is started.", Path: "/agents/{LiveAgent}/confirm/start"),
+            "The dialog that asks once more before an agent in Live is started.", Path: "/agents/{LiveAgent}/confirm/start"),
         new("/agents/{Id:guid}/confirm/{Control}", "not offered", Who.User, Reach.Opened, "main p[role='status']",
             "A control that the state of the agent does not offer has a sentence in place of the button.",
             Path: "/agents/{LiveAgent}/confirm/pause"),
 
-        new("/agents/{Id:guid}/cycles", "table", Who.User, Reach.Opened, "main table",
-            "The table of the cycles, each with its kind, its mode, its outcome, and a link to its record."),
-        new("/agents/{Id:guid}/cycles", "none", Who.User, Reach.Opened, "main h1#cycles-heading",
-            "An agent without a cycle has a sentence in place of the table.", Path: "/agents/{DraftAgent}/cycles"),
+        new("/agents/{Id:guid}/cycles", "list", Who.User, Reach.Opened, "main ol.recs",
+            "The list of the cycles, each with its kind, its mode, its outcome, and a link to its record."),
+        new("/agents/{Id:guid}/cycles", "none", Who.User, Reach.Opened, "main .panel .empty",
+            "An agent without a cycle has a sentence in place of the list.", Path: "/agents/{DraftAgent}/cycles"),
 
-        new("/agents/{Id:guid}/cycles/{CycleId:guid}", "approved", Who.User, Reach.Opened, "main .cycle-approved",
-            "The timeline of a cycle that placed orders: the data package as a table, each call, the check as a table, and the orders."),
-        new("/agents/{Id:guid}/cycles/{CycleId:guid}", "vetoed", Who.User, Reach.Opened, "main .cycle-vetoed",
+        new("/agents/{Id:guid}/cycles/{CycleId:guid}", "approved", Who.User, Reach.Opened, "main .chip.acc",
+            "The timeline of a cycle that placed orders: the data package as a table, each call, the check as a list, and the orders."),
+        new("/agents/{Id:guid}/cycles/{CycleId:guid}", "vetoed", Who.User, Reach.Opened, "main .chip.warn",
             "The timeline of a cycle whose plan was vetoed, which says that no order was placed.",
             Path: "/agents/{Agent}/cycles/{VetoedCycle}"),
-        new("/agents/{Id:guid}/cycles/{CycleId:guid}", "test cycle", Who.User, Reach.Opened, "main .cycle-kind-test",
-            "The timeline of a cycle that its user ran as a test, which says so under the badge.",
+        new("/agents/{Id:guid}/cycles/{CycleId:guid}", "test cycle", Who.User, Reach.Opened, "main .panel-b .note",
+            "The timeline of a cycle that its user ran as a test, which says so in a note.",
             Path: "/agents/{Agent}/cycles/{TestCycle}"),
 
-        new("/agents/{Id:guid}/risk-checks", "the page", Who.User, Reach.Opened, "main .risk-check-rules",
-            "Each check of the Risk Guard under a heading, with the outcome of every rule as a table."),
-        new("/agents/{Id:guid}/prompts", "the page", Who.User, Reach.Opened, "main .prompt-text",
-            "The prompts of the agent, as long texts under headings of two levels."),
+        new("/agents/{Id:guid}/risk-checks", "the page", Who.User, Reach.Opened, "main ul.gl",
+            "Each check of the Risk Guard in a panel under a heading, with the outcome of every rule as a list of marks and words."),
         new("/agents/{Id:guid}/lessons/reset", "the page", Who.User, Reach.Opened, "main input[name='_handler'][value='reset-lessons']",
-            "The page that asks once more before the lessons of an agent are reset."),
-        new("/agents/{Id:guid}/lessons/{LessonId:guid}/delete", "the page", Who.User, Reach.Opened, "main article.lesson",
-            "The page that asks once more before a lesson is deleted, with the lesson as it is read."),
+            "The dialog that asks once more before the lessons of an agent are reset."),
+        new("/agents/{Id:guid}/lessons/{LessonId:guid}/delete", "the page", Who.User, Reach.Opened, "main article.rcard",
+            "The dialog that asks once more before a lesson is deleted, with the lesson as it is read."),
 
+        // The two pages that the screen of an agent took the place of, while they are still there.
+        new("/agents/{Id:guid}/prompts", "the page", Who.User, Reach.Opened, "main .pb pre",
+            "The prompts of the agent, as long texts under headings of two levels."),
         new("/agents/{Id:guid}/test-cycle", "form", Who.User, Reach.Opened, "main input[name='_handler'][value='run-agent-test-cycle']",
             "What a test cycle does and costs, and the button that runs one."),
         new("/agents/{Id:guid}/test-cycle", "while a cycle runs", Who.User, Reach.Opened, "main .cycle-step-now",
@@ -442,12 +502,12 @@ internal static class AccessibilityRules
             "An agent that cannot be stopped has a sentence in place of the form.", Path: "/agents/{DraftAgent}/stop"),
 
         new("/agents/{Id:guid}/close-position", "form", Who.User, Reach.Opened, "main input[name='_handler'][value='close-agent-position']",
-            "The page that asks once more before a position is closed at market."),
+            "The dialog that asks once more before a position is closed at market."),
         new("/agents/{Id:guid}/close-position", "nothing open", Who.User, Reach.Opened, "main p[role='status']",
             "An agent without a position has a sentence in place of the form.", Path: "/agents/{DraftAgent}/close-position"),
 
         new("/agents/{Id:guid}/delete", "form", Who.User, Reach.Opened, "main input[name='_handler'][value='delete-agent']",
-            "The page that asks once more before an agent is deleted.", Path: "/agents/{DraftAgent}/delete"),
+            "The dialog that asks once more before an agent is deleted.", Path: "/agents/{DraftAgent}/delete"),
         new("/agents/{Id:guid}/delete", "not now", Who.User, Reach.Opened, "main p[role='status']",
             "An agent that runs cannot be deleted, and has a sentence in place of the form."),
 
@@ -459,65 +519,74 @@ internal static class AccessibilityRules
             "An agent in Live has a sentence in place of the form.", Path: "/agents/{LiveAgent}/live"),
 
         new("/agents/{Id:guid}/demo", "form", Who.User, Reach.Opened, "main input[name='_handler'][value='switch-agent-to-demo']",
-            "The page that asks once more before an agent is switched back to Demo.", Path: "/agents/{LiveAgent}/demo"),
+            "The dialog that asks once more before an agent is switched back to Demo.", Path: "/agents/{LiveAgent}/demo"),
         new("/agents/{Id:guid}/demo", "already Demo", Who.User, Reach.Opened, "main p[role='status']",
             "An agent in Demo has a sentence in place of the form.", Path: "/agents/{DraftAgent}/demo"),
 
         // The catalog and the experience.
-        new("/catalog", "models", Who.User, Reach.Opened, "main .catalog-models",
-            "A wide table of models for each provider, which scrolls by itself, and a sentence for a provider without one."),
+        new("/catalog", "models", Who.User, Reach.Opened, "main .mrow",
+            "A panel for each provider with its models as a list, a sentence for a provider without one, and the latest syncs as a table."),
+        new("/catalog", "of an operator", Who.Operator, Reach.Opened, "main input[name='_handler'][value='start-catalog-sync']",
+            "An operator has the button that syncs the catalog now beside the heading, and is told why a sync failed."),
 
-        new("/experience", "nothing", Who.Newcomer, Reach.Opened, "main form.experience-filter",
-            "The filter of five choices, and a sentence in place of each table."),
-        new("/experience", "records", Who.User, Reach.Opened, "main .track-records",
-            "The track records as tables by provider and by model, and the strengths of the roles as a third."),
-        new("/experience", "filtered", Who.User, Reach.Opened, "main select#filter-market option[value='spot'][selected]",
-            "The filter holds what was chosen, and the tables count the trades of that choice.",
+        new("/experience", "nothing", Who.Newcomer, Reach.Opened, "main #x-team.empty",
+            "The choices of the screen in a row, and a sentence in place of the strengths and of the recommended team."),
+        new("/experience", "records", Who.User, Reach.Opened, "main [aria-labelledby='x-h'] table.tbl",
+            "The strengths of the models in a role as a table with a bar for each, the recommended team, and the track records."),
+        new("/experience", "filtered", Who.User, Reach.Opened, "main select#x-mk option[value='spot'][selected]",
+            "The choices hold what was chosen, and the tables count the trades of that choice.",
             Path: "/experience?market=spot&mode=demo"),
-        new("/experience/models/{ModelId:guid}", "the page", Who.User, Reach.Opened, "main .track-records",
-            "The records of one model by the role that it held, with the filter without its role."),
+        new("/experience", "of the platform", Who.User, Reach.Opened, "main h2#board-contribution",
+            "The strengths across all users, which name none of them, and the form that takes the trades of the user off the board.",
+            Path: "/experience?scope=platform"),
+        new("/experience", "of the platform, nothing in Live", Who.User, Reach.Opened,
+            "main #x-mode a[aria-current='page'][href*='mode=live']",
+            "A mode without enough trades has a sentence in place of each table.", Path: "/experience?scope=platform&mode=live"),
+        new("/experience/models/{ModelId:guid}", "the page", Who.User, Reach.Opened, "main .tblw table.tbl",
+            "The records of one model by the role that it held, with the choices without its role."),
 
-        new("/experience/lessons", "none", Who.Newcomer, Reach.Opened, "main h1#lessons-heading",
+        new("/experience/lessons", "none", Who.Newcomer, Reach.Opened, "main .empty",
             "A user without a lesson has a sentence in place of the list."),
-        new("/experience/lessons", "list", Who.User, Reach.Opened, "main nav.lesson-pages a[href$='page=2']",
-            "A page of lessons, each an article with a button and a link, and the pager under them."),
-        new("/experience/lessons", "page 2", Who.User, Reach.Opened, "main nav.lesson-pages a[href='/experience/lessons']",
+        new("/experience/lessons", "list", Who.User, Reach.Opened, "main nav[data-enhance-nav='false'] a.btn[href$='page=2']",
+            "A page of lessons, each an article with a switch and a link, and the pager under them."),
+        new("/experience/lessons", "page 2", Who.User, Reach.Opened, "main nav[data-enhance-nav='false'] a.btn[href='/experience/lessons']",
             "The last page of the lessons, which the pager leads back from.", Path: "/experience/lessons?page=2"),
-
-        new("/experience/board", "Demo records", Who.User, Reach.Opened, "main .track-records",
-            "The records of all users as two tables, and the form that takes the trades of the user off the board."),
-        new("/experience/board", "nothing in Live", Who.User, Reach.Opened, "main select#filter-mode option[value='live'][selected]",
-            "A mode without enough trades has a sentence in place of each table.", Path: "/experience/board?mode=live"),
 
         // The notifications. The last state marks them as read, which takes them off the
         // dashboard and off the screen of the agent: those stand before it.
-        new("/notifications", "none", Who.Newcomer, Reach.Opened, "main h1#notifications-heading",
+        new("/notifications", "none", Who.Newcomer, Reach.Opened, "main .empty",
             "A user who was told nothing has a sentence in place of the list."),
         new("/notifications", "unread with pages", Who.User, Reach.Opened, "main input[name='_handler'][value='mark-all-read']",
             "A page of notifications that are not read, each with a link and a button, one button for all, and the pager."),
         new("/notifications", "all read", Who.User, Reach.Answered("mark-all-read"), "main ul.notifications",
             "Once all are read, the list has no button, and the bar counts none."),
 
-        new("/usage", "nothing", Who.Newcomer, Reach.Opened, "main form.experience-filter",
-            "The filter of two choices, and a sentence in place of the tables."),
-        new("/usage", "tables", Who.User, Reach.Opened, "main .track-records",
+        new("/usage", "nothing", Who.Newcomer, Reach.Opened, "main form.xh[data-auto]",
+            "The choices of the screen in a row, and a sentence in place of the tables."),
+        new("/usage", "tables", Who.User, Reach.Opened, "main .tblw table.tbl",
             "The usage as two tables, by provider and by day."),
         new("/usage", "one agent", Who.User, Reach.Opened, "main select#usage-agent option[selected]",
-            "The usage of one agent, which the filter holds, with the links back.", Path: "/usage?agent={Agent}"),
+            "The usage of one agent, which the choice holds, with the links back.", Path: "/usage?agent={Agent}"),
 
-        // The readings of the service, each under a heading of its own and most of them as a
-        // table: the first is the scheduler, whose table every application has rows for.
-        new("/operator", "the page", Who.Operator, Reach.Opened, "main h2#status-scheduler + p + p + .status-table tbody th[scope='row']",
-            "The screen of an operator, under a bar that has the link to it, with a table for each reading of the service."),
+        // The readings of the service, each in a panel of its own and most of them as a
+        // table: one is the scheduler, whose table every application has rows for.
+        new("/operator", "the page", Who.Operator, Reach.Opened, "main h2#status-scheduler ~ .tblw tbody th[scope='row']",
+            "The screen of an operator, under a bar that has the link to it: the switch of the global halt, a tile for each " +
+            "figure with a bar where it is a share, and a table for each reading of the service."),
 
         // The global halt, which the screen above leads to. The second state switches it on,
-        // and stores that: no cycle runs in the world, and no other page says whether the halt
-        // is on, so it changes no other state.
-        new("/operator/global-halt", "off", Who.Operator, Reach.Opened, "main input[name='_handler'][value='halt-on']",
-            "What the halt does and whom it acts on, that it is off, and the one button, which switches it on."),
-        new("/operator/global-halt", "switched on", Who.Operator, Reach.Answered("halt-on"),
-            "main input[name='_handler'][value='halt-off']",
-            "The page comes back with since when the halt is on, and the one button, which switches it off."),
+        // which answers with the screen above, and from then on every page says so above its
+        // content. The fourth switches it off again, so no state after these has that notice,
+        // and none before them had it. No cycle runs in the world meanwhile.
+        new("/operator/global-halt", "asks before it is on", Who.Operator, Reach.Opened, "main input[name='_handler'][value='halt-on']",
+            "The dialog that asks before the halt is switched on: what the halt does and whom it acts on, and that it is off."),
+        new("/operator", "the halt was switched on", Who.Operator, Reach.AnsweredFrom("/operator/global-halt", "halt-on"), "#halt-banner",
+            "The screen comes back with the switch on, and with the notice above its content that every page has while the halt is on."),
+        new("/operator/global-halt", "asks before it is off", Who.Operator, Reach.Opened, "main input[name='_handler'][value='halt-off']",
+            "The dialog that asks before the halt is switched off, with since when it is on."),
+        new("/operator", "the halt was switched off", Who.Operator, Reach.AnsweredFrom("/operator/global-halt", "halt-off"),
+            "body > [data-toasts] .toast",
+            "The screen comes back with the switch off, without the notice, and with what was done said once more at its foot."),
 
         // The accounts of users, which the screen above leads to as well: the page that finds one
         // by its address, and the page of the one that was found. The account is one that nobody
@@ -533,8 +602,8 @@ internal static class AccessibilityRules
             "main input[name='_handler'][value='disable-account']",
             "The account that was found, by its address, that it is enabled, and the one button, which disables it.",
             Path: "/operator/accounts/{IdleAccount}"),
-        new(AuditRules.OperatorAccountRoute, "of an operator", Who.Operator, Reach.Opened, "main p[role='status'] + p + p + p",
-            "The account of an operator has a sentence in place of the button: it is not disabled.",
+        new(AuditRules.OperatorAccountRoute, "of an operator", Who.Operator, Reach.Opened, "main p[role='status'] ~ .note",
+            "The account of an operator has a note in place of the button: it is not disabled.",
             Path: "/operator/accounts/{OperatorAccount}"),
         new(AuditRules.OperatorAccountRoute, "disabled", Who.Operator, Reach.Answered("disable-account"),
             "main input[name='_handler'][value='enable-account']",
@@ -562,12 +631,12 @@ internal static class AccessibilityRules
             "The form comes back with what is wrong said at the field of the start, which is marked as wrong and has the focus."),
         new("/operator/maintenance", "announced", Who.Operator,
             Reach.AnsweredFrom("/operator/maintenance", "announce-maintenance", ("Starts", "2026-11-26 02:00"), ("Ends", "2026-11-26 04:00")),
-            "body > section.site-notice p[role='status']",
+            "section.banner.warn p[role='status']",
             "The page comes back with a message that the maintenance is announced, with a table of what is announced, " +
-            "which has the button that cancels it, and with the banner under the bar, which every page has from then on.",
+            "which has the button that cancels it, and with the banner above its content, which every page has from then on.",
             Path: "/operator/maintenance?announced=true"),
         new("/operator/maintenance", "cancelled", Who.Operator, Reach.Answered("change-maintenance"),
-            "main #maintenance-announced + p",
+            "main .panel .empty",
             "The page comes back without the banner and without the table: none is announced."),
 
         // What the user of that account is told from then on, with the right password. It stands
@@ -582,7 +651,7 @@ internal static class AccessibilityRules
         // of anyone else stands after these. A code that is right is among the wrong ones often
         // enough: five wrong ones in a row would have every code refused.
         new("/account/two-factor", "setup with QR", Who.Guarded, Reach.Opened, "main svg.qr-code",
-            "The setup: steps, the QR code as a picture, the key as text, and the form of two fields."),
+            "The setup: the QR code as a picture, the key as text, and the form of two fields."),
         new("/account/two-factor", "wrong code", Who.Guarded,
             Reach.Answered("turn-on", ("Code", WrongCode), ("Password", Password)), "main input#code[aria-invalid='true']",
             "The field of the code is marked as wrong, and the key is the one that was scanned."),
@@ -603,7 +672,7 @@ internal static class AccessibilityRules
             "The form comes back with a message that the code is not right."),
 
         new("/confirm-identity", "with a code", Who.Guarded, Reach.Opened, "main input#code",
-            "For an account with two-factor authentication, the form asks for a code beside the password."),
+            "For an account with two-factor authentication, the dialog asks for a code beside the password."),
         new("/confirm-identity", "wrong code", Who.Guarded,
             Reach.Answered("confirm-identity", ("Password", Password), ("Code", WrongCode)), "main input#code[aria-invalid='true']",
             "The field of the code is marked as wrong, with its message beside its hint."),
@@ -625,11 +694,27 @@ internal static class AccessibilityRules
     ];
 
     /// <summary>
-    /// The states that are left off the list, each with why. Every one of them is a message of a
-    /// kind that a listed state has, on a page that is listed.
+    /// The states that are left off the list, each with why. Most of them are a message of a
+    /// kind that a listed state has, on a page that is listed. The others take a step that no
+    /// client over HTTP takes, and say what holds them in place of the list.
     /// </summary>
     public static readonly IReadOnlyDictionary<string, string> LeftOff = new Dictionary<string, string>
     {
+        ["What pops up from the bar while it is open: the notifications, the account, and the further pages of a narrow screen"] =
+            "A part that pops up is closed as a page opens, and it takes a press of its button to open it, which a browser " +
+            "does and a client over HTTP does not. Closed, it is on every state of a user, where its markup is held. Open, " +
+            "it is held by AccessibilityBrowserTests, which opens each by keyboard and has axe check it on a light and on a dark page.",
+
+        ["A dialog that is shown over the page that its link is on"] =
+            "Each such dialog is a page of its own, which is on the list at its own address. Where the scripts of a page " +
+            "run, a press of the link shows that same part over the page, in a dialog of the browser: a step that no " +
+            "client over HTTP takes. AccessibilityBrowserTests opens one, and holds it to its name, to keeping the " +
+            "keyboard, to giving the focus back, and to axe.",
+
+        ["A sync of the catalog that is under way, on /catalog"] =
+            "It lasts for as long as the providers take to answer, and nothing in the one world holds a sync open. The " +
+            "screen then says in words where each provider stands, as the marks of its listed states say how a sync ended.",
+
         ["The form of /register without the list of the countries, where the configuration file names no country"] =
             "The one world names a country, so that its form asks where a visitor lives. Without the list the form is " +
             "the same, less one field: two fields and three boxes, as its states here have them beside the list.",
@@ -661,26 +746,31 @@ internal static class AccessibilityRules
         new("language", "3.1.1", "The first element says which language the page is in."),
         new("title", "2.4.2", "The page has one title, which says what it is."),
         new("one heading", "1.3.1, 2.4.6", "The page has exactly one h1, inside main."),
-        new("heading order", "1.3.1", "No level of heading is skipped on the way down."),
+        new("heading order", "1.3.1",
+            "No level of heading is skipped on the way down. What opens over a page, a part that pops up or a dialog, has an order of its own."),
         new("ids", "4.1.1", "No two elements have the same id."),
-        new("references", "1.3.1, 4.1.2", "What for, aria-labelledby, aria-describedby, aria-controls, and the form of a button name is there."),
+        new("references", "1.3.1, 4.1.2",
+            "What for, aria-labelledby, aria-describedby, aria-controls, popovertarget, and the form of a button name is there."),
         new("field names", "1.3.1, 3.3.2, 4.1.2", "Every field has a label."),
         new("groups", "1.3.1, 3.3.2", "Radio buttons, and checkboxes of one name, are in a fieldset with a legend."),
         new("link and button names", "2.4.4, 4.1.2", "Every link, button, and summary says something."),
-        new("label in name", "2.5.3", "An aria-label on something with visible text contains that text."),
+        new("label in name", "2.5.3",
+            "An aria-label on something that shows text holds that text word for word, also where a screen reader is led past what shows."),
         new("native controls", "2.1.1, 2.4.3, 4.1.2",
             "Only controls of the browser are stops of the keyboard, beside a named region that scrolls, in the order of the page."),
         new("tables", "1.3.1", "A table has a name, every heading cell says what it heads, and every row of the body has a cell that names it."),
         new("regions and landmarks", "1.3.1, 2.4.1",
-            "The page has one main, one header, and one footer. Every navigation and region has a name, which no other of its kind has."),
+            "The page has one main, and one header and one footer of its own, which no part of it holds. " +
+            "Every navigation and region has a name, which no other of its kind has."),
         new("pictures", "1.1.1", "Every picture says what it shows, or is hidden from a screen reader."),
         new("wrong fields", "3.3.1, 3.3.3", "A field that is marked as wrong is described by its message, and every such message describes a field."),
         new("focus on load", "2.4.3", "At most one element asks for the focus, outside every dialog, and none beside a message that takes it."),
         new("messages", "4.1.3", "A message of a form says to a screen reader what it is: an alert, a status, or a note."),
         new("new tabs", "technique G201", $"A link that opens a new tab says \"{NewTab}\" in its text."),
-        new("no title attribute", "3.3.2, 4.1.2", "Nothing says something in a title attribute, which a keyboard does not show."),
+        new("no title attribute", "3.3.2, 4.1.2",
+            "Nothing says something in a title attribute alone, which a keyboard does not show: a title says again what its element is called."),
         new("input purpose", "1.3.5", "A field for an address, a password, or a code says what it is for in autocomplete."),
-        new("dialogs", "4.1.2", "Every dialog has a name."),
+        new("dialogs", "4.1.2", "Every dialog, and every part that pops up as one, has a name."),
         new("details", "4.1.2", "Every part that opens starts with a summary that says what it is."),
         new("hidden parts", "4.1.2", "Nothing that is hidden from a screen reader is a stop of the keyboard."),
         new("viewport", "1.4.4", "The page lets its user enlarge it."),
@@ -702,27 +792,32 @@ internal static class AccessibilityRules
     };
 
     /// <summary>
-    /// The selectors that take the outline of the focus away, each with why. Everything else
-    /// that has the focus of the keyboard shows it.
+    /// The marks that say something in a title to a pointer which rests on them, by their
+    /// selectors, each with where the page says the same in words. Such a mark is hidden from
+    /// a screen reader, and <see cref="AccessibleMarkup"/> holds it to that. Any other title
+    /// says again what its element is called.
     /// </summary>
-    public static readonly IReadOnlyDictionary<string, string> WithoutOutline = new Dictionary<string, string>
+    public static readonly IReadOnlyDictionary<string, string> TitlesForAPointer = new Dictionary<string, string>
     {
-        ["h1:focus"] =
-            "The heading takes the focus as a page opens, so that a screen reader starts at it. It is where the focus is " +
-            "put, and no control: nothing is done there, and the next key leaves it.",
-
-        ["main:focus"] =
-            "The content takes the focus from the link past the bar. It is where the focus is put, and no control.",
+        [".desk .rules .rule"] =
+            "The mark of a rule of the Risk Guard on the desk of a team. The marks are a picture of the check, which a " +
+            "screen reader passes by: the station says in words under them what they came to, that every rule passed or " +
+            "which rule refused the plan. Each rule is written out, with what it measured, in the decision of the cycle " +
+            "on the screen of the agent and on the page of its risk checks, where a keyboard reaches it. The title says " +
+            "the one rule to a pointer that rests on its mark.",
     };
 
     /// <summary>
-    /// The selectors of the controls whose edge is a line that the stylesheet mixes from the
-    /// colour of the text, each with why it is held to the contrast of a control (WCAG 1.4.11).
-    /// A line of that kind which only divides one part of a page from another is not listed.
+    /// The addresses that are no page any more, each with where it leads for good and why. Such
+    /// an address shows nothing itself, so it has no state: what it leads to has its states on
+    /// the list. <see cref="AccessibilityPageTests"/> holds each to leading there.
     /// </summary>
-    public static readonly IReadOnlyDictionary<string, string> ControlBorders = new Dictionary<string, string>
-    {
-        [".site-menu > summary"] =
-            "What opens the menu on a narrow screen looks like a button by its line alone, so the line is what shows that it is one.",
-    };
+    public static readonly IReadOnlyDictionary<string, (string LeadsTo, string Why)> Moved =
+        new Dictionary<string, (string LeadsTo, string Why)>
+        {
+            ["/experience/board"] = (
+                "/experience?scope=platform",
+                "The platform-wide board was a page of its own, and is the experience screen at its scope of the platform " +
+                "now. Its address answers that the board has moved there, and shows nothing."),
+        };
 }

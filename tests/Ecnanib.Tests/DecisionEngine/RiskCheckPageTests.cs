@@ -64,7 +64,7 @@ public partial class RiskCheckPageTests
 
         // Each with its verdict as a word, and the mode that the agent was in.
         Assert.Equal(["Accepted", "Rejected"], Verdict().Matches(page).Select(verdict => verdict.Groups[1].Value));
-        Assert.Equal(2, Regex.Count(page, Regex.Escape($", in {AgentBrowser.Badge(TradingMode.Demo)}, for the")));
+        Assert.Equal(2, Regex.Count(page, Regex.Escape($"Made in {AgentBrowser.Badge(TradingMode.Demo)}, for the")));
         Assert.Contains("Every rule that this plan is held to holds, so it goes on to the orders.", read);
         Assert.Contains("The plan does not go on: a rule does not hold, or is not known to hold. No position is opened.", read);
 
@@ -131,13 +131,17 @@ public partial class RiskCheckPageTests
         Assert.Equal(14, accepted.Count(rule => rule.Outcome == "Not asked"));
         Assert.Equal(13, accepted.Count(rule => rule.Why == NotAsked));
 
-        // An outcome is said as words, with a class beside it: it does not rely on a colour.
-        Assert.Contains("<span class=\"rule-outcome rule-failed\">Does not hold</span>", page);
-        Assert.Contains("<span class=\"rule-outcome rule-unknown\">Not known</span>", page);
+        // An outcome is a mark that says it in words: a check for a rule that holds, a cross
+        // for one that does not hold or is not known to, and an empty mark for one that was
+        // not asked. It does not rely on a colour.
+        Assert.Equal(
+            [("rule", "Not asked"), ("rule no", "Does not hold"), ("rule no", "Not known"), ("rule ok", "Holds")],
+            Rule().Matches(page).Select(rule => (rule.Groups["mark"].Value, rule.Groups["outcome"].Value)).Distinct().Order());
 
-        // The page leads back to the other pages of the agent.
-        Assert.Contains($"<a href=\"{AgentBrowser.AgentStatePage(agent)}\">State of the agent</a>", page);
-        Assert.Contains($"<a href=\"{AgentBrowser.AgentPage(agent)}\">Settings of the agent</a>", page);
+        // The page leads back to the agent, and to the cycles of it.
+        Assert.Matches(DialogMarkup.Link("/agents", "Agents"), page);
+        Assert.Matches(DialogMarkup.Link(AgentBrowser.AgentStatePage(agent), "Swing"), page);
+        Assert.Matches(DialogMarkup.Link($"/agents/{agent}/cycles", "Cycles of the agent"), page);
     }
 
     [Fact]
@@ -350,11 +354,11 @@ public partial class RiskCheckPageTests
 
         var page = await client.PageAsync(RiskChecksPage(agent));
 
-        // The badge of the agent under the heading, and the mode of each check beside its
+        // The badge of the agent beside the heading, and the mode of each check under its
         // verdict: what an agent did in Live is never read as Demo (FR-BIN-11).
-        Assert.Matches($@"</h1>\s*<p>Mode: {Regex.Escape(AgentBrowser.Badge(TradingMode.Demo))} ", page);
+        Assert.Matches(DialogMarkup.BadgeAfterHeading(AgentBrowser.Badge(TradingMode.Demo)), page);
         Assert.Equal(
-            [$", in {AgentBrowser.Badge(TradingMode.Demo)}, for the", $", in {AgentBrowser.Badge(TradingMode.Live)}, for the"],
+            [$"Made in {AgentBrowser.Badge(TradingMode.Demo)}, for the", $"Made in {AgentBrowser.Badge(TradingMode.Live)}, for the"],
             CheckMode().Matches(page).Select(mode => mode.Value));
     }
 
@@ -367,9 +371,13 @@ public partial class RiskCheckPageTests
         await client.SignInAsync(Ada);
         var agent = await application.GiveAgentAsync(user.Id, Morning);
 
-        Assert.Contains(
-            $"<a href=\"{RiskChecksPage(agent)}\">Risk checks of the agent</a>",
-            await client.PageAsync(AgentBrowser.AgentStatePage(agent)));
+        // The screen of an agent leads to them under its decisions, of which it has one.
+        await application.GiveCycleAsync(user.Id, agent, Morning);
+
+        Assert.Equal(
+            "Risk checks",
+            TerminalMarkup.Said(
+                TerminalMarkup.Open(await client.PageAsync(AgentBrowser.AgentStatePage(agent))).QuerySelector($"#a-tab a[href='{RiskChecksPage(agent)}']")));
     }
 
     [Fact]
@@ -415,16 +423,17 @@ public partial class RiskCheckPageTests
         var page = await client.PageAsync(path);
         var before = application.RowsOf(user.Id);
 
-        // The one form of the page is the button of the bar at the top, which signs out. Nothing
-        // on the page takes anything: no user action switches a rule off, or accepts a plan
-        // that was rejected (FR-RSK-3).
-        var form = Assert.Single(Form().Matches(page));
+        // The forms of the page are those of its frame, which every page has. Its content has
+        // none, and no field: nothing on the page takes anything, so no user action switches a
+        // rule off, or accepts a plan that was rejected (FR-RSK-3).
+        var content = DialogMarkup.ContentOf(page);
 
-        Assert.Contains("action=\"/sign-out\"", form.Value);
-        Assert.DoesNotContain("<textarea", page);
-        Assert.DoesNotContain("<select", page);
-        Assert.DoesNotContain("contenteditable", page);
-        Assert.All(Input().Matches(page), input => Assert.Contains("type=\"hidden\"", input.Value));
+        Assert.Empty(Form().Matches(content));
+        Assert.Empty(Input().Matches(content));
+        Assert.DoesNotContain("<button", content);
+        Assert.DoesNotContain("<textarea", content);
+        Assert.DoesNotContain("<select", content);
+        Assert.DoesNotContain("contenteditable", content);
 
         // A form that is posted at it all the same is the form of no page, whatever it is
         // called and whatever it brings.
@@ -469,11 +478,11 @@ public partial class RiskCheckPageTests
     /// <summary>The rules of each check on a page, in the order of the page, each as it is shown.</summary>
     private static IReadOnlyList<IReadOnlyList<ShownRule>> RulesOn(string page) =>
     [
-        // Each table is named by the heading of its check, so its tag says more than its name.
-        .. Regex.Split(page, "<table[^>]*>").Skip(1).Select(table => (IReadOnlyList<ShownRule>)
+        // Each list is named by the heading of its check, so its tag says more than its name.
+        .. Regex.Split(page, "<ul class=\"gl\"[^>]*>").Skip(1).Select(list => (IReadOnlyList<ShownRule>)
         [
-            .. Rule().Matches(table).Select(rule => new ShownRule(
-                AgentBrowser.Read(rule.Groups[1].Value), AgentBrowser.Read(rule.Groups[2].Value), AgentBrowser.Read(rule.Groups[3].Value))),
+            .. Rule().Matches(list[..list.IndexOf("</ul>", StringComparison.Ordinal)]).Select(rule => new ShownRule(
+                AgentBrowser.Read(rule.Groups["name"].Value), AgentBrowser.Read(rule.Groups["outcome"].Value), AgentBrowser.Read(rule.Groups["why"].Value))),
         ]),
     ];
 
@@ -483,16 +492,22 @@ public partial class RiskCheckPageTests
     [GeneratedRegex(@"<h2 id=""check-\d+-heading"">([^<]*)</h2>")]
     private static partial Regex CheckHeading();
 
-    [GeneratedRegex(@"<strong class=""guard-verdict"">([^<]*)</strong>")]
+    // The verdict of a check, in the label beside its heading.
+    [GeneratedRegex(@"<span class=""chip (?:good|bad)"">(Accepted|Rejected)</span>")]
     private static partial Regex Verdict();
 
-    [GeneratedRegex(@"<p class=""guard-size"">([^<]*)</p>")]
+    // The size that a check computed: the line under its rules.
+    [GeneratedRegex(@"</ul>\s*<p class=""fine"">([^<]*)</p>")]
     private static partial Regex Size();
 
-    [GeneratedRegex(@", in <span class=""mode-badge mode-(demo|live)"">(Demo|Live)</span>, for the")]
+    [GeneratedRegex(@"Made in <span class=""mode(?: live)?"">(DEMO|LIVE)</span>, for the")]
     private static partial Regex CheckMode();
 
-    [GeneratedRegex(@"<tr>\s*<th scope=""row"">([^<]*)</th>\s*<td><span class=""rule-outcome rule-[a-z]+"">([^<]*)</span></td>\s*<td>([^<]*)</td>\s*</tr>")]
+    // A rule of a check: its mark, which says its outcome in words to a screen reader, its name, and why.
+    [GeneratedRegex(
+        @"<li>\s*<span class=""(?<mark>rule(?: ok| no)?)"">.*?<span class=""visually-hidden"">(?<outcome>[^<]*)</span>\s*</span>\s*" +
+        @"<div>(?<name>[^<]*?) <span>(?<why>[^<]*)</span></div>\s*</li>",
+        RegexOptions.Singleline)]
     private static partial Regex Rule();
 
     [GeneratedRegex("<form[^>]*>")]

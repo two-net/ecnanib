@@ -15,24 +15,38 @@ public static class OperatorPages
     /// <summary>The name of the form that switches the global halt off.</summary>
     public const string HaltOffForm = "halt-off";
 
-    /// <summary>Whom the screen is for.</summary>
+    /// <summary>What the screen is for, and whom, under its heading.</summary>
     public static string ForOperators =>
-        "This screen is for operators: the users whose email addresses the configuration file lists.";
+        "System status and safety controls. Operators are the users listed in the configuration file.";
 
     /// <summary>
-    /// That the screen only shows, said over the links to the pages on which an operator does
-    /// something: nothing of it is an action, so nothing of it is recorded (FR-OPS-5).
+    /// That the screen only shows, said under its readings: nothing of it is an action, so
+    /// nothing of it is recorded, and what an operator does is on the pages that it leads to
+    /// (FR-OPS-5).
     /// </summary>
     public static string OnlyShows =>
-        "It shows nothing of any user, and nothing can be done on it. What an operator does is on a page of its own:";
+        "This screen shows nothing of any user, and changes nothing itself. What an operator does is on a page of its own, which records it.";
 
-    /// <summary>
-    /// The title, in the browser, of the page of the global halt, its heading, and the text of
-    /// the link that leads to it from the operator status screen.
-    /// </summary>
+    /// <summary>The text of the link that leads from the operator status screen to the page of the global halt.</summary>
     public static string HaltTitle => "Global halt";
 
-    /// <summary>What the global halt does, in the words that a rejected plan is explained with.</summary>
+    /// <summary>
+    /// What the page of the global halt asks while the halt is off: its title in the browser,
+    /// and its heading.
+    /// </summary>
+    public static string HaltOnTitle => "Turn on the global halt?";
+
+    /// <summary>What the page asks while the halt is on: its title in the browser, and its heading.</summary>
+    public static string HaltOffTitle => "Turn off the global halt?";
+
+    /// <summary>What turning the halt on does, said under the question.</summary>
+    public static string HaltOnAsked =>
+        "No agent will open a new position until you turn it off. Open positions stay managed and protected.";
+
+    /// <summary>
+    /// What the global halt does while it is on, in the words that a rejected plan is explained
+    /// with: said over what turning it off does.
+    /// </summary>
     public static string HaltExplained =>
         "While the global halt is on, no agent opens a new position. Open positions are still managed and protected.";
 
@@ -43,10 +57,10 @@ public static class OperatorPages
     public static string HaltActsOnEveryone =>
         "The halt acts on the agents of every user, and on those in Live, which trade with real money.";
 
-    /// <summary>That the halt is off, as the page says it over the button that switches it on.</summary>
+    /// <summary>That the halt is off, as the page says it over what switching it on does.</summary>
     public static string HaltIsOff => "The global halt is off. Agents open positions as their teams decide.";
 
-    /// <summary>That the halt is on, and since when, as the page says it over the button that switches it off.</summary>
+    /// <summary>That the halt is on, and since when, as the page says it over what switching it off does.</summary>
     /// <param name="since">When the halt was switched on.</param>
     /// <param name="times">How the page writes a time for whoever reads it.</param>
     public static string HaltIsOn(DateTimeOffset since, PageTimes times)
@@ -65,14 +79,29 @@ public static class OperatorPages
     public static string HaltOffMeans => "Switching it off lets agents open positions again, from their next decision on.";
 
     /// <summary>The text of the button that switches the halt on.</summary>
-    public static string HaltOn => "Switch the global halt on";
+    public static string HaltOn => "Turn on the halt";
 
     /// <summary>The text of the button that switches the halt off.</summary>
-    public static string HaltOff => "Switch the global halt off";
+    public static string HaltOff => "Turn off the halt";
 
-    /// <summary>That a switch is recorded, said under the button (FR-OPS-5).</summary>
+    /// <summary>
+    /// The text of the link that leaves the page of the halt with nothing switched: it leads
+    /// back to the operator status screen.
+    /// </summary>
+    public static string Cancel => "Cancel";
+
+    /// <summary>That a switch is recorded, said under what is asked (FR-OPS-5).</summary>
     public static string HaltRecorded => "Each switch is recorded in the audit trail, with who made it and when.";
 
-    /// <summary>The text of the link that leads from the page of the halt back to the operator status screen.</summary>
-    public static string BackToStatus => "Back to the operator status";
+    /// <summary>What the page that follows says once, in a notice, after the halt was switched on.</summary>
+    public static string HaltSwitchedOn => "Global halt is on";
+
+    /// <summary>What that notice adds: what the halt stops.</summary>
+    public static string HaltSwitchedOnMeans => "New entries are blocked for every agent.";
+
+    /// <summary>What the page that follows says once, in a notice, after the halt was switched off.</summary>
+    public static string HaltSwitchedOff => "Global halt is off";
+
+    /// <summary>What that notice adds: what agents do again.</summary>
+    public static string HaltSwitchedOffMeans => "Agents can open positions again.";
 }

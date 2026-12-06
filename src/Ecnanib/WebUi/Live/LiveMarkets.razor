@@ -1,0 +1,29 @@
+@using Ecnanib.WebUi.Pages.Markets
+
+@*
+    The list of the markets, as the part of its page that follows the prices (FR-NTF-2): what
+    stands around MarketsBoard and takes an error of it, as LiveIsland does for the parts of
+    the other pages. The page writes it, and says when it is given a connection.
+*@
+
+<LiveErrors>
+    <MarketsBoard View="@View" Pairs="@Pairs" CanCreate="@CanCreate" TimeZone="@TimeZone" />
+</LiveErrors>
+
+@code {
+    /// <summary>What the page shows, as its address says it.</summary>
+    [Parameter, EditorRequired]
+    public MarketsView View { get; set; } = MarketsView.Usual;
+
+    /// <summary>The pairs of the market, each with the agents of the user that trade it.</summary>
+    [Parameter, EditorRequired]
+    public MarketPair[] Pairs { get; set; } = [];
+
+    /// <summary>Whether the user may create an agent, so a row leads to the form of a new one.</summary>
+    [Parameter]
+    public bool CanCreate { get; set; }
+
+    /// <summary>The name of the time zone of the page, which travels with the part to its connection (NFR-USA-3).</summary>
+    [Parameter]
+    public string? TimeZone { get; set; }
+}

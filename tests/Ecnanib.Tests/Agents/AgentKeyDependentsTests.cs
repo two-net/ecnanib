@@ -103,14 +103,19 @@ public class AgentKeyDependentsTests
             await application.ToldAsync(user.Id));
         Assert.Empty(await application.ToldAsync(grace.Id));
 
-        // The page of the agent says the state, what it means, and what to do about it.
-        var page = AgentBrowser.Read(await client.PageAsync(AgentBrowser.AgentStatePage(onSpot)));
+        // The screen of the agent says the state, since when, what to do about it, what its
+        // user was told, and what the state means.
+        var page = TerminalMarkup.Open(await client.PageAsync(TerminalMarkup.Tab(onSpot, "changes")));
 
-        Assert.Contains("<strong>Attention required</strong>, since 12 November 2026, 09:30 UTC.", page);
-        Assert.Contains($"<strong>Agent needs attention</strong>, 12 November 2026, 09:30 UTC. {waits}", page);
-        Assert.Contains(AgentPages.Explain(AgentState.AttentionRequired), page);
-        Assert.Contains($"<p>{AgentPages.Says(AgentStateCause.ExchangeKeyDeleted)}</p>", page);
-        Assert.Contains("<td>Attention required</td>", await client.PageAsync(AgentBrowser.AgentsPage));
+        Assert.Equal(("Attention required", "12 November 2026, 09:30 UTC"), (TerminalMarkup.StateOn(page), TerminalMarkup.ChangesOn(page)[0].When));
+        Assert.Contains(AgentPages.Says(AgentStateCause.ExchangeKeyDeleted), TerminalMarkup.WhyOn(page));
+        Assert.Equal([("Agent needs attention", $"12 November 2026, 09:30 UTC. {waits}")], TerminalMarkup.ToldOn(page));
+        Assert.Contains(
+            (AgentPages.Describe(AgentState.AttentionRequired), AgentPages.Explain(AgentState.AttentionRequired)),
+            TerminalMarkup.FiguresOf(page.QuerySelector("#state-meanings dl")));
+        Assert.Equal(
+            "Attention required",
+            TerminalMarkup.Said(TerminalMarkup.Open(await client.PageAsync(AgentBrowser.AgentsPage)).QuerySelector($"main tr[data-key='{onSpot}'] .pill")));
 
         // The service did it, and no user: the audit trail has the deletion of the key, and
         // nothing about the agents.
@@ -194,10 +199,10 @@ public class AgentKeyDependentsTests
         // Her session of the day before has ended, so she signs in again. The page of the
         // agent says why it waits for her.
         await client.SignInAsync(Ada);
-        var page = AgentBrowser.Read(await client.PageAsync(AgentBrowser.AgentStatePage(runs)));
+        var page = TerminalMarkup.Open(await client.PageAsync(TerminalMarkup.Tab(runs, "changes")));
 
-        Assert.Contains("<strong>Attention required</strong>, since 13 November 2026, 09:00 UTC.", page);
-        Assert.Contains($"<p>{AgentPages.Says(AgentStateCause.ExchangeKeyInvalid)}</p>", page);
+        Assert.Equal(("Attention required", "13 November 2026, 09:00 UTC"), (TerminalMarkup.StateOn(page), TerminalMarkup.ChangesOn(page)[0].When));
+        Assert.Contains(AgentPages.Says(AgentStateCause.ExchangeKeyInvalid), TerminalMarkup.WhyOn(page));
 
         // It is not resumed while the key is invalid, and the page says that the key is.
         var (_, refused) = await client.ResumeAgentAsync(runs);
@@ -340,11 +345,11 @@ public class AgentKeyDependentsTests
             ["MarketAnalyst: claude-test-model", "SentimentAnalyst: claude-test-model", "Strategist: claude-test-model", "RiskManager: claude-test-model"],
             StoredAgentRole.Told(application.Database, onClaude));
 
-        // The page of the agent says the state, what it means, and what to do about it.
-        var page = AgentBrowser.Read(await client.PageAsync(AgentBrowser.AgentStatePage(onClaude)));
+        // The screen of the agent says the state, since when, and what to do about it.
+        var page = TerminalMarkup.Open(await client.PageAsync(TerminalMarkup.Tab(onClaude, "changes")));
 
-        Assert.Contains("<strong>Attention required</strong>, since 12 November 2026, 09:30 UTC.", page);
-        Assert.Contains($"<p>{AgentPages.Says(AgentStateCause.AiKeyDeleted)}</p>", page);
+        Assert.Equal(("Attention required", "12 November 2026, 09:30 UTC"), (TerminalMarkup.StateOn(page), TerminalMarkup.ChangesOn(page)[0].When));
+        Assert.Contains(AgentPages.Says(AgentStateCause.AiKeyDeleted), TerminalMarkup.WhyOn(page));
 
         // The service did it, and no user: the audit trail has the deletion of the key, and
         // nothing about the agents.
@@ -360,7 +365,7 @@ public class AgentKeyDependentsTests
             var (_, refused) = await client.ResumeAgentAsync(agent);
             var read = AgentBrowser.Read(refused);
 
-            Assert.Contains($"<p class=\"form-error\" role=\"alert\">{AgentPages.RolesBlock(AgentControl.Resume)}</p>", read);
+            Assert.Equal(AgentPages.RolesBlock(AgentControl.Resume), TerminalMarkup.RefusalOn(TerminalMarkup.Open(refused))[0]);
             Assert.All(
                 Enum.GetValues<Role>(),
                 role => Assert.Contains(
@@ -430,10 +435,10 @@ public class AgentKeyDependentsTests
 
         // The page of the agent says why it waits for her.
         await client.SignInAsync(Ada);
-        var page = AgentBrowser.Read(await client.PageAsync(AgentBrowser.AgentStatePage(runs)));
+        var page = TerminalMarkup.Open(await client.PageAsync(TerminalMarkup.Tab(runs, "changes")));
 
-        Assert.Contains("<strong>Attention required</strong>, since 13 November 2026, 09:00 UTC.", page);
-        Assert.Contains($"<p>{AgentPages.Says(AgentStateCause.AiKeyInvalid)}</p>", page);
+        Assert.Equal(("Attention required", "13 November 2026, 09:00 UTC"), (TerminalMarkup.StateOn(page), TerminalMarkup.ChangesOn(page)[0].When));
+        Assert.Contains(AgentPages.Says(AgentStateCause.AiKeyInvalid), TerminalMarkup.WhyOn(page));
 
         // It is not resumed while the key is invalid, and the page says that the key is.
         var (_, refused) = await client.ResumeAgentAsync(runs);

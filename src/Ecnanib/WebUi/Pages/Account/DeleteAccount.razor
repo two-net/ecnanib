@@ -10,48 +10,75 @@
     one is posted, whatever the account says by then: a form that is not there cannot be answered.
     Whether the account is deleted is for DeleteAsync to say, which asks again. An operator is
     shown no form, and is told why: the record of what an operator did goes with their account
-    (FR-OPS-5). Its texts are in AccountPages.
+    (FR-OPS-5). It is written as a dialog, which opens over the profile where the scripts have
+    run: see DialogPage. Its texts are in AccountPages.
 *@
 
 <PageTitle>@AccountPages.DeleteTitle</PageTitle>
 
-<h1>@AccountPages.DeleteTitle</h1>
+<DialogPage Title="@AccountPages.DeleteTitle">
+    @if (_showForm)
+    {
+        <form method="post" @formname="delete-account" @onsubmit="DeleteAsync">
+            <AntiforgeryToken />
 
-@if (_isOperator)
-{
-    <p class="form-error" role="alert">@AccountPages.OperatorKeepsAccount</p>
-}
+            <div class="modal-b">
+                @if (_isOperator)
+                {
+                    <p class="form-error" role="alert">@AccountPages.OperatorKeepsAccount</p>
+                }
 
-@if (_agentsNotStopped)
-{
-    <p class="form-error" role="alert">@AccountPages.AgentsNotStopped</p>
-}
+                @if (_agentsNotStopped)
+                {
+                    <p class="form-error" role="alert">@AccountPages.AgentsNotStopped</p>
+                }
 
-@if (_showForm)
-{
-    <p>@AccountPages.Deletes</p>
+                <p id="@DeletesId">@AccountPages.Deletes</p>
 
-    <ul>
-        <li>@AccountPages.DeletesAddress</li>
-        <li>@AccountPages.DeletesTwoFactor</li>
-        <li>@AccountPages.DeletesKeys</li>
-        <li>@AccountPages.DeletesDocuments</li>
-        <li>@AccountPages.DeletesActions</li>
-        <li>@AccountPages.DeletesSignIns</li>
-    </ul>
+                <ul class="prefs-list" aria-labelledby="@DeletesId">
+                    <li>@AccountPages.DeletesAddress</li>
+                    <li>@AccountPages.DeletesTwoFactor</li>
+                    <li>@AccountPages.DeletesKeys</li>
+                    <li>@AccountPages.DeletesDocuments</li>
+                    <li>@AccountPages.DeletesActions</li>
+                    <li>@AccountPages.DeletesSignIns</li>
+                </ul>
 
-    <p>@AccountPages.CannotBeUndone <a href="@WebUiModule.ExportPath" download>@AccountPages.DownloadFirstLink</a> @AccountPages.DownloadFirst</p>
+                <p>@AccountPages.CannotBeUndone <a href="@WebUiModule.ExportPath" download>@AccountPages.DownloadFirstLink</a> @AccountPages.DownloadFirst</p>
+            </div>
 
-    <form method="post" @formname="delete-account" @onsubmit="DeleteAsync">
-        <AntiforgeryToken />
+            <div class="modal-f">
+                @* Left to the script of the dialog, and to the browser where no script runs: the navigation of the framework would take the link first, and leave the dialog open. *@
+                <a class="btn" href="@WebUiModule.AccountPath" data-enhance-nav="false" data-close>@AccountPages.KeepLink</a>
+                <button class="btn btn-danger" type="submit">@AccountPages.Delete</button>
+            </div>
+        </form>
+    }
+    else
+    {
+        @* No form: the account stays while its user is an operator, and while an agent of theirs is not stopped. *@
+        <div class="modal-b">
+            @if (_isOperator)
+            {
+                <p class="form-error" role="alert">@AccountPages.OperatorKeepsAccount</p>
+            }
 
-        <button type="submit">@AccountPages.Delete</button>
-    </form>
-}
+            @if (_agentsNotStopped)
+            {
+                <p class="form-error" role="alert">@AccountPages.AgentsNotStopped</p>
+            }
+        </div>
 
-<p><a href="/account">@AccountPages.KeepLink</a></p>
+        <div class="modal-f">
+            <a class="btn" href="@WebUiModule.AccountPath" data-enhance-nav="false" data-close>@AccountPages.KeepLink</a>
+        </div>
+    }
+</DialogPage>
 
 @code {
+    /// <summary>The id of what stands over the list of what is deleted, which names the list.</summary>
+    public const string DeletesId = "deletes";
+
     private bool _showForm;
     private bool _agentsNotStopped;
     private bool _isOperator;

@@ -1,5 +1,7 @@
 using System.Reflection;
-using System.Text.RegularExpressions;
+using AngleSharp.Dom;
+using AngleSharp.Html.Dom;
+using AngleSharp.Html.Parser;
 using Ecnanib.Accounts;
 using Ecnanib.Tests.Architecture;
 using Ecnanib.Tests.Persistence;
@@ -59,8 +61,9 @@ public class AuditRulesTests(EcnanibApplicationFactory application) : IClassFixt
     {
         // Nothing of the requirement waits for the operator functions any more, so the test
         // below, which asks only for what waits, would not see one that is built later. This
-        // one does: every route that requires the operator policy, and every type outside
-        // Accounts that asks whether its user is an operator, is a screen that only shows or is
+        // one does: every route that requires the operator policy, every type outside Accounts
+        // that asks whether its user is an operator, and every component that shows a part of
+        // itself to operators only, is a screen that only shows, a part that only leads, or is
         // listed with the actions that record what an operator does there (FR-OPS-5).
         var unlisted = WhyFurtherOperatorFunctionsAreBuilt();
 
@@ -69,7 +72,8 @@ public class AuditRulesTests(EcnanibApplicationFactory application) : IClassFixt
             $"An operator function is not recorded in the audit trail, as far as {nameof(AuditRules)} says: {unlisted}. Record what " +
             $"an operator does there with {nameof(AuditTrail)}.{nameof(AuditTrail.RecordAsync)}, and list it in " +
             $"{nameof(AuditRules.RecordedOperatorFunctions)} with the members that record it. If it only shows, list it in " +
-            $"{nameof(AuditRules.OperatorScreensThatOnlyShow)} with why. See \"Operators\" in docs/ownership.md.");
+            $"{nameof(AuditRules.OperatorScreensThatOnlyShow)} with why, and a part of a page of every user that only leads in " +
+            $"{nameof(AuditRules.PartsForOperatorsThatOnlyLead)}. See \"Operators\" in docs/ownership.md.");
     }
 
     [Fact]
@@ -168,6 +172,17 @@ public class AuditRulesTests(EcnanibApplicationFactory application) : IClassFixt
         // each is seen as the type that is listed for it.
         Assert.Contains(CallersOfIsOperator(), caller => AuditRules.IsOf(caller, "Ecnanib.Agents.GlobalHaltSwitch"));
         Assert.Contains(CallersOfIsOperator(), caller => AuditRules.IsOf(caller, "Ecnanib.Credentials.OperatorCatalogSync"));
+
+        // The third way is of the pages: a component that shows a part of itself to whoever
+        // the policy holds for, on a page that every user opens. The frame does, for the link
+        // to the operator status screen, and so does the screen of the catalog, for the button
+        // that syncs. A page that requires the policy as a whole is none of them: its route
+        // says so, and is seen by that.
+        var asking = AuditRules.ComponentsThatAskThePolicy();
+
+        Assert.Contains("Ecnanib.WebUi.Layout.MainLayout", asking);
+        Assert.Contains("Ecnanib.WebUi.Pages.Catalog.ModelCatalog", asking);
+        Assert.DoesNotContain(asking, component => component.StartsWith("Ecnanib.WebUi.Pages.Operator.", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -178,18 +193,21 @@ public class AuditRulesTests(EcnanibApplicationFactory application) : IClassFixt
             .Select(endpoint => endpoint.RoutePattern.RawText)
             .ToHashSet();
         var callers = CallersOfIsOperator().Where(caller => !IsWithin(caller, "Ecnanib.Accounts")).ToList();
+        var asking = AuditRules.ComponentsThatAskThePolicy();
 
-        // Each one that is listed is there: a route that requires the policy, or a type outside
-        // Accounts that asks whether its user is an operator. Nothing is listed that is gone.
+        // Each one that is listed is there: a route that requires the policy, a type outside
+        // Accounts that asks whether its user is an operator, or a component that shows a part
+        // of itself to operators only. Nothing is listed that is gone.
         var stale = AuditRules.RecordedOperatorFunctions.Keys
-            .Where(listed => !guarded.Contains(listed) && !callers.Any(caller => AuditRules.IsOf(caller, listed)))
+            .Where(listed => !guarded.Contains(listed) && !callers.Any(caller => AuditRules.IsOf(caller, listed)) && !asking.Contains(listed))
             .ToList();
         Assert.True(
             stale.Count == 0,
             $"{nameof(AuditRules)} lists operator functions that the application does not have: {string.Join(", ", stale)}");
 
-        // None is a screen that only shows as well: it is one or the other.
+        // None is a screen that only shows as well, or a part that only leads: it is one or the other.
         Assert.DoesNotContain(AuditRules.RecordedOperatorFunctions.Keys, AuditRules.OperatorScreensThatOnlyShow.ContainsKey);
+        Assert.DoesNotContain(AuditRules.RecordedOperatorFunctions.Keys, AuditRules.PartsForOperatorsThatOnlyLead.ContainsKey);
 
         // What records them is what the requirement is recorded as, and nothing else.
         Assert.All(AuditRules.RecordedOperatorFunctions, function => Assert.NotEmpty(function.Value));
@@ -197,9 +215,11 @@ public class AuditRulesTests(EcnanibApplicationFactory application) : IClassFixt
             AuditRules.Requirement["operator actions"].RecordedAs.Order(),
             AuditRules.RecordedOperatorFunctions.Values.SelectMany(actions => actions).Distinct().Order());
 
-        // And the page of each follows nothing, as an operator sees it: who is an operator is
-        // decided with each request, and a page that follows would decide it once, as its
-        // connection is made. See "Operators" in docs/ownership.md.
+        // And what the page of each holds follows nothing, as an operator sees it: who is an
+        // operator is decided with each request, and a part that follows would decide it once,
+        // as its connection is made. The parts of the frame that follow are on every page of
+        // every user, and are of the user and of nobody as an operator: what the bar shows of
+        // what they were told, and the prices of the strip. See "Operators" in docs/ownership.md.
         using var hosted = new AccountsApplication(
             settings: file => file.WithJson("Application:Operators", "[ \"olive@example.com\" ]"));
         using var client = hosted.CreateClient();
@@ -209,10 +229,67 @@ public class AuditRulesTests(EcnanibApplicationFactory application) : IClassFixt
         foreach (var route in AuditRules.RecordedOperatorFunctions.Keys.Where(guarded.Contains))
         {
             // The page of one account is opened for an account that there is: her own.
-            var page = await client.PageAsync(route.Replace("{Id:guid}", olive.Id.ToString(), StringComparison.Ordinal));
+            var page = Parsed(await client.PageAsync(route.Replace("{Id:guid}", olive.Id.ToString(), StringComparison.Ordinal)));
+            var content = page.QuerySelector("main");
 
-            Assert.Contains("<h1", page);
-            Assert.DoesNotContain("<!--Blazor:{\"type\":\"server\"", page);
+            Assert.True(content is not null, $"{route} has no content.");
+            Assert.True(content.QuerySelector("h1") is not null, $"{route} has no heading in its content.");
+            Assert.True(PartsThatFollow(content).Count == 0, $"{route} is an operator function, and what it holds follows.");
+            AssertFollowsOnlyInItsFrame(route, page);
+        }
+    }
+
+    [Fact]
+    public async Task A_part_that_only_operators_are_shown_is_listed_and_one_that_only_leads_does_nothing()
+    {
+        // Each component that is listed asks the policy for a part of itself: nothing is listed
+        // that the rule would not have found.
+        var asking = AuditRules.ComponentsThatAskThePolicy();
+
+        var stale = AuditRules.PartsForOperatorsThatOnlyLead.Keys.Where(listed => !asking.Contains(listed)).ToList();
+        Assert.True(
+            stale.Count == 0,
+            $"{nameof(AuditRules)} lists components that show operators nothing of their own: {string.Join(", ", stale)}");
+
+        Assert.All(AuditRules.PartsForOperatorsThatOnlyLead.Values, why => Assert.False(string.IsNullOrWhiteSpace(why)));
+
+        // Pinned: the one that only leads is the frame. Another one is a decision that shows.
+        Assert.Equal(["Ecnanib.WebUi.Layout.MainLayout"], AuditRules.PartsForOperatorsThatOnlyLead.Keys);
+
+        // And the frame does only lead. On a page that every user opens, while the global halt
+        // is on, an operator is shown what any other user is shown, and links to the operator
+        // status screen: no form and no control more, so nothing that an operator could do.
+        using var hosted = new AccountsApplication(
+            settings: file => file.WithJson("Application:Operators", "[ \"olive@example.com\" ]"));
+        using var anOperator = hosted.CreateClient();
+        using var user = hosted.CreateClient();
+        await hosted.RegisterVerifiedAsync("olive@example.com");
+        await hosted.RegisterVerifiedAsync("ada@example.com");
+        await anOperator.SignInAsync("olive@example.com");
+        await user.SignInAsync("ada@example.com");
+        await anOperator.SubmitAsync(WebUiModule.GlobalHaltPath, "halt-on");
+
+        var hers = FrameOf(Parsed(await anOperator.PageAsync(WebUiModule.AccountPath)));
+        var theirs = FrameOf(Parsed(await user.PageAsync(WebUiModule.AccountPath)));
+
+        Assert.Equal(theirs.Forms, hers.Forms);
+        Assert.Equal(theirs.Controls, hers.Controls);
+
+        // In the bar, among the further pages of a narrow screen, and in what the page says of the halt.
+        Assert.Equal(3, hers.Links.Count(link => link == WebUiModule.OperatorStatusPath));
+        Assert.DoesNotContain(WebUiModule.OperatorStatusPath, theirs.Links);
+        Assert.Equal(theirs.Links, hers.Links.Where(link => link != WebUiModule.OperatorStatusPath));
+
+        // What a page shows around its content: where its forms are posted to, its controls
+        // by what each is, and where its links lead.
+        static (string[] Forms, string[] Controls, string[] Links) FrameOf(IHtmlDocument page)
+        {
+            page.QuerySelector("main")!.Remove();
+
+            return (
+                [.. page.QuerySelectorAll("form").Select(form => form.GetAttribute("action") ?? string.Empty)],
+                [.. page.QuerySelectorAll("button, input, select, textarea").Select(control => $"{control.LocalName}#{control.Id}[{control.GetAttribute("name")}]")],
+                [.. page.QuerySelectorAll("a[href]").Select(link => link.GetAttribute("href")!)]);
         }
     }
 
@@ -233,10 +310,14 @@ public class AuditRulesTests(EcnanibApplicationFactory application) : IClassFixt
 
         Assert.All(AuditRules.OperatorScreensThatOnlyShow.Values, why => Assert.False(string.IsNullOrWhiteSpace(why)));
 
-        // And each does nothing, as an operator sees it. The one form of its page is the button
-        // of the bar, which signs out, and the page takes nothing. The first form that is put
-        // on it is something an operator does: the screen is taken off the list then, and what
-        // waits for the operator functions fails until it is built (FR-OPS-3, FR-OPS-5).
+        // The forms of the frame each say what they do, and none is listed that the frame has not.
+        Assert.All(AuditRules.FormsOfTheFrame.Values, what => Assert.False(string.IsNullOrWhiteSpace(what)));
+
+        // And each does nothing, as an operator sees it. The forms of its page are those of
+        // the frame, which every page of every user has, and what the screen itself holds
+        // takes nothing. The first form that is put on it is something an operator does: the
+        // screen is taken off the list then, and what waits for the operator functions fails
+        // until it is built (FR-OPS-3, FR-OPS-5).
         using var hosted = new AccountsApplication(
             settings: file => file.WithJson("Application:Operators", "[ \"olive@example.com\" ]"));
         using var client = hosted.CreateClient();
@@ -245,24 +326,38 @@ public class AuditRulesTests(EcnanibApplicationFactory application) : IClassFixt
 
         foreach (var route in AuditRules.OperatorScreensThatOnlyShow.Keys)
         {
-            var page = await client.PageAsync(route);
+            var page = Parsed(await client.PageAsync(route));
 
             const string says = "is listed as a screen that only shows, and";
 
-            var form = Assert.Single(Regex.Matches(page, "<form[^>]*>"));
-            Assert.True(form.Value.Contains("action=\"/sign-out\"", StringComparison.Ordinal), $"{route} {says} has a form of its own.");
+            var content = page.QuerySelector("main");
+            Assert.True(content is not null, $"{route} has no content.");
+            Assert.True(content.QuerySelector("h1") is not null, $"{route} has no heading in its content.");
 
-            // What the screen itself holds, between the bar and the foot, is text and no control.
-            var content = Regex.Match(page, "<main[^>]*>(.*?)</main>", RegexOptions.Singleline);
-            Assert.True(content.Success, $"{route} has no content.");
-            Assert.Contains("<h1", content.Value);
+            Assert.True(content.QuerySelector("form") is null, $"{route} {says} has a form of its own.");
+            Assert.Equal(
+                AuditRules.FormsOfTheFrame.Keys.Order(StringComparer.Ordinal),
+                page.QuerySelectorAll("form").Select(form => form.GetAttribute("action") ?? string.Empty).Order(StringComparer.Ordinal));
 
-            Assert.All(
-                new[] { "<form", "<button", "<input", "<select", "<textarea", "contenteditable" },
-                control => Assert.False(content.Value.Contains(control, StringComparison.Ordinal), $"{route} {says} has a control: {control}"));
+            // What the screen itself holds, between the bar and the foot, is text, and no
+            // control but one that only leads: it has no name and stands in no form, so
+            // nothing sends it, and it names the page that it opens, which is an operator
+            // function that is listed with what records it.
+            Assert.All(content.QuerySelectorAll("button, input, select, textarea, [contenteditable]"), control => Assert.True(
+                control.GetAttribute("name") is null
+                    && control.GetAttribute("form") is null
+                    && control.GetAttribute("data-modal") is { } opens
+                    && AuditRules.RecordedOperatorFunctions.ContainsKey(opens),
+                $"{route} {says} has a control that does more than lead to an operator function: {control.OuterHtml}"));
 
-            // It follows nothing either: no part of it keeps a connection that could take anything.
-            Assert.DoesNotContain("<!--Blazor:{\"type\":\"server\"", page);
+            // It may read itself again as time passes. What has it do so keeps a connection
+            // and writes nothing to the page: it shows nothing that was decided as the
+            // connection was made, and nothing of the page is sent over it.
+            Assert.All(PartsThatFollow(content), part => Assert.True(
+                part.ParentElement is { ChildElementCount: 0 } holder && string.IsNullOrWhiteSpace(holder.TextContent),
+                $"{route} {says} has a part that is written over a connection: {part.ParentElement?.OuterHtml}"));
+
+            AssertFollowsOnlyInItsFrame(route, page);
         }
     }
 
@@ -351,6 +446,27 @@ public class AuditRulesTests(EcnanibApplicationFactory application) : IClassFixt
 
     /// <summary>The page and endpoint routes that the running application serves.</summary>
     private IEnumerable<RouteEndpoint> Endpoints() => AuditRules.Endpoints(application.Services);
+
+    /// <summary>A page as a browser reads it.</summary>
+    private static IHtmlDocument Parsed(string page) => new HtmlParser().ParseDocument(page);
+
+    /// <summary>
+    /// The parts of a piece of a page that keep a connection, each by where it begins: the page
+    /// marks that with a comment, which the framework makes the connection by.
+    /// </summary>
+    private static List<IComment> PartsThatFollow(INode within) =>
+        [.. within.GetDescendants().OfType<IComment>().Where(comment => comment.Data.StartsWith("Blazor:{\"type\":\"server\"", StringComparison.Ordinal))];
+
+    /// <summary>
+    /// Holds a page of an operator to what follows around its content: the parts of the frame,
+    /// in the bar and in the strip, which every page of every user has, and nothing else.
+    /// </summary>
+    private static void AssertFollowsOnlyInItsFrame(string route, IHtmlDocument page) =>
+        Assert.All(
+            PartsThatFollow(page).Where(part => part.ParentElement?.Closest("main") is null),
+            part => Assert.True(
+                part.ParentElement?.Closest("header.bar, div.strip") is not null,
+                $"{route} has a part that follows around its content, and it is none of the bar or of the strip: {part.ParentElement?.OuterHtml}"));
 
     /// <summary>The types of the application that call <see cref="OperatorAccess.IsOperator"/>.</summary>
     private static IReadOnlyList<string> CallersOfIsOperator() => AuditRules.CallersOfIsOperator();

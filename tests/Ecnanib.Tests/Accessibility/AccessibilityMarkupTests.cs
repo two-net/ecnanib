@@ -115,18 +115,20 @@ public class AccessibilityMarkupTests(AccessibilityPages pages) : IClassFixture<
             <title>Clean</title>
         </head>
         <body>
-            <a class="skip-link" href="/planted#content">Skip to the content</a>
-            <header>
-                <a href="/">Ecnanib</a>
-                <nav aria-label="Main"><ul><li><a href="/sign-in">Sign in</a></li></ul></nav>
+            <a class="skip-link" href="/planted#view">Skip to the content</a>
+            <header class="bar">
+                <a class="brand" href="/" aria-label="Ecnanib, welcome page"><svg viewBox="0 0 28 28" aria-hidden="true"></svg><span>Ecnanib</span></a>
+                <nav aria-label="Main"><a href="/sign-in">Sign in</a></nav>
             </header>
-            <main id="content" tabindex="-1">
-                <h1>Clean</h1>
-                <!--planted-->
-            </main>
-            <footer>
-                <nav aria-label="Legal"><ul><li><a href="/legal/terms">Terms of Service</a></li></ul></nav>
-            </footer>
+            <div class="wrap pg">
+                <main id="view" tabindex="-1">
+                    <h1>Clean</h1>
+                    <!--planted-->
+                </main>
+                <footer class="foot">
+                    <nav aria-label="Legal"><a href="/legal/terms">Terms of Service</a></nav>
+                </footer>
+            </div>
         </body>
         </html>
         """;
@@ -137,20 +139,44 @@ public class AccessibilityMarkupTests(AccessibilityPages pages) : IClassFixture<
         <p class="form-error" role="alert" tabindex="-1">Nothing was saved.</p>
         <p class="form-done" role="status">The key was checked.</p>
         <p class="form-warning" role="note">Two roles have one provider.</p>
-        <p class="live-pause"><span role="status">This page follows what changes.</span> <a href="/planted?live=paused">Pause live updates</a></p>
+        <div role="group" aria-label="Live updates">
+            <form method="post" action="/live">
+                <button type="submit" name="Live" value="paused" aria-label="Pause live updates"><svg viewBox="0 0 24 24" aria-hidden="true"></svg></button>
+            </form>
+        </div>
+        <button type="button" id="bell-btn" popovertarget="bell-pop" aria-label="Notifications, more than 9 new">
+            <svg viewBox="0 0 24 24" aria-hidden="true"></svg><span class="dot">9+</span>
+        </button>
+        <div class="pop" id="bell-pop" popover role="dialog" aria-label="Notifications">
+            <h2>Notifications</h2>
+            <h3>Today</h3>
+            <button type="button" popovertarget="bell-pop" popovertargetaction="hide">Close</button>
+        </div>
         <form id="sign-out" method="post" action="/sign-out"><button type="submit">Sign out</button></form>
         <form method="post">
-            <div class="field">
+            <div class="fld">
                 <label for="email">Email address</label>
-                <input id="email" name="Email" type="email" autocomplete="username" required aria-describedby="email-hint" />
-                <p id="email-hint" class="field-hint">The address of your account.</p>
+                <input class="in" id="email" name="Email" type="email" autocomplete="username" required aria-describedby="email-hint" />
+                <span class="hint" id="email-hint">The address of your account.</span>
             </div>
-            <div class="field">
+            <div class="fld">
                 <label for="password">Password</label>
-                <input id="password" name="Password" type="password" autocomplete="new-password" required
+                <input class="in" id="password" name="Password" type="password" autocomplete="new-password" required
                        aria-invalid="true" aria-describedby="password-error password-hint" />
+                <span class="hint" id="password-hint">A long phrase is a good password.</span>
                 <p id="password-error" class="field-error">Choose a password of at least 12 characters.</p>
-                <p id="password-hint" class="field-hint">A long phrase is a good password.</p>
+            </div>
+            <div class="fld">
+                <div class="rng"><label for="risk-per-trade">Risk per trade</label><output for="risk-per-trade">1.50%</output></div>
+                <input id="risk-per-trade" type="range" name="RiskPerTradePercent" value="1.5" min="0.25" max="3" step="0.25" />
+            </div>
+            <div class="row">
+                <span id="halt-state">Off</span>
+                <input type="checkbox" class="sw" id="halt" data-modal="/operator/global-halt" aria-labelledby="trades-heading halt-state" />
+            </div>
+            <div class="seg" role="group" aria-label="Theme">
+                <button type="submit" name="Theme" value="system" aria-pressed="true">System</button>
+                <button type="submit" name="Theme" value="dark" aria-pressed="false">Dark</button>
             </div>
             <div class="field">
                 <label for="api-key">API key</label>
@@ -184,7 +210,7 @@ public class AccessibilityMarkupTests(AccessibilityPages pages) : IClassFixture<
             <button type="submit">Save</button>
         </form>
         <h2 id="trades-heading">Trades</h2>
-        <div class="agents" role="region" aria-labelledby="trades-heading" tabindex="0">
+        <div class="tblw" role="region" aria-labelledby="trades-heading" tabindex="0">
             <table>
                 <caption>The closed trades of the agent</caption>
                 <thead>
@@ -209,6 +235,12 @@ public class AccessibilityMarkupTests(AccessibilityPages pages) : IClassFixture<
             <figcaption id="equity-caption">It rose from 1000 to 1040 USDT.</figcaption>
         </figure>
         <p><span class="role-marker" aria-hidden="true"></span>working <img src="/mark.png" alt="" /></p>
+        <p><span class="pc" data-p="claude" role="img" aria-label="claude-test-model" title="claude-test-model">Cl</span> claude-test-model</p>
+        <div class="desk">
+            <div class="rules" aria-hidden="true"><span class="rule ok" title="The stop-loss is on the losing side of the entry."></span></div>
+            <div class="st-out">All 17 rules passed.</div>
+        </div>
+        <section class="panel"><header class="panel-h"><h2>Recent decisions</h2></header><footer class="pf">Latest first.</footer></section>
         <details>
             <summary>Menu</summary>
             <nav aria-label="Pages of trades"><a href="/planted?trades=2">Older trades</a></nav>
@@ -249,6 +281,12 @@ public class AccessibilityMarkupTests(AccessibilityPages pages) : IClassFixture<
     {
         { "heading order", "<h3>Roles</h3>", "goes from level 1 to \"Roles\" of level 3. Give it level 2." },
         { "heading order", "<h2>Team</h2><h4>Market Analyst</h4>", "goes from level 2 to \"Market Analyst\" of level 4" },
+        {
+            // What pops up starts at any level, and skips none from there.
+            "heading order",
+            "<div id=\"told\" popover role=\"dialog\" aria-label=\"Notifications\"><h2>Notifications</h2><h4>Today</h4></div>",
+            "goes from level 2 to \"Today\" of level 4"
+        },
 
         { "ids", "<p id=\"hint\">One.</p><p id=\"hint\">Another.</p>", "has the id \"hint\" 2 times." },
 
@@ -262,6 +300,7 @@ public class AccessibilityMarkupTests(AccessibilityPages pages) : IClassFixture<
         },
         { "references", "<button type=\"button\" aria-controls=\"gone\">Open</button>", "names \"gone\" in aria-controls" },
         { "references", "<button type=\"submit\" form=\"gone\">Sign out</button>", "names \"gone\" in form" },
+        { "references", "<button type=\"button\" popovertarget=\"gone\">More</button>", "names \"gone\" in popovertarget" },
 
         { "field names", "<input name=\"Email\" type=\"email\" autocomplete=\"email\">", "has the field Email without a label." },
         {
@@ -318,6 +357,18 @@ public class AccessibilityMarkupTests(AccessibilityPages pages) : IClassFixture<
             "<label for=\"name\">Name</label><input id=\"name\" name=\"Name\" type=\"text\" aria-label=\"What the agent is called\" />",
             "\"What the agent is called\" and shows \"Name\"."
         },
+        {
+            // What a control shows counts also where a screen reader is led past it, and a
+            // number counts as the whole of it.
+            "label in name",
+            "<button type=\"button\" aria-label=\"Notifications, 12 new\"><span aria-hidden=\"true\">9+</span></button>",
+            "\"Notifications, 12 new\" and shows \"9+\"."
+        },
+        {
+            "label in name",
+            "<button type=\"button\" aria-label=\"Notifications, 19 new\"><span>9+</span></button>",
+            "\"Notifications, 19 new\" and shows \"9+\"."
+        },
 
         { "native controls", "<div role=\"button\">Go</div>", "gives <div role=\"button\"> the role of a control, and it is none." },
         { "native controls", "<a>Nowhere</a>", "a link that leads nowhere" },
@@ -326,7 +377,7 @@ public class AccessibilityMarkupTests(AccessibilityPages pages) : IClassFixture<
         {
             // A region that scrolls is a stop of the keyboard once it says what it is.
             "native controls",
-            "<div class=\"agents\" role=\"region\" tabindex=\"0\"><p>x</p></div>",
+            "<div class=\"tblw\" role=\"region\" tabindex=\"0\"><p>x</p></div>",
             "a stop of the keyboard, and it is neither a control nor a named region that scrolls."
         },
         { "native controls", "<p tabindex=\"-1\">x</p>", "lets the focus be put on <p tabindex=\"-1\">" },
@@ -427,6 +478,24 @@ public class AccessibilityMarkupTests(AccessibilityPages pages) : IClassFixture<
         },
 
         { "no title attribute", "<abbr title=\"Take-profit\">TP</abbr>", "says something in a title, which a keyboard does not show." },
+        {
+            // A title that says something else than what its element is called.
+            "no title attribute",
+            "<span class=\"pc\" role=\"img\" aria-label=\"Claude\" title=\"claude-test-model, which searches live\">Cl</span>",
+            "says something in a title, which a keyboard does not show."
+        },
+        {
+            // A mark that is listed for its title, and that a screen reader is not kept from.
+            "no title attribute",
+            "<div class=\"desk\"><div class=\"rules\"><span class=\"rule ok\" title=\"The stop-loss is on the losing side.\"></span></div></div>",
+            "says something in a title, which a keyboard does not show."
+        },
+        {
+            // A mark that a screen reader passes by, and that is not listed.
+            "no title attribute",
+            "<span class=\"chip\" aria-hidden=\"true\" title=\"Searches live\"></span>",
+            "says something in a title, which a keyboard does not show."
+        },
 
         {
             "input purpose",
@@ -452,6 +521,7 @@ public class AccessibilityMarkupTests(AccessibilityPages pages) : IClassFixture<
 
         { "dialogs", "<dialog><p>Rejoining the server...</p><button type=\"button\">Retry</button></dialog>", "has a dialog without a name" },
         { "dialogs", "<dialog aria-labelledby=\"gone\"><p>Rejoining the server...</p></dialog>", "has a dialog without a name" },
+        { "dialogs", "<div id=\"more\" popover role=\"dialog\"><a href=\"/catalog\">Model catalog</a></div>", "has a dialog without a name" },
 
         { "details", "<details><p>What it holds.</p></details>", "has a part that opens and does not say what it is." },
         {
@@ -481,19 +551,22 @@ public class AccessibilityMarkupTests(AccessibilityPages pages) : IClassFixture<
         { "one heading", "<h1>Clean</h1>", "<p>Clean</p>", "has 0 first headings. A page has one h1." },
         { "one heading", "<h1>Clean</h1>", "<h1>Clean</h1><h1>Again</h1>", "has 2 first headings. A page has one h1." },
         { "one heading", "</footer>", "<h1>Again</h1></footer>", "has 2 first headings." },
-        { "one heading", "<main id=\"content\" tabindex=\"-1\">", "<div id=\"content\">", "has its h1 outside main." },
+        { "one heading", "<main id=\"view\" tabindex=\"-1\">", "<div id=\"view\">", "has its h1 outside main." },
         { "heading order", "<h1>Clean</h1>", "<h2>Clean</h2>", "starts with \"Clean\" of level 2." },
 
         { "regions and landmarks", "</main>", "</main><main></main>", "has 2 main elements. A page has one." },
-        { "regions and landmarks", "<header>", "<header></header><header>", "has 2 header elements at its top level." },
-        { "regions and landmarks", "<footer>", "<footer></footer><footer>", "has 2 footer elements at its top level." },
+        { "regions and landmarks", "<header class=\"bar\">", "<header></header><header class=\"bar\">", "has 2 header elements of its own." },
+        { "regions and landmarks", "<footer class=\"foot\">", "<footer></footer><footer class=\"foot\">", "has 2 footer elements of its own." },
+
+        // A foot that a part of the page holds is the foot of that part, and the page has none.
+        { "regions and landmarks", "<div class=\"wrap pg\">", "<article class=\"wrap pg\">", "has 0 footer elements of its own." },
         { "regions and landmarks", "<nav aria-label=\"Legal\">", "<nav aria-label=\"Main\">", "has two navigations called \"Main\"." },
         { "regions and landmarks", "<nav aria-label=\"Legal\">", "<nav>", "has a navigation without a name" },
 
         { "viewport", "initial-scale=1.0", "initial-scale=1.0, user-scalable=no", "keeps its user from enlarging it." },
         { "viewport", "initial-scale=1.0", "initial-scale=1.0, maximum-scale=1.0", "keeps its user from enlarging it." },
 
-        { "native controls", "<main id=\"content\" tabindex=\"-1\">", "<main id=\"content\" tabindex=\"0\">", "a stop of the keyboard" },
+        { "native controls", "<main id=\"view\" tabindex=\"-1\">", "<main id=\"view\" tabindex=\"0\">", "a stop of the keyboard" },
     };
 
     [Theory]
@@ -534,6 +607,27 @@ public class AccessibilityMarkupTests(AccessibilityPages pages) : IClassFixture<
             $"{missed.Count} of the {states.Count} states of AccessibilityRules.States were not reached, so nothing checks them. " +
             "Give each the steps that lead to it now, or what it shows now:" + Environment.NewLine +
             string.Join(Environment.NewLine, missed.Select(why => $"  {why}")));
+    }
+
+    [Fact]
+    public async Task A_mark_that_is_listed_with_a_title_for_a_pointer_is_on_a_screen_and_hidden_from_a_screen_reader()
+    {
+        var reached = (await pages.AllAsync()).Where(state => state.NotReached is null).ToList();
+
+        // Each selector that is listed finds a mark with a title on a state of a screen:
+        // nothing is listed that is gone. And every mark that it finds is one that a screen
+        // reader passes by, so the list excuses nothing that a screen reader is read.
+        Assert.All(AccessibilityRules.TitlesForAPointer.Keys, selector =>
+        {
+            var marks = reached.SelectMany(state => state.Page.QuerySelectorAll(selector)).ToList();
+
+            Assert.True(
+                marks.Any(mark => mark.HasAttribute("title")),
+                $"AccessibilityRules.TitlesForAPointer lists {selector}, and no state of a screen has a mark with a title there.");
+            Assert.All(marks, mark => Assert.True(
+                mark.Closest("[aria-hidden='true']") is not null,
+                $"AccessibilityRules.TitlesForAPointer lists {selector}, and a screen reader is not kept from a mark that it finds."));
+        });
     }
 
     [Fact]
@@ -597,6 +691,15 @@ public class AccessibilityMarkupTests(AccessibilityPages pages) : IClassFixture<
         AccessibleMarkup.AssertIsAccessible("/planted", AccessibleMarkup.Read(Clean));
         AccessibleMarkup.AssertIsAccessible("/planted", AccessibleMarkup.Read(Clean.Replace(Planted, OneOfEverything, StringComparison.Ordinal)));
         AccessibleMarkup.AssertIsAccessible("/planted", AccessibleMarkup.Read(Clean.Replace(Planted, AsksForTheFocus, StringComparison.Ordinal)));
+
+        // And what pops up in the bar, ahead of the content, with a heading of its own: the
+        // first heading of the page is still the one of its content.
+        AccessibleMarkup.AssertIsAccessible(
+            "/planted",
+            AccessibleMarkup.Read(Clean.Replace(
+                "<header class=\"bar\">",
+                "<header class=\"bar\"><div id=\"told\" popover role=\"dialog\" aria-label=\"Notifications\"><h2>Notifications</h2></div>",
+                StringComparison.Ordinal)));
 
         // And a line after the content that says what a page is doing, which only a screen reader is told.
         AccessibleMarkup.AssertIsAccessible(

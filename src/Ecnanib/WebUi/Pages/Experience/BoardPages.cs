@@ -1,33 +1,25 @@
 using System.Globalization;
 using Ecnanib.Experience;
+using Ecnanib.Platform.Settings;
 using Ecnanib.Shared;
 using Ecnanib.WebUi.Pages.Agents;
 
 namespace Ecnanib.WebUi.Pages.Experience;
 
 /// <summary>
-/// The texts of the page of the platform-wide board, in one place (NFR-USA-4, FR-EXP-10): what
-/// the board is and what it never shows, which mode it shows and why, when a record is shown,
-/// and what a user reads about leaving the board and coming back to it. A record is written as
-/// on the experience screen, by <see cref="ExperiencePages"/>, under the same headings. See "The
-/// platform-wide board" in docs/experience.md.
+/// What the experience screen says in the scope of the platform, in one place (NFR-USA-4,
+/// FR-EXP-10): what the platform-wide board is and what it never shows, when a record and a
+/// strength are shown, and what a user reads about leaving the board and coming back to it. A
+/// record and a strength are written as in the scope of the user, by <see cref="ExperiencePages"/>,
+/// under the same headings. See "The platform-wide board" in docs/experience.md.
 /// </summary>
 /// <remarks>
-/// No text of the page says a number of trades that is not of a record which is shown: how many
-/// trades there are of a mode, or of a record that too few contribute to, is said nowhere.
+/// No text of the scope says a number of trades or of samples that is not of a row which is
+/// shown: how many there are of a mode, or of a row that too few contribute to, is said nowhere.
 /// </remarks>
 public static class BoardPages
 {
-    /// <summary>The name of the board, in its heading and where a page leads to it.</summary>
-    public static string Title => "Platform-wide board";
-
-    /// <summary>What the experience screen leads to the board with.</summary>
-    public static string Link => "Platform-wide board: how the trades of all users came out";
-
-    /// <summary>What the board leads to the experience screen with.</summary>
-    public static string OwnRecordsLink => "Your own experience records";
-
-    /// <summary>What the board says first: what it is, and what its records are measured in.</summary>
+    /// <summary>What the scope of the platform says under its track records: what they are, and what they are measured in.</summary>
     public static string Explained =>
         "This is how the trades of the agents of all users came out for each AI provider and each model, added up across users. "
         + ExperiencePages.InRExplained;
@@ -36,6 +28,11 @@ public static class BoardPages
     public static string Follows =>
         "The board is worked out from the positions that are stored, each time it is shown. When an agent or an account is deleted, "
         + "its trades leave the board, and so do the trades of a user who leaves it.";
+
+    /// <summary>What the strength scores of the platform follow, which says why a sample can leave them.</summary>
+    public static string StrengthsFollow =>
+        "The strength scores of the platform are worked out from the cycles and the positions that are stored, each time they are shown. "
+        + "When an agent or an account is deleted, its calls, its trades, and its shadow trades leave the scores, and so do those of a user who leaves the board.";
 
     /// <summary>The heading of what a user reads and chooses about their own trades.</summary>
     public static string ContributionHeading => "Your trades on the board";
@@ -65,12 +62,56 @@ public static class BoardPages
     /// <summary>The name of the form that comes back to the board.</summary>
     public const string ReturnForm = "return-to-board";
 
-    /// <summary>The path of the board with a filter, which a link there keeps. It names its filter as the experience screen does.</summary>
-    public static string Path(TrackRecordFilter filter)
-    {
-        ArgumentNullException.ThrowIfNull(filter);
+    // The name that the board had for the choice of a timeframe in its address, while it was a page of its own.
+    private const string FormerTimeframeKey = "timeframe";
 
-        return WebUiModule.BoardPath + ExperiencePages.QueryOf(filter, withRole: true);
+    /// <summary>
+    /// Where an address of the board leads now that the board is the scope of the platform on
+    /// the experience screen: to that scope, with the choices that the address made, each as it
+    /// was written. The screen reads them, and an address that named what there is not has no
+    /// page there either.
+    /// </summary>
+    /// <param name="query">What the address of the board said after its path.</param>
+    public static string MovedTo(IQueryCollection query)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+
+        var choices = new (string Was, string Is)[]
+        {
+            (ExperiencePages.RoleKey, ExperiencePages.RoleKey),
+            (ExperiencePages.ModeKey, ExperiencePages.ModeKey),
+            (ExperiencePages.MarketKey, ExperiencePages.MarketKey),
+            (FormerTimeframeKey, ExperiencePages.TimeframeKey),
+            (ExperiencePages.TimeframeKey, ExperiencePages.TimeframeKey),
+            (ExperiencePages.PeriodKey, ExperiencePages.PeriodKey),
+        };
+
+        // A choice that was made twice is handed on twice, so that the screen finds it so.
+        var made = choices
+            .SelectMany(choice => query[choice.Was].Select(said => $"{choice.Is}={Uri.EscapeDataString(said ?? string.Empty)}"))
+            .Prepend($"{ExperiencePages.ScopeKey}={ExperiencePages.Token(StrengthScope.Platform)}");
+
+        return $"{WebUiModule.ExperiencePath}?{string.Join('&', made)}";
+    }
+
+    /// <summary>
+    /// Whose samples the experience screen shows in the scope of the platform, and whether the
+    /// reader's own are among them: they are until the reader leaves the board.
+    /// </summary>
+    public static string ScopeNote(bool contributes) => contributes
+        ? "Platform-wide sample numbers, with your own agents’ results among them."
+        : "Platform-wide sample numbers. Your own agents’ results are not among them: you have left the board.";
+
+    /// <summary>
+    /// When a model has a strength in the scope of the platform (FR-EXP-10): only when at least
+    /// the users and the samples of the configuration file contribute to it.
+    /// </summary>
+    public static string StrengthsShown(ExperienceBoardSettings board)
+    {
+        ArgumentNullException.ThrowIfNull(board);
+
+        return $"A model has a row here only when at least {EnoughSamples(board)} contribute to it: "
+            + "a row that fewer contribute to is not shown, and neither is how many samples it would count.";
     }
 
     /// <summary>
@@ -87,42 +128,38 @@ public static class BoardPages
     }
 
     /// <summary>
-    /// Which mode the board shows, and why (FR-EXP-9): the one that was asked for, or Live where
-    /// it has a record to show, and otherwise Demo. It says no number of trades.
+    /// What the table of strength says of the trades of the teams of a model whose record too
+    /// few contribute to: it is not shown, and neither is how many trades it would count.
     /// </summary>
-    public static string ModeExplained(BoardScope scope)
-    {
-        ArgumentNullException.ThrowIfNull(scope);
+    public static string NotShown => "Not shown";
 
-        return (scope.ModeChosen, scope.Mode) switch
-        {
-            (false, _) => $"These are the results of all users in {AgentPages.NameOf(scope.Mode)}, which you chose.",
-            (true, TradingMode.Live) =>
-                "These are the results of all users in Live: Live has a record that enough users and trades contribute to.",
-            (true, _) =>
-                "These are the results of all users in Demo: Live has no record that enough users and trades contribute to.",
-        };
-    }
-
-    /// <summary>The link to the results of the mode that the board does not show. It says no number of trades.</summary>
-    public static string OtherModeLink(BoardScope scope)
-    {
-        ArgumentNullException.ThrowIfNull(scope);
-
-        return $"Show the results of all users in {AgentPages.NameOf(ExperiencePages.OtherThan(scope.Mode))}";
-    }
-
-    /// <summary>For whom a trade counts on the board, which says why its rows do not add up: as on the experience screen.</summary>
+    /// <summary>For whom a trade counts on the board, which says why its rows do not add up: as in the scope of the user.</summary>
     public static string CountsFor(Role? role) => role is { } chosen
         ? ExperiencePages.CountsFor(chosen)
         : "A trade counts once for every model of the team that decided it, and once for every provider of that team. "
             + "So the rows do not add up to a number of trades, and a record says how the teams with a model did, and not what the model did alone.";
+
+    /// <summary>The name of the table of the strength of every model in one role across all users, which says the role and the mode.</summary>
+    public static string StrengthCaption(Role role, TradingMode mode) =>
+        $"The strength of each model as {ExperiencePages.NameOf(role)} across all users in {AgentPages.NameOf(mode)}";
+
+    /// <summary>The name of the table of the strength scores across all users, each of one market and one timeframe.</summary>
+    public static string SlicesCaption(TradingMode mode) =>
+        $"The strength score of each model in each role across all users in {AgentPages.NameOf(mode)}";
 
     /// <summary>The name of the table of the records of the providers, which says the mode that they are of.</summary>
     public static string ProvidersCaption(TradingMode mode) => $"The track record of each provider across all users in {AgentPages.NameOf(mode)}";
 
     /// <summary>The name of the table of the records of the models.</summary>
     public static string ModelsCaption(TradingMode mode) => $"The track record of each model across all users in {AgentPages.NameOf(mode)}";
+
+    /// <summary>What the scope of the platform says when no model has a strength that may be shown.</summary>
+    public static string NoStrengths(TradingMode mode, ExperienceBoardSettings board)
+    {
+        ArgumentNullException.ThrowIfNull(board);
+
+        return $"No model has a strength here in {AgentPages.NameOf(mode)}: to none of them do at least {EnoughSamples(board)} contribute.";
+    }
 
     /// <summary>What the board says when no provider has a record that may be shown.</summary>
     public static string NoProviders(BoardScope scope)
@@ -143,6 +180,10 @@ public static class BoardPages
     /// <summary>What is enough for a record to be shown, in words: <c>5 users and 50 closed trades</c>.</summary>
     private static string Enough(BoardScope scope) =>
         $"{Users(scope.MinUsers)} and {ExperiencePages.Trades(scope.MinTrades)}";
+
+    /// <summary>What is enough for a strength to be shown, in words: <c>5 users and 50 samples</c>.</summary>
+    private static string EnoughSamples(ExperienceBoardSettings board) =>
+        $"{Users(board.MinUsers)} and {(board.MinTrades == 1 ? "1 sample" : $"{board.MinTrades.ToString(CultureInfo.InvariantCulture)} samples")}";
 
     private static string Users(int count) =>
         count == 1 ? "1 user" : $"{count.ToString(CultureInfo.InvariantCulture)} users";

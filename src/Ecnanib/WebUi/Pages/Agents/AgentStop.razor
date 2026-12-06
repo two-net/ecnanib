@@ -8,78 +8,98 @@
 
 @*
     Rendered on the server for each request, and never interactive. The page stops an agent of
-    the user. When the agent has an open position, its user chooses here whether the position is
-    closed at market or kept with its protective orders: neither is chosen for them, and StopAsync
-    stops no agent that has a position without the choice (FR-AGT-11). The form is on the page
-    whenever one is posted, whatever state the agent is in by then: a form that is sent twice
-    finds the agent stopped the second time, and is answered as the first one was. Its texts are
-    in AgentStatePages and AgentPages.
+    the user. It asks once more, as a dialog: see DialogPage. When the agent has an open
+    position, its user chooses here whether the position is closed at market or kept with its
+    protective orders: neither is chosen for them, and StopAsync stops no agent that has a
+    position without the choice (FR-AGT-11). The form is on the page whenever one is posted,
+    whatever state the agent is in by then: a form that is sent twice finds the agent stopped the
+    second time, and is answered as the first one was. The badge of the mode is under the
+    heading, and what acts on Live says so (FR-UI-3). Its texts are in AgentStatePages and
+    AgentPages.
 *@
 
 @if (_agent is not null)
 {
     <PageTitle>@AgentStatePages.StopTitle(_agent.Name)</PageTitle>
 
-    <h1>@AgentStatePages.StopTitle(_agent.Name)</h1>
-
-    <p>@AgentPages.ModeLabel <ModeBadge Mode="@_agent.Mode" /> @AgentPages.TradesIn(_agent.Mode)</p>
-
-    @if (_said is not null)
-    {
-        @* What it says of the choice is named by the choice below, so it is read out with it. *@
-        <p class="form-error" role="alert" id="@(_said == AgentStatePages.ChoosePositionFirst ? "stop-position-error" : null)">@_said</p>
-    }
-
-    @if (_notClosed)
-    {
-        <p><a href="@WebUiModule.CloseAgentPositionPath(_agent.Id)">@AgentPages.ClosePositionNow</a></p>
-    }
-    else if (_showForm)
-    {
-        <p>@AgentPages.Explain(AgentControl.Stop)</p>
-
-        @if (_agent.Mode == TradingMode.Live)
-        {
-            <p><strong>@AgentPages.ActsOnLive</strong></p>
-        }
-
+    <DialogPage Title="@AgentStatePages.StopTitle(_agent.Name)">
         <form method="post" @formname="@AgentPages.StopForm" @onsubmit="StopAsync">
             <AntiforgeryToken />
 
-            @if (_agent.HasOpenPosition)
-            {
-                <fieldset aria-describedby="@(_said == AgentStatePages.ChoosePositionFirst ? "stop-position-error" : null)">
-                    <legend>@AgentStatePages.PositionLegend</legend>
+            <div class="modal-b">
+                <p>@AgentPages.ModeLabel <ModeBadge Mode="@_agent.Mode" /> @AgentPages.TradesIn(_agent.Mode)</p>
 
-                    <div class="choice">
-                        <input id="stop-close" type="radio" name="Position" value="@AgentPages.ClosePosition" required
-                               checked="@(PositionEntry == AgentPages.ClosePosition)" aria-describedby="stop-close-hint" />
-                        <label for="stop-close">@AgentStatePages.CloseAtMarketLabel</label>
-                        <p id="stop-close-hint" class="field-hint">@AgentStatePages.CloseAtMarketHint</p>
-                    </div>
+                @if (_said is not null)
+                {
+                    @* What it says of the choice is named by the choice below, so it is read out with it. *@
+                    <p class="form-error" role="alert" id="@(_said == AgentStatePages.ChoosePositionFirst ? "stop-position-error" : null)">@_said</p>
+                }
 
-                    <div class="choice">
-                        <input id="stop-keep" type="radio" name="Position" value="@AgentPages.KeepPosition" required
-                               checked="@(PositionEntry == AgentPages.KeepPosition)" aria-describedby="stop-keep-hint" />
-                        <label for="stop-keep">@AgentStatePages.KeepPositionLabel</label>
-                        <p id="stop-keep-hint" class="field-hint">@AgentStatePages.KeepPositionHint</p>
-                    </div>
-                </fieldset>
-            }
-            else
-            {
-                <p>@AgentStatePages.NoOpenPosition</p>
-            }
+                @if (_showForm && !_notClosed)
+                {
+                    <p>@AgentPages.Explain(AgentControl.Stop)</p>
 
-            <button type="submit">@AgentPages.Describe(AgentControl.Stop)</button>
+                    @if (_agent.Mode == TradingMode.Live)
+                    {
+                        <p><strong>@AgentPages.ActsOnLive</strong></p>
+                    }
+
+                    @if (_agent.HasOpenPosition)
+                    {
+                        <fieldset aria-describedby="@(_said == AgentStatePages.ChoosePositionFirst ? "stop-position-error" : null)">
+                            <legend class="mb-8">@AgentStatePages.PositionLegend</legend>
+
+                            <div class="stack g-10">
+                                <div class="choice">
+                                    <input id="stop-close" type="radio" name="Position" value="@AgentPages.ClosePosition" required
+                                           checked="@(PositionEntry == AgentPages.ClosePosition)" aria-describedby="stop-close-hint" />
+                                    <div>
+                                        <label class="strong" for="stop-close">@AgentStatePages.CloseAtMarketLabel</label>
+                                        <p id="stop-close-hint" class="field-hint">@AgentStatePages.CloseAtMarketHint</p>
+                                    </div>
+                                </div>
+
+                                <div class="choice">
+                                    <input id="stop-keep" type="radio" name="Position" value="@AgentPages.KeepPosition" required
+                                           checked="@(PositionEntry == AgentPages.KeepPosition)" aria-describedby="stop-keep-hint" />
+                                    <div>
+                                        <label class="strong" for="stop-keep">@AgentStatePages.KeepPositionLabel</label>
+                                        <p id="stop-keep-hint" class="field-hint">@AgentStatePages.KeepPositionHint</p>
+                                    </div>
+                                </div>
+                            </div>
+                        </fieldset>
+                    }
+                    else
+                    {
+                        <p>@AgentStatePages.NoOpenPosition</p>
+                    }
+                }
+                else if (!_notClosed && _said is null)
+                {
+                    <p role="status">@NotNow(_agent)</p>
+                }
+            </div>
+
+            <div class="modal-f">
+                @if (_notClosed)
+                {
+                    @* The agent is stopped, and its position is open still: the control that closes it. *@
+                    <a class="btn" href="@WebUiModule.AgentStatePath(_agent.Id)" data-close>@AgentStatePages.BackToAgent</a>
+                    <a class="btn btn-primary" href="@WebUiModule.CloseAgentPositionPath(_agent.Id)" data-modal>@AgentPages.ClosePositionNow</a>
+                }
+                else if (_showForm)
+                {
+                    <a class="btn" href="@WebUiModule.AgentStatePath(_agent.Id)" data-close>@AgentStatePages.Cancel</a>
+                    <button class="btn btn-primary" type="submit">@AgentStatePages.Confirm(AgentControl.Stop)</button>
+                }
+                else
+                {
+                    <a class="btn" href="@WebUiModule.AgentStatePath(_agent.Id)" data-close>@AgentStatePages.BackToAgent</a>
+                }
+            </div>
         </form>
-    }
-    else if (_said is null)
-    {
-        <p role="status">@NotNow(_agent)</p>
-    }
-
-    <p><a href="@WebUiModule.AgentStatePath(_agent.Id)">@(_showForm && !_notClosed ? AgentStatePages.KeepAsItIs : AgentPages.StateLink)</a></p>
+    </DialogPage>
 }
 
 @code {

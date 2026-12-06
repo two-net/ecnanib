@@ -60,16 +60,49 @@ public static class AgentPages
     public const string RiskConfirmed = "confirmed";
 
     /// <summary>The title of the form that creates an agent.</summary>
-    public static string CreateTitle => "Create an agent";
+    public static string CreateTitle => "New agent";
+
+    /// <summary>What the form that creates an agent says under its title: what an agent is made of.</summary>
+    public static string CreateExplained => "One symbol, one market, one timeframe, and a team of four models.";
 
     /// <summary>The title of the form of the settings of an agent, with the name of the agent.</summary>
-    public static string SettingsTitle(string agentName) => $"Settings of the agent {agentName}";
+    public static string SettingsTitle(string agentName) => $"Edit {agentName}";
 
-    /// <summary>What the button that creates an agent says.</summary>
-    public static string CreateButton => "Create the agent";
+    /// <summary>What the button that creates an agent says: a new agent is a draft.</summary>
+    public static string CreateButton => "Save as draft";
 
     /// <summary>What the button that saves the settings of an agent says.</summary>
-    public static string SaveButton => "Save the agent";
+    public static string SaveButton => "Save changes";
+
+    /// <summary>The link of the form that leaves it and stores nothing: to the screen of the agent, or to the list of the agents.</summary>
+    public static string CancelEdit => "Cancel";
+
+    /// <summary>What the page that follows says once, in a few words, when an agent was created.</summary>
+    public static string CreatedNotice => "Agent saved as a draft";
+
+    /// <summary>What that notice adds: a draft trades nothing until it is started.</summary>
+    public static string CreatedNoticeBody => "Start it when you are ready.";
+
+    /// <summary>What the page that follows says once, in a few words, when the settings of an agent were saved.</summary>
+    public static string SavedNotice => "Changes saved";
+
+    /// <summary>What that notice adds: from when a change to the team or to the risk settings applies (FR-AGT-8).</summary>
+    public static string SavedNoticeBody => "Team and risk changes apply from the agent's next cycle.";
+
+    /// <summary>The heading of the first part of the form: the name, the mode, the market, the symbol, the timeframe, and the prompts that follow from them.</summary>
+    public static string BasicsHeading => "Basics";
+
+    /// <summary>The heading of the part of the form that holds the roles.</summary>
+    public static string TeamHeading => "Team";
+
+    /// <summary>The heading of the part of the form that holds the capital and the risk settings.</summary>
+    public static string RiskHeading => "Capital and risk";
+
+    /// <summary>What stands beside that heading: the one profile that every agent trades (FR-RSK-1).</summary>
+    public static string ProfileChip => "Aggressive profile";
+
+    /// <summary>What the field of the name shows while it is empty.</summary>
+    public static string NamePlaceholder => "For example, Swing 4H";
 
     /// <summary>
     /// The value of the button that saves a change to the capital or to a risk setting of an
@@ -84,8 +117,20 @@ public static class AgentPages
     public static string ModeLocked =>
         "The mode can be switched only while the agent is a draft, or is stopped with no open position or orders.";
 
-    /// <summary>What the form that creates an agent says of its mode: the form offers no choice of it.</summary>
-    public static string NewAgentInDemo => "A new agent is in Demo. You can switch it to Live once it is created.";
+    /// <summary>What the form that creates an agent says of its mode: the form offers no choice of it (FR-AGT-7).</summary>
+    public static string NewAgentInDemo => $"New agents start in Demo. {LiveNeeds}";
+
+    /// <summary>What the form says of switching an agent to Live, under its mode: what the switch takes (FR-AGT-7).</summary>
+    public static string LiveNeeds => "Live needs a Binance Live key and your confirmation.";
+
+    /// <summary>
+    /// What stands beside the heading of the first part of the form while the mode, the market,
+    /// the symbol, and the timeframe of the agent cannot be changed, in a few words: what to do
+    /// first (FR-AGT-8). An agent that is stopped and locked holds a position or orders.
+    /// </summary>
+    public static string Locked(AgentState state) => state == AgentState.Stopped
+        ? "Close its position and orders to change mode, market, symbol, or timeframe"
+        : "Stop the agent to change mode, market, symbol, or timeframe";
 
     /// <summary>What a page says before something is done to an agent in Live (FR-UI-3).</summary>
     public static string ActsOnLive =>
@@ -137,36 +182,46 @@ public static class AgentPages
     public static string NothingOpen => "This agent has no open position.";
 
     /// <summary>
-    /// The value of the button that shows the symbols of the chosen market and stores nothing.
-    /// The form is not interactive, so the list of symbols follows the market with a press of it.
+    /// The name of the buttons that show the form again and store nothing. The form is not
+    /// interactive, so what follows from a choice follows with a press of one: the symbols and
+    /// the prompts from the market, the candidates from the market and the timeframe, the models
+    /// of a role from its provider, and what the Risk Guard would size from the capital and the
+    /// risk settings. The button of a market or of a timeframe names what it chooses as its value.
     /// </summary>
-    public const string ShowSymbols = "symbols";
-
-    /// <summary>What that button says.</summary>
-    public static string ShowSymbolsButton => "Show the symbols of this market";
+    public const string ShowField = "Show";
 
     /// <summary>
     /// The value of the button that shows the models of the providers that are chosen for the
-    /// roles, and stores nothing. The form is not interactive, so the list of models of a role
-    /// follows its provider with a press of it.
+    /// roles, with the strength of each model that is chosen, and stores nothing.
     /// </summary>
     public const string ShowModels = "models";
 
     /// <summary>What that button says.</summary>
     public static string ShowModelsButton => "Show the models of the chosen providers";
 
-    /// <summary>What the choice of a model says while none is chosen.</summary>
-    public static string ChooseModel => "Choose a model";
-
-    /// <summary>
-    /// The value of the button that shows the strongest candidate of each role and stores
-    /// nothing. The form is not interactive, so the candidates follow the market and the timeframe
-    /// with a press of it.
-    /// </summary>
-    public const string ShowCandidates = "candidates";
+    /// <summary>The value of the button that shows what the Risk Guard would size for the settings that the form holds, and stores nothing.</summary>
+    public const string ShowSizing = "sizing";
 
     /// <summary>What that button says.</summary>
-    public static string ShowCandidatesButton => "Show the strongest candidates";
+    public static string ShowSizingButton => "Show the size for these settings";
+
+    /// <summary>
+    /// The value of the button of the mode that the agent is in. The mode is switched on a page
+    /// of its own, so the button changes nothing: it shows the form again as it is entered.
+    /// </summary>
+    public const string ShowMode = "mode";
+
+    /// <summary>
+    /// What a field says that the models of the roles follow from: the button that its form is
+    /// sent by when the field changes, as the script of the frame reads it. See shell.js.
+    /// </summary>
+    public const string FollowsModels = ShowField + "=" + ShowModels;
+
+    /// <summary>What a field says that the size follows from, in the same way.</summary>
+    public const string FollowsSizing = ShowField + "=" + ShowSizing;
+
+    /// <summary>What the choice of a model says while none is chosen.</summary>
+    public static string ChooseModel => "Choose a model";
 
     /// <summary>The name of the button that saves the form with the recommended team (FR-TEAM-4).</summary>
     public const string ApplyField = "Apply";
@@ -211,20 +266,22 @@ public static class AgentPages
             [recommendations.Market.ToString(), recommendations.Timeframe.Code(), .. recommended.Select(role => $"{role.Role}={role.Model.ModelId:N}")]);
     }
 
-    /// <summary>The name of the box that turns the automatic reassignment of the roles on (FR-TEAM-10).</summary>
+    /// <summary>The name of the switch that turns the automatic reassignment of the roles on (FR-TEAM-10).</summary>
     public const string ReassignsRolesField = "ReassignsRoles";
 
-    /// <summary>The value of that box when it is ticked.</summary>
+    /// <summary>The value of that switch when it is on.</summary>
     public const string ReassignsRolesOn = "on";
 
-    /// <summary>What the label of that box says.</summary>
+    /// <summary>What the label of that switch says.</summary>
     public static string ReassignsRolesLabel => "Reassign the roles by strength automatically";
 
     /// <summary>
-    /// What the form says about the strongest candidates, above the roles: what a candidate is,
-    /// which data its score is of, and when a role is recommended one (FR-TEAM-4, FR-EXP-9).
+    /// What the form says about the strength scores and the strongest candidates, under the
+    /// roles: what a candidate is, which data its score is of, and when a role is recommended
+    /// one (FR-TEAM-4, FR-EXP-9).
     /// </summary>
     public static string StrengthExplained =>
+        "Beside the model of each role is its own strength score in that role, with the data that it is of. " +
         "Under each role is its strongest candidate: the model with the highest strength score in that role, on the " +
         "market and the timeframe of the agent, among the models that your own keys can use. A strength score is worked " +
         "out from what your own agents did. A model is scored from its Live data where there is enough, and from its " +
@@ -234,13 +291,13 @@ public static class AgentPages
 
     /// <summary>What the form says in place of the candidates while no timeframe is chosen: a score is of one market and one timeframe.</summary>
     public static string CandidatesNeedTimeframe =>
-        "Choose a market and a timeframe, and press \"" + ShowCandidatesButton + "\": a strength score is of one market " +
+        "Choose a timeframe to see the strength scores and the strongest candidates: a strength score is of one market " +
         "and one timeframe.";
 
     /// <summary>What the form says under a role that no model can be recommended for (FR-EXP-4).</summary>
     public static string NotEnoughDataToRecommend => "Not enough data to recommend a model.";
 
-    /// <summary>What the form says where the button that saves the recommended team would be, when no role is recommended another model.</summary>
+    /// <summary>What the form says under the roles in place of the button that saves the recommended team, when no role is recommended another model.</summary>
     public static string NothingRecommended =>
         "No role is recommended another model now: each has its strongest candidate, has none that scores above its " +
         "model, or has not enough data.";
@@ -295,16 +352,51 @@ public static class AgentPages
             : $"{candidate} Recommended: {against}.";
     }
 
+    /// <summary>
+    /// The strength score of the model that the form holds for a role, as the chip beside the
+    /// model says it: in percentage points for an analyst, and in R for the Strategist and the
+    /// Risk Manager, with its sign, so that the chip is told by more than its colour (FR-THM-5).
+    /// The line under the role says a score in full.
+    /// </summary>
+    public static string StrengthOf(ScoredModel scored)
+    {
+        ArgumentNullException.ThrowIfNull(scored);
+
+        var score = scored.Slice.Role is Role.MarketAnalyst or Role.SentimentAnalyst
+            ? $"{Amounts.Signed(Math.Round(scored.Score * 100m, 1, MidpointRounding.AwayFromZero), 1)} pts"
+            : Amounts.InR(scored.Score);
+
+        return $"Strength {score}";
+    }
+
+    /// <summary>
+    /// The names that the stylesheet knows the chip of a score by: <c>chip good</c> for one above
+    /// nothing, <c>chip bad</c> for one below it, and <c>chip</c> for neither.
+    /// </summary>
+    public static string ChipClassOf(decimal score) => score > 0m ? "chip good" : score < 0m ? "chip bad" : "chip";
+
+    /// <summary>Which data the score of that chip is of, under it: Live where there is enough, and Demo otherwise (FR-EXP-9).</summary>
+    public static string StrengthBasis(TradingMode basis) => $"{NameOf(basis)} data";
+
+    /// <summary>What the chip says of a model that has no score in its role: its slice has too few samples (FR-EXP-4).</summary>
+    public static string NoStrengthYet => "Not enough data";
+
+    /// <summary>What the chip says of a role that the form holds no model for.</summary>
+    public static string NoModelYet => "No model yet";
+
+    /// <summary>What the chip says while the form holds no timeframe: a score is of one market and one timeframe.</summary>
+    public static string NoTimeframeYet => "No timeframe yet";
+
     /// <summary>What the form says before a warning of the team that the button of the recommended team would save (FR-TEAM-5).</summary>
     public static string OfRecommendedTeam(string warning) => $"With the recommended team: {warning}";
 
     /// <summary>
-    /// What the form says under the box that turns the automatic reassignment on: what the
+    /// What the form says under the switch that turns the automatic reassignment on: what the
     /// service does then, how often, when not, and that it asks nobody again (FR-TEAM-10).
     /// </summary>
     /// <param name="days">How many days pass at the least between two reassignments of an agent: <c>Trading:RoleReassignmentDays</c>.</param>
     public static string ReassignsRolesExplained(int days) =>
-        "When this is on, the service gives a role its recommended model on its own, by the rule above: at most once " +
+        "When this is on, the service gives a role its recommended model on its own, by the rule of the strongest candidate: at most once " +
         $"in {Days(days)} for the agent, only while the agent runs, and only while it has no open position. You are " +
         "told of each change with a notification, and it applies from the agent's next cycle. A model that you choose " +
         "yourself is replaced the same way while this is on. For an agent in Live this changes which models trade with " +
@@ -327,10 +419,7 @@ public static class AgentPages
     private static string Days(int days) =>
         days == 1 ? "1 day" : $"{days.ToString(CultureInfo.InvariantCulture)} days";
 
-    /// <summary>What the fields of the roles are, as the form names the group of them.</summary>
-    public static string RolesLegend => "Roles";
-
-    /// <summary>What the form says about the roles, above them (FR-TEAM-1, FR-AGT-8).</summary>
+    /// <summary>What the form says about the roles, under them (FR-TEAM-1, FR-AGT-8).</summary>
     public static string RolesExplained =>
         "Every agent is run by four AI roles, which work one after the other in each cycle. Give each role a provider and " +
         "one of its models. You can choose among the models that your own key for the provider can use. A role may wait " +
@@ -467,17 +556,6 @@ public static class AgentPages
         _ => throw new ArgumentOutOfRangeException(nameof(mode), mode, "The mode has no name."),
     };
 
-    /// <summary>A symbol as a choice names it, with the asset that it is priced in: <c>BTCUSDT, priced in USDT</c>.</summary>
-    public static string Describe(SymbolChoice symbol)
-    {
-        ArgumentNullException.ThrowIfNull(symbol);
-
-        return $"{symbol.Symbol}, priced in {symbol.QuoteAsset}";
-    }
-
-    /// <summary>What the choice of a timeframe says while none is chosen.</summary>
-    public static string ChooseTimeframe => "Choose a timeframe";
-
     /// <summary>A timeframe as a choice names it: its code, and what a candle of it is.</summary>
     public static string Describe(Timeframe timeframe) => timeframe switch
     {
@@ -503,8 +581,32 @@ public static class AgentPages
     /// <summary>The link from a page of an agent to the keys of its user, where a key is what the page speaks of.</summary>
     public static string KeysLink => "Your keys";
 
-    /// <summary>The link from a page of an agent back to the list of the agents.</summary>
-    public static string BackToAgents => "Back to your agents";
+    /// <summary>
+    /// The name of the market that the form of a new agent starts with, in its address: a row of
+    /// the list of the markets leads to the form with its market and its pair chosen.
+    /// </summary>
+    public const string MarketKey = "market";
+
+    /// <summary>The name of the symbol that the form of a new agent starts with, in its address.</summary>
+    public const string SymbolKey = "symbol";
+
+    /// <summary>The names that the stylesheet knows the badge of a mode by: <c>mode</c>, and <c>mode live</c> for Live.</summary>
+    public static string BadgeClassOf(TradingMode mode) => mode == TradingMode.Live ? "mode live" : "mode";
+
+    /// <summary>
+    /// The names that the stylesheet knows the label of a state by: <c>pill s-running</c>. Each
+    /// state has its own, so its mark has a shape of its own.
+    /// </summary>
+    public static string PillClassOf(AgentState state) => state switch
+    {
+        AgentState.Draft => "pill s-draft",
+        AgentState.Running => "pill s-running",
+        AgentState.Paused => "pill s-paused",
+        AgentState.Halted => "pill s-halted",
+        AgentState.AttentionRequired => "pill s-attention",
+        AgentState.Stopped => "pill s-stopped",
+        _ => throw new ArgumentOutOfRangeException(nameof(state), state, "No such state."),
+    };
 
     /// <summary>The state of an agent, as users read it.</summary>
     public static string Describe(AgentState state) => state switch
@@ -943,10 +1045,7 @@ public static class AgentPages
         $"The Strategist and the Risk Manager both use {providerName}. The Risk Manager reviews the Strategist's plan " +
         "independently, and a model of the same provider is more likely to agree with it than one of another.";
 
-    /// <summary>What the fields of the risk settings are, as the form names the group of them.</summary>
-    public static string RiskLegend => "Risk settings";
-
-    /// <summary>What the form says about the risk settings, above them (FR-RSK-1, FR-RSK-2).</summary>
+    /// <summary>What the form says about the risk settings, under them (FR-RSK-1, FR-RSK-2).</summary>
     public static string RiskExplained =>
         "Every agent trades the one profile, Aggressive. These are its hard limits: the AI roles cannot override them. " +
         "They are deliberately aggressive, and make large losses more likely. A change applies from the agent's next cycle.";
@@ -962,6 +1061,113 @@ public static class AgentPages
     /// <summary>The floor of a risk setting that is a factor, and its default, as a hint under its field.</summary>
     public static string Within(Floored<decimal> floor) =>
         $"{Number(floor.Minimum)} or higher. The default is {Number(floor.Default)}.";
+
+    /// <summary>What the note of the size is called, before what it says (FR-RSK-5).</summary>
+    public static string SizingHeading => "What the Risk Guard would size.";
+
+    /// <summary>
+    /// What the form says in place of a size while it holds too little to work one out from: a
+    /// symbol, a timeframe, a capital, and risk settings that are each within their bounds.
+    /// </summary>
+    public static string SizingNeeds =>
+        "Choose a symbol and a timeframe, and enter the capital: the size is worked out from them and from the risk " +
+        "settings, each within its bounds.";
+
+    /// <summary>
+    /// What the form says in place of a size when the exchange gave no market data for the
+    /// example: nothing is estimated, and no figure is made up (FR-RSK-5).
+    /// </summary>
+    public static string NoMarketDataToSize(string symbol, Timeframe timeframe) =>
+        $"Binance gave no market data for {symbol} on {timeframe.Code()} candles just now, so there is no example to size, " +
+        "and nothing is estimated. Try again in a moment.";
+
+    /// <summary>
+    /// What the settings that the form holds would come to, on an example entry (FR-RSK-5): the
+    /// example stop-loss and what it is worked out from, the position that the Risk Guard sizes
+    /// for it, what is lost when the stop-loss is hit, and what capped the position where
+    /// something did. A size that the exchange does not take as an order is said as that. It
+    /// ends with whose the size is, and that its stop-loss is an example: <see cref="SizingExplained"/>.
+    /// </summary>
+    /// <param name="estimate">The estimate, which has market data: <see cref="NoMarketDataToSize"/> says one that has none.</param>
+    /// <param name="market">The market that the form holds.</param>
+    /// <param name="symbol">The symbol that the form holds.</param>
+    /// <param name="timeframe">The timeframe that the form holds.</param>
+    /// <param name="quoteAsset">The asset that the symbol is priced in, which the amounts are in.</param>
+    /// <param name="riskPerTradePercent">The risk per trade that the form holds, in percent.</param>
+    public static string Sized(
+        SizingEstimate estimate, Market market, string symbol, Timeframe timeframe, string quoteAsset, decimal riskPerTradePercent)
+    {
+        ArgumentNullException.ThrowIfNull(estimate);
+
+        if (estimate is not
+            {
+                Price: { } price, StopPercent: { } stopPercent, Quantity: { } quantity, Value: { } value, Leverage: { } leverage,
+                RiskAtStop: { } riskAtStop,
+            })
+        {
+            return NoMarketDataToSize(symbol, timeframe);
+        }
+
+        var example =
+            $"With an example {timeframe.Code()} stop of {Amounts.Number(stopPercent, 2)}% on {symbol}, " +
+            $"{Number(SizingEstimate.StopInAtr)} times the average true range of {Number(Indicators.TrueRangePeriod)} candles " +
+            $"below the last price of {Amounts.Money(price, quoteAsset, Math.Max(2, Amounts.PlacesOf(price)))}, ";
+
+        if (estimate.Outcome != SizingEstimateOutcome.Sized)
+        {
+            var comesTo = quantity > 0m
+                ? $"a full-risk plan comes to a quantity of {Amounts.Plain(quantity)}, worth {Amounts.Money(value, quoteAsset)}"
+                : "a full-risk plan comes to no quantity at all";
+
+            return $"{example}{comesTo}: less than the smallest order that Binance takes in {symbol}. The Risk Guard rejects " +
+                $"such an entry, and never raises a quantity to a minimum. More capital or a higher risk per trade comes to an order. {SizingExplained}";
+        }
+
+        var position = market == Market.Futures
+            ? $"a {Amounts.Money(value, quoteAsset)} position at {Amounts.Times(leverage)} leverage"
+            : $"a {Amounts.Money(value, quoteAsset)} position";
+
+        var capped = estimate.CappedBy switch
+        {
+            SizingCap.Equity => "the agent's equity",
+            SizingCap.LeverageCap => "the leverage cap",
+            SizingCap.SymbolMaximum => $"the largest order that Binance takes in {symbol}",
+            _ => null,
+        };
+
+        var cost = capped is null
+            ? $"A stop-out costs about {Amounts.Money(riskAtStop, quoteAsset)}."
+            : $"A stop-out costs about {Amounts.Money(riskAtStop, quoteAsset)}, less than the {Number(riskPerTradePercent)}% " +
+              $"target because the position is capped by {capped}.";
+
+        return $"{example}a full-risk plan becomes {position}. {cost} {SizingExplained}";
+    }
+
+    /// <summary>
+    /// What the form says after a size: whose it is, and that its stop-loss is an example
+    /// (FR-RSK-5). No prompt prescribes a stop distance, so nothing says what a typical one is.
+    /// </summary>
+    public static string SizingExplained =>
+        "The Risk Guard computed this size itself, as it sizes an order: no model chooses a quantity or a leverage. " +
+        "The stop-loss is an example, and the plan of a cycle names its own.";
+
+    /// <summary>The label of the prompts that follow from the market and the timeframe of the form (FR-PRM-4).</summary>
+    public static string PromptSetLabel => "Prompt set, chosen automatically";
+
+    /// <summary>What the form says under those prompts: what they are a part of, whose they are, and that they are read and not edited (FR-PRM-7).</summary>
+    public static string PromptSetExplained =>
+        "Every role is told these with its own instructions and the trading profile. The service supplies them, and they " +
+        "cannot be edited.";
+
+    /// <summary>What the form says in place of those prompts while it holds no timeframe.</summary>
+    public static string PromptSetNeedsTimeframe =>
+        "Choose a timeframe to see what the market and the timeframe tell the roles.";
+
+    /// <summary>The name of the prompt of a market, above its text: <c>Market: Futures</c>.</summary>
+    public static string MarketPromptName(Market market) => $"{MarketPromptHeading}: {NameOf(market)}";
+
+    /// <summary>The name of the prompt of a timeframe, above its text: <c>Timeframe: 15m</c>.</summary>
+    public static string TimeframePromptName(Timeframe timeframe) => $"{TimeframePromptHeading}: {timeframe.Code()}";
 
     /// <summary>What the form says above the limits that no user changes (FR-RSK-2).</summary>
     public static string FixedLimitsIntro => "Two more limits are fixed. They are the same for every agent, and cannot be changed:";
@@ -997,10 +1203,9 @@ public static class AgentPages
     }
 
     /// <summary>
-    /// What a setting of an agent is called: the label of its field in the form, the heading of
-    /// its column in the list of the agents, and what stands before its value where the form
-    /// shows it and does not offer it for a change. The field of the symbol says its market as
-    /// well: see <see cref="SymbolLabel"/>.
+    /// What a setting of an agent is called: the label of its field in the form. A risk setting
+    /// that is a share says so in the figure beside its slider, and the capital names the asset
+    /// that it is in: see <see cref="CapitalLabel"/>.
     /// </summary>
     public static string Label(AgentField field) => field switch
     {
@@ -1009,31 +1214,49 @@ public static class AgentPages
         AgentField.Symbol => "Symbol",
         AgentField.Timeframe => "Timeframe",
         AgentField.AllocatedCapital => "Allocated capital",
-        AgentField.RiskPerTradePercent => "Risk per trade, in percent",
+        AgentField.RiskPerTradePercent => "Risk per trade",
         AgentField.MinRewardToRisk => "Minimum reward-to-risk ratio",
         AgentField.LeverageCap => "Leverage cap",
         AgentField.LiquidationBuffer => "Liquidation buffer",
-        AgentField.DailyLossPercent => "Daily loss limit, in percent",
-        AgentField.DrawdownPercent => "Drawdown limit, in percent",
-        AgentField.MaxEntryDistancePercent => "Maximum entry distance, in percent",
+        AgentField.DailyLossPercent => "Daily loss limit",
+        AgentField.DrawdownPercent => "Drawdown limit",
+        AgentField.MaxEntryDistancePercent => "Maximum entry distance",
         _ => throw new ArgumentOutOfRangeException(nameof(field), field, "The setting has no label."),
     };
 
-    /// <summary>The label of the choice of a symbol, which says the market that the symbols are of.</summary>
-    public static string SymbolLabel(Market market) => $"Symbol on {NameOf(market)}";
+    /// <summary>
+    /// The label of the capital, which names the asset that the chosen symbol is priced in:
+    /// <c>Allocated capital, USDT</c>. Without a symbol it names none.
+    /// </summary>
+    public static string CapitalLabel(string? quoteAsset) => string.IsNullOrEmpty(quoteAsset)
+        ? Label(AgentField.AllocatedCapital)
+        : $"{Label(AgentField.AllocatedCapital)}, {quoteAsset}";
+
+    /// <summary>
+    /// What a market is, in plain language, as the hint under the choice of the market: what an
+    /// agent does there (FR-AGT-4, NFR-USA-2).
+    /// </summary>
+    public static string Explain(Market market) => market switch
+    {
+        Market.Spot => "Long-only. No leverage and no shorting.",
+        Market.Futures => "Long and short, isolated margin, leverage capped by the system.",
+        _ => throw new ArgumentOutOfRangeException(nameof(market), market, "The market has no explanation."),
+    };
+
+    /// <summary>What a leverage is written with after its figure: <c>4x</c>. The script of the frame writes it after the figure of the slider.</summary>
+    public static string LeverageMark => "x";
 
     /// <summary>
     /// What a setting of an agent is, in plain language, as the hint under its field (NFR-USA-2).
     /// A risk setting says its bounds after it: see <see cref="Within(Bounded{decimal})"/>. The
-    /// hint of the symbol names its market: see <see cref="SymbolsOf"/>.
+    /// hint of the symbol names its market, see <see cref="SymbolsOf"/>, and the hint of the
+    /// market says the market that is chosen: see <see cref="Explain(Market)"/>.
     /// </summary>
     public static string Explain(AgentField field) => field switch
     {
         AgentField.Name => "What you call the agent. Each of your agents has a name of its own.",
         AgentField.Market =>
-            "On Spot the agent buys and sells the asset itself, and only goes long. On Futures it trades USDⓈ-margined " +
-            "perpetual contracts, long and short, with leverage. The market sets which actions the agent may take and " +
-            "which prompt its roles are given.",
+            "The market sets which actions the agent may take and which prompt its roles are given.",
         AgentField.Timeframe =>
             "The agent decides once for each candle that closes. The timeframe sets how often its cycle runs, which " +
             "candles it reads, and which prompt its roles are given.",

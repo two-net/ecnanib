@@ -135,6 +135,8 @@ The processors and the memory are of the process of the test: the application, a
 | `/account` | 203 | 203 | 30 ms |
 | `/operator` | 234 | 231 | 75 ms |
 
+**These are the screens as they were on that day.** The run was made before the screens were rebuilt to the reference design, and no load run has been made since. Every screen is written in another frame now, which reads how many agents its user has and whether the global halt is on with each request, and several read more than they did: the dashboard reads how the equity of each agent went and why each cycle ended, the screen of an agent reads the candles and the orders of its agent, and the experience screen reads the strength of every model in one role and the recommended team of an agent beside the track records, and, at its scope of the platform, the board. So the figure of `/experience`, and those of the screens beside it, say what the old pages took, and are no measure of the pages of now. The markets, `/markets`, were no screen then, and are not in the table. What holds the screens of now to their target is `ScreenResponseTests`, with every run of the tests, in an application that runs no cycles: see "Testing". How they answer while the cycles of 500 agents run is for the next load run to say.
+
 **The exchange was asked little** (risk R2 of the specification). The candles and the rest of the market data are read once for all agents that share them (FR-BIN-3), so the close cost 192 calls whether 500 agents ran or 1,000: at the most 280 of the 1,680 of request weight that the service allows itself in a minute on Futures, and 100 of 4,200 on Spot. No call waited at the limiter. Most of the calls are the candles of Futures, asked for again every second until Binance gave them.
 
 **The database kept up.** What a cycle took beside the calls of its team, from its start to its record, was 1.5 seconds at the most with 500 cycles at once, and 2.5 with 1,000, on the pool of 100 connections that the driver has by default. The transactions that tell the open pages of a change commit one after the other: with 500 cycles at one close that held nothing up that could be measured. See "Signals" in [live-updates.md](live-updates.md).
@@ -148,7 +150,7 @@ The processors and the memory are of the process of the test: the application, a
 
 ## The operator status screen
 
-One part of the screen is of this document: "Response times of the screens", which is the second, after the availability. They are the two readings that are held against a target.
+One part of the screen is of this document: "Response times of the screens", which stands after the availability among the readings of the screen. They are the two readings that are held against a target.
 
 | Part | What it shows |
 |---|---|
@@ -166,7 +168,7 @@ The cycles say when each started and ended, and each close says how many ended i
 
 ## Testing
 
-`ScreenTimesTests` holds the measure to its rules, on the application: the operator status screen with a reading that takes as long as the test says, for an answer within the target and one beyond it, the two spans on a clock that the test moves, what is counted and what is not, the route in place of the address, and the event of the log. `ScreenResponseTests` is the requirement itself: it asks for every screen of the screen map 40 times, in the seeded application of the accessibility tests, where every screen has something to show, and has the measure say that each screen and all of them together met the target. `OperatorStatusPageTests` reads the part of the screen, with a measure of the test's that says each case.
+`ScreenTimesTests` holds the measure to its rules, on the application: the operator status screen with a reading that takes as long as the test says, for an answer within the target and one beyond it, the two spans on a clock that the test moves, what is counted and what is not, the route in place of the address, and the event of the log. `ScreenResponseTests` is the requirement itself: it asks for every screen of the screen map 40 times, in the seeded application of the accessibility tests, where every screen has something to show, and has the measure say that each screen and all of them together met the target. It runs while no other test does (`MeasuredAloneCollection`): beside the other tests of the assembly, the measure says how busy the machine of the tests is, and the two screens that read the most, the dashboard and the screen of an agent, then answer in up to 400 ms at the 95th percentile. `OperatorStatusPageTests` reads the part of the screen, with a measure of the test's that says each case.
 
 `LoadTests` is the load test, and the close of a few agents that runs every time. `LoadFixtures.cs` has what they are made of: `LoadPlan`, which reads the variables, `LoadApplication`, which stores the users and their agents and runs the close, `LoadProviders` and `LoadBinance`, and `LoadResult`, which writes the report.
 
