@@ -122,7 +122,9 @@ internal sealed class AccountsApplication : IDisposable
         bool reconciles = false,
         bool listens = false)
     {
-        Database = database ?? PostgresServer.CreateDatabase();
+        // Migrated already, so that the application finds its database up to date in place of
+        // applying every migration to it. A test of a migration hands over a database of its own.
+        Database = database ?? PostgresServer.CreateMigratedDatabase();
 
         // The file of the other tests names countries that the service is not offered in. Here
         // it names none, so no visitor is asked where they live, unless the test names some.

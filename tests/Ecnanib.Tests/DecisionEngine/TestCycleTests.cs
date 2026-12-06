@@ -6,6 +6,8 @@ using Ecnanib.Shared;
 using Ecnanib.Tests.Agents;
 using Ecnanib.Tests.RiskGuard;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 
 namespace Ecnanib.Tests.DecisionEngine;
 
@@ -446,7 +448,14 @@ public class TestCycleTests
     [Fact]
     public async Task A_test_cycle_is_stopped_with_the_application_and_recorded_as_stopped()
     {
-        using var cycles = Application();
+        // A test cycle runs inside the request that asked for it, and an application that
+        // stops waits for its requests. The run of this test is no request, so this stands for
+        // one: the application has not stopped, and its log is still open, until the run has
+        // ended. Without it the application may close its log before the cycle has said what
+        // became of it.
+        var request = new RequestInFlight();
+
+        using var cycles = Application(services => services.AddHostedService(_ => request));
         var (user, agent) = await AgentAsync(cycles);
 
         cycles.Models.Hold(Role.MarketAnalyst);
@@ -455,11 +464,18 @@ public class TestCycleTests
 
         await cycles.Models.StartedAsync(Role.MarketAnalyst);
 
-        // The application stops while the cycle runs. The run of this test is no request that
-        // the application waits for as it stops, so what it answers is not asked: the record
-        // and the log say what became of the cycle.
+        // The application stops while the cycle runs. What the run answers is not asked: the
+        // record and the log say what became of the cycle.
         cycles.Application.BeginStopping();
-        await run;
+
+        try
+        {
+            await run;
+        }
+        finally
+        {
+            request.End();
+        }
 
         // The cycle was told to stop, and is recorded as one that was stopped, with the call
         // that was under way: its provider may have charged for it.
@@ -597,7 +613,9 @@ public class TestCycleTests
     /// Its clock stands between two candle closes, so the job that starts the cycles of a close
     /// has nothing to do.
     /// </summary>
-    private static CyclesApplication Application() => new(Now, storedAgents: true, buildsPackages: true);
+    /// <param name="further">Further services of the test's own.</param>
+    private static CyclesApplication Application(Action<IServiceCollection>? further = null) =>
+        new(Now, storedAgents: true, buildsPackages: true, further: further);
 
     /// <summary>Gives a new user an agent with a whole team that their key can use, unless the test says that it has none.</summary>
     private static async Task<(Guid UserId, Guid AgentId)> AgentAsync(
@@ -620,4 +638,19 @@ public class TestCycleTests
         cycles.Application.TestCycles
             .RunAsync(userId, agentId, TestContext.Current.CancellationToken)
             .WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+
+    /// <summary>
+    /// Stands for the request that a test cycle runs in, for an application that stops: the host
+    /// waits for it as it waits for a request, for as long as it has to stop in at the most.
+    /// </summary>
+    private sealed class RequestInFlight : IHostedService
+    {
+        private readonly TaskCompletionSource _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void End() => _ended.TrySetResult();
+
+        public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task StopAsync(CancellationToken cancellationToken) => _ended.Task.WaitAsync(cancellationToken);
+    }
 }

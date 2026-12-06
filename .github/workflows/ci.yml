@@ -1,7 +1,7 @@
-# Runs for a version tag: builds the solution, runs its tests, and publishes the application,
-# then puts what was published into the Docker image, pushes the image to the registry, and
-# signs it. The image is made only when the tests passed, and nothing is built in it: see the
-# Dockerfile.
+# Runs for a version tag: builds the solution and runs its tests, on four machines at once, and
+# publishes the application beside them. Then it puts what was published into the Docker image,
+# pushes the image to the registry, and signs it. The image is made only when every test passed,
+# and nothing is built in it: see the Dockerfile.
 name: CI
 
 on:
@@ -13,11 +13,19 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build and test
+  test:
+    # One part of the tests on each machine, so that the tests are over in about a quarter of
+    # the time that they take on one: see .github/scripts/test-part.sh. The number of parts is
+    # the length of the list below, and this file says it nowhere else.
+    name: Test, part ${{ matrix.part }}
     runs-on: ubuntu-24.04
-    # The tests take about 14 minutes on a fast machine, and a runner has fewer cores.
-    timeout-minutes: 60
+    timeout-minutes: 30
+
+    strategy:
+      # Every part runs to its end, so that one run says every test that fails.
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
 
     steps:
       # The actions are named by commit, so that what runs here does not change with a tag.
@@ -39,12 +47,31 @@ jobs:
 
       # The tests start a PostgreSQL container of their own, with the Docker of the runner.
       - name: Test
-        run: dotnet test --solution Ecnanib.slnx --no-build --verbosity normal
+        env:
+          PART: ${{ matrix.part }}
+          PARTS: ${{ strategy.job-total }}
+        run: bash .github/scripts/test-part.sh "$PART" "$PARTS"
 
-      # The application alone, as it is deployed: the tests are not published. The build above
-      # is of Debug, so this one builds Release.
+  publish:
+    name: Publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      # The application alone, as it is deployed: the tests are not published. The tests run
+      # on a build of Debug, and this one builds Release.
       - name: Publish
-        run: dotnet publish src/Ecnanib/Ecnanib.csproj --no-restore --configuration Release --output publish
+        run: dotnet publish src/Ecnanib/Ecnanib.csproj --configuration Release --output publish
 
       # For the job below, which puts it into the image as it is. An artifact does not keep
       # which files can be executed, and the image needs none of them to be.
@@ -57,7 +84,8 @@ jobs:
 
   docker:
     name: Docker image
-    needs: build
+    # After every part of the tests has passed.
+    needs: [test, publish]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

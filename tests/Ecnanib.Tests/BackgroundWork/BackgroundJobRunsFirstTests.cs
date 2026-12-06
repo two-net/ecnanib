@@ -60,10 +60,12 @@ public class BackgroundJobRunsFirstTests
         Assert.Null(StoredJob.Of(database, "other"));
         Assert.Equal(0, SchedulerLog.Count(application, SchedulerLog.FirstEnded));
 
-        // It ends as well, and only then the schedule starts.
+        // It ends as well, and only then the schedule starts. A run counts as started a moment
+        // before it says what it does, so the wait is for what it says.
         reconciled.SetResult();
-        await Wait.UntilAsync(() => other.Runs.Count == 1, "the run of the job that waited");
+        await Wait.UntilAsync(() => did.Steps.Contains("other runs"), "the run of the job that waited");
 
+        Assert.Single(other.Runs);
         Assert.Equal(
             ["settling starts", "settling ends", "reconciling starts", "reconciling ends", "other runs"],
             did.Steps);
@@ -158,7 +160,10 @@ public class BackgroundJobRunsFirstTests
 
         using var application = ApplicationWithJobs.On(database, new TestClock(Start), other, job);
         _ = application.Services;
-        await Wait.UntilAsync(() => other.Runs.Count == 1, "the job that waited for the one that runs first");
+
+        // A run counts as started a moment before it says what it does, so the wait is for
+        // what it says.
+        await Wait.UntilAsync(() => did.Steps.Contains("other runs"), "the job that waited for the one that runs first");
 
         _ = standingBy.Services;
         await Wait.UntilAsync(() => SchedulerLog.Count(standingBy, SchedulerLog.StandingBy) == 1, "the second instance standing by");

@@ -106,7 +106,7 @@ The daily backup of the database runs `pg_dump` and `pg_restore` of PostgreSQL 1
 dotnet test --solution Ecnanib.slnx
 ```
 
-Docker must be running: the tests start a PostgreSQL container of their own, and do not use the services of `compose.yaml`. A full run takes about 14 minutes on a fast machine. To run one class:
+Docker must be running: the tests start a PostgreSQL container of their own, and do not use the services of `compose.yaml`. A full run takes about 10 minutes on a fast machine. To run one class:
 
 ```
 dotnet test --solution Ecnanib.slnx --filter-class "*DependencyRuleTests"
@@ -118,6 +118,8 @@ Two kinds of tests are skipped unless a run asks for them:
 |---|---|---|
 | Every screen in a browser: axe, a walk with the keyboard, and the widths. About 10 minutes. | `ECNANIB_BROWSER=chromium`, with `ECNANIB_BROWSER_INSTALL=1` the first time, and `--filter-class "*AccessibilityBrowserTests"` | [docs/accessibility.md](docs/accessibility.md) |
 | Calls to the AI providers themselves, with your key. They cost tokens. | `ECNANIB_LIVE_<PROVIDER>_KEY` and `ECNANIB_LIVE_<PROVIDER>_MODEL`, and `--filter-class "*LiveProviderTests"` | [docs/ai-providers.md](docs/ai-providers.md) |
+
+The release workflow runs the tests in parts, with [`test-part.sh`](.github/scripts/test-part.sh): `bash .github/scripts/test-part.sh 2 4` runs the second part of four, after a build. The test classes are dealt out in the order of their names, so each class is in exactly one part.
 
 The tests also hold the code to the rules of the documents: which component may use which, that every setting of the tracked file is known, that the model has a migration, and that no page breaks a rule of accessibility. A rule is changed where its test reads it, such as [`ComponentRules.cs`](tests/Ecnanib.Tests/Architecture/ComponentRules.cs).
 
@@ -151,7 +153,7 @@ dotnet publish src/Ecnanib/Ecnanib.csproj --configuration Release --output publi
 docker build -t ecnanib .
 ```
 
-Pushing a version tag, such as `v0.1.0`, runs [the release workflow](.github/workflows/ci.yml): it builds, runs the tests, publishes, pushes the image to `ghcr.io/two-net/ecnanib`, and signs it with cosign. To verify a signature:
+Pushing a version tag, such as `v0.1.0`, runs [the release workflow](.github/workflows/ci.yml): it builds, runs the tests, publishes, pushes the image to `ghcr.io/two-net/ecnanib`, and signs it with cosign. The tests run in four parts at once, each on a machine of its own. To verify a signature:
 
 ```
 cosign verify ghcr.io/two-net/ecnanib:v0.1.0 \

@@ -67,6 +67,8 @@ The file gets one JSON object per line, in the compact log event format (CLEF), 
 | `SourceContext` | The area: the name of the class that logged. |
 | Anything else | A named property of the message or of a scope. |
 
+**In the tests the console leads nowhere.** Nearly every application of a test has both outputs, and the tests read the file. The console is the standard output of the whole test process, which `dotnet test` keeps and prints in full once a test has failed: tens of megabytes of events behind the one failure. So `QuietConsole`, a fixture of the whole test assembly, gives the process a standard output that keeps nothing, from before the first test to after the last. The results of the tests do not go that way. `ConsoleOutputTests` and `MaskingTests` read the console through `ConsoleCapture`, which puts a writer of its own in for as long as it reads.
+
 ## Writing events
 
 Take `ILogger<T>` as a constructor parameter and write a template with named properties:
