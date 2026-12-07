@@ -643,6 +643,10 @@ a.chip:hover{text-decoration:none;color:var(--ink);background:var(--surface-3)}
 .skip-link:focus{top:calc(8px + env(safe-area-inset-top,0px))}
 .visually-hidden{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
 .top-r form,.simctl form{display:contents}
+/* The button of the theme holds the drawing of each theme in a wrapper of its own, of which one
+   shows: the wrapper is no line of text, so the drawing stands in the middle of the button, as
+   the drawing does that a button holds itself. */
+.btn-ic>[data-of]{display:flex}
 .nav a[aria-current="true"]{color:var(--ink);border-bottom-color:var(--accent)}
 .bnav a[aria-current="true"]{color:var(--accent)}
 /* The screen that is open is told from the others by more than its colour (FR-THM-5): the bar
