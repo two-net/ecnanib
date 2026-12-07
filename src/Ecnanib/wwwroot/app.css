@@ -685,6 +685,10 @@ dialog.modal::backdrop{background:var(--scrim);animation:fade .18s ease both}
 
 /* ---------- forms beyond the reference ---------- */
 .narrow{max-width:480px}
+/* A page on the way in is its heading over one panel: the two stand in the middle of the page, as one column,
+   and the foot of the page under them. On a phone the column is as wide as the page, which is as every other page is. */
+.entry{max-width:480px;margin-inline:auto}
+@media (min-width:761px){.entry{padding-top:clamp(0px,5vh,48px)}.pg:has(.entry) .foot{margin-inline:auto;text-align:center}.pg:has(.entry) .foot nav{justify-content:center}}
 .form-error,.form-done,.form-warning{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-radius:10px;font-size:13px;font-weight:500}
 .form-error{background:var(--bad-soft);color:var(--bad-text)}
 .form-done{background:var(--good-soft);color:var(--good-text)}
