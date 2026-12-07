@@ -157,6 +157,12 @@ public class MarketWatchTests
             var book = await service.SessionAsync(FuturesSymbolBook);
 
             await regular.SayAsync(StreamSays.FuturesTicker());
+
+            // Each connection is read by itself, so what is said on one may be heard after
+            // what is said later on the other. The statistics are to be the first thing that
+            // is heard: the rest is said when what follows has been told of them.
+            await told.TimesAsync(1);
+
             await regular.SayAsync(StreamSays.MarkPrice());
             await regular.SayAsync(StreamSays.Candle());
             await regular.SayAsync(StreamSays.Trade(market, 6928130987));
