@@ -248,6 +248,8 @@ public partial class SessionNoticeTests
     [InlineData(45, 120)]
     [InlineData(60, 120)]
     [InlineData(1440, 120)]
+    [InlineData(10080, 120)]
+    [InlineData(43200, 120)]
     public void The_notice_comes_a_quarter_of_the_period_before_the_end_and_between_half_a_minute_and_two(int idleMinutes, int seconds)
     {
         // Never less than half a minute, which is more than the 20 seconds that WCAG 2.1 asks

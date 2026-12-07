@@ -628,7 +628,7 @@ The outline below shows what the configuration file contains. Key names and the 
 {
   "Application": { "Name": "Ecnanib", "PublicUrl": "", "RegistrationOpen": true, "Operators": [] },
   "ConnectionStrings": { "EcnanibDbContext": "" },
-  "Security": { "ActiveKeyId": "", "MasterKeys": {}, "SessionIdleMinutes": 60 },
+  "Security": { "ActiveKeyId": "", "MasterKeys": {}, "SessionIdleMinutes": 10080 },
   "Logging": {
     "MinimumLevel": "Information",
     "Overrides": {},

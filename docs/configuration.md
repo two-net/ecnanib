@@ -70,7 +70,7 @@ Install the client tools of PostgreSQL 18 beside the application, and let the ro
 
 The `Email` section has no key for encryption: the port and the sign-in decide it. A mail server that takes a sign-in must offer STARTTLS, or listen on port 465. See "Email" in [accounts.md](accounts.md).
 
-`Application:PublicUrl` is the address users reach the application at, and it must be an `https` address. A request over plain HTTP is sent on to its port, and the links in emails start with it. `Security:SessionIdleMinutes`, from 1 to 1440, is how long a session lasts without being used. See [security.md](security.md) and "Sessions" in [accounts.md](accounts.md).
+`Application:PublicUrl` is the address users reach the application at, and it must be an `https` address. A request over plain HTTP is sent on to its port, and the links in emails start with it. `Security:SessionIdleMinutes`, from 1 to 43200, which is 30 days, is how long a session lasts without being used: 10080, a week, in the file in source control. See [security.md](security.md) and "Sessions" in [accounts.md](accounts.md).
 
 `Application:ShutdownSeconds`, from 90 to 3600, is how long the application has to stop in once its process is told to: the cycles that run are stopped, and what they left is settled with the exchange, before the process ends (NFR-REL-5). The tracked file has 120. Whatever supervises the process must wait for longer before it kills it: Docker waits for 10 seconds unless it is told otherwise, and systemd for 90. Where a deployment sets the platform's own variable for this time, `DOTNET_SHUTDOWNTIMEOUTSECONDS`, the host waits for as long as that says (NFR-CFG-3). See "Stopping" in [reliability.md](reliability.md).
 

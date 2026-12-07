@@ -34,7 +34,9 @@ public class TrackedFileTests
         // The file names no country that the service is not offered in: which ones is for a
         // deployment to say, once counsel has (NFR-LEG-3).
         Assert.Empty(settings.Application.RestrictedCountries);
-        Assert.Equal(60, settings.Security.SessionIdleMinutes);
+
+        // A week: a user who comes back within it is still signed in.
+        Assert.Equal(7 * 24 * 60, settings.Security.SessionIdleMinutes);
         Assert.Equal(LogLevel.Information, settings.Logging.MinimumLevel);
         Assert.True(settings.Logging.Outputs.Console);
         Assert.Equal(LogFileRolling.Day, settings.Logging.Outputs.File?.Rolling);

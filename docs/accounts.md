@@ -100,9 +100,10 @@ Signing in starts a session: a row of the `sessions` table, and a cookie in the 
 | What | Detail |
 |---|---|
 | The token | 32 random bytes, in the cookie. The table keeps only its SHA-256 hash, so reading the database gives nobody a session. |
-| The cookie | `__Host-ecnanib-session`: `Secure`, `HttpOnly`, `SameSite=Lax`, for the whole host, with no expiry date. It ends with the browser. The `__Host-` prefix makes a browser refuse it unless this host set it over TLS. |
+| The cookie | `__Host-ecnanib-session`: `Secure`, `HttpOnly`, `SameSite=Lax`, for the whole host. The `__Host-` prefix makes a browser refuse it unless this host set it over TLS. |
+| Kept when the browser closes | The cookie is kept for 400 days (`SessionCookie.Kept`), which is as long as a browser keeps any. So a user who closes the browser is still signed in when they come back, for as long as the session stands. How long the cookie is kept says nothing of how long a session lasts: the server ends the session, and takes the cookie of one that has ended from the browser. |
 | One for each browser | Signing in again on a browser ends the session it had. A user can be signed in on several browsers. |
-| Inactivity | A session ends when it has not been used for `Security:SessionIdleMinutes` (NFR-SEC-1). The setting is read at startup and applies to the sessions that exist. A page says so shortly before: see "The notice before a session ends". |
+| Inactivity | A session ends when it has not been used for `Security:SessionIdleMinutes` (NFR-SEC-1): a week in the file in source control, and 30 days at the most, which is less than the cookie is kept for. The setting is read at startup and applies to the sessions that exist. A page says so shortly before: see "The notice before a session ends". |
 
 Each signed-in request counts as activity, but for what a page does by itself: see "The session of a connection". It is not written on every request: a session whose stored time is less than a minute old is left as it is (less than that when the period is under an hour). The period counts from the stored time, which is never later than the last request, so **a session never lasts longer than configured**, and can end up to a minute early.
 
@@ -135,7 +136,7 @@ A session ends after its period of inactivity, and it used to end without a word
 
 | What | Detail |
 |---|---|
-| When | `SessionAuthentication.WarnsBefore`: a quarter of the period before the end, two minutes at the most, and never less than half a minute. With the period of an hour, two minutes before. |
+| When | `SessionAuthentication.WarnsBefore`: a quarter of the period before the end, two minutes at the most, and never less than half a minute. With the period of a week, two minutes before. |
 | What it is | A dialog over the page, `SessionNotice.razor` in `src/Ecnanib/WebUi/Layout`, which names why and when: "… you will be signed out in about 2 minutes, at 14:32 UTC+1 …", in the time zone of the page (NFR-USA-3): see [times.md](times.md). The time is said once and does not count down, so a screen reader reads it once. Its texts are in `SessionPages`. |
 | "Stay signed in" | Sends the form of the frame that signs out to `/session/stay` in its place. That is a request of the user, so it is activity, and the period starts anew. The key that closes a dialog says the same. |
 | "Sign out now" | The button that signs out, said again in the dialog. |
@@ -153,7 +154,7 @@ public readonly record struct SessionEnd(DateTimeOffset At, TimeSpan Left, TimeS
 | Rule | Detail |
 |---|---|
 | **A page is told how long its session has left, in seconds that the server counted.** | The query that signs a request in says when the session ends if nothing more is done with it, which the user of the request carries: `SignedInUser.SessionEndsOf`, as it carries the theme. `ISessionEnd` makes of it what is left, and the page writes that with the seconds of notice and where to ask: `data-left`, `data-warn`, and `data-ask` on the part around the dialog. The clock of the device has no part in it. A page of a visitor has no notice, and no dialog. |
-| **The page asks again before it says anything.** | What it was told is of when it was written, and another window of the same browser may have used the session since. So the script asks at `/session/left` when the moment has come, and shows the dialog only when the answer says that little is left. It asks once more when the session is to have ended. |
+| **The page asks again before it says anything.** | What it was told is of when it was written, and another window of the same browser may have used the session since. So the script asks at `/session/left` when the moment has come, and shows the dialog only when the answer says that little is left. It asks once more when the session is to have ended. A browser waits for 25 days at the most, and a session may have more left than that: the script then asks after the longest wait, and waits for the rest. |
 | **Asking how long is left is no activity.** | A request for `/session/left` finds the session and does not count as use of it, as the connection of a page does not. An answer that kept the session would make the question pointless. |
 | **"Stay signed in" does nothing but be a request.** | `/session/stay` answers how long is left now, which is the whole period. It checks the token against request forgery for a request that is signed in, as signing out does, and is listed in `ForgeryRules` with why. |
 | **Neither address is a page, and neither sends anyone to sign in.** | A visitor and a session that has ended are answered `{"left":0}`, and whatever is signed in `{"left":118,"says":"…"}`, in whole seconds rounded down and with the sentence of the dialog. A session that stands is never said to have ended. Neither answer is kept by a browser. |

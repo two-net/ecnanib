@@ -169,6 +169,7 @@ public class SettingsValidationTests
         // Ranges.
         { "Email:Port", "70000", "Email:Port" },
         { "Security:SessionIdleMinutes", "0", "Security:SessionIdleMinutes" },
+        { "Security:SessionIdleMinutes", "43201", "Security:SessionIdleMinutes" },
         { "AiProviders:Claude:TimeoutSeconds", "601", "AiProviders:Claude:TimeoutSeconds" },
         { "Binance:LimitSharePercent", "101", "Binance:LimitSharePercent" },
 

@@ -22,10 +22,17 @@ let ends = 0;
 let lead = 0;
 let waiting = 0;
 
-/** Waits for so long, and then asks the server. Only one wait is under way at a time. */
+// The longest that a browser waits: it counts the milliseconds in 31 bits, which is less than 25
+// days, and does not wait at all for more. A session may have longer left than that.
+const longest = 2 ** 31 - 1;
+
+/**
+ * Waits for so long, and then asks the server. Only one wait is under way at a time. After the
+ * longest wait the server says how long is left, and the rest is waited for then.
+ */
 function wait(time) {
     clearTimeout(waiting);
-    waiting = setTimeout(look, Math.max(0, time));
+    waiting = setTimeout(look, Math.min(Math.max(0, time), longest));
 }
 
 /** Reads what the page says of its session, and waits until its user is to be told. */

@@ -6,12 +6,20 @@ namespace Ecnanib.Platform.Settings;
 /// The master keys by id, each 32 bytes in Base64. Older keys stay listed so the values they
 /// encrypted can still be read until they are re-encrypted. Ids ignore case.
 /// </param>
-/// <param name="SessionIdleMinutes">How long a session lasts without activity (NFR-SEC-1).</param>
+/// <param name="SessionIdleMinutes">
+/// How long a session lasts without activity (NFR-SEC-1): from a minute to 30 days.
+/// </param>
 public sealed record SecuritySettings(
     string ActiveKeyId,
     IReadOnlyDictionary<string, Secret> MasterKeys,
     int SessionIdleMinutes)
 {
+    /// <summary>
+    /// The longest period of inactivity that the file may name: 30 days. The browser keeps the
+    /// cookie of a session for longer than that, so it is the period that ends a session.
+    /// </summary>
+    public const int LongestSessionIdleMinutes = 30 * 24 * 60;
+
     internal static SecuritySettings Read(SettingsReader file)
     {
         const string activeKey = "Security:ActiveKeyId";
@@ -29,7 +37,7 @@ public sealed record SecuritySettings(
             file.Problem(activeKey, $"must be the id of one of the keys in {keysKey}");
         }
 
-        var sessionIdleMinutes = file.WholeNumber("Security:SessionIdleMinutes", minimum: 1, maximum: 1440);
+        var sessionIdleMinutes = file.WholeNumber("Security:SessionIdleMinutes", minimum: 1, maximum: LongestSessionIdleMinutes);
 
         return new SecuritySettings(activeKeyId, masterKeys, sessionIdleMinutes);
     }

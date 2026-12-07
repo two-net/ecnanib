@@ -1,7 +1,9 @@
+using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using Ecnanib.Accounts;
+using Ecnanib.Platform.Settings;
 using Ecnanib.Tests.BackgroundWork;
 using Ecnanib.Tests.Logging;
 using Microsoft.AspNetCore.Hosting;
@@ -14,7 +16,8 @@ namespace Ecnanib.Tests.Accounts;
 /// <summary>
 /// A session is a row of the database that the browser names with a cookie. The cookie is sent
 /// only over TLS and is hidden from scripts, and the session ends after the configured period of
-/// inactivity (NFR-SEC-1). The file of the tests sets that period to 45 minutes.
+/// inactivity (NFR-SEC-1), and not because the browser was closed. The file of the tests sets
+/// that period to 45 minutes.
 /// </summary>
 public partial class SessionTests
 {
@@ -83,7 +86,28 @@ public partial class SessionTests
     }
 
     [Fact]
-    public async Task The_cookie_is_sent_only_over_TLS_is_hidden_from_scripts_and_ends_with_the_browser()
+    public async Task A_session_of_the_longest_period_that_the_file_allows_stands_for_all_of_it()
+    {
+        var idle = TimeSpan.FromMinutes(SecuritySettings.LongestSessionIdleMinutes);
+        var clock = new TestClock(Morning);
+        using var application = new AccountsApplication(
+            clock: clock, settings: file => file.With("Security:SessionIdleMinutes", SecuritySettings.LongestSessionIdleMinutes));
+        using var client = application.CreateClient();
+        await application.RegisterVerifiedAsync(Ada);
+        await client.SignInAsync(Ada);
+
+        // Thirty days, for which nobody need sign in again who was there within them.
+        Assert.Equal(TimeSpan.FromDays(30), idle);
+
+        clock.Set(Morning + idle - TimeSpan.FromSeconds(1));
+        Assert.Contains("You are signed in", await client.PageAsync("/account"));
+
+        clock.Set(clock.GetUtcNow() + idle);
+        Assert.StartsWith(SessionAuthentication.SignInPath, (await client.OpenAsync("/account")).Address);
+    }
+
+    [Fact]
+    public async Task The_cookie_is_sent_only_over_TLS_is_hidden_from_scripts_and_is_kept_when_the_browser_closes()
     {
         using var application = new AccountsApplication();
         using var client = application.CreateClientThatStays();
@@ -93,8 +117,16 @@ public partial class SessionTests
         var set = Assert.Single(Browser.CookiesSetBy(signedIn), cookie => cookie.StartsWith($"{Cookie}=", StringComparison.Ordinal));
 
         // The prefix makes a browser refuse the cookie unless it is Secure, for the whole host,
-        // and without a domain. No expiry: it ends with the browser.
-        Assert.Matches(SetCookie(), set);
+        // and without a domain.
+        var sent = SetCookie().Match(set);
+        Assert.True(sent.Success, set);
+
+        // It says how long it is kept, so a browser that was closed is still signed in: a cookie
+        // that says nothing ends with the browser. It is kept for 400 days, which is longer than
+        // any period of inactivity that the file allows, so it is the server that ends a session.
+        var kept = TimeSpan.FromSeconds(int.Parse(sent.Groups["kept"].Value, CultureInfo.InvariantCulture));
+        Assert.Equal(TimeSpan.FromDays(400), kept);
+        Assert.True(kept > TimeSpan.FromMinutes(SecuritySettings.LongestSessionIdleMinutes));
 
         // Taken away in the same form, or a browser would ignore the removal.
         var token = Browser.AntiforgeryTokenIn(await client.PageAsync("/"));
@@ -354,6 +386,6 @@ public partial class SessionTests
         return Task.FromResult(true);
     }
 
-    [GeneratedRegex("^__Host-ecnanib-session=(?<token>[A-Za-z0-9_-]{43}); path=/; secure; samesite=lax; httponly$")]
+    [GeneratedRegex("^__Host-ecnanib-session=(?<token>[A-Za-z0-9_-]{43}); max-age=(?<kept>[0-9]+); path=/; secure; samesite=lax; httponly$")]
     private static partial Regex SetCookie();
 }
