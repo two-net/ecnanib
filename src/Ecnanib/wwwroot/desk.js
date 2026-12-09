@@ -253,9 +253,13 @@ class Desk {
 
 // What a station says, shown letter by letter as it arrives.
 
-// The texts that are being shown, each with the node that it is written in, what the page wrote
-// there, and what this script wrote last: so a write of the page is told apart from its own.
-const typing = new Map();
+// The texts that this script shows, or has shown, each by the node that it is written in, with
+// what the page wrote there and what this script wrote last: so a write of the page is told
+// apart from its own. A text that has been shown whole stays here: the observer hears of a
+// write after it was made, so the last write of a text that were forgotten at once would be
+// taken for one of the page, and the text shown from its start again, without end. A node
+// that the page takes away is forgotten with it.
+const typing = new WeakMap();
 
 function type(node) {
     const full = node.data;
@@ -284,8 +288,6 @@ function type(node) {
 
         if (part < 1) {
             requestAnimationFrame(step);
-        } else {
-            typing.delete(node);
         }
     };
 
