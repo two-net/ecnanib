@@ -115,13 +115,20 @@ public class ExperienceTextTests
     [Fact]
     public void The_address_of_the_experience_screen_says_only_what_is_not_the_usual_and_is_read_back_as_it_was_written()
     {
-        // With nothing said, the screen shows the Strategist, by the user's own samples, in
-        // Demo, on every market and timeframe, of all time, with no agent chosen.
+        // With nothing said, the screen shows the Strategist, by the user's own samples, on
+        // every market and timeframe, of all time, with no agent chosen. Its mode is the one
+        // that the user of the device last chose, which is Live on a device that has chosen none.
         Assert.Equal(
-            new ExperienceView(Role.Strategist, StrengthScope.Own, TradingMode.Demo, Market: null, Timeframe: null, TrackPeriod.AllTime, Agent: null),
+            new ExperienceView(Role.Strategist, StrengthScope.Own, TradingMode.Live, Market: null, Timeframe: null, TrackPeriod.AllTime, Agent: null),
             ExperienceView.Usual);
+        Assert.False(ExperienceView.Usual.SaysMode);
         Assert.Equal("/experience", ExperiencePages.PathOf(ExperienceView.Usual));
-        Assert.Equal(ExperienceView.Usual, ExperiencePages.Of(new QueryCollection()));
+
+        foreach (var chosenLast in Enum.GetValues<TradingMode>())
+        {
+            Assert.Equal(ExperienceView.Usual with { Mode = chosenLast }, ExperiencePages.Of(new QueryCollection(), chosenLast));
+            Assert.Equal("/experience", ExperiencePages.PathOf(ExperienceView.Usual with { Mode = chosenLast }));
+        }
 
         var agent = Guid.CreateVersion7();
 
@@ -140,9 +147,15 @@ public class ExperienceTextTests
                             {
                                 foreach (var chosen in (Guid?[])[null, agent])
                                 {
+                                    // A view that says its mode is read back in it, whatever
+                                    // was chosen last on the device. One that says none is of
+                                    // the mode that was chosen last, and says none again.
                                     var view = new ExperienceView(role, scope, mode, market, timeframe, period, chosen);
+                                    var said = view.In(mode);
 
-                                    Assert.Equal(view, ExperiencePages.Of(QueryOf(ExperiencePages.PathOf(view))));
+                                    Assert.Equal(said, ExperiencePages.Of(QueryOf(ExperiencePages.PathOf(said)), ExperiencePages.OtherThan(mode)));
+                                    Assert.Equal(view, ExperiencePages.Of(QueryOf(ExperiencePages.PathOf(view)), mode));
+                                    Assert.DoesNotContain("mode=", ExperiencePages.PathOf(view), StringComparison.Ordinal);
                                 }
                             }
                         }
@@ -155,7 +168,14 @@ public class ExperienceTextTests
         Assert.Equal(
             $"/experience?role=risk-manager&scope=platform&mode=live&market=futures&tf=15m&agent={agent}&period=365",
             ExperiencePages.PathOf(new ExperienceView(
-                Role.RiskManager, StrengthScope.Platform, TradingMode.Live, Market.Futures, Timeframe.FifteenMinutes, TrackPeriod.Last365Days, agent)));
+                Role.RiskManager, StrengthScope.Platform, TradingMode.Live, Market.Futures, Timeframe.FifteenMinutes, TrackPeriod.Last365Days, agent)
+            {
+                SaysMode = true,
+            }));
+
+        // The mode is said whichever it is, by a view that says its mode: what a choice of the mode leads to.
+        Assert.Equal("/experience?mode=demo", ExperiencePages.PathOf(ExperienceView.Usual.In(TradingMode.Demo)));
+        Assert.Equal("/experience?mode=live", ExperiencePages.PathOf(ExperienceView.Usual.In(TradingMode.Live)));
 
         // What a form of the screen carries along beside its own choices: the others that are made.
         Assert.Equal(
@@ -164,9 +184,15 @@ public class ExperienceTextTests
                 ExperienceView.Usual with { Scope = StrengthScope.Platform, Market = Market.Spot, Timeframe = Timeframe.OneHour, Agent = agent },
                 "market",
                 "tf"));
+        Assert.Equal(
+            new[] { KeyValuePair.Create("scope", "platform"), KeyValuePair.Create("mode", "demo"), KeyValuePair.Create("agent", agent.ToString()) },
+            ExperiencePages.ChoicesOf(
+                ExperienceView.Usual.In(TradingMode.Demo) with { Scope = StrengthScope.Platform, Market = Market.Spot, Timeframe = Timeframe.OneHour, Agent = agent },
+                "market",
+                "tf"));
 
         // A link from another page names a filter: the user's own scores, by its choices. One
-        // that names no role leads to the Strategist, and one that names no mode to Demo.
+        // that names no role leads to the Strategist, and one that names no mode says none.
         Assert.Equal("/experience", ExperiencePages.Path(TrackRecordFilter.None));
         Assert.Equal(
             "/experience?market=spot&tf=1H",
@@ -175,7 +201,7 @@ public class ExperienceTextTests
             "/experience?role=risk-manager&mode=live&market=futures&tf=15m&period=365",
             ExperiencePages.Path(new TrackRecordFilter(Role.RiskManager, Market.Futures, Timeframe.FifteenMinutes, TradingMode.Live, TrackPeriod.Last365Days)));
         Assert.Equal(
-            "/experience",
+            "/experience?mode=demo",
             ExperiencePages.Path(new TrackRecordFilter(Role.Strategist, null, null, TradingMode.Demo, TrackPeriod.AllTime)));
     }
 
@@ -200,14 +226,18 @@ public class ExperienceTextTests
     [InlineData("agent=0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b&agent=0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")]
     public void An_address_of_the_screen_that_names_what_there_is_not_asks_for_no_view(string query)
     {
-        Assert.Null(ExperiencePages.Of(QueryOf($"/experience?{query}")));
+        Assert.Null(ExperiencePages.Of(QueryOf($"/experience?{query}"), TradingMode.Live));
     }
 
     [Fact]
     public void A_choice_of_the_screen_that_is_empty_is_not_made_and_what_an_address_names_besides_is_not_gone_by()
     {
         // The forms send every choice, also one that was left as it starts: that is no choice.
-        Assert.Equal(ExperienceView.Usual, ExperiencePages.Of(QueryOf("/experience?role=&scope=&mode=&market=&tf=&agent=&period=")));
+        // A mode that is not chosen is the one that was chosen last on the device.
+        Assert.Equal(ExperienceView.Usual, ExperiencePages.Of(QueryOf("/experience?role=&scope=&mode=&market=&tf=&agent=&period="), TradingMode.Live));
+        Assert.Equal(
+            ExperienceView.Usual with { Mode = TradingMode.Demo },
+            ExperiencePages.Of(QueryOf("/experience?role=&scope=&mode=&market=&tf=&agent=&period="), TradingMode.Demo));
 
         // Each choice as it is written.
         Assert.Equal(
@@ -218,12 +248,16 @@ public class ExperienceTextTests
                 Market.Spot,
                 Timeframe.FourHours,
                 TrackPeriod.Last7Days,
-                Guid.Parse("0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")),
-            ExperiencePages.Of(QueryOf(
-                "/experience?role=market-analyst&scope=you&mode=demo&market=spot&tf=4H&agent=0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b&period=7")));
+                Guid.Parse("0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"))
+            {
+                SaysMode = true,
+            },
+            ExperiencePages.Of(
+                QueryOf("/experience?role=market-analyst&scope=you&mode=demo&market=spot&tf=4H&agent=0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b&period=7"),
+                TradingMode.Live));
 
         // What an address says besides is no choice of the screen.
-        Assert.Equal(ExperienceView.Usual, ExperiencePages.Of(QueryOf("/experience?sort=total&timeframe=1H")));
+        Assert.Equal(ExperienceView.Usual, ExperiencePages.Of(QueryOf("/experience?sort=total&timeframe=1H"), TradingMode.Live));
     }
 
     [Fact]
@@ -238,8 +272,8 @@ public class ExperienceTextTests
 
         // A choice that named what there is not is handed on as it was, for the screen to find
         // it so: it has no page there either.
-        Assert.Null(ExperiencePages.Of(QueryOf(BoardPages.MovedTo(QueryOf("/experience/board?mode=both")))));
-        Assert.Null(ExperiencePages.Of(QueryOf(BoardPages.MovedTo(QueryOf("/experience/board?role=strategist&role=risk-manager")))));
+        Assert.Null(ExperiencePages.Of(QueryOf(BoardPages.MovedTo(QueryOf("/experience/board?mode=both"))), TradingMode.Live));
+        Assert.Null(ExperiencePages.Of(QueryOf(BoardPages.MovedTo(QueryOf("/experience/board?role=strategist&role=risk-manager"))), TradingMode.Live));
 
         // And what it said besides is left behind.
         Assert.Equal("/experience?scope=platform&mode=live", BoardPages.MovedTo(QueryOf("/experience/board?mode=live&scope=you&agent=1")));

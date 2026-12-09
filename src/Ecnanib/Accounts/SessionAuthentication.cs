@@ -84,6 +84,13 @@ public static class SessionAuthentication
     public const string EndsClaimType = "ecnanib:session-ends";
 
     /// <summary>
+    /// What a request is marked with, among its items, when a page of its user made it by
+    /// itself: the page asked for itself again, as it said that it would. It is of the request,
+    /// and not of the user, so it is no claim. See <see cref="SignedInUser.AskedAgain"/>.
+    /// </summary>
+    internal static readonly object AskedAgainItem = new();
+
+    /// <summary>
     /// How long before a session ends its user is told so, and can say that they are still
     /// there (NFR-USA-1): a quarter of the period of inactivity, and two minutes at the most.
     /// It is never less than half a minute, so that there is time to read what is said and to
@@ -216,6 +223,13 @@ internal sealed class SessionAuthenticationHandler(
                 new Claim(SessionAuthentication.EndsClaimType, user.EndsAt.ToString("O", CultureInfo.InvariantCulture)),
             ],
             Scheme.Name);
+
+        // What a page of the user asked by itself, for a page that remembers what its user
+        // chose: see SignedInUser.AskedAgain.
+        if (user.AskedAgain)
+        {
+            Context.Items[SessionAuthentication.AskedAgainItem] = true;
+        }
 
         // What an operator function checks, apart from whose a row is. See OperatorAccess.
         if (operators.Includes(user.Email, user.IsVerified))

@@ -110,6 +110,21 @@ public static class SignedInUser
             : null;
     }
 
+    /// <summary>
+    /// Whether a request is one that a page of its user made by itself, and not its user: a
+    /// page that follows what changes asks for itself again, and says so before it does, with
+    /// <see cref="IConnectedSession.ExpectsPageAgain"/>. Such a request is no activity of its
+    /// user, and no choice of theirs either: a page that remembers what its user last chose
+    /// remembers nothing for it. False for every other request, and for one that is not signed in.
+    /// </summary>
+    /// <param name="request">The request, as it was signed in.</param>
+    public static bool AskedAgain(HttpContext request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        return request.Items.ContainsKey(SessionAuthentication.AskedAgainItem);
+    }
+
     /// <summary>The id of the account a request is signed in to, or null when it is not signed in.</summary>
     public static Guid? IdOf(HttpContext request)
     {

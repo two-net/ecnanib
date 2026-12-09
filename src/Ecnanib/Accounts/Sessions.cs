@@ -25,6 +25,11 @@ namespace Ecnanib.Accounts;
 /// When the session ends if nothing more is done with it: the period of inactivity after the
 /// time that is stored for it now. A page says so to its user shortly before (NFR-USA-1).
 /// </param>
+/// <param name="AskedAgain">
+/// Whether the request that the session was found for is one with which a page asked for itself
+/// again, as the page said that it would: its user did not make it. A page that remembers what
+/// its user chose remembers nothing for such a request: see <see cref="SignedInUser.AskedAgain"/>.
+/// </param>
 internal sealed record SessionUser(
     Guid SessionId,
     Guid Id,
@@ -33,7 +38,8 @@ internal sealed record SessionUser(
     Theme Theme,
     Motion Motion,
     TimeDisplay TimeDisplay,
-    DateTimeOffset EndsAt);
+    DateTimeOffset EndsAt,
+    bool AskedAgain = false);
 
 /// <summary>
 /// What a request is to the session that it carries: whether finding the session for it is
@@ -403,9 +409,12 @@ internal sealed class Sessions(
 
         // What its user did, and not what a page of theirs does by itself: its connection,
         // asking for itself again when it said that it would, and asking how long is left.
-        var isActivity = !use.IsConnection
+        var askedAgain = !use.IsConnection
             && !use.AsksWhatIsLeft
-            && !(use.AsksAgain is { } address && IsExpected(found.Id, address, now));
+            && use.AsksAgain is { } address
+            && IsExpected(found.Id, address, now);
+
+        var isActivity = !use.IsConnection && !use.AsksWhatIsLeft && !askedAgain;
 
         // The time that is stored for the session when this request is done: the session ends
         // the period of inactivity after it.
@@ -421,7 +430,7 @@ internal sealed class Sessions(
         }
 
         return new SessionUser(
-            found.Id, found.UserId, found.Email, found.IsVerified, found.Theme, found.Motion, found.TimeDisplay, lastActiveAt + _idle);
+            found.Id, found.UserId, found.Email, found.IsVerified, found.Theme, found.Motion, found.TimeDisplay, lastActiveAt + _idle, askedAgain);
 
         // A session of a disabled account is not found, as one that has ended is not. Disabling
         // an account ends its sessions, so there is none to find: this holds also for an account

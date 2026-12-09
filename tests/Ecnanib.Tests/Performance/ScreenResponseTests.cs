@@ -1,7 +1,9 @@
 using Ecnanib.Platform.Performance;
+using Ecnanib.Shared;
 using Ecnanib.Tests.Accessibility;
 using Ecnanib.Tests.Accounts;
 using Ecnanib.Tests.Layout;
+using Ecnanib.WebUi.Pages.Dashboard;
 
 namespace Ecnanib.Tests.Performance;
 
@@ -48,6 +50,10 @@ public class ScreenResponseTests
 
         await world.EnterAsync(Who.User, new ReadVisit(browsers[ScreenFor.User]));
         await world.EnterAsync(Who.Operator, new ReadVisit(browsers[ScreenFor.Operator]));
+
+        // The dashboard opens in the mode that its user last chose, and in Live until then. The
+        // user chooses Demo, where the world has the most to show, so that is the page measured.
+        await browsers[ScreenFor.User].PageAsync(DashboardPages.PathOf(TradingMode.Demo));
 
         // Each screen once for each of its routes: the settings have two entries that lead to one page.
         var screens = ScreenRules.Screens.DistinctBy(screen => screen.Route).ToList();

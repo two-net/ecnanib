@@ -49,6 +49,7 @@ public class StrengthPageTests
         using var client = application.CreateClient();
         var user = await application.RegisterVerifiedAsync(Ada);
         await client.SignInAsync(Ada);
+        await client.ChoosesAsync(TradingMode.Demo);
 
         var (agent, claude, gemini) = await TeamAsync(application, user.Id);
 
@@ -140,6 +141,7 @@ public class StrengthPageTests
         using var client = application.CreateClient();
         var user = await application.RegisterVerifiedAsync(Ada);
         await client.SignInAsync(Ada);
+        await client.ChoosesAsync(TradingMode.Demo);
 
         var (_, claude, _) = await TeamAsync(application, user.Id);
         var futures = await application.GiveAgentAsync(
@@ -207,6 +209,7 @@ public class StrengthPageTests
         using var client = application.CreateClient();
         var user = await application.RegisterVerifiedAsync(Ada);
         await client.SignInAsync(Ada);
+        await client.ChoosesAsync(TradingMode.Demo);
 
         var (_, claude, gemini) = await TeamAsync(application, user.Id);
 
@@ -264,6 +267,7 @@ public class StrengthPageTests
         using var client = application.CreateClient();
         var user = await application.RegisterVerifiedAsync(Ada);
         await client.SignInAsync(Ada);
+        await client.ChoosesAsync(TradingMode.Demo);
 
         var agent = await application.GiveAgentAsync(user.Id, Morning.AddDays(-2));
         var claude = await application.GiveModelAsync("claude", Claude, Morning);
@@ -306,6 +310,7 @@ public class StrengthPageTests
         using var client = application.CreateClient();
         var user = await application.RegisterVerifiedAsync(Ada);
         await client.SignInAsync(Ada);
+        await client.ChoosesAsync(TradingMode.Demo);
 
         var agent = await application.GiveAgentAsync(user.Id, Morning.AddDays(-2));
         var claude = await application.GiveModelAsync("claude", Claude, Morning);
@@ -338,6 +343,7 @@ public class StrengthPageTests
         using var client = application.CreateClient();
         await application.RegisterVerifiedAsync(Ada);
         await client.SignInAsync(Ada);
+        await client.ChoosesAsync(TradingMode.Demo);
 
         foreach (var path in new[] { ExperienceBrowser.Screen, $"{ExperienceBrowser.Screen}?mode=live&market=futures" })
         {
@@ -362,6 +368,7 @@ public class StrengthPageTests
         using var client = application.CreateClient();
         var user = await application.RegisterVerifiedAsync(Ada);
         await client.SignInAsync(Ada);
+        await client.ChoosesAsync(TradingMode.Demo);
 
         var (agent, claude, _) = await TeamAsync(application, user.Id);
         var futures = await application.GiveAgentAsync(
@@ -454,6 +461,7 @@ public class StrengthPageTests
         using var client = application.CreateClient();
         var user = await application.RegisterVerifiedAsync(Ada);
         await client.SignInAsync(Ada);
+        await client.ChoosesAsync(TradingMode.Demo);
 
         var agent = await application.GiveAgentAsync(user.Id, Morning.AddDays(-2));
         var claude = await application.GiveModelAsync("claude", Claude, Morning);
@@ -506,7 +514,9 @@ public class StrengthPageTests
         var ada = await application.RegisterVerifiedAsync(Ada);
         var grace = await application.RegisterVerifiedAsync(Grace);
         await adasBrowser.SignInAsync(Ada);
+        await adasBrowser.ChoosesAsync(TradingMode.Demo);
         await gracesBrowser.SignInAsync(Grace);
+        await gracesBrowser.ChoosesAsync(TradingMode.Demo);
 
         // Both use the same model, whose page has one address for everyone.
         var model = await application.GiveModelAsync("claude", Claude, Morning);

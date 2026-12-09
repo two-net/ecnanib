@@ -22,19 +22,48 @@ public static class DashboardPages
     /// <summary>The name of the choice between the two modes, as a screen reader says it.</summary>
     public static string ModeChoice => "Mode";
 
-    /// <summary>The name of the choice of a mode in the address of the page: <c>?mode=live</c>. Without it the page is of Demo.</summary>
+    /// <summary>
+    /// The name of the choice of a mode in the address of the page: <c>?mode=demo</c> and
+    /// <c>?mode=live</c>. Without it the page is of the mode that its device last chose: see
+    /// <see cref="DeviceMode"/>.
+    /// </summary>
     public const string ModeKey = "mode";
+
+    /// <summary>What that choice says for Demo.</summary>
+    public const string DemoWord = "demo";
 
     /// <summary>What that choice says for Live.</summary>
     public const string LiveWord = "live";
 
-    /// <summary>The address of the dashboard of a mode.</summary>
-    public static string PathOf(TradingMode mode) =>
-        mode == TradingMode.Live ? $"{WebUiModule.DashboardPath}?{ModeKey}={LiveWord}" : WebUiModule.DashboardPath;
+    /// <summary>A mode as an address says it.</summary>
+    public static string WordOf(TradingMode mode) => mode == TradingMode.Live ? LiveWord : DemoWord;
+
+    /// <summary>The mode that a word says, in its one spelling, or null for anything else.</summary>
+    public static TradingMode? ModeOfWord(string? word) => word switch
+    {
+        DemoWord => TradingMode.Demo,
+        LiveWord => TradingMode.Live,
+        _ => null,
+    };
+
+    /// <summary>The address of the dashboard of a mode, which says the mode.</summary>
+    public static string PathOf(TradingMode mode) => $"{WebUiModule.DashboardPath}?{ModeKey}={WordOf(mode)}";
 
     /// <summary>
-    /// The mode that an address asks for: Demo without a choice, Live for <c>?mode=live</c>, and
-    /// null for a choice that there is not, which has no page.
+    /// Whether an address makes a choice of a mode at all. One that makes none is of the mode
+    /// that its device last chose.
+    /// </summary>
+    public static bool SaysMode(IQueryCollection query)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+
+        return query.ContainsKey(ModeKey);
+    }
+
+    /// <summary>
+    /// The mode that an address says: Demo for <c>?mode=demo</c>, Live for <c>?mode=live</c>,
+    /// and null for an address that says none, and for a choice that there is not, which has no
+    /// page.
     /// </summary>
     public static TradingMode? ModeOf(IQueryCollection query)
     {
@@ -42,12 +71,7 @@ public static class DashboardPages
 
         var said = query[ModeKey];
 
-        return said.Count switch
-        {
-            0 => TradingMode.Demo,
-            1 when said[0] == LiveWord => TradingMode.Live,
-            _ => null,
-        };
+        return said.Count == 1 ? ModeOfWord(said[0]) : null;
     }
 
     /// <summary>The name of the figure of the equity of all agents of a mode.</summary>

@@ -220,7 +220,8 @@ public partial class SetupChecklistPageTests
 
         var emptied = Read(await ada.Browser.PageAsync(Dashboard));
 
-        Assert.Contains("No Demo agents yet.", emptied);
+        // The dashboard opens in Live, which its user never chose otherwise: see DashboardPageTests.
+        Assert.Contains("No Live agents yet.", emptied);
         Assert.DoesNotContain("setup-checklist", emptied);
 
         // What was said first stands: the times are those of the two forms.

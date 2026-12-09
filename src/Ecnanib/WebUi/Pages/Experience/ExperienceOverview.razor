@@ -34,10 +34,12 @@
     page of a model is of the reader's own trades. A form of the scope leaves the board, or comes
     back to it: that is the choice of the user who is signed in, and of nobody else.
 
-    The screen shows one mode, Demo unless its address asks for Live, and leads to the other:
-    nothing of one mode is on the page of the other, and the two are never added up (FR-EXP-9,
-    FR-BIN-11). The recommended team alone goes by the rule of a recommendation, Live data where
-    there is enough and otherwise Demo data, and says of each score which it is.
+    The screen shows one mode, and leads to the other: the mode that its address says, and where
+    the address says none, the mode that its user last chose on the device, here or on the
+    dashboard, which is Live until they choose (see DeviceMode). Nothing of one mode is on the
+    page of the other, and the two are never added up (FR-EXP-9, FR-BIN-11). The recommended team
+    alone goes by the rule of a recommendation, Live data where there is enough and otherwise
+    Demo data, and says of each score which it is.
 
     A row of the table of strength adds up every market or every timeframe that is left open,
     which goes beyond the strength score of the specification, and says so. The rows are in the
@@ -45,8 +47,9 @@
     the bar and the figure of a row say its strength. A row below the minimum sample says "Not
     enough data", with no bar and no figure.
 
-    Everything that the screen shows is in its address, and every choice is a link or a form
-    that asks for the screen by an address, so it works before a script runs. An address that
+    Everything that the screen shows is in its address, but for a mode that the address leaves
+    to the device, and every choice is a link or a form that asks for the screen by an address,
+    so it works before a script runs. An address that
     names what there is not, or an agent that is none of the user's, is answered with "not
     found". The one form that changes an agent is the button of the recommended team: it carries
     the team that the page showed, so that it stores what its user saw or nothing, and for an
@@ -68,7 +71,7 @@
         <div class="seg" id="x-mode" role="group" aria-label="@ExperiencePages.ModeLabel">
             @foreach (var mode in Modes)
             {
-                <a href="@ExperiencePages.PathOf(view with { Mode = mode })" aria-current="@(mode == view.Mode ? "page" : null)">@AgentPages.NameOf(mode)</a>
+                <a href="@ExperiencePages.PathOf(view.In(mode))" aria-current="@(mode == view.Mode ? "page" : null)">@AgentPages.NameOf(mode)</a>
             }
         </div>
     </PageHead>
@@ -531,7 +534,7 @@ else if (_posted)
 }
 
 @code {
-    // The two modes in the order that the screen offers them: Demo, which it shows unless it is asked, first.
+    // The two modes in the order that the screen offers them, which is the order of the dashboard: Demo first.
     private static readonly TradingMode[] Modes = [TradingMode.Demo, TradingMode.Live];
 
     // The two scopes in the order of the reference design.
@@ -588,8 +591,10 @@ else if (_posted)
         }
 
         // An address that names a choice which there is not is not found: the screen shows what
-        // its address asks for, and never something else in its place.
-        _view = ExperiencePages.Of(request.Request.Query);
+        // its address asks for, and never something else in its place. An address that says no
+        // mode is of the one that was last chosen on the device, on this screen or on the
+        // dashboard, which is Live until one is chosen: see DeviceMode.
+        _view = ExperiencePages.Of(request.Request.Query, DeviceMode.Of(request.Request));
 
         if (_view is null)
         {
@@ -635,7 +640,16 @@ else if (_posted)
             return;
         }
 
-        // The mode is the one of the screen, which its address says: a record chooses none here.
+        // Asking for the screen in a mode is choosing it, and the device keeps the choice: the
+        // links of the segment, and an address that was kept. An address that has no page
+        // chooses nothing, and neither does a form that is posted: see DeviceMode.
+        if (view.SaysMode)
+        {
+            DeviceMode.Choose(request, view.Mode);
+        }
+
+        // The mode is the one of the screen, which its address says or its user chose last: a
+        // record chooses none here.
         var filter = view.Filter;
 
         // The teams of a model are counted in any role, and of all time, as its strength is.

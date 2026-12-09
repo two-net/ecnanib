@@ -500,6 +500,7 @@ public class RecommendedTeamPageTests
         // of her own.
         var ada = await application.RegisterVerifiedAsync(Ada);
         await client.SignInAsync(Ada);
+        await client.ChoosesAsync(TradingMode.Demo);
 
         var agent = await application.GiveAgentAsync(ada.Id, Morning.AddDays(-2), name: "Swing", state: AgentState.Running);
         await application.LetKeyUseAsync(ada.Id, "claude", Stronger, Morning);

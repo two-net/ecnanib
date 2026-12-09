@@ -539,6 +539,15 @@ internal static class ExperienceBrowser
     /// <summary>The path of the page of a model's experience record.</summary>
     public static string ModelPage(Guid modelId) => $"/experience/models/{modelId}";
 
+    /// <summary>
+    /// Chooses a mode on the device of a signed-in browser, as its user does with the choice at
+    /// the head of the screen: the screen then opens in that mode where its address says none.
+    /// A device that has chosen none opens it in Live. See "The experience screen" in
+    /// docs/experience.md.
+    /// </summary>
+    public static Task ChoosesAsync(this HttpClient client, TradingMode mode) =>
+        client.PageAsync($"{Screen}?mode={(mode == TradingMode.Live ? "live" : "demo")}");
+
     /// <summary>A page as a browser reads it: its elements, which a test asks for by what they are.</summary>
     public static IDocument Open(string page) => new HtmlParser().ParseDocument(page);
 

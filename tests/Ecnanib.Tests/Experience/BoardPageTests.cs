@@ -50,6 +50,7 @@ public class BoardPageTests
         using var client = application.CreateClient();
         await application.RegisterVerifiedAsync(Ada);
         await client.SignInAsync(Ada);
+        await client.ChoosesAsync(TradingMode.Demo);
 
         // Three other users, each with two trades of one team: those of the first made 2 R each,
         // those of the second lost 1 R each, and those of the third made 1.5 R each. Ada, who
@@ -118,6 +119,7 @@ public class BoardPageTests
         using var client = application.CreateClient();
         await application.RegisterVerifiedAsync(Ada);
         await client.SignInAsync(Ada);
+        await client.ChoosesAsync(TradingMode.Demo);
 
         var claude = BoardContributors.TeamOf(await application.GiveModelAsync("claude", StoredAgentRows.TeamModel, Morning));
         var gemini = BoardContributors.TeamOf(await application.GiveModelAsync("gemini", Gemini, Morning, displayName: "Gemini Test"));
@@ -161,6 +163,7 @@ public class BoardPageTests
         using var client = application.CreateClient();
         await application.RegisterVerifiedAsync(Ada);
         await client.SignInAsync(Ada);
+        await client.ChoosesAsync(TradingMode.Demo);
 
         var model = await application.GiveModelAsync("claude", StoredAgentRows.TeamModel, Morning);
 
@@ -228,6 +231,7 @@ public class BoardPageTests
         using var client = application.CreateClient();
         await application.RegisterVerifiedAsync(Ada);
         await client.SignInAsync(Ada);
+        await client.ChoosesAsync(TradingMode.Demo);
 
         var team = BoardContributors.TeamOf(await application.GiveModelAsync("claude", StoredAgentRows.TeamModel, Morning));
         var contributors = await application.GiveContributorsAsync(users: 3, tradesEach: 2, Morning.AddHours(-3), team);
@@ -241,9 +245,10 @@ public class BoardPageTests
         var page = await client.PageAsync(Board);
         var read = AgentBrowser.Read(page);
 
-        // Told no mode, it shows Demo, which its segment says, and leads to Live.
+        // Told no mode, it shows the one that its user chose last, here Demo, which its segment
+        // says, and leads to each mode.
         Assert.Equal(
-            [("Demo", Board, true), ("Live", $"{Board}&mode=live", false)],
+            [("Demo", $"{Board}&mode=demo", true), ("Live", $"{Board}&mode=live", false)],
             ExperienceBrowser.SegmentOf(ExperienceBrowser.Open(page), "x-mode"));
         Assert.Contains("Results in Demo and results in Live are never added up.", read);
         Assert.Equal(["6"], ExperienceBrowser.RowsOf(page, ByProvider).Select(row => row[1]));
@@ -255,7 +260,7 @@ public class BoardPageTests
         var readLive = AgentBrowser.Read(live);
 
         Assert.Equal(
-            [("Demo", Board, false), ("Live", $"{Board}&mode=live", true)],
+            [("Demo", $"{Board}&mode=demo", false), ("Live", $"{Board}&mode=live", true)],
             ExperienceBrowser.SegmentOf(ExperienceBrowser.Open(live), "x-mode"));
         Assert.Contains("No provider has a record here in Live", readLive);
         Assert.Contains("No model has a strength here in Live", readLive);
@@ -264,7 +269,7 @@ public class BoardPageTests
         Assert.DoesNotContain("<table", live);
 
         // The choices are in the address, as in the scope of the user, and a link keeps them.
-        var address = "/experience?role=risk-manager&scope=platform&market=spot&tf=1H&period=30";
+        var address = "/experience?role=risk-manager&scope=platform&mode=demo&market=spot&tf=1H&period=30";
         var chosen = await client.PageAsync(address);
 
         Assert.Equal("spot", ExperienceBrowser.ChosenIn(chosen, "market"));
@@ -288,6 +293,7 @@ public class BoardPageTests
         var user = contributors[2].User;
 
         await client.SignInAsync(user.Email);
+        await client.ChoosesAsync(TradingMode.Demo);
 
         // The third of the three reads the board, which their trades are counted on.
         const string address = "/experience?scope=platform&market=spot";

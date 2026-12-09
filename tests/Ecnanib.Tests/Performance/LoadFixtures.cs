@@ -22,6 +22,7 @@ using Ecnanib.Tests.ExchangeGateway;
 using Ecnanib.Tests.Logging;
 using Ecnanib.Tests.Settings;
 using Ecnanib.WebUi;
+using Ecnanib.WebUi.Pages.Dashboard;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -357,6 +358,11 @@ internal sealed class LoadApplication : IDisposable
             _browsers.Add(client);
 
             await client.SignInAsync(user.Email);
+
+            // The dashboard opens in the mode that its user last chose, and in Live until then.
+            // The user chooses Demo, which the agents of the run are in: the dashboard of Live
+            // would show none of them, and be no measure of a dashboard with agents.
+            await client.PageAsync(DashboardPages.PathOf(TradingMode.Demo));
 
             // The screens that a user has open while their agents work: the dashboard, the list
             // of the agents, an agent with its cycles, and the rest of the bar at the top.

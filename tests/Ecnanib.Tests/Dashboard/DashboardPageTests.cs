@@ -23,7 +23,8 @@ namespace Ecnanib.Tests.Dashboard;
 /// The dashboard shows, per mode: total equity across agents, profit and loss for the day, open
 /// positions, a status card per agent, recent decisions, and alerts (FR-RPT-1). Demo and Live
 /// figures are shown separately and are never combined (FR-BIN-11): the page is of one mode,
-/// Demo unless its address says Live. See docs/dashboard.md.
+/// the one that its address says, and without one the mode that its user last chose on the
+/// device, which is Live until they choose. See docs/dashboard.md.
 /// </summary>
 /// <remarks>
 /// An agent of these tests has a capital of 1000 USDT unless a test says otherwise. The orders
@@ -38,7 +39,11 @@ public partial class DashboardPageTests
     private const string Grace = "grace@example.com";
 
     private const string Dashboard = "/dashboard";
+    private const string OfDemo = "/dashboard?mode=demo";
     private const string OfLive = "/dashboard?mode=live";
+
+    // The cookie that keeps the mode which the dashboard of a device was last chosen in.
+    private const string ModeCookie = "__Host-ecnanib-mode";
 
     // What stands for the sign of a loss: the minus of a figure, and not the hyphen of a word.
     private const string Minus = "−";
@@ -93,7 +98,7 @@ public partial class DashboardPageTests
         await application.GiveNotificationAsync(
             ada.User.Id, runner, Morning.AddMinutes(-5), "A position was opened.", NotificationType.PositionOpened, TradingMode.Demo);
 
-        var markup = await ada.Browser.PageAsync(Dashboard);
+        var markup = await ada.Browser.PageAsync(OfDemo);
         var ofDemo = Open(markup);
 
         Assert.Contains("<title>Dashboard</title>", markup);
@@ -103,14 +108,14 @@ public partial class DashboardPageTests
         // The page is of Demo, and leads to the page of Live: one mode at a time, and the
         // choice says which one is open.
         Assert.Equal(
-            [("Demo", Dashboard, "page"), ("Live", OfLive, null)],
+            [("Demo", OfDemo, "page"), ("Live", OfLive, null)],
             ofDemo.QuerySelectorAll("nav#d-mode a").Select(choice => (Said(choice), choice.GetAttribute("href")!, choice.GetAttribute("aria-current"))));
         Assert.Equal("Mode", ofDemo.QuerySelector("nav#d-mode")!.GetAttribute("aria-label"));
 
         var ofLive = Open(await ada.Browser.PageAsync(OfLive));
 
         Assert.Equal(
-            [("Demo", Dashboard, null), ("Live", OfLive, "page")],
+            [("Demo", OfDemo, null), ("Live", OfLive, "page")],
             ofLive.QuerySelectorAll("nav#d-mode a").Select(choice => (Said(choice), choice.GetAttribute("href")!, choice.GetAttribute("aria-current"))));
 
         // The four figures. Demo: 1000 less the 10.7, with the 2.5 that the position would make
@@ -215,7 +220,7 @@ public partial class DashboardPageTests
         using var feeding = new Feeding();
         var ada = await feeding.SignedInAsync(Ada);
 
-        var ofDemo = Open(await ada.Browser.PageAsync(Dashboard));
+        var ofDemo = Open(await ada.Browser.PageAsync(OfDemo));
         var ofLive = Open(await ada.Browser.PageAsync(OfLive));
 
         // Nothing is worth nothing, and that is what the figures say.
@@ -250,17 +255,133 @@ public partial class DashboardPageTests
         using var feeding = new Feeding();
         var ada = await feeding.SignedInAsync(Ada);
 
-        // One address for each mode: Demo without a choice, Live with it.
-        foreach (var address in new[] { "/dashboard?mode=demo", "/dashboard?mode=Live", "/dashboard?mode=both", "/dashboard?mode=live&mode=live", "/dashboard?mode=" })
+        // One address for each mode, in one spelling.
+        foreach (var address in new[] { "/dashboard?mode=Demo", "/dashboard?mode=Live", "/dashboard?mode=both", "/dashboard?mode=live&mode=live", "/dashboard?mode=demo&mode=live", "/dashboard?mode=" })
         {
             using var answer = await ada.Browser.GetAsync(address, Cancellation);
 
             Assert.True(answer.StatusCode == HttpStatusCode.NotFound, $"GET {address} answered {(int)answer.StatusCode}.");
         }
 
-        using var known = await ada.Browser.GetAsync(OfLive, Cancellation);
+        // An address of a mode that there is not chooses nothing.
+        Assert.Equal("Live", OpenIn(await ada.Browser.PageAsync(Dashboard)));
 
-        Assert.Equal(HttpStatusCode.OK, known.StatusCode);
+        foreach (var (address, mode) in new[] { (OfDemo, "Demo"), (OfLive, "Live") })
+        {
+            Assert.Equal(mode, OpenIn(await ada.Browser.PageAsync(address)));
+        }
+    }
+
+    [Fact]
+    public async Task Without_a_mode_in_its_address_the_page_is_of_Live_until_its_user_chooses_and_then_of_the_mode_that_was_chosen_last()
+    {
+        using var feeding = new Feeding();
+        var application = feeding.Application;
+        var ada = await feeding.SignedInAsync(Ada);
+        await application.GiveAgentAsync(ada.User.Id, Morning.AddDays(-2), name: "Demo draft");
+        await application.GiveAgentAsync(ada.User.Id, Morning.AddDays(-1), name: "Live swing", symbol: "SOLUSDT", mode: TradingMode.Live);
+
+        // A device that has chosen nothing: the dashboard opens in Live, and keeps nothing for
+        // being opened.
+        using (var first = await ada.Browser.GetAsync(Dashboard, Cancellation))
+        {
+            var page = Open(await first.Content.ReadAsStringAsync(Cancellation));
+
+            Assert.Equal("Live", OpenIn(page));
+            Assert.Equal(new Stat("Equity", "$1,000.00", "1 Live agent"), StatsOf(page)[0]);
+            Assert.Equal(["Live swing"], CardsOf(page).Select(card => card.Name));
+            Assert.DoesNotContain(CookiesOf(first), cookie => cookie.StartsWith(ModeCookie, StringComparison.Ordinal));
+        }
+
+        // Its user chooses Demo, with the link beside the heading: the device keeps the choice,
+        // for a year, in a cookie that the server alone reads.
+        using (var chosen = await ada.Browser.GetAsync(OfDemo, Cancellation))
+        {
+            Assert.Equal("Demo", OpenIn(await chosen.Content.ReadAsStringAsync(Cancellation)));
+
+            var kept = Assert.Single(CookiesOf(chosen), cookie => cookie.StartsWith(ModeCookie, StringComparison.Ordinal));
+
+            Assert.StartsWith($"{ModeCookie}=demo;", kept);
+
+            foreach (var attribute in new[] { "max-age=31536000", "path=/", "secure", "samesite=lax", "httponly" })
+            {
+                Assert.Contains($"; {attribute}", kept, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        // From then on the dashboard opens in Demo, from the bar and from every other link
+        // that names no mode, and each time it does it says so in its choice.
+        foreach (var _ in Enumerable.Range(0, 2))
+        {
+            var page = Open(await ada.Browser.PageAsync(Dashboard));
+
+            Assert.Equal("Demo", OpenIn(page));
+            Assert.Equal(["Demo draft"], CardsOf(page).Select(card => card.Name));
+            Assert.Equal(
+                [("Demo", OfDemo, "page"), ("Live", OfLive, null)],
+                page.QuerySelectorAll("nav#d-mode a").Select(choice => (Said(choice), choice.GetAttribute("href")!, choice.GetAttribute("aria-current"))));
+        }
+
+        // And in Live again once Live is chosen.
+        Assert.Equal("Live", OpenIn(await ada.Browser.PageAsync(OfLive)));
+        Assert.Equal("Live", OpenIn(await ada.Browser.PageAsync(Dashboard)));
+
+        // It is of the device, and not of the account: on another device the same user has
+        // chosen nothing.
+        using var elsewhere = application.CreateClient();
+        await elsewhere.SignInAsync(Ada);
+        await ada.Browser.PageAsync(OfDemo);
+
+        Assert.Equal("Live", OpenIn(await elsewhere.PageAsync(Dashboard)));
+        Assert.Equal("Demo", OpenIn(await ada.Browser.PageAsync(Dashboard)));
+    }
+
+    [Fact]
+    public async Task A_page_that_asks_for_itself_again_chooses_no_mode()
+    {
+        using var feeding = new Feeding();
+        var ada = await feeding.SignedInAsync(Ada);
+
+        // A dashboard of Live is left open in one window, and its user chooses Demo in another.
+        await ada.Browser.PageAsync(OfLive);
+        await ada.Browser.PageAsync(OfDemo);
+
+        // The page of Live follows what changes, and asks for itself again as it said that it
+        // would: it stays the page of Live, and takes nothing back of what its user chose.
+        feeding.Application.ConnectedSession.ExpectsPageAgain(ada.Connection, OfLive);
+
+        Assert.Equal("Live", OpenIn(await ada.Browser.AskAgainAsync(OfLive)));
+        Assert.Equal("Demo", OpenIn(await ada.Browser.PageAsync(Dashboard)));
+
+        // Its word is good for one request. Asked for once more, without that word, the page
+        // is asked for by its user as far as anyone knows, which is a choice.
+        Assert.Equal("Live", OpenIn(await ada.Browser.AskAgainAsync(OfLive)));
+        Assert.Equal("Live", OpenIn(await ada.Browser.PageAsync(Dashboard)));
+
+        // A page without a mode in its address follows what was chosen last when it asks for
+        // itself again, as whenever it is written.
+        await ada.Browser.PageAsync(OfDemo);
+        feeding.Application.ConnectedSession.ExpectsPageAgain(ada.Connection, Dashboard);
+
+        Assert.Equal("Demo", OpenIn(await ada.Browser.AskAgainAsync(Dashboard)));
+    }
+
+    [Theory]
+    [InlineData("both")]
+    [InlineData("Demo")]
+    [InlineData("")]
+    public async Task A_device_whose_cookie_says_no_mode_has_chosen_none(string said)
+    {
+        using var feeding = new Feeding();
+        var ada = await feeding.SignedInAsync(Ada);
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, Dashboard);
+        request.Headers.Add("Cookie", $"{ModeCookie}={said}");
+
+        using var answer = await ada.Browser.SendAsync(request, Cancellation);
+
+        Assert.Equal(HttpStatusCode.OK, answer.StatusCode);
+        Assert.Equal("Live", OpenIn(await answer.Content.ReadAsStringAsync(Cancellation)));
     }
 
     [Fact]
@@ -278,7 +399,7 @@ public partial class DashboardPageTests
         await application.GiveNotificationAsync(
             ada.User.Id, agent, Morning.AddHours(-1), "The stop-loss of the position in BTCUSDT (Demo) could not be placed.", NotificationType.ProtectionFailure, TradingMode.Demo);
 
-        var before = Open(await ada.Browser.PageAsync(Dashboard));
+        var before = Open(await ada.Browser.PageAsync(OfDemo));
 
         Assert.Equal(new Stat("Equity", "$1,289.30", "2 Demo agents"), StatsOf(before)[0]);
         Assert.Equal($"{Minus}$10.70", StatsOf(before)[1].Value);
@@ -292,7 +413,7 @@ public partial class DashboardPageTests
                 .ExecuteUpdateAsync(row => row.SetProperty(stored => stored.Mode, TradingMode.Live), Cancellation);
         }
 
-        var ofDemo = Open(await ada.Browser.PageAsync(Dashboard));
+        var ofDemo = Open(await ada.Browser.PageAsync(OfDemo));
         var ofLive = Open(await ada.Browser.PageAsync(OfLive));
 
         // In Live it is worth its capital, and has made nothing: what it lost in Demo is no
@@ -336,7 +457,7 @@ public partial class DashboardPageTests
 
         // Nobody follows the price of what the agent holds yet, and the page asks Binance for
         // none: what the position is worth is not known, and so is everything that it is part of.
-        var unknown = Open(await ada.Browser.PageAsync(Dashboard));
+        var unknown = Open(await ada.Browser.PageAsync(OfDemo));
 
         Assert.Equal(
             [
@@ -363,7 +484,7 @@ public partial class DashboardPageTests
         // The price is read: a loss is written with its sign, and nothing relies on a colour.
         feeding.Prices.Say(Bitcoin, new WatchedPrice(99_400m, Morning.AddSeconds(-1)));
 
-        var known = Open(await ada.Browser.PageAsync(Dashboard));
+        var known = Open(await ada.Browser.PageAsync(OfDemo));
 
         Assert.Equal(new Stat("Equity", "$1,983.30", "2 Demo agents"), StatsOf(known)[0]);
         Assert.Equal($"{Minus}$16.70", StatsOf(known)[1].Value);
@@ -417,7 +538,7 @@ public partial class DashboardPageTests
         // Ada has one agent of her own, and reads that alone: every part is asked for by owner.
         await application.GiveAgentAsync(ada.User.Id, Morning.AddDays(-1), name: "Swing of Ada", symbol: "SOLUSDT");
 
-        foreach (var address in new[] { Dashboard, OfLive })
+        foreach (var address in new[] { Dashboard, OfDemo, OfLive })
         {
             var markup = await ada.Browser.PageAsync(address);
 
@@ -430,11 +551,11 @@ public partial class DashboardPageTests
             Assert.DoesNotContain(live.ToString(), markup);
         }
 
-        Assert.Equal(new Stat("Equity", "$1,000.00", "1 Demo agent"), StatsOf(Open(await ada.Browser.PageAsync(Dashboard)))[0]);
+        Assert.Equal(new Stat("Equity", "$1,000.00", "1 Demo agent"), StatsOf(Open(await ada.Browser.PageAsync(OfDemo)))[0]);
         Assert.Equal(new Stat("Equity", "$0.00", "0 Live agents"), StatsOf(Open(await ada.Browser.PageAsync(OfLive)))[0]);
 
         // And Grace reads her own, in each mode.
-        var graces = Open(await grace.Browser.PageAsync(Dashboard));
+        var graces = Open(await grace.Browser.PageAsync(OfDemo));
         var gracesLive = Open(await grace.Browser.PageAsync(OfLive));
 
         Assert.Equal(new Stat("Equity", "$991.80", "1 Demo agent"), StatsOf(graces)[0]);
@@ -470,7 +591,7 @@ public partial class DashboardPageTests
         await application.GiveNotificationAsync(grace.User.Id, agentId: null, Morning, "Told to Grace.", mode: TradingMode.Demo);
 
         // The latest six of Demo, latest first.
-        var ofDemo = Open(await ada.Browser.PageAsync(Dashboard));
+        var ofDemo = Open(await ada.Browser.PageAsync(OfDemo));
 
         Assert.Equal(
             Enumerable.Range(3, 6).Reverse().Select(minute => $"What happened in minute {minute}."),
@@ -489,7 +610,7 @@ public partial class DashboardPageTests
                 .ExecuteUpdateAsync(row => row.SetProperty(notification => notification.IsRead, true), Cancellation);
         }
 
-        var after = Open(await ada.Browser.PageAsync(Dashboard));
+        var after = Open(await ada.Browser.PageAsync(OfDemo));
 
         Assert.Equal(AlertsOf(ofDemo), AlertsOf(after));
         Assert.Empty(after.QuerySelectorAll("main #d-alerts form"));
@@ -505,13 +626,13 @@ public partial class DashboardPageTests
         await application.GiveAgentAsync(ada.User.Id, Morning.AddDays(-3), name: "Runs", state: AgentState.Running);
         await application.GiveAgentAsync(ada.User.Id, Morning.AddDays(-2), name: "Runs too", symbol: "ETHUSDT", state: AgentState.Running);
 
-        Assert.Equal(new Stat("Running agents", "2 of 2", "All running"), StatsOf(Open(await ada.Browser.PageAsync(Dashboard)))[3]);
+        Assert.Equal(new Stat("Running agents", "2 of 2", "All running"), StatsOf(Open(await ada.Browser.PageAsync(OfDemo)))[3]);
 
         // The operator halts every agent (FR-OPS-3): the agents keep their state, and the
         // figure says why none of them trades.
         StoredFlag.GiveGlobalHalt(application.Database, on: true, Morning);
 
-        Assert.Equal(new Stat("Running agents", "2 of 2", "Global halt is on"), StatsOf(Open(await ada.Browser.PageAsync(Dashboard)))[3]);
+        Assert.Equal(new Stat("Running agents", "2 of 2", "Global halt is on"), StatsOf(Open(await ada.Browser.PageAsync(OfDemo)))[3]);
     }
 
     [Fact]
@@ -536,6 +657,16 @@ public partial class DashboardPageTests
     }
 
     private static IDocument Open(string markup) => new HtmlParser().ParseDocument(markup);
+
+    /// <summary>The mode that a page of the dashboard says it is of, with its choice: the link that says it is open.</summary>
+    private static string OpenIn(string markup) => OpenIn(Open(markup));
+
+    /// <inheritdoc cref="OpenIn(string)"/>
+    private static string OpenIn(IDocument page) => Said(Assert.Single(page.QuerySelectorAll("nav#d-mode a[aria-current='page']")));
+
+    /// <summary>The cookies that an answer sets, each as the answer says it.</summary>
+    private static IReadOnlyList<string> CookiesOf(HttpResponseMessage answer) =>
+        answer.Headers.TryGetValues("Set-Cookie", out var cookies) ? [.. cookies] : [];
 
     /// <summary>What an element says, as it is read: its text, with every run of white space as one space.</summary>
     private static string Said(IElement? element) =>

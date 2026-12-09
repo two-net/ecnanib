@@ -21,11 +21,13 @@
 
 @*
     The dashboard (FR-RPT-1, FR-UI-2): every agent of a user at a glance, for one mode at a
-    time. The page is of Demo, and of Live when its address says so: nothing of one mode is on
-    the page of the other, and nothing of the two is ever added up (FR-BIN-11). It shows the
-    equity of the agents of the mode together, what they made in the UTC day, how many hold a
-    position, how many run, a card for each agent, the recent decisions of their teams, and the
-    alerts: the critical events that the service told its user of.
+    time. The page is of the mode that its address says, and where the address says none, of
+    the mode that its user last chose on the device, which is Live until they choose: see
+    DeviceMode. Nothing of one mode is on the page of the other, and nothing of the two is
+    ever added up (FR-BIN-11). It shows the equity of the agents of the mode together, what
+    they made in the UTC day, how many hold a position, how many run, a card for each agent,
+    the recent decisions of their teams, and the alerts: the critical events that the service
+    told its user of.
 
     Rendered on the server for each request. The Decision Engine, which may not use Accounts,
     is handed the user who is signed in, and answers with what is of that user alone
@@ -264,6 +266,7 @@
     private PageTimes Times { get; set; } = PageTimes.Utc;
 
     // The two modes in the order that the page offers them: Demo, which a new agent is in, first.
+    // Which of them the page opens in is another matter: see DeviceMode.
     private static readonly TradingMode[] Choices = [TradingMode.Demo, TradingMode.Live];
 
     // What the page asks for itself again on: an agent, what one holds, what one is worth, a
@@ -271,7 +274,7 @@
     private static readonly LiveSubject[] Followed =
         [LiveSubject.Agent, LiveSubject.Holdings, LiveSubject.Equity, LiveSubject.Cycle, LiveSubject.Notification];
 
-    private TradingMode _mode = TradingMode.Demo;
+    private TradingMode _mode = DeviceMode.Usual;
 
     // Every agent of the user, and those of the mode of the page.
     private IReadOnlyList<AgentView> _all = [];
@@ -311,9 +314,25 @@
             return;
         }
 
-        // An address that makes a choice of a mode which there is not has no page.
-        if (DashboardPages.ModeOf(request.Request.Query) is not { } mode)
+        TradingMode mode;
+
+        if (!DashboardPages.SaysMode(request.Request.Query))
         {
+            // An address that says no mode is of the one that was last chosen on the device.
+            mode = DeviceMode.Of(request.Request);
+        }
+        else if (DashboardPages.ModeOf(request.Request.Query) is { } said)
+        {
+            mode = said;
+
+            // Asking for the page of a mode is choosing it, and the device keeps the choice:
+            // the links beside the heading, and an address that was kept. A page that asks for
+            // itself again chooses nothing: see DeviceMode.
+            DeviceMode.Choose(request, said);
+        }
+        else
+        {
+            // An address that makes a choice of a mode which there is not has no page.
             Navigation.NotFound();
 
             return;

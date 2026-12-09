@@ -11,7 +11,11 @@ namespace Ecnanib.WebUi.Pages.Experience;
 /// <summary>What the experience screen shows, as its address says it.</summary>
 /// <param name="Role">The role whose strength it shows, and whose track records.</param>
 /// <param name="Scope">Whose samples it shows: the user's own, or those of the platform.</param>
-/// <param name="Mode">The mode. A screen is of one, and never of both (FR-EXP-9, FR-BIN-11).</param>
+/// <param name="Mode">
+/// The mode. A screen is of one, and never of both (FR-EXP-9, FR-BIN-11). It is the one that the
+/// address says, and for an address that says none the one that the user of the device last
+/// chose: see <see cref="SaysMode"/>.
+/// </param>
 /// <param name="Market">The market, or null for every market together.</param>
 /// <param name="Timeframe">The timeframe, or null for every timeframe together.</param>
 /// <param name="Period">How far back a trade counts for the track records under the strength.</param>
@@ -21,10 +25,23 @@ public sealed record ExperienceView(
 {
     /// <summary>
     /// What the screen shows when its address says nothing: the Strategist, by the user's own
-    /// samples, in Demo, on every market and every timeframe, of all time, with no agent chosen.
+    /// samples, on every market and every timeframe, of all time, with no agent chosen. Its mode
+    /// is the one that the user of the device last chose, which whoever reads an address is
+    /// told: here it is the mode of a device that has chosen none, and the view does not say it.
     /// </summary>
     public static ExperienceView Usual { get; } =
-        new(Role.Strategist, StrengthScope.Own, TradingMode.Demo, Market: null, Timeframe: null, TrackPeriod.AllTime, Agent: null);
+        new(Role.Strategist, StrengthScope.Own, DeviceMode.Usual, Market: null, Timeframe: null, TrackPeriod.AllTime, Agent: null);
+
+    /// <summary>
+    /// Whether the address of the view says its mode. A view whose address said none is of the
+    /// mode that was chosen last on the device, and its links say none either: so the screen
+    /// follows that choice until a mode is asked for. A view that was asked for in a mode keeps
+    /// it in every link, so the screen stays in the mode that its user is looking at.
+    /// </summary>
+    public bool SaysMode { get; init; }
+
+    /// <summary>The view in a mode, which its address then says: what a choice of the mode leads to.</summary>
+    public ExperienceView In(TradingMode mode) => this with { Mode = mode, SaysMode = true };
 
     /// <summary>Which trades the track records of the view count, and which slices its strength scores are of.</summary>
     public TrackRecordFilter Filter => new(Role, Market, Timeframe, Mode, Period);
@@ -232,11 +249,13 @@ public static class ExperiencePages
     /// what there is not: a choice that is none of the choices there are, as they are written, an
     /// agent that is no id as a page writes one, or a choice that is made twice. A choice that
     /// is absent or empty is not made, and the screen shows the usual in its place: see
-    /// <see cref="ExperienceView.Usual"/>. What the address names besides is not gone by. Whether
-    /// the agent is one of the user's is for the page to ask.
+    /// <see cref="ExperienceView.Usual"/>. In place of a mode that is not said, it shows the one
+    /// that the user of the device last chose. What the address names besides is not gone by.
+    /// Whether the agent is one of the user's is for the page to ask.
     /// </summary>
     /// <param name="query">What the address says after its path.</param>
-    public static ExperienceView? Of(IQueryCollection query)
+    /// <param name="chosenLast">The mode that the user of the device last chose: see <see cref="DeviceMode"/>.</param>
+    public static ExperienceView? Of(IQueryCollection query, TradingMode chosenLast)
     {
         ArgumentNullException.ThrowIfNull(query);
 
@@ -275,12 +294,16 @@ public static class ExperiencePages
         var usual = ExperienceView.Usual;
 
         return new ExperienceView(
-            role ?? usual.Role, scope ?? usual.Scope, mode ?? usual.Mode, market, timeframe, period ?? usual.Period, agentId);
+            role ?? usual.Role, scope ?? usual.Scope, mode ?? chosenLast, market, timeframe, period ?? usual.Period, agentId)
+        {
+            SaysMode = mode is not null,
+        };
     }
 
     /// <summary>
     /// The address of a view of the experience screen, which says only what is not the usual, in
-    /// the order of role, scope, mode, market, timeframe, agent, and period.
+    /// the order of role, scope, mode, market, timeframe, agent, and period. It says the mode of
+    /// a view that says its mode, whichever it is: see <see cref="ExperienceView.SaysMode"/>.
     /// </summary>
     public static string PathOf(ExperienceView view)
     {
@@ -310,7 +333,7 @@ public static class ExperiencePages
         {
             (RoleKey, view.Role == usual.Role ? null : Token(view.Role)),
             (ScopeKey, view.Scope == usual.Scope ? null : Token(view.Scope)),
-            (ModeKey, view.Mode == usual.Mode ? null : Token(view.Mode)),
+            (ModeKey, view.SaysMode ? Token(view.Mode) : null),
             (MarketKey, view.Market is { } market ? Token(market) : null),
             (TimeframeKey, view.Timeframe?.Code()),
             (AgentKey, view.Agent is { } agent ? Token(agent) : null),
@@ -328,8 +351,8 @@ public static class ExperiencePages
     /// <summary>
     /// The path of the experience screen with a filter, which a link from another page keeps: the
     /// user's own scores, by the choices of the filter. A filter that names no role leads to the
-    /// role that the screen starts from, and one that names no mode to Demo, which the screen
-    /// shows unless it is asked for Live.
+    /// role that the screen starts from, and one that names no mode says none: the screen then
+    /// shows the mode that the user of the device last chose.
     /// </summary>
     public static string Path(TrackRecordFilter filter)
     {
@@ -341,6 +364,7 @@ public static class ExperiencePages
         {
             Role = filter.Role ?? usual.Role,
             Mode = filter.Mode ?? usual.Mode,
+            SaysMode = filter.Mode is not null,
             Market = filter.Market,
             Timeframe = filter.Timeframe,
             Period = filter.Period,
