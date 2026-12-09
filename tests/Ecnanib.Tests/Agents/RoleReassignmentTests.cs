@@ -1,6 +1,7 @@
 using Ecnanib.Agents;
 using Ecnanib.Credentials;
 using Ecnanib.Notifications;
+using Ecnanib.Platform.BackgroundWork;
 using Ecnanib.Shared;
 using Ecnanib.Tests.Accounts;
 using Ecnanib.Tests.BackgroundWork;
@@ -8,7 +9,9 @@ using Ecnanib.Tests.Credentials;
 using Ecnanib.Tests.Experience;
 using Ecnanib.WebUi.Pages.Agents;
 using Ecnanib.WebUi.Pages;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Ecnanib.Tests.Agents;
 
@@ -810,10 +813,27 @@ public class RoleReassignmentTests
     }
 
     /// <summary>The application, with a minimum sample and a damping that a test reaches with a few rows.</summary>
+    // The job that checks the stored keys, by the name of its type, which the tests cannot name.
+    private const string KeyCheck = "Ecnanib.Credentials.KeyValidationJob";
+
     private static AccountsApplication Application(TestClock clock, StandInExposure? exposure = null) =>
         AgentsApplication.With(
             new StandInMarketData(),
             clock,
             exposure,
-            settings: file => file.With("Experience:MinSamples", 4).With("Experience:Damping", 4));
+            settings: file => file.With("Experience:MinSamples", 4).With("Experience:Damping", 4),
+            host: WithoutTheCheckOfTheKeys);
+
+    /// <summary>
+    /// Takes the job that checks the stored keys out of the application. It is due on the hour,
+    /// for every key that was not checked for a day, and stores what the provider lists to the
+    /// key then. A test here says what a key can use, with models that the stand-in for the
+    /// providers does not list, and moves the clock over an hour for a reason of its own. The
+    /// scheduler notices that within a beat, and the check would take the models off the key at
+    /// a moment that the test does not choose: as its own run reads them, on a machine that is
+    /// busy. A job that was renamed is not found, and this says so.
+    /// </summary>
+    private static void WithoutTheCheckOfTheKeys(IWebHostBuilder host) =>
+        host.ConfigureServices(services => services.Remove(services.Single(job =>
+            job.ServiceType == typeof(IBackgroundJob) && job.ImplementationType?.FullName == KeyCheck)));
 }

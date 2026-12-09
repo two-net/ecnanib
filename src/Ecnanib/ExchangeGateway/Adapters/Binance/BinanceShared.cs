@@ -16,6 +16,11 @@ namespace Ecnanib.ExchangeGateway.Adapters.Binance;
 /// that cancels stops waiting, and ends nothing for the others.
 /// </para>
 /// <para>
+/// Once the application has stopped, an ask ends as a cancelled call, and nothing is asked of
+/// Binance. The program lets go of this right after the stop, on a thread of its own, so
+/// whoever still asks then may come before that or after it: the ask ends the same way.
+/// </para>
+/// <para>
 /// What no longer counts is given to nobody, which is looked at with every ask, and is let go
 /// of when its time is up, by a timer, without waiting for an ask (NFR-DAT-6). It is kept in
 /// memory, for this process, and nowhere else.
@@ -41,7 +46,10 @@ internal sealed class BinanceShared<TKey, TValue>(TimeProvider clock, Cancellati
     /// application stops, and not when an asker cancels.
     /// </param>
     /// <param name="cancellationToken">Ends the wait of this asker.</param>
-    /// <exception cref="OperationCanceledException">The asker cancelled, or the application stops.</exception>
+    /// <exception cref="OperationCanceledException">
+    /// The asker cancelled, or the application has stopped, also once this was let go of with it.
+    /// </exception>
+    /// <exception cref="ObjectDisposedException">This was let go of while the application runs.</exception>
     public Task<TValue> AskAsync(TKey key, Func<CancellationToken, Task<BinanceRead<TValue>>> read, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -51,6 +59,14 @@ internal sealed class BinanceShared<TKey, TValue>(TimeProvider clock, Cancellati
 
         lock (_gate)
         {
+            if (_disposed)
+            {
+                // Let go of with an application that has stopped: the ask ends as one that came
+                // just before, when the read that it caused was the cancelled call. Which of
+                // the two an asker meets is a matter of a moment.
+                stopping.ThrowIfCancellationRequested();
+            }
+
             ObjectDisposedException.ThrowIf(_disposed, this);
 
             if (!_held.TryGetValue(key, out held!) || !Counts(held))

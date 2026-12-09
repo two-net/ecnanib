@@ -1498,11 +1498,15 @@ internal sealed class OrdersApplication : IDisposable
     /// Reconciles an agent with the exchange, as the job that the scheduler runs at the time
     /// between reconciliations does, and moves the clock on while that waits.
     /// </summary>
+    /// <param name="before">
+    /// A moment that the clock does not reach while this waits, where a test says what is done
+    /// before it: see <see cref="WhileTimePassesAsync"/>.
+    /// </param>
     /// <returns>Whether the agent is reconciled.</returns>
-    public async Task<bool> ReconcileAsync(Guid agentId)
+    public async Task<bool> ReconcileAsync(Guid agentId, DateTimeOffset? before = null)
     {
         var reconciling = Orders.ReconcileAsync(agentId, CancellationToken.None);
-        await WhileTimePassesAsync(reconciling);
+        await WhileTimePassesAsync(reconciling, before);
 
         return await reconciling;
     }
@@ -1532,7 +1536,16 @@ internal sealed class OrdersApplication : IDisposable
     /// Waits for something that the application does, and moves its clock on by a second at a
     /// time while it is not over: what waits for a moment of the clock then sees it come.
     /// </summary>
-    public async Task WhileTimePassesAsync(Task doing)
+    /// <remarks>
+    /// How far the clock moves is how long the machine takes, and a machine that is busy takes
+    /// long: a second of the clock for each fiftieth of a second. So a test that says what is
+    /// done before a moment of the clock names the moment, and the clock stops short of it.
+    /// What is done before it ends then, however long the machine takes, and what waits for the
+    /// moment does not end, which fails the test.
+    /// </remarks>
+    /// <param name="doing">What is waited for.</param>
+    /// <param name="before">A moment that the clock does not reach, or null where it moves on for as long as this waits.</param>
+    public async Task WhileTimePassesAsync(Task doing, DateTimeOffset? before = null)
     {
         var patience = TimeSpan.FromSeconds(30);
         var began = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -1543,9 +1556,9 @@ internal sealed class OrdersApplication : IDisposable
 
             await Task.WhenAny(doing, Task.Delay(TimeSpan.FromMilliseconds(20), TestContext.Current.CancellationToken));
 
-            if (!doing.IsCompleted)
+            if (!doing.IsCompleted && Clock.GetUtcNow().AddSeconds(1) is var next && (before is null || next < before))
             {
-                Clock.Set(Clock.GetUtcNow().AddSeconds(1));
+                Clock.Set(next);
             }
         }
 

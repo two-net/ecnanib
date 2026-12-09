@@ -270,7 +270,8 @@ public class MarketDataSharingTests
         IExchangeMarketData? data = null;
 
         var binance = new StandInSystem(request => StandInSystem.Json(HttpStatusCode.OK, BinanceCalls.AnswerTo(request.RequestUri!.AbsolutePath)));
-        using var application = binance.Behind(
+
+        using (var application = binance.Behind(
             ExchangeGatewayModule.HttpClientName,
             services: services => services.AddSingleton<IBackgroundJob>(provider => new LastJob(
                 "reads-last",
@@ -280,24 +281,32 @@ public class MarketDataSharingTests
                     data = provider.GetRequiredService<IExchangeMarketData>();
                     read = await data.GetSymbolsAsync(Market.Spot, TradingMode.Live, stop);
                 })),
-            database: PostgresServer.CreateDatabase());
+            database: PostgresServer.CreateDatabase()))
+        {
+            var host = application.Services.GetRequiredService<IHost>();
+            await Wait.UntilAsync(
+                () => SchedulerLog.Count(application, SchedulerLog.Active) == 1, "the application running the background work");
 
-        var host = application.Services.GetRequiredService<IHost>();
-        await Wait.UntilAsync(
-            () => SchedulerLog.Count(application, SchedulerLog.Active) == 1, "the application running the background work");
+            await host.StopAsync(TestContext.Current.CancellationToken);
 
-        await host.StopAsync(TestContext.Current.CancellationToken);
+            // Read as the application stopped, with one call.
+            Assert.Equal(ExchangeCallOutcome.Succeeded, read?.Outcome);
+            Assert.NotEmpty(read!.Symbols);
+            Assert.Equal(1, binance.Calls.Count(call => call.Address.AbsolutePath == "/api/v3/exchangeInfo"));
+            Assert.Empty(SchedulerLog.Trouble(application));
 
-        // Read as the application stopped, with one call.
-        Assert.Equal(ExchangeCallOutcome.Succeeded, read?.Outcome);
-        Assert.NotEmpty(read!.Symbols);
-        Assert.Equal(1, binance.Calls.Count(call => call.Address.AbsolutePath == "/api/v3/exchangeInfo"));
-        Assert.Empty(SchedulerLog.Trouble(application));
+            // Once the application has stopped, a read ends as a cancelled call: nothing is
+            // asked of Binance for an application that is gone. The program lets go of the
+            // application as soon as it has stopped, on a thread of its own, so this ask may
+            // come before that or after it, and ends the same way.
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => data!.GetPriceAsync(Market.Spot, TradingMode.Live, Symbol, TestContext.Current.CancellationToken));
+        }
 
-        // Once the application has stopped, a read ends as a cancelled call: nothing is asked
-        // of Binance for an application that is gone.
+        // And so it does once the application is let go of for certain, with what it shared.
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             () => data!.GetPriceAsync(Market.Spot, TradingMode.Live, Symbol, TestContext.Current.CancellationToken));
+        Assert.DoesNotContain(binance.Calls, call => call.Address.AbsolutePath == "/api/v3/ticker/price");
     }
 
     [Fact]

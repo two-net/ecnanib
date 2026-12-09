@@ -132,9 +132,18 @@ public class CycleCandleTests
         // behind it at first, so that the candle of the close is still in progress there.
         var clock = new TestClock(Quarter.AddMilliseconds(250));
         var binanceShows = Quarter.AddMilliseconds(-1);
+        var answered = 0;
 
-        var binance = new StandInSystem(request => StandInSystem.Json(
-            HttpStatusCode.OK, BinanceCalls.CandlesAt(binanceShows, BinanceCalls.IntervalOf(request))));
+        var binance = new StandInSystem(request =>
+        {
+            var answer = StandInSystem.Json(HttpStatusCode.OK, BinanceCalls.CandlesAt(binanceShows, BinanceCalls.IntervalOf(request)));
+
+            // Counted once the answer is made: a call is on the list of the stand-in before it
+            // is answered, and the test moves Binance's clock on only after the first answer.
+            Interlocked.Increment(ref answered);
+
+            return answer;
+        });
         var cycles = new StandInCycles();
         var agents = new StandInRunningAgents();
 
@@ -157,7 +166,7 @@ public class CycleCandleTests
 
         // The first answer of Binance has the candle of the close as its newest row, which is
         // the one in progress: the gateway does not give it, and no cycle starts with it.
-        await Wait.UntilAsync(() => binance.Calls.Count >= 1, "the candles to be asked for");
+        await Wait.UntilAsync(() => Volatile.Read(ref answered) >= 1, "the candles to be asked for, and answered");
         Assert.Empty(cycles.Started);
 
         // Binance begins the next candle, and the next ask finds the candle of the close closed.

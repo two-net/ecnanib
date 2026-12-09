@@ -2,6 +2,7 @@ using System.Net;
 using Ecnanib.Agents;
 using Ecnanib.DecisionEngine;
 using Ecnanib.ExchangeGateway;
+using Ecnanib.ExchangeGateway.Trading;
 using Ecnanib.Notifications;
 using Ecnanib.Shared;
 using Ecnanib.Tests.Agents;
@@ -308,10 +309,16 @@ public class ReconciliationTests
         var agent = await application.GiveAgentAsync(market: Market.Futures);
         await application.PlaceAsync(agent, GuardCases.OpenLongOnFutures);
 
+        // A moment ago: the clock moved on while the orders were placed, by as much as the
+        // machine took, so the test says itself how long ago the position was opened, and the
+        // clock stays short of the moment from which the account is believed.
+        var opened = Assert.Single(await application.PositionsOfAsync(agent.Id)).OpenedAt;
+        application.Clock.Set(opened.AddSeconds(1));
+
         // The account may not say yet what the entry bought: it is not asked, and so not believed.
         application.Application.Providers.FuturesPosition = _ => StandInProviders.NoPosition;
 
-        Assert.False(await application.ReconcileAsync(agent.Id));
+        Assert.False(await application.ReconcileAsync(agent.Id, before: opened + ExchangeOrderTimes.FinalAfter));
 
         Assert.Empty(application.Application.Providers.FuturesPositionsAsked);
         Assert.Null(Assert.Single(await application.PositionsOfAsync(agent.Id)).ClosedAt);
@@ -447,12 +454,14 @@ public class ReconciliationTests
         application.Binance.HoldByHand(Market.Futures, 0.005m);
         var began = application.Clock.GetUtcNow();
 
-        Assert.False(await application.ReconcileAsync(agent.Id));
-
         // An account that differs is asked a second time, a while later. What is left of the
         // position does not wait that long for its stop-loss: it rests again at once, and
-        // closes no more than the account holds, since it only reduces the position.
-        Assert.True(application.Clock.GetUtcNow() < began.AddSeconds(10));
+        // closes no more than the account holds, since it only reduces the position. The clock
+        // does not reach the moment of the second ask here, so a pass that waited for it would
+        // not end.
+        Assert.False(await application.ReconcileAsync(agent.Id, before: began + ExchangeOrderTimes.FinalAfter));
+
+        Assert.True(application.Clock.GetUtcNow() < began + ExchangeOrderTimes.FinalAfter);
         Assert.Equal(OrderStatus.Open, (await application.OrdersOfAsync(agent.Id))[^1].Status);
         Assert.Equal(0.02m, Assert.Single(await application.PositionsOfAsync(agent.Id)).Quantity);
 
