@@ -1,3 +1,281 @@
-fn main() {
-    println!("Hello, world!");
+//! Ecnanib: one application that serves the interface, runs the agents and
+//! schedules their decision cycles (ARC-001).
+
+use std::{
+    collections::HashMap, io::IsTerminal, path::Path, process::ExitCode, sync::Arc, time::Duration,
+};
+
+use anyhow::{Context, bail};
+use chrono::Utc;
+use sea_orm::DatabaseConnection;
+use tokio::net::TcpListener;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tracing_subscriber::fmt::time::ChronoUtc;
+
+use crate::{
+    config::{LoggingSettings, Settings},
+    exchange::{Exchange, MarketType, binance::Binance},
+    provider::{Provider, ProviderId},
+};
+
+mod agents;
+mod config;
+mod db;
+mod exchange;
+mod provider;
+mod scheduler;
+#[cfg(test)]
+mod testutil;
+mod web;
+
+const DEFAULT_CONFIG_PATH: &str = "config.toml";
+
+/// Limit for one call to the exchange or to a provider.
+pub const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long shutdown waits for background work that is still running.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+
+/// What every part of the application shares. Cloning is cheap.
+#[derive(Clone)]
+pub struct AppState {
+    pub settings: Arc<Settings>,
+    pub db: DatabaseConnection,
+    pub exchange: Arc<dyn Exchange>,
+    pub providers: Arc<HashMap<ProviderId, Arc<dyn Provider>>>,
+}
+
+fn main() -> ExitCode {
+    let path = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| DEFAULT_CONFIG_PATH.to_owned());
+    let settings = match Settings::load(Path::new(&path)) {
+        Ok(settings) => settings,
+        Err(error) => {
+            eprintln!("ecnanib: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    init_logging(&settings.logging);
+    tracing::info!(config = %path, "configuration loaded");
+
+    match runtime().and_then(|runtime| runtime.block_on(run(settings))) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!("{error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn init_logging(settings: &LoggingSettings) {
+    tracing_subscriber::fmt()
+        .with_max_level(settings.level)
+        .with_timer(ChronoUtc::rfc_3339())
+        .with_ansi(std::io::stdout().is_terminal())
+        .init();
+}
+
+fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+    // The worker count is given here because the runtime would otherwise take
+    // it from an environment variable (CFG-002).
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()
+        .context("cannot start the async runtime")
+}
+
+async fn run(settings: Settings) -> anyhow::Result<()> {
+    let db = db::connect(&settings.database).await?;
+    tracing::info!("database connected");
+
+    let Some(lock) = db::acquire_instance_lock(&db).await? else {
+        bail!("another instance is active on this database; this one will not start");
+    };
+    tracing::info!("instance lock acquired");
+
+    let http = http_client()?;
+    let state = AppState {
+        exchange: Arc::new(Binance::new(&settings.exchange.binance, http.clone())),
+        providers: Arc::new(provider::all(&settings.providers, &http)),
+        settings: Arc::new(settings),
+        db,
+    };
+
+    let address = state.settings.server.listen;
+    let listener = TcpListener::bind(address)
+        .await
+        .with_context(|| format!("cannot listen on {address}"))?;
+
+    let shutdown = CancellationToken::new();
+    // The lock outlives everything else: it is released only when this
+    // instance's work has stopped.
+    let release_lock = CancellationToken::new();
+    let lock_holder = tokio::spawn(lock.hold(shutdown.clone(), release_lock.clone()));
+
+    // Everything else that runs in the background is in-process and tracked here.
+    let tasks = TaskTracker::new();
+    let server = tasks.spawn(serve(listener, state.clone(), shutdown.clone()));
+    tasks.spawn(check_external_systems(state.clone()));
+    tasks.spawn(scheduler::run(
+        state.clone(),
+        shutdown.clone(),
+        tasks.clone(),
+    ));
+    tokio::spawn(cancel_on_signal(shutdown.clone()));
+    tracing::info!(%address, "listening");
+
+    shutdown.cancelled().await;
+    tasks.close();
+    if tokio::time::timeout(SHUTDOWN_GRACE, tasks.wait())
+        .await
+        .is_err()
+    {
+        tracing::warn!("work still running after the grace period; abandoning it");
+    }
+
+    // Only now may another instance take over.
+    release_lock.cancel();
+    let lock_held = lock_holder.await;
+    if let Err(error) = state.db.close().await {
+        tracing::warn!(%error, "closing the database");
+    }
+    tracing::info!("stopped");
+
+    // A failed server or a lost lock is a failure of the run, so that a
+    // supervisor restarts the service.
+    if server.is_finished() {
+        server
+            .await
+            .context("web server task failed")?
+            .context("web server failed")?;
+    }
+    lock_held.context("instance lock task failed")?
+}
+
+/// Serves the interface until `shutdown`. Whatever ends the server, the rest
+/// of the application stops with it.
+async fn serve(
+    listener: TcpListener,
+    state: AppState,
+    shutdown: CancellationToken,
+) -> std::io::Result<()> {
+    let result = axum::serve(listener, web::router(state))
+        .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+        .await;
+    shutdown.cancel();
+    result
+}
+
+/// The one HTTP client for every outbound call. Adapters give it addresses
+/// from the configuration file and nothing else (SEC-006).
+pub fn http_client() -> anyhow::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        // A redirect could lead to a host that is not in the configuration.
+        .redirect(reqwest::redirect::Policy::none())
+        // Proxy settings would come from the environment (CFG-002).
+        .no_proxy()
+        .build()
+        .context("cannot build the HTTP client")
+}
+
+/// Logs whether each external system answers. Never fatal: an outage at
+/// start-up is handled like an outage at any other time.
+async fn check_external_systems(state: AppState) {
+    for market in [MarketType::Spot, MarketType::Futures] {
+        match state.exchange.server_time(market).await {
+            Ok(time) => {
+                let skew_ms = (time - Utc::now()).num_milliseconds();
+                tracing::info!(?market, skew_ms, "exchange reachable");
+            }
+            Err(error) => tracing::warn!(?market, %error, "exchange not reachable"),
+        }
+    }
+    for provider in state.providers.values() {
+        let id = provider.id();
+        let key = &state.settings.providers.get(id).catalog_api_key;
+        if key.is_empty() {
+            tracing::info!(provider = %id, "no catalog key configured; not checked");
+            continue;
+        }
+        match provider.list_models(key).await {
+            Ok(models) => {
+                tracing::info!(provider = %id, models = models.len(), "provider reachable")
+            }
+            Err(error) => tracing::warn!(provider = %id, %error, "provider not reachable"),
+        }
+    }
+}
+
+/// Requests shutdown on SIGINT or SIGTERM.
+async fn cancel_on_signal(shutdown: CancellationToken) {
+    let interrupt = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut stream) => {
+                stream.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = interrupt => tracing::info!("interrupt received; shutting down"),
+        () = terminate => tracing::info!("termination requested; shutting down"),
+        () = shutdown.cancelled() => return,
+    }
+    shutdown.cancel();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// MNT-002: every external system can be replaced by a test double, and
+    /// the rest of the application reaches it only through the contract.
+    #[tokio::test]
+    async fn external_systems_are_replaceable_by_test_doubles() {
+        let state = testutil::state();
+
+        let time = state
+            .exchange
+            .server_time(MarketType::Futures)
+            .await
+            .unwrap();
+        assert_eq!(time, testutil::exchange_time());
+
+        assert_eq!(state.providers.len(), 4);
+        for (id, provider) in state.providers.iter() {
+            assert_eq!(provider.id(), *id);
+            let models = provider.list_models(&testutil::key()).await.unwrap();
+            assert_eq!(models[0].id, format!("{id}-fake-1"));
+        }
+    }
+
+    #[test]
+    fn real_adapters_cover_the_four_providers() {
+        let settings = Settings::parse(include_str!("../config.example.toml")).unwrap();
+        let providers = provider::all(&settings.providers, &http_client().unwrap());
+        for id in [
+            ProviderId::Claude,
+            ProviderId::Gemini,
+            ProviderId::Gpt,
+            ProviderId::Grok,
+        ] {
+            assert_eq!(providers[&id].id(), id);
+        }
+    }
 }

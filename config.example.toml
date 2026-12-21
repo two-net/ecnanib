@@ -1,0 +1,50 @@
+# Ecnanib configuration: the one file that holds every setting.
+#
+# Copy this file to config.toml and fill it in. config.toml holds
+# secrets: keep it out of source control and readable only by the service
+# account. The application reads no setting from environment variables.
+#
+# Start with another file:  ecnanib /path/to/config.toml
+
+[server]
+# Address the web interface listens on.
+listen = "127.0.0.1:8080"
+
+# The PostgreSQL database. The password is a secret.
+[database]
+host = "localhost"
+port = 5432
+name = "ecnanib"
+user = "ecnanib"
+password = "change-me"
+# disable, allow, prefer, require, verify-ca or verify-full
+ssl_mode = "prefer"
+
+[logging]
+# error, warn, info, debug or trace
+level = "info"
+
+# The service makes outbound requests only to the addresses below.
+
+[exchange.binance]
+spot_url = "https://api.binance.com"
+futures_url = "https://fapi.binance.com"
+
+# AI providers. catalog_api_key is the operator's key (secret). It is used to
+# list models and for nothing else. Leave it empty to skip that provider.
+
+[providers.claude]
+base_url = "https://api.anthropic.com"
+catalog_api_key = ""
+
+[providers.gemini]
+base_url = "https://generativelanguage.googleapis.com"
+catalog_api_key = ""
+
+[providers.gpt]
+base_url = "https://api.openai.com"
+catalog_api_key = ""
+
+[providers.grok]
+base_url = "https://api.grok.com"
+catalog_api_key = ""

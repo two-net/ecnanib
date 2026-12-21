@@ -1,0 +1,165 @@
+//! The in-process candle clock (ARC-003).
+//!
+//! Binance candles of every supported timeframe open and close on multiples
+//! of their length since the Unix epoch, in UTC. The shortest timeframe is 15
+//! minutes and divides the others, so one loop that wakes on every quarter
+//! hour sees every candle close.
+
+use std::{fmt, time::Duration};
+
+use chrono::{DateTime, TimeDelta, Utc};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+use crate::{AppState, agents};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Timeframe {
+    M15,
+    H1,
+    H4,
+    D1,
+}
+
+impl Timeframe {
+    pub const ALL: [Self; 4] = [Self::M15, Self::H1, Self::H4, Self::D1];
+
+    pub const fn seconds(self) -> i64 {
+        match self {
+            Self::M15 => 15 * 60,
+            Self::H1 => 60 * 60,
+            Self::H4 => 4 * 60 * 60,
+            Self::D1 => 24 * 60 * 60,
+        }
+    }
+}
+
+impl fmt::Display for Timeframe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::M15 => "15m",
+            Self::H1 => "1H",
+            Self::H4 => "4H",
+            Self::D1 => "1D",
+        })
+    }
+}
+
+/// The wall clock is read again at least this often while waiting, so that a
+/// suspended machine or a clock adjustment cannot shift a candle close.
+const MAX_SLEEP: Duration = Duration::from_secs(30);
+
+/// A candle close noticed later than this is skipped, not replayed (REL-001).
+const LATE_TOLERANCE: TimeDelta = TimeDelta::seconds(60);
+
+/// The first quarter-hour boundary strictly after `now`.
+pub fn next_boundary(now: DateTime<Utc>) -> DateTime<Utc> {
+    let step = Timeframe::M15.seconds();
+    let next = (now.timestamp().div_euclid(step) + 1) * step;
+    DateTime::from_timestamp(next, 0).expect("a quarter hour from now is a valid time")
+}
+
+/// The timeframes whose candle closes exactly at `boundary`.
+pub fn closing_at(boundary: DateTime<Utc>) -> impl Iterator<Item = Timeframe> {
+    Timeframe::ALL
+        .into_iter()
+        .filter(move |timeframe| boundary.timestamp().rem_euclid(timeframe.seconds()) == 0)
+}
+
+fn is_missed(boundary: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    now - boundary > LATE_TOLERANCE
+}
+
+/// Runs until `shutdown`. Work started at a candle close is spawned on
+/// `tasks`, so that shutdown can wait for it.
+pub async fn run(state: AppState, shutdown: CancellationToken, tasks: TaskTracker) {
+    // A candle close is a fixed instant, so boundaries only move forward: none
+    // is handled twice, even if the wall clock steps back.
+    let mut after = Utc::now();
+    loop {
+        let boundary = next_boundary(after.max(Utc::now()));
+        tracing::info!(%boundary, "next candle close");
+        if !sleep_until(boundary, &shutdown).await {
+            return;
+        }
+        after = boundary;
+        let now = Utc::now();
+        if is_missed(boundary, now) {
+            tracing::warn!(%boundary, %now, "candle close missed; skipped, not replayed");
+            continue;
+        }
+        for timeframe in closing_at(boundary) {
+            tasks.spawn(agents::on_candle_close(state.clone(), timeframe, boundary));
+        }
+    }
+}
+
+/// Waits for the wall clock to reach `deadline`. Returns `false` if shutdown
+/// was requested first.
+async fn sleep_until(deadline: DateTime<Utc>, shutdown: &CancellationToken) -> bool {
+    loop {
+        let Ok(remaining) = (deadline - Utc::now()).to_std() else {
+            return true;
+        };
+        if remaining.is_zero() {
+            return true;
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return false,
+            () = tokio::time::sleep(remaining.min(MAX_SLEEP)) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::Timeframe::{D1, H1, H4, M15};
+    use super::*;
+
+    fn at(hour: u32, minute: u32, second: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 21, hour, minute, second)
+            .unwrap()
+    }
+
+    #[test]
+    fn next_boundary_is_the_coming_quarter_hour() {
+        assert_eq!(next_boundary(at(12, 7, 30)), at(12, 15, 0));
+        assert_eq!(next_boundary(at(12, 14, 59)), at(12, 15, 0));
+        assert_eq!(
+            next_boundary(at(23, 59, 59)),
+            at(0, 0, 0) + TimeDelta::days(1)
+        );
+    }
+
+    #[test]
+    fn next_boundary_is_strictly_after_now() {
+        assert_eq!(next_boundary(at(12, 15, 0)), at(12, 30, 0));
+    }
+
+    #[test]
+    fn each_timeframe_closes_on_its_own_boundaries() {
+        let closing = |time| closing_at(time).collect::<Vec<_>>();
+        assert_eq!(closing(at(12, 15, 0)), [M15]);
+        assert_eq!(closing(at(13, 0, 0)), [M15, H1]);
+        assert_eq!(closing(at(16, 0, 0)), [M15, H1, H4]);
+        assert_eq!(closing(at(0, 0, 0)), [M15, H1, H4, D1]);
+        assert_eq!(closing(at(12, 7, 30)), []);
+    }
+
+    #[test]
+    fn a_late_wake_up_is_a_missed_close() {
+        assert!(!is_missed(at(12, 15, 0), at(12, 15, 0)));
+        assert!(!is_missed(at(12, 15, 0), at(12, 15, 5)));
+        assert!(is_missed(at(12, 15, 0), at(12, 16, 1)));
+        assert!(is_missed(at(12, 15, 0), at(14, 2, 0)));
+    }
+
+    #[tokio::test]
+    async fn waiting_stops_at_shutdown() {
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        assert!(!sleep_until(Utc::now() + TimeDelta::hours(1), &shutdown).await);
+        assert!(sleep_until(Utc::now() - TimeDelta::seconds(1), &shutdown).await);
+    }
+}
