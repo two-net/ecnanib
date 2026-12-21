@@ -96,7 +96,7 @@ mod tests {
         let base_url = testutil::serve(router).await;
         Grok::new(
             &testutil::provider_settings(&base_url),
-            crate::http_client().unwrap(),
+            testutil::http_client(),
         )
     }
 

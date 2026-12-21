@@ -1,9 +1,7 @@
 //! Ecnanib: one application that serves the interface, runs the agents and
 //! schedules their decision cycles (ARC-001).
 
-use std::{
-    collections::HashMap, io::IsTerminal, path::Path, process::ExitCode, sync::Arc, time::Duration,
-};
+use std::{collections::HashMap, io::IsTerminal, path::Path, process::ExitCode, sync::Arc};
 
 use anyhow::{Context, bail};
 use chrono::Utc;
@@ -13,7 +11,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing_subscriber::fmt::time::ChronoUtc;
 
 use crate::{
-    config::{LoggingSettings, Settings},
+    config::{HttpSettings, LoggingSettings, Settings},
     exchange::{Exchange, MarketType, binance::Binance},
     provider::{Provider, ProviderId},
 };
@@ -30,13 +28,6 @@ mod web;
 
 const DEFAULT_CONFIG_PATH: &str = "config.toml";
 
-/// Limit for one call to the exchange or to a provider.
-pub const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
-const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// How long shutdown waits for background work that is still running.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
-
 /// What every part of the application shares. Cloning is cheap.
 #[derive(Clone)]
 pub struct AppState {
@@ -47,11 +38,8 @@ pub struct AppState {
 }
 
 fn main() -> ExitCode {
-    let path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| DEFAULT_CONFIG_PATH.to_owned());
-    let settings = match Settings::load(Path::new(&path)) {
-        Ok(settings) => settings,
+    let (path, settings) = match configuration() {
+        Ok(configuration) => configuration,
         Err(error) => {
             eprintln!("ecnanib: {error:#}");
             return ExitCode::FAILURE;
@@ -67,6 +55,25 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// What must hold before anything starts: an environment that changes
+/// nothing (CFG-002) and one valid configuration file (CFG-001, CFG-005).
+fn configuration() -> anyhow::Result<(String, Settings)> {
+    config::check_environment()?;
+    let path = config_path(std::env::args().skip(1))?;
+    let settings = Settings::load(Path::new(&path))?;
+    Ok((path, settings))
+}
+
+/// The configuration file is the one optional argument. Without it, it is
+/// `config.toml` in the working directory.
+fn config_path(mut arguments: impl Iterator<Item = String>) -> anyhow::Result<String> {
+    let path = arguments.next();
+    if arguments.next().is_some() {
+        bail!("there is exactly one configuration file; usage: ecnanib [CONFIG_FILE]");
+    }
+    Ok(path.unwrap_or_else(|| DEFAULT_CONFIG_PATH.to_owned()))
 }
 
 fn init_logging(settings: &LoggingSettings) {
@@ -97,10 +104,14 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
     };
     tracing::info!("instance lock acquired");
 
-    let http = http_client()?;
+    let http = http_client(&settings.http)?;
     let state = AppState {
         exchange: Arc::new(Binance::new(&settings.exchange.binance, http.clone())),
-        providers: Arc::new(provider::all(&settings.providers, &http)),
+        providers: Arc::new(provider::all(
+            &settings.providers,
+            settings.http.timeout,
+            &http,
+        )),
         settings: Arc::new(settings),
         db,
     };
@@ -130,10 +141,8 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
 
     shutdown.cancelled().await;
     tasks.close();
-    if tokio::time::timeout(SHUTDOWN_GRACE, tasks.wait())
-        .await
-        .is_err()
-    {
+    let grace = state.settings.server.shutdown_grace;
+    if tokio::time::timeout(grace, tasks.wait()).await.is_err() {
         tracing::warn!("work still running after the grace period; abandoning it");
     }
 
@@ -172,10 +181,10 @@ async fn serve(
 
 /// The one HTTP client for every outbound call. Adapters give it addresses
 /// from the configuration file and nothing else (SEC-006).
-pub fn http_client() -> anyhow::Result<reqwest::Client> {
+pub fn http_client(settings: &HttpSettings) -> anyhow::Result<reqwest::Client> {
     reqwest::Client::builder()
-        .timeout(HTTP_TIMEOUT)
-        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(settings.timeout)
+        .connect_timeout(settings.connect_timeout)
         // A redirect could lead to a host that is not in the configuration.
         .redirect(reqwest::redirect::Policy::none())
         // Proxy settings would come from the environment (CFG-002).
@@ -267,15 +276,23 @@ mod tests {
 
     #[test]
     fn real_adapters_cover_the_four_providers() {
-        let settings = Settings::parse(include_str!("../config.example.toml")).unwrap();
-        let providers = provider::all(&settings.providers, &http_client().unwrap());
-        for id in [
-            ProviderId::Claude,
-            ProviderId::Gemini,
-            ProviderId::Gpt,
-            ProviderId::Grok,
-        ] {
+        let settings = testutil::settings();
+        let providers = provider::all(
+            &settings.providers,
+            settings.http.timeout,
+            &testutil::http_client(),
+        );
+        for id in ProviderId::ALL {
             assert_eq!(providers[&id].id(), id);
         }
+    }
+
+    #[test]
+    fn there_is_exactly_one_configuration_file() {
+        let path = |arguments: &[&str]| config_path(arguments.iter().map(|&a| a.to_owned()));
+        assert_eq!(path(&[]).unwrap(), "config.toml");
+        assert_eq!(path(&["/etc/ecnanib.toml"]).unwrap(), "/etc/ecnanib.toml");
+        let error = path(&["a.toml", "b.toml"]).unwrap_err().to_string();
+        assert!(error.contains("exactly one configuration file"), "{error}");
     }
 }

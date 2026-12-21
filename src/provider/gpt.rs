@@ -87,7 +87,7 @@ mod tests {
         let base_url = testutil::serve(router).await;
         Gpt::new(
             &testutil::provider_settings(&base_url),
-            crate::http_client().unwrap(),
+            testutil::http_client(),
         )
     }
 
@@ -112,7 +112,7 @@ mod tests {
         let (base_url, reached_elsewhere) = testutil::redirecting_server().await;
         let gpt = Gpt::new(
             &testutil::provider_settings(&base_url),
-            crate::http_client().unwrap(),
+            testutil::http_client(),
         );
         let result = gpt.list_models(&testutil::key()).await;
         assert!(result.is_err(), "{result:?}");

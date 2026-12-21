@@ -1,5 +1,7 @@
 //! Claude adapter, built on Anthropic's official Rust SDK.
 
+use std::time::Duration;
+
 use anthropic::{
     CallError, Client,
     error::{ConfigError, RequestError},
@@ -13,13 +15,17 @@ use crate::config::{ProviderSettings, Secret};
 pub struct Claude {
     base_url: String,
     http: reqwest::Client,
+    timeout: Duration,
 }
 
 impl Claude {
-    pub fn new(settings: &ProviderSettings, http: reqwest::Client) -> Self {
+    /// `timeout` is the limit for one call. The SDK keeps its own, so the
+    /// shared client's limit is repeated to it.
+    pub fn new(settings: &ProviderSettings, http: reqwest::Client, timeout: Duration) -> Self {
         Self {
             base_url: settings.base_url.clone(),
             http,
+            timeout,
         }
     }
 
@@ -31,7 +37,7 @@ impl Claude {
             .api_key(key.expose())
             .base_url(self.base_url.as_str())
             .http_client(self.http.clone())
-            .timeout(crate::HTTP_TIMEOUT)
+            .timeout(self.timeout)
             .max_retries(0)
             // The SDK follows redirects itself, and one could lead to a host
             // that is not in the configuration (SEC-006).
@@ -129,7 +135,8 @@ mod tests {
         let base_url = testutil::serve(Router::new().route("/v1/models", get(models))).await;
         Claude::new(
             &testutil::provider_settings(&base_url),
-            crate::http_client().unwrap(),
+            testutil::http_client(),
+            testutil::settings().http.timeout,
         )
     }
 
@@ -156,11 +163,26 @@ mod tests {
         let (base_url, reached_elsewhere) = testutil::redirecting_server().await;
         let claude = Claude::new(
             &testutil::provider_settings(&base_url),
-            crate::http_client().unwrap(),
+            testutil::http_client(),
+            testutil::settings().http.timeout,
         );
         let result = claude.list_models(&testutil::key()).await;
         assert!(result.is_err(), "{result:?}");
         assert!(!reached_elsewhere.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// The SDK is given the limit for one call (DEC-010).
+    #[tokio::test]
+    async fn gives_up_after_the_configured_timeout() {
+        let silent = get(std::future::pending::<()>);
+        let base_url = testutil::serve(Router::new().route("/v1/models", silent)).await;
+        let claude = Claude::new(
+            &testutil::provider_settings(&base_url),
+            testutil::http_client(),
+            Duration::from_millis(50),
+        );
+        let result = claude.list_models(&testutil::key()).await;
+        assert!(matches!(result, Err(ProviderError::Timeout)), "{result:?}");
     }
 
     #[tokio::test]

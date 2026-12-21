@@ -4,11 +4,11 @@
 //! protocol, authentication and error conventions stay in its own module.
 //! Issue #8 adds catalog details and issue #12 adds decisions to the trait.
 
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use reqwest::StatusCode;
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::config::{ProvidersSettings, Secret};
 
@@ -17,12 +17,19 @@ pub mod gemini;
 pub mod gpt;
 pub mod grok;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// In the configuration file a provider is written as it is displayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ProviderId {
     Claude,
     Gemini,
     Gpt,
     Grok,
+}
+
+impl ProviderId {
+    #[cfg(test)]
+    pub const ALL: [Self; 4] = [Self::Claude, Self::Gemini, Self::Gpt, Self::Grok];
 }
 
 impl fmt::Display for ProviderId {
@@ -66,13 +73,14 @@ pub trait Provider: Send + Sync {
     async fn list_models(&self, key: &Secret) -> Result<Vec<ModelInfo>, ProviderError>;
 }
 
-/// Every provider adapter, by provider.
+/// Every provider adapter, by provider. `timeout` is the limit for one call.
 pub fn all(
     settings: &ProvidersSettings,
+    timeout: Duration,
     http: &reqwest::Client,
 ) -> HashMap<ProviderId, Arc<dyn Provider>> {
     let adapters: [Arc<dyn Provider>; 4] = [
-        Arc::new(claude::Claude::new(&settings.claude, http.clone())),
+        Arc::new(claude::Claude::new(&settings.claude, http.clone(), timeout)),
         Arc::new(gemini::Gemini::new(&settings.gemini, http.clone())),
         Arc::new(gpt::Gpt::new(&settings.gpt, http.clone())),
         Arc::new(grok::Grok::new(&settings.grok, http.clone())),

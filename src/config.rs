@@ -1,15 +1,36 @@
 //! Application settings, read from the one configuration file (CFG-001).
 //!
-//! Nothing here reads an environment variable (CFG-002). This is the slice of
-//! settings the application skeleton needs; issue #2 owns the rest.
+//! The file is read once and validated before anything else starts (CFG-005).
+//! Every setting is required: there is no default outside the file. Settings
+//! do not change while the service runs, so a changed setting takes effect at
+//! the next start (CFG-006).
+//!
+//! No setting comes from an environment variable, and no variable names an
+//! environment (CFG-002).
+//!
+//! The file holds some settings ahead of the code that uses them (CFG-004):
+//! the master key and the outbound addresses (issue #7), Administrators (#6),
+//! the catalog schedule (#8), per-user limits (#9), the initial role map
+//! (#11), cycle deadlines (#12), the risk profile (#13) and retention (#3).
 
-use std::{fmt, net::SocketAddr, path::Path};
+use std::{
+    collections::HashSet,
+    fmt,
+    fs::File,
+    hash::Hash,
+    io::Read,
+    net::{IpAddr, SocketAddr},
+    num::NonZeroU32,
+    path::Path,
+    time::Duration,
+};
 
-use anyhow::{Context, anyhow};
+use anyhow::{Context, anyhow, bail};
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use sea_orm::sqlx::postgres::PgSslMode;
 use serde::{Deserialize, Deserializer, de::Error as _};
 
-use crate::provider::ProviderId;
+use crate::{provider::ProviderId, scheduler::Timeframe};
 
 /// A value that must never appear in a log or an error message (LOG-004).
 #[derive(Clone, Deserialize)]
@@ -38,20 +59,70 @@ impl fmt::Debug for Secret {
     }
 }
 
+/// The key that encrypts stored credentials (KEY-002): 32 random bytes,
+/// written in the file as base64.
+pub struct MasterKey([u8; MasterKey::LENGTH]);
+
+impl MasterKey {
+    const LENGTH: usize = 32;
+
+    /// The key itself. Pass it straight to the cipher.
+    pub fn expose(&self) -> &[u8; Self::LENGTH] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for MasterKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MasterKey(***)")
+    }
+}
+
+impl<'de> Deserialize<'de> for MasterKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        BASE64_STANDARD
+            .decode(text.trim())
+            .ok()
+            .and_then(|bytes| <[u8; Self::LENGTH]>::try_from(bytes).ok())
+            .map(Self)
+            .ok_or_else(|| {
+                D::Error::custom(
+                    "expected 32 random bytes in base64, for example from `openssl rand -base64 32`",
+                )
+            })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub server: ServerSettings,
     pub database: DatabaseSettings,
+    pub security: SecuritySettings,
+    pub administrators: AdministratorSettings,
     pub logging: LoggingSettings,
+    pub http: HttpSettings,
     pub exchange: ExchangeSettings,
     pub providers: ProvidersSettings,
+    pub catalog: CatalogSettings,
+    pub decision: DecisionSettings,
+    pub initial_roles: InitialRoles,
+    pub risk: RiskSettings,
+    pub limits: LimitSettings,
+    pub retention: RetentionSettings,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerSettings {
     pub listen: SocketAddr,
+    /// The addresses the service's outbound requests come from. Users restrict
+    /// their Binance keys to them (KEY-008).
+    pub outbound_ips: Vec<IpAddr>,
+    /// How long shutdown waits for background work that is still running.
+    #[serde(rename = "shutdown_grace_seconds", deserialize_with = "seconds")]
+    pub shutdown_grace: Duration,
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,6 +135,24 @@ pub struct DatabaseSettings {
     pub password: Secret,
     #[serde(deserialize_with = "ssl_mode")]
     pub ssl_mode: PgSslMode,
+    /// How long start-up waits for the database to accept a connection.
+    #[serde(rename = "connect_timeout_seconds", deserialize_with = "seconds")]
+    pub connect_timeout: Duration,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecuritySettings {
+    pub master_key: MasterKey,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdministratorSettings {
+    /// The accounts that hold the Administrator role, by email address, in
+    /// lower case (ACC-006).
+    #[serde(deserialize_with = "lower_case")]
+    pub emails: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,6 +160,17 @@ pub struct DatabaseSettings {
 pub struct LoggingSettings {
     #[serde(deserialize_with = "log_level")]
     pub level: tracing::Level,
+}
+
+/// Outbound calls to the exchange and the providers.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpSettings {
+    /// Limit for one call (DEC-010).
+    #[serde(rename = "timeout_seconds", deserialize_with = "seconds")]
+    pub timeout: Duration,
+    #[serde(rename = "connect_timeout_seconds", deserialize_with = "seconds")]
+    pub connect_timeout: Duration,
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,10 +217,130 @@ pub struct ProviderSettings {
     pub catalog_api_key: Secret,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogSettings {
+    /// How often the catalog is synchronized with the providers (CAT-002).
+    pub sync_interval_hours: NonZeroU32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionSettings {
+    pub deadline_seconds: Deadlines,
+}
+
+/// The deadline of one decision cycle, by the agent's timeframe (DEC-010).
+/// The keys are the timeframes as the interface shows them.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Deadlines {
+    #[serde(rename = "15m", deserialize_with = "seconds")]
+    m15: Duration,
+    #[serde(rename = "1H", deserialize_with = "seconds")]
+    h1: Duration,
+    #[serde(rename = "4H", deserialize_with = "seconds")]
+    h4: Duration,
+    #[serde(rename = "1D", deserialize_with = "seconds")]
+    d1: Duration,
+}
+
+impl Deadlines {
+    pub fn get(&self, timeframe: Timeframe) -> Duration {
+        match timeframe {
+            Timeframe::M15 => self.m15,
+            Timeframe::H1 => self.h1,
+            Timeframe::H4 => self.h4,
+            Timeframe::D1 => self.d1,
+        }
+    }
+}
+
+/// The provider that holds each role until experience data exists (TEAM-004).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InitialRoles {
+    pub market_analyst: ProviderId,
+    pub sentiment_news_analyst: ProviderId,
+    pub strategist: ProviderId,
+    pub risk_reviewer: ProviderId,
+}
+
+/// The Aggressive profile (RSK-003). Percentages are written as percentages:
+/// 2.0 is 2%. Issue #13 may move them to exact decimals with the Risk Guard.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RiskSettings {
+    /// Share of allocated capital lost if the stop-loss is hit.
+    pub risk_per_trade_percent: AtMost<f64>,
+    /// Futures leverage.
+    pub leverage: AtMost<NonZeroU32>,
+    pub daily_loss_percent: AtMost<f64>,
+    pub max_drawdown_percent: AtMost<f64>,
+    /// Minimum reward-to-risk ratio at entry.
+    pub min_reward_to_risk: AtLeast<f64>,
+    /// Minimum Strategist confidence to act, from 0 to 1.
+    pub min_confidence: AtLeast<f64>,
+}
+
+/// A parameter with an upper limit: an agent's value may be anywhere up to
+/// `max`. A new agent gets `default`.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AtMost<T> {
+    pub default: T,
+    pub max: T,
+}
+
+/// A parameter with a lower limit: an agent's value may be anywhere down to
+/// `min`. A new agent gets `default`.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AtLeast<T> {
+    pub default: T,
+    pub min: T,
+}
+
+/// Fair-use limits for each user (AGT-011).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitSettings {
+    pub agents_per_user: NonZeroU32,
+    pub running_agents_per_user: NonZeroU32,
+}
+
+/// How long high-volume records are kept before a scheduled job removes or
+/// summarizes them (DB-005).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetentionSettings {
+    pub snapshots_days: NonZeroU32,
+    pub provider_outputs_days: NonZeroU32,
+    pub ai_calls_days: NonZeroU32,
+}
+
 impl Settings {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("cannot read configuration file {}", path.display()))?;
+        let cannot_read = || format!("cannot read configuration file {}", path.display());
+        let mut file = File::open(path).with_context(cannot_read)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = file
+                .metadata()
+                .with_context(cannot_read)?
+                .permissions()
+                .mode();
+            if is_open_to_others(mode) {
+                bail!(
+                    "configuration file {path} holds secrets and other accounts can access it; \
+                     run: chmod 600 {path}",
+                    path = path.display()
+                );
+            }
+        }
+        let mut text = String::new();
+        file.read_to_string(&mut text).with_context(cannot_read)?;
         Self::parse(&text).with_context(|| format!("invalid configuration file {}", path.display()))
     }
 
@@ -137,15 +357,218 @@ impl Settings {
                 None => anyhow!("not valid TOML: {}", error.message()),
             }
         })?;
-        serde_path_to_error::deserialize(document).map_err(|error| {
+        let settings: Self = serde_path_to_error::deserialize(document).map_err(|error| {
             let reason = without_value(error.inner().message());
             match error.path().to_string().as_str() {
                 // The top level of the file: the message names the missing section.
                 "." => anyhow!("{reason}"),
-                path => anyhow!("setting `{path}`: {reason}"),
+                path => invalid(path, &reason),
             }
-        })
+        })?;
+        settings.validate()?;
+        Ok(settings)
     }
+
+    /// The rules that the type of a single value cannot express.
+    fn validate(&self) -> anyhow::Result<()> {
+        filled_and_distinct("server.outbound_ips", &self.server.outbound_ips)?;
+
+        let emails = &self.administrators.emails;
+        if let Some(index) = emails.iter().position(|email| !is_email(email)) {
+            return Err(invalid(
+                format_args!("administrators.emails[{index}]"),
+                "expected an email address",
+            ));
+        }
+        filled_and_distinct("administrators.emails", emails)?;
+
+        for timeframe in Timeframe::ALL {
+            let deadline = self.decision.deadline_seconds.get(timeframe);
+            if deadline.as_secs() >= timeframe.seconds().unsigned_abs() {
+                // The next cycle of the agent would always be skipped (DEC-012).
+                return Err(invalid(
+                    format_args!("decision.deadline_seconds.{timeframe}"),
+                    "must be shorter than the candle",
+                ));
+            }
+        }
+
+        let roles = &self.initial_roles;
+        let holders = [
+            ("market_analyst", roles.market_analyst),
+            ("sentiment_news_analyst", roles.sentiment_news_analyst),
+            ("strategist", roles.strategist),
+            ("risk_reviewer", roles.risk_reviewer),
+        ];
+        for (index, (role, provider)) in holders.iter().enumerate() {
+            if holders[..index].iter().any(|(_, other)| other == provider) {
+                return Err(invalid(
+                    format_args!("initial_roles.{role}"),
+                    "this provider already holds another role; each of the four takes exactly one",
+                ));
+            }
+        }
+
+        self.risk.validate()?;
+
+        if self.limits.running_agents_per_user > self.limits.agents_per_user {
+            return Err(invalid(
+                "limits.running_agents_per_user",
+                "must not exceed `limits.agents_per_user`",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl RiskSettings {
+    fn validate(&self) -> anyhow::Result<()> {
+        let percent = |value: f64| value > 0.0 && value <= 100.0;
+        let percent_range = "must be above 0 and at most 100";
+        self.risk_per_trade_percent.validate(
+            "risk.risk_per_trade_percent",
+            percent,
+            percent_range,
+        )?;
+        // The type already demands a whole number of 1 or more.
+        self.leverage.validate("risk.leverage", |_| true, "")?;
+        self.daily_loss_percent
+            .validate("risk.daily_loss_percent", percent, percent_range)?;
+        self.max_drawdown_percent
+            .validate("risk.max_drawdown_percent", percent, percent_range)?;
+        self.min_reward_to_risk.validate(
+            "risk.min_reward_to_risk",
+            |value| value > 0.0 && value.is_finite(),
+            "must be above 0",
+        )?;
+        self.min_confidence.validate(
+            "risk.min_confidence",
+            |value| (0.0..=1.0).contains(&value),
+            "must be between 0 and 1",
+        )
+    }
+}
+
+impl<T: PartialOrd + Copy> AtMost<T> {
+    /// `range` says in words what `in_range` demands of both values.
+    fn validate(
+        &self,
+        setting: &str,
+        in_range: impl Fn(T) -> bool,
+        range: &str,
+    ) -> anyhow::Result<()> {
+        for (key, value) in [("default", self.default), ("max", self.max)] {
+            if !in_range(value) {
+                return Err(invalid(format_args!("{setting}.{key}"), range));
+            }
+        }
+        if self.default > self.max {
+            return Err(invalid(
+                format_args!("{setting}.default"),
+                &format!("must not exceed `{setting}.max`"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<T: PartialOrd + Copy> AtLeast<T> {
+    /// `range` says in words what `in_range` demands of both values.
+    fn validate(
+        &self,
+        setting: &str,
+        in_range: impl Fn(T) -> bool,
+        range: &str,
+    ) -> anyhow::Result<()> {
+        for (key, value) in [("default", self.default), ("min", self.min)] {
+            if !in_range(value) {
+                return Err(invalid(format_args!("{setting}.{key}"), range));
+            }
+        }
+        if self.default < self.min {
+            return Err(invalid(
+                format_args!("{setting}.default"),
+                &format!("must not be below `{setting}.min`"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Every refusal of a setting has this shape: its name and the reason, never
+/// its value.
+fn invalid(setting: impl fmt::Display, reason: &str) -> anyhow::Error {
+    anyhow!("setting `{setting}`: {reason}")
+}
+
+/// A list that the operator has to fill in, with no entry twice.
+fn filled_and_distinct<T: Eq + Hash>(setting: &str, entries: &[T]) -> anyhow::Result<()> {
+    if entries.is_empty() {
+        return Err(invalid(setting, "at least one entry is required"));
+    }
+    let mut seen = HashSet::new();
+    match entries.iter().position(|entry| !seen.insert(entry)) {
+        Some(index) => Err(invalid(
+            format_args!("{setting}[{index}]"),
+            "listed more than once",
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The shape of an email address: one `@` with text on both sides and no
+/// white space. Whether the address exists is for its owner to prove.
+fn is_email(text: &str) -> bool {
+    text.split_once('@').is_some_and(|(local, domain)| {
+        !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+    }) && !text.contains(char::is_whitespace)
+}
+
+/// Whether a file of this mode can be read, changed or run by an account
+/// other than its owner (SEC-008).
+#[cfg(unix)]
+fn is_open_to_others(mode: u32) -> bool {
+    mode & 0o077 != 0
+}
+
+/// Variables that a dependency applies on top of what it is given, with no
+/// way to override them. Settings come from the configuration file only
+/// (CFG-002), so the application does not start while one is set.
+///
+/// Every other variable a dependency would read is overridden where the
+/// dependency is set up: the database connection, proxies, the runtime's
+/// worker count and log colors.
+const CONFLICTING_ENVIRONMENT: [&str; 8] = [
+    // The PostgreSQL driver.
+    "PGHOSTADDR",
+    "PGOPTIONS",
+    "PGSSLROOTCERT",
+    "PGSSLCERT",
+    "PGSSLKEY",
+    // The TLS stack. On Linux these replace the certificate authorities that
+    // outbound calls trust.
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    // The async runtime.
+    "TOKIO_UNSTABLE_SHARDED_BLOCKING_QUEUE",
+];
+
+fn conflicting_variable(is_set: impl Fn(&str) -> bool) -> Option<&'static str> {
+    CONFLICTING_ENVIRONMENT
+        .into_iter()
+        .find(|name| is_set(name))
+}
+
+/// Call this before anything else is set up: the runtime reads its variable
+/// when it is built.
+pub fn check_environment() -> anyhow::Result<()> {
+    if let Some(name) = conflicting_variable(|name| std::env::var_os(name).is_some()) {
+        bail!(
+            "environment variable {name} is set and would change how the service runs; \
+             settings come from the configuration file only, so unset it"
+        );
+    }
+    Ok(())
 }
 
 /// serde reports a mismatch as `invalid type: string "…", expected …`, which
@@ -174,6 +597,20 @@ fn ssl_mode<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PgSslMode, D::
     })
 }
 
+/// A whole number of seconds, 1 or more.
+fn seconds<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+    NonZeroU32::deserialize(deserializer).map(|seconds| Duration::from_secs(seconds.get().into()))
+}
+
+/// Text that is compared without regard to case, such as an email address.
+fn lower_case<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let entries = Vec::<String>::deserialize(deserializer)?;
+    Ok(entries
+        .iter()
+        .map(|entry| entry.trim().to_lowercase())
+        .collect())
+}
+
 /// An `http` or `https` address, returned without a trailing slash so that
 /// adapters can append a path. It carries no credential: those have their own
 /// settings.
@@ -196,16 +633,40 @@ fn base_url<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Err
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil;
 
-    const EXAMPLE: &str = include_str!("../config.example.toml");
+    /// The template as it is in the repository, with its three blanks.
+    const TEMPLATE: &str = include_str!("../config.example.toml");
+
+    /// The error for a valid file in which `from` is replaced by `to`.
+    fn error_after(from: &str, to: &str) -> String {
+        let valid = testutil::config_text();
+        assert!(valid.contains(from), "the template has no `{from}`");
+        Settings::parse(&valid.replacen(from, to, 1))
+            .unwrap_err()
+            .to_string()
+    }
+
+    /// `error` names `setting` and repeats nothing of `value`.
+    fn assert_names(error: &str, setting: &str, value: &str) {
+        assert!(error.contains(&format!("`{setting}`")), "{error}");
+        assert!(!error.contains(value), "{error}");
+    }
 
     #[test]
-    fn example_file_is_valid() {
-        let settings = Settings::parse(EXAMPLE).unwrap();
+    fn template_values_are_read() {
+        let settings = testutil::settings();
         assert_eq!(settings.server.listen.port(), 8080);
-        assert_eq!(settings.logging.level, tracing::Level::INFO);
+        assert_eq!(settings.server.outbound_ips.len(), 1);
+        assert_eq!(settings.server.shutdown_grace, Duration::from_secs(30));
         assert_eq!(settings.database.port, 5432);
         assert!(matches!(settings.database.ssl_mode, PgSslMode::Prefer));
+        assert_eq!(settings.database.connect_timeout, Duration::from_secs(10));
+        assert_eq!(settings.security.master_key.expose(), &testutil::MASTER_KEY);
+        assert_eq!(settings.administrators.emails, ["admin@example.com"]);
+        assert_eq!(settings.logging.level, tracing::Level::INFO);
+        assert_eq!(settings.http.timeout, Duration::from_secs(30));
+        assert_eq!(settings.http.connect_timeout, Duration::from_secs(5));
         assert_eq!(
             settings.exchange.binance.spot_url,
             "https://api.binance.com"
@@ -217,28 +678,113 @@ mod tests {
                 .catalog_api_key
                 .is_empty()
         );
+        assert_eq!(settings.catalog.sync_interval_hours.get(), 24);
+        assert_eq!(settings.limits.agents_per_user.get(), 10);
+        assert_eq!(settings.limits.running_agents_per_user.get(), 5);
+        assert_eq!(settings.retention.snapshots_days.get(), 30);
+        assert_eq!(settings.retention.provider_outputs_days.get(), 90);
+        assert_eq!(settings.retention.ai_calls_days.get(), 365);
+    }
+
+    /// PRF-002: 90 seconds for 15m agents and 300 for the other timeframes.
+    #[test]
+    fn template_holds_the_cycle_deadlines() {
+        let deadlines = testutil::settings().decision.deadline_seconds;
+        let seconds = Timeframe::ALL.map(|timeframe| deadlines.get(timeframe).as_secs());
+        assert_eq!(seconds, [90, 300, 300, 300]);
+    }
+
+    /// Table 2 of the SRS.
+    #[test]
+    fn template_holds_the_initial_role_map() {
+        let roles = testutil::settings().initial_roles;
+        assert_eq!(roles.market_analyst, ProviderId::Gemini);
+        assert_eq!(roles.sentiment_news_analyst, ProviderId::Grok);
+        assert_eq!(roles.strategist, ProviderId::Gpt);
+        assert_eq!(roles.risk_reviewer, ProviderId::Claude);
+    }
+
+    /// Table 3 of the SRS.
+    #[test]
+    fn template_holds_the_aggressive_profile() {
+        let risk = testutil::settings().risk;
+        let at_most = |parameter: AtMost<f64>| (parameter.default, parameter.max);
+        let at_least = |parameter: AtLeast<f64>| (parameter.default, parameter.min);
+        assert_eq!(at_most(risk.risk_per_trade_percent), (2.0, 5.0));
+        assert_eq!(
+            (risk.leverage.default.get(), risk.leverage.max.get()),
+            (5, 10)
+        );
+        assert_eq!(at_most(risk.daily_loss_percent), (6.0, 15.0));
+        assert_eq!(at_most(risk.max_drawdown_percent), (25.0, 50.0));
+        assert_eq!(at_least(risk.min_reward_to_risk), (1.2, 1.0));
+        assert_eq!(at_least(risk.min_confidence), (0.55, 0.50));
+    }
+
+    /// SEC-008: the template holds no secret, so it does not start a service.
+    /// It is complete once the operator has filled in three settings.
+    #[test]
+    fn template_needs_the_three_operator_values() {
+        let error = |text: &str| Settings::parse(text).unwrap_err().to_string();
+        assert!(
+            error(TEMPLATE).contains("`security.master_key`"),
+            "{}",
+            error(TEMPLATE)
+        );
+
+        let key = BASE64_STANDARD.encode(testutil::MASTER_KEY);
+        let text = TEMPLATE.replace("master_key = \"\"", &format!("master_key = \"{key}\""));
+        assert!(
+            error(&text).contains("`server.outbound_ips`"),
+            "{}",
+            error(&text)
+        );
+
+        let text = text.replace("outbound_ips = []", "outbound_ips = [\"203.0.113.10\"]");
+        assert!(
+            error(&text).contains("`administrators.emails`"),
+            "{}",
+            error(&text)
+        );
+
+        let text = text.replace("emails = []", "emails = [\"admin@example.com\"]");
+        Settings::parse(&text).unwrap();
+        assert_eq!(text, testutil::config_text());
     }
 
     #[test]
     fn unknown_setting_is_rejected() {
-        let text = EXAMPLE.replace("[logging]", "[logging]\ncolour = true");
-        let error = Settings::parse(&text).unwrap_err().to_string();
+        let error = error_after("[logging]", "[logging]\ncolour = true");
         assert!(error.contains("colour"), "{error}");
+
+        let error = error_after("[logging]", "[colours]\nenabled = true\n\n[logging]");
+        assert!(error.contains("colours"), "{error}");
     }
 
     #[test]
     fn missing_setting_is_named() {
-        let text = EXAMPLE.replace("listen = \"127.0.0.1:8080\"", "");
-        let error = Settings::parse(&text).unwrap_err().to_string();
+        let error = error_after("listen = \"127.0.0.1:8080\"", "");
         assert!(
             error.contains("server") && error.contains("listen"),
+            "{error}"
+        );
+
+        let error = error_after("ai_calls_days = 365", "");
+        assert!(
+            error.contains("retention") && error.contains("ai_calls_days"),
             "{error}"
         );
 
         let error = Settings::parse("[server]\nlisten = \"127.0.0.1:8080\"\n")
             .unwrap_err()
             .to_string();
-        assert_eq!(error, "missing field `database`");
+        assert!(
+            error.starts_with("setting `server`: missing field"),
+            "{error}"
+        );
+
+        let error = Settings::parse("").unwrap_err().to_string();
+        assert_eq!(error, "missing field `server`");
     }
 
     #[test]
@@ -250,42 +796,430 @@ mod tests {
     }
 
     #[test]
+    fn a_syntax_error_does_not_repeat_the_value() {
+        for broken in [
+            "password = hunter2",
+            "password = \"hunter2",
+            "password = \"hunter2\" \"hunter2\"",
+            "password = 'hunter2",
+        ] {
+            let error = error_after("password = \"change-me\"", broken);
+            assert!(error.starts_with("not valid TOML at line"), "{error}");
+            assert!(!error.contains("hunter2"), "{error}");
+        }
+    }
+
+    #[test]
     fn errors_name_the_setting_but_never_its_value() {
-        let text = EXAMPLE.replacen("catalog_api_key = \"\"", "catalog_api_key = 424242", 1);
-        let error = Settings::parse(&text).unwrap_err().to_string();
-        assert!(
-            error.contains("providers.claude.catalog_api_key"),
-            "{error}"
-        );
-        assert!(!error.contains("424242"), "{error}");
+        let error = error_after("catalog_api_key = \"\"", "catalog_api_key = 424242");
+        assert_names(&error, "providers.claude.catalog_api_key", "424242");
 
         for address in [
             "ftp://hunter2@example.com",
             "https://me:hunter2@example.com",
         ] {
-            let text = EXAMPLE.replace("https://api.binance.com", address);
-            let error = Settings::parse(&text).unwrap_err().to_string();
-            assert!(error.contains("exchange.binance.spot_url"), "{error}");
-            assert!(!error.contains("hunter2"), "{error}");
+            let error = error_after("https://api.binance.com", address);
+            assert_names(&error, "exchange.binance.spot_url", "hunter2");
         }
 
-        let text = EXAMPLE.replace("ssl_mode = \"prefer\"", "ssl_mode = \"hunter2\"");
-        let error = Settings::parse(&text).unwrap_err().to_string();
-        assert!(error.contains("database.ssl_mode"), "{error}");
-        assert!(!error.contains("hunter2"), "{error}");
+        let error = error_after("ssl_mode = \"prefer\"", "ssl_mode = \"hunter2\"");
+        assert_names(&error, "database.ssl_mode", "hunter2");
+
+        let error = error_after("port = 5432", "port = 424242");
+        assert_names(&error, "database.port", "424242");
+    }
+
+    #[test]
+    fn master_key_must_be_32_bytes_in_base64() {
+        let key = BASE64_STANDARD.encode(testutil::MASTER_KEY);
+        let line = format!("master_key = \"{key}\"");
+        for (wrong, secret) in [
+            // 31 and 33 bytes.
+            (BASE64_STANDARD.encode([7; 31]), "BwcHBwcH"),
+            (BASE64_STANDARD.encode([7; 33]), "BwcHBwcH"),
+            // Not base64, and 32 characters instead of 32 bytes.
+            ("hunter2!".to_owned(), "hunter2"),
+            ("hunter2-hunter2-hunter2-hunter2-".to_owned(), "hunter2"),
+            (String::new(), "\"\""),
+        ] {
+            let error = error_after(&line, &format!("master_key = \"{wrong}\""));
+            assert_names(&error, "security.master_key", secret);
+        }
+
+        let error = error_after(&line, "master_key = 424242");
+        assert_names(&error, "security.master_key", "424242");
+    }
+
+    #[test]
+    fn secrets_are_redacted_in_debug_output() {
+        let secret = Secret::new("hunter2");
+        assert_eq!(format!("{secret:?}"), "Secret(***)");
+        assert_eq!(secret.expose(), "hunter2");
+
+        let settings = testutil::settings();
+        assert_eq!(
+            format!("{:?}", settings.security.master_key),
+            "MasterKey(***)"
+        );
+        let debug = format!("{settings:?}");
+        assert!(debug.contains("MasterKey(***)"), "{debug}");
+        assert!(!debug.contains("change-me"), "{debug}");
+        assert!(!debug.contains("7, 7"), "{debug}");
+    }
+
+    #[test]
+    fn administrators_are_email_addresses() {
+        let line = "emails = [\"admin@example.com\"]";
+        let error = error_after(line, "emails = []");
+        assert_names(&error, "administrators.emails", "[]");
+
+        for wrong in [
+            "hunter2",
+            "hunter2@",
+            "@hunter2",
+            "hun ter2@example.com",
+            "a@hunter2@b",
+        ] {
+            let error = error_after(line, &format!("emails = [\"ok@example.com\", \"{wrong}\"]"));
+            assert_names(&error, "administrators.emails[1]", "hunter2");
+        }
+
+        // The same account, whatever the case.
+        let error = error_after(
+            line,
+            "emails = [\"Admin@Example.com\", \"other@example.com\", \" admin@example.com\"]",
+        );
+        assert_names(&error, "administrators.emails[2]", "admin@");
+
+        let error = error_after(line, "emails = [424242]");
+        assert_names(&error, "administrators.emails[0]", "424242");
+
+        let text = testutil::config_text().replace(line, "emails = [\" Admin@Example.COM \"]");
+        let settings = Settings::parse(&text).unwrap();
+        assert_eq!(settings.administrators.emails, ["admin@example.com"]);
+    }
+
+    #[test]
+    fn outbound_addresses_are_ip_addresses() {
+        let line = "outbound_ips = [\"203.0.113.10\"]";
+        let error = error_after(line, "outbound_ips = []");
+        assert_names(&error, "server.outbound_ips", "[]");
+
+        let error = error_after(line, "outbound_ips = [\"203.0.113.10\", \"hunter2\"]");
+        assert_names(&error, "server.outbound_ips[1]", "hunter2");
+
+        let error = error_after(line, "outbound_ips = [\"203.0.113.10\", \"203.0.113.10\"]");
+        assert_names(&error, "server.outbound_ips[1]", "203.0");
+
+        let text = testutil::config_text()
+            .replace(line, "outbound_ips = [\"203.0.113.10\", \"2001:db8::10\"]");
+        assert_eq!(Settings::parse(&text).unwrap().server.outbound_ips.len(), 2);
+    }
+
+    #[test]
+    fn durations_and_counts_are_whole_and_positive() {
+        for (line, key, setting) in [
+            (
+                "shutdown_grace_seconds = 30",
+                "shutdown_grace_seconds",
+                "server.shutdown_grace_seconds",
+            ),
+            (
+                "timeout_seconds = 30",
+                "timeout_seconds",
+                "http.timeout_seconds",
+            ),
+            (
+                "sync_interval_hours = 24",
+                "sync_interval_hours",
+                "catalog.sync_interval_hours",
+            ),
+            ("15m = 90", "15m", "decision.deadline_seconds.15m"),
+            (
+                "agents_per_user = 10",
+                "agents_per_user",
+                "limits.agents_per_user",
+            ),
+            (
+                "snapshots_days = 30",
+                "snapshots_days",
+                "retention.snapshots_days",
+            ),
+        ] {
+            for wrong in ["0", "-4242", "42.42", "\"4242\""] {
+                let error = error_after(line, &format!("{key} = {wrong}"));
+                assert_names(&error, setting, "42");
+            }
+        }
+
+        // Both timeouts of a section are checked, not only the first.
+        let error = error_after(
+            "connect_timeout_seconds = 10",
+            "connect_timeout_seconds = 0",
+        );
+        assert_names(&error, "database.connect_timeout_seconds", " 0");
+        let error = error_after("connect_timeout_seconds = 5", "connect_timeout_seconds = 0");
+        assert_names(&error, "http.connect_timeout_seconds", " 0");
+    }
+
+    #[test]
+    fn a_cycle_deadline_is_shorter_than_its_candle() {
+        let error = error_after("15m = 90", "15m = 900");
+        assert_names(&error, "decision.deadline_seconds.15m", "900");
+
+        let error = error_after("1D = 300", "1D = 86400");
+        assert_names(&error, "decision.deadline_seconds.1D", "86400");
+
+        let text = testutil::config_text().replace("15m = 90", "15m = 899");
+        Settings::parse(&text).unwrap();
+    }
+
+    #[test]
+    fn each_provider_takes_exactly_one_initial_role() {
+        let error = error_after("strategist = \"gpt\"", "strategist = \"gemini\"");
+        assert_names(&error, "initial_roles.strategist", "gemini");
+
+        let error = error_after("risk_reviewer = \"claude\"", "risk_reviewer = \"hunter2\"");
+        assert_names(&error, "initial_roles.risk_reviewer", "hunter2");
+        assert!(error.contains("claude"), "{error}");
+
+        // Any assignment of the four providers to the four roles is valid.
+        let text = testutil::config_text()
+            .replace("strategist = \"gpt\"", "strategist = \"claude\"")
+            .replace("risk_reviewer = \"claude\"", "risk_reviewer = \"gpt\"");
+        let roles = Settings::parse(&text).unwrap().initial_roles;
+        assert_eq!(roles.strategist, ProviderId::Claude);
+        assert_eq!(roles.risk_reviewer, ProviderId::Gpt);
+    }
+
+    #[test]
+    fn risk_defaults_stay_within_their_limits() {
+        for (line, wrong, setting, value) in [
+            (
+                "risk_per_trade_percent = { default = 2.0, max = 5.0 }",
+                "risk_per_trade_percent = { default = 7.25, max = 5.0 }",
+                "risk.risk_per_trade_percent.default",
+                "7.25",
+            ),
+            (
+                "leverage = { default = 5, max = 10 }",
+                "leverage = { default = 42, max = 10 }",
+                "risk.leverage.default",
+                "42",
+            ),
+            (
+                "daily_loss_percent = { default = 6.0, max = 15.0 }",
+                "daily_loss_percent = { default = 42.5, max = 15.0 }",
+                "risk.daily_loss_percent.default",
+                "42.5",
+            ),
+            (
+                "max_drawdown_percent = { default = 25.0, max = 50.0 }",
+                "max_drawdown_percent = { default = 72.5, max = 50.0 }",
+                "risk.max_drawdown_percent.default",
+                "72.5",
+            ),
+            (
+                "min_reward_to_risk = { default = 1.2, min = 1.0 }",
+                "min_reward_to_risk = { default = 0.75, min = 1.0 }",
+                "risk.min_reward_to_risk.default",
+                "0.75",
+            ),
+            (
+                "min_confidence = { default = 0.55, min = 0.50 }",
+                "min_confidence = { default = 0.42, min = 0.50 }",
+                "risk.min_confidence.default",
+                "0.42",
+            ),
+        ] {
+            let error = error_after(line, wrong);
+            assert_names(&error, setting, value);
+        }
+
+        // A default may sit exactly on its limit.
+        let text = testutil::config_text()
+            .replace(
+                "leverage = { default = 5, max = 10 }",
+                "leverage = { default = 10, max = 10 }",
+            )
+            .replace(
+                "min_confidence = { default = 0.55, min = 0.50 }",
+                "min_confidence = { default = 0.5, min = 0.5 }",
+            );
+        Settings::parse(&text).unwrap();
+    }
+
+    #[test]
+    fn risk_values_stay_within_their_range() {
+        for (line, wrong, setting, value) in [
+            (
+                "risk_per_trade_percent = { default = 2.0, max = 5.0 }",
+                "risk_per_trade_percent = { default = 2.0, max = 142.5 }",
+                "risk.risk_per_trade_percent.max",
+                "142.5",
+            ),
+            (
+                "risk_per_trade_percent = { default = 2.0, max = 5.0 }",
+                "risk_per_trade_percent = { default = 0.0, max = 5.0 }",
+                "risk.risk_per_trade_percent.default",
+                "0.0",
+            ),
+            (
+                "daily_loss_percent = { default = 6.0, max = 15.0 }",
+                "daily_loss_percent = { default = -6.25, max = 15.0 }",
+                "risk.daily_loss_percent.default",
+                "6.25",
+            ),
+            (
+                "max_drawdown_percent = { default = 25.0, max = 50.0 }",
+                "max_drawdown_percent = { default = 25.0, max = nan }",
+                "risk.max_drawdown_percent.max",
+                "nan",
+            ),
+            (
+                "leverage = { default = 5, max = 10 }",
+                "leverage = { default = 0, max = 10 }",
+                "risk.leverage.default",
+                " 0",
+            ),
+            (
+                "leverage = { default = 5, max = 10 }",
+                "leverage = { default = 5, max = 12.5 }",
+                "risk.leverage.max",
+                "12.5",
+            ),
+            (
+                "min_reward_to_risk = { default = 1.2, min = 1.0 }",
+                "min_reward_to_risk = { default = inf, min = 1.0 }",
+                "risk.min_reward_to_risk.default",
+                "inf",
+            ),
+            (
+                "min_reward_to_risk = { default = 1.2, min = 1.0 }",
+                "min_reward_to_risk = { default = 1.2, min = -0.25 }",
+                "risk.min_reward_to_risk.min",
+                "0.25",
+            ),
+            (
+                "min_confidence = { default = 0.55, min = 0.50 }",
+                "min_confidence = { default = 1.25, min = 0.50 }",
+                "risk.min_confidence.default",
+                "1.25",
+            ),
+            (
+                "min_confidence = { default = 0.55, min = 0.50 }",
+                "min_confidence = { default = 0.55, min = 0.50, max = 0.9 }",
+                "risk.min_confidence.max",
+                "0.9",
+            ),
+        ] {
+            let error = error_after(line, wrong);
+            assert_names(&error, setting, value);
+        }
+
+        // A whole number is a valid percentage.
+        let text = testutil::config_text().replace(
+            "risk_per_trade_percent = { default = 2.0, max = 5.0 }",
+            "risk_per_trade_percent = { default = 2, max = 5 }",
+        );
+        Settings::parse(&text).unwrap();
+    }
+
+    #[test]
+    fn running_agents_do_not_exceed_agents() {
+        let error = error_after(
+            "running_agents_per_user = 5",
+            "running_agents_per_user = 42",
+        );
+        assert_names(&error, "limits.running_agents_per_user", "42");
+
+        let text = testutil::config_text().replace(
+            "running_agents_per_user = 5",
+            "running_agents_per_user = 10",
+        );
+        Settings::parse(&text).unwrap();
     }
 
     #[test]
     fn base_url_loses_its_trailing_slash() {
-        let text = EXAMPLE.replace("https://api.openai.com", "https://api.openai.com/");
+        let text =
+            testutil::config_text().replace("https://api.openai.com", "https://api.openai.com/");
         let settings = Settings::parse(&text).unwrap();
         assert_eq!(settings.providers.gpt.base_url, "https://api.openai.com");
     }
 
     #[test]
-    fn secret_is_redacted_in_debug_output() {
-        let secret = Secret::new("hunter2");
-        assert_eq!(format!("{secret:?}"), "Secret(***)");
-        assert_eq!(secret.expose(), "hunter2");
+    fn conflicting_variables_are_detected() {
+        assert_eq!(conflicting_variable(|_| false), None);
+        for name in CONFLICTING_ENVIRONMENT {
+            assert_eq!(conflicting_variable(|set| set == name), Some(name));
+        }
+        // Overridden where the dependency is set up, so harmless.
+        for name in [
+            "PGPASSWORD",
+            "HTTPS_PROXY",
+            "TOKIO_WORKER_THREADS",
+            "NO_COLOR",
+        ] {
+            assert_eq!(conflicting_variable(|set| set == name), None);
+        }
+    }
+
+    #[cfg(unix)]
+    mod file_access {
+        use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+
+        use super::*;
+
+        #[test]
+        fn only_the_owner_may_have_access() {
+            for mode in [0o600, 0o400, 0o700, 0o100600] {
+                assert!(!is_open_to_others(mode), "{mode:o}");
+            }
+            for mode in [0o640, 0o604, 0o644, 0o660, 0o602, 0o601, 0o666, 0o100644] {
+                assert!(is_open_to_others(mode), "{mode:o}");
+            }
+        }
+
+        /// A file with valid settings and the given mode.
+        fn file(name: &str, mode: u32) -> PathBuf {
+            let path = std::env::temp_dir()
+                .join(format!("ecnanib-test-{}-{name}.toml", std::process::id()));
+            fs::write(&path, testutil::config_text()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            path
+        }
+
+        #[test]
+        fn a_file_only_its_owner_can_read_is_loaded() {
+            let path = file("private", 0o600);
+            let loaded = Settings::load(&path);
+            fs::remove_file(&path).unwrap();
+            loaded.unwrap();
+        }
+
+        #[test]
+        fn a_file_others_can_read_is_refused_unread() {
+            let path = file("shared", 0o644);
+            // Not even valid TOML: the refusal comes before the file is read.
+            fs::write(&path, "password = hunter2").unwrap();
+            let loaded = Settings::load(&path);
+            fs::remove_file(&path).unwrap();
+            let error = format!("{:#}", loaded.unwrap_err());
+            assert!(error.contains("chmod 600"), "{error}");
+            assert!(error.contains(path.to_str().unwrap()), "{error}");
+            assert!(!error.contains("hunter2"), "{error}");
+        }
+
+        #[test]
+        fn a_missing_file_is_named() {
+            let path = std::env::temp_dir().join("ecnanib-test-missing.toml");
+            let error = format!("{:#}", Settings::load(&path).unwrap_err());
+            assert!(
+                error.starts_with("cannot read configuration file"),
+                "{error}"
+            );
+            assert!(error.contains(path.to_str().unwrap()), "{error}");
+        }
     }
 }

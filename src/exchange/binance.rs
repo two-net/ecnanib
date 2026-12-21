@@ -71,18 +71,20 @@ fn status_error(status: StatusCode) -> ExchangeError {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use axum::{Json, Router, http::StatusCode, routing::get};
     use serde_json::json;
 
     use super::*;
-    use crate::testutil;
+    use crate::{config::HttpSettings, testutil};
 
     fn binance(base_url: &str) -> Binance {
         let settings = BinanceSettings {
             spot_url: base_url.to_owned(),
             futures_url: base_url.to_owned(),
         };
-        Binance::new(&settings, crate::http_client().unwrap())
+        Binance::new(&settings, testutil::http_client())
     }
 
     #[tokio::test]
@@ -123,6 +125,25 @@ mod tests {
             exchange.server_time(MarketType::Futures).await,
             Err(ExchangeError::Unavailable(_))
         ));
+    }
+
+    /// The limit for one call is `http.timeout_seconds` (DEC-010).
+    #[tokio::test]
+    async fn gives_up_after_the_configured_timeout() {
+        let silent = get(std::future::pending::<()>);
+        let base_url = testutil::serve(Router::new().route("/api/v3/time", silent)).await;
+        let settings = BinanceSettings {
+            spot_url: base_url.clone(),
+            futures_url: base_url,
+        };
+        let limits = HttpSettings {
+            timeout: Duration::from_millis(50),
+            connect_timeout: Duration::from_secs(5),
+        };
+        let exchange = Binance::new(&settings, crate::http_client(&limits).unwrap());
+
+        let result = exchange.server_time(MarketType::Spot).await;
+        assert!(matches!(result, Err(ExchangeError::Timeout)), "{result:?}");
     }
 
     #[tokio::test]

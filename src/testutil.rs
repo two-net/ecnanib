@@ -12,6 +12,7 @@ use axum::{
     Router,
     http::{HeaderMap, StatusCode, Uri, header},
 };
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use chrono::{DateTime, Utc};
 use sea_orm::DatabaseConnection;
 
@@ -26,6 +27,30 @@ const KEY: &str = "test-key";
 
 pub fn key() -> Secret {
     Secret::new(KEY)
+}
+
+pub const MASTER_KEY: [u8; 32] = [7; 32];
+
+/// The template, with the three settings that only an operator can give
+/// filled in.
+pub fn config_text() -> String {
+    let master_key = BASE64_STANDARD.encode(MASTER_KEY);
+    include_str!("../config.example.toml")
+        .replace(
+            "master_key = \"\"",
+            &format!("master_key = \"{master_key}\""),
+        )
+        .replace("emails = []", "emails = [\"admin@example.com\"]")
+        .replace("outbound_ips = []", "outbound_ips = [\"203.0.113.10\"]")
+}
+
+pub fn settings() -> Settings {
+    Settings::parse(&config_text()).unwrap()
+}
+
+/// The client the application builds, with the template's timeouts.
+pub fn http_client() -> reqwest::Client {
+    crate::http_client(&settings().http).unwrap()
 }
 
 /// Serves `router` on a free local port and returns its base URL.
@@ -82,27 +107,22 @@ pub fn exchange_time() -> DateTime<Utc> {
 /// Application state with test doubles for every external system and no
 /// database connection.
 pub fn state() -> AppState {
-    let providers = [
-        ProviderId::Claude,
-        ProviderId::Gemini,
-        ProviderId::Gpt,
-        ProviderId::Grok,
-    ]
-    .into_iter()
-    .map(|id| {
-        let model = ModelInfo {
-            id: format!("{id}-fake-1"),
-            display_name: format!("{id} fake 1"),
-        };
-        let provider: Arc<dyn Provider> = Arc::new(FakeProvider {
-            id,
-            models: vec![model],
-        });
-        (id, provider)
-    })
-    .collect::<HashMap<_, _>>();
+    let providers = ProviderId::ALL
+        .into_iter()
+        .map(|id| {
+            let model = ModelInfo {
+                id: format!("{id}-fake-1"),
+                display_name: format!("{id} fake 1"),
+            };
+            let provider: Arc<dyn Provider> = Arc::new(FakeProvider {
+                id,
+                models: vec![model],
+            });
+            (id, provider)
+        })
+        .collect::<HashMap<_, _>>();
     AppState {
-        settings: Arc::new(Settings::parse(include_str!("../config.example.toml")).unwrap()),
+        settings: Arc::new(settings()),
         db: DatabaseConnection::default(),
         exchange: Arc::new(FakeExchange {
             time: exchange_time(),

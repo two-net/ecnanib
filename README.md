@@ -11,15 +11,42 @@ PostgreSQL database.
 You need Rust 1.94.1 or later and a PostgreSQL database.
 
 ```sh
-cp config.example.toml config.toml   # then fill it in
+cp config.example.toml config.toml
+chmod 600 config.toml                # it holds secrets
 cargo run                            # or: cargo run -- /path/to/config.toml
 ```
 
-`config.toml` is the one configuration file. It holds secrets and is not
-in source control. The application reads no setting from environment variables.
+Before the first start, fill in the three settings that the template leaves
+blank:
+
+| Setting | Value |
+|---|---|
+| `security.master_key` | The key that encrypts stored credentials. Generate it with `openssl rand -base64 32`. |
+| `administrators.emails` | The email addresses of the Administrator accounts. |
+| `server.outbound_ips` | The public IP addresses that the service's outbound requests come from. |
 
 Only one instance runs against a database at a time. A second instance exits
 at start-up.
+
+## Configuration
+
+`config.toml` is the one configuration file. It holds every setting, secrets
+included, and is not in source control. There is no override file and no
+secret vault.
+
+- Every setting is required. The service checks the file at start-up and does
+  not start on a missing or invalid setting. The message names the setting,
+  never its value.
+- The service does not start while an account other than the file's owner can
+  access the file.
+- A changed setting takes effect at the next start.
+- The service reads no setting from environment variables, and no variable
+  names an environment.
+
+Some libraries apply an environment variable whatever the application tells
+them. The service does not start while one of these is set: `PGHOSTADDR`,
+`PGOPTIONS`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`, `SSL_CERT_FILE`,
+`SSL_CERT_DIR` or `TOKIO_UNSTABLE_SHARDED_BLOCKING_QUEUE`.
 
 ## Test it
 

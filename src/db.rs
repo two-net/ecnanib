@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use anyhow::{anyhow, bail};
+use anyhow::anyhow;
 use sea_orm::{
     DatabaseConnection, SqlxPostgresConnector,
     sqlx::{
@@ -17,9 +17,6 @@ use crate::config::DatabaseSettings;
 
 const APPLICATION_NAME: &str = "ecnanib";
 
-/// How long start-up waits for the database to accept a connection.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// "ECNANIB" in ASCII. Every instance asks PostgreSQL for the same advisory lock.
 const INSTANCE_LOCK_KEY: i64 = 0x45_43_4E_41_4E_49_42;
 
@@ -28,32 +25,13 @@ const LOCK_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// A lock session that does not answer within this time counts as lost.
 const LOCK_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Variables that the PostgreSQL driver applies on top of the options it is
-/// given, with no way to override them. Settings come from the configuration
-/// file only (CFG-002), so the application does not start while one is set.
-const DRIVER_ENVIRONMENT: [&str; 5] = [
-    "PGHOSTADDR",
-    "PGOPTIONS",
-    "PGSSLROOTCERT",
-    "PGSSLCERT",
-    "PGSSLKEY",
-];
-
-fn conflicting_variable(is_set: impl Fn(&str) -> bool) -> Option<&'static str> {
-    DRIVER_ENVIRONMENT.into_iter().find(|name| is_set(name))
-}
-
 pub async fn connect(settings: &DatabaseSettings) -> anyhow::Result<DatabaseConnection> {
-    if let Some(name) = conflicting_variable(|name| std::env::var_os(name).is_some()) {
-        bail!(
-            "environment variable {name} is set and would change the database connection; \
-             settings come from the configuration file only, so unset it"
-        );
-    }
     // The connection is built from separate settings, not from a URL: the
     // driver quotes a URL it cannot parse in its error, password included.
-    // The driver's other PG* defaults (host, port, user, password, database,
-    // TLS mode, application name) are all replaced here.
+    // The driver's PG* defaults (host, port, user, password, database, TLS
+    // mode, application name) are all replaced here. The PG* variables it
+    // would apply regardless stop the application at start-up
+    // (`config::check_environment`).
     let options = PgConnectOptions::new_without_pgpass()
         .host(&settings.host)
         .port(settings.port)
@@ -63,7 +41,7 @@ pub async fn connect(settings: &DatabaseSettings) -> anyhow::Result<DatabaseConn
         .ssl_mode(settings.ssl_mode)
         .application_name(APPLICATION_NAME);
     let pool = PgPoolOptions::new()
-        .acquire_timeout(CONNECT_TIMEOUT)
+        .acquire_timeout(settings.connect_timeout)
         .connect_with(options)
         .await
         // The driver's errors already include their cause, so they are
@@ -147,18 +125,7 @@ mod tests {
     use super::*;
     use crate::config::Settings;
 
-    #[test]
-    fn driver_variables_are_detected() {
-        assert_eq!(conflicting_variable(|_| false), None);
-        assert_eq!(
-            conflicting_variable(|name| name == "PGOPTIONS"),
-            Some("PGOPTIONS")
-        );
-        // Overridden by `connect`, so harmless.
-        assert_eq!(conflicting_variable(|name| name == "PGPASSWORD"), None);
-    }
-
-    // The tests below need the database of `config.toml`, with no
+    // These tests need the database of `config.toml`, with no
     // instance running on it: `cargo test -- --ignored`
 
     /// The tests share one lock, so they take turns.

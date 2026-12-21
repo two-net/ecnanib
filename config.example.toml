@@ -1,14 +1,25 @@
 # Ecnanib configuration: the one file that holds every setting.
 #
-# Copy this file to config.toml and fill it in. config.toml holds
-# secrets: keep it out of source control and readable only by the service
-# account. The application reads no setting from environment variables.
+# Copy this file to config.toml, run `chmod 600 config.toml` and fill it in.
+# config.toml holds secrets: keep it out of source control. The service does
+# not start while another account can read the file.
+#
+# Every setting is required. The service reads no setting from environment
+# variables. A changed setting takes effect at the next start.
+#
+# Three settings are blank here and must be filled in before the first start:
+# security.master_key, administrators.emails and server.outbound_ips.
 #
 # Start with another file:  ecnanib /path/to/config.toml
 
 [server]
 # Address the web interface listens on.
 listen = "127.0.0.1:8080"
+# The public IP addresses that the service's outbound requests come from.
+# Users see them, so that they can restrict their Binance keys to them.
+outbound_ips = []
+# How long shutdown waits for work that is still running.
+shutdown_grace_seconds = 30
 
 # The PostgreSQL database. The password is a secret.
 [database]
@@ -19,12 +30,29 @@ user = "ecnanib"
 password = "change-me"
 # disable, allow, prefer, require, verify-ca or verify-full
 ssl_mode = "prefer"
+# How long start-up waits for the database to accept a connection.
+connect_timeout_seconds = 10
+
+[security]
+# The key that encrypts stored credentials (secret): 32 random bytes in
+# base64. Generate one with:  openssl rand -base64 32
+# Without this key, no stored credential can be read again.
+master_key = ""
+
+[administrators]
+# The accounts that hold the Administrator role, by email address.
+emails = []
 
 [logging]
 # error, warn, info, debug or trace
 level = "info"
 
-# The service makes outbound requests only to the addresses below.
+# Outbound calls. The service makes them only to the exchange and provider
+# addresses below.
+[http]
+# Limit for one call to the exchange or to a provider.
+timeout_seconds = 30
+connect_timeout_seconds = 5
 
 [exchange.binance]
 spot_url = "https://api.binance.com"
@@ -48,3 +76,52 @@ catalog_api_key = ""
 [providers.grok]
 base_url = "https://api.grok.com"
 catalog_api_key = ""
+
+[catalog]
+# How often the model catalog is synchronized with the providers.
+sync_interval_hours = 24
+
+# The deadline of one decision cycle, in seconds, by the agent's timeframe. A
+# cycle that misses its deadline ends as hold. A deadline must be shorter than
+# its candle.
+[decision.deadline_seconds]
+15m = 90
+1H = 300
+4H = 300
+1D = 300
+
+# The provider that holds each role until experience data exists: claude,
+# gemini, gpt or grok, each exactly once.
+[initial_roles]
+market_analyst = "gemini"
+sentiment_news_analyst = "grok"
+strategist = "gpt"
+risk_reviewer = "claude"
+
+# The Aggressive profile. A new agent gets `default`. A user may set an
+# agent's value anywhere up to `max`, or down to `min`.
+[risk]
+# Share of allocated capital lost if the stop-loss is hit.
+risk_per_trade_percent = { default = 2.0, max = 5.0 }
+# Futures leverage, a whole number.
+leverage = { default = 5, max = 10 }
+# Daily loss limit of an agent.
+daily_loss_percent = { default = 6.0, max = 15.0 }
+# Maximum drawdown of an agent.
+max_drawdown_percent = { default = 25.0, max = 50.0 }
+# Minimum reward-to-risk ratio at entry.
+min_reward_to_risk = { default = 1.2, min = 1.0 }
+# Minimum Strategist confidence to act, from 0 to 1.
+min_confidence = { default = 0.55, min = 0.50 }
+
+# Fair-use limits for each user.
+[limits]
+agents_per_user = 10
+running_agents_per_user = 5
+
+# How long high-volume records are kept, in days, before a scheduled job
+# removes or summarizes them.
+[retention]
+snapshots_days = 30
+provider_outputs_days = 90
+ai_calls_days = 365

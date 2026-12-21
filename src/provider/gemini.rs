@@ -142,7 +142,7 @@ mod tests {
         let base_url = testutil::serve(Router::new().route("/v1beta/models", get(models))).await;
         Gemini::new(
             &testutil::provider_settings(&base_url),
-            crate::http_client().unwrap(),
+            testutil::http_client(),
         )
     }
 
@@ -170,7 +170,7 @@ mod tests {
         let base_url = testutil::serve(Router::new().route("/v1beta/models", endless)).await;
         let gemini = Gemini::new(
             &testutil::provider_settings(&base_url),
-            crate::http_client().unwrap(),
+            testutil::http_client(),
         );
         let result = gemini.list_models(&testutil::key()).await;
         assert!(
