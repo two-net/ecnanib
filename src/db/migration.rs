@@ -1,0 +1,42 @@
+//! The migrations that create and change the schema (DB-002).
+//!
+//! No schema object is created anywhere else. `db::migrate` applies the
+//! pending ones at start-up (DB-003).
+//!
+//! To change the schema: change the entity in `db::entity`, add a module
+//! here named `mYYYYMMDD_NNNNNN_what_it_does` that makes the same change, and
+//! append it to [`Migrator::migrations`]. A migration that has been released
+//! is never edited.
+
+use sea_orm_migration::{MigrationTrait, MigratorTrait};
+
+mod m20261222_000001_initial_schema;
+
+pub struct Migrator;
+
+impl MigratorTrait for Migrator {
+    /// In the order they are applied.
+    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+        vec![Box::new(m20261222_000001_initial_schema::Migration)]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A migration is recorded by its name, and names sort in the order the
+    /// migrations are applied.
+    #[test]
+    fn migrations_are_named_in_the_order_they_are_applied() {
+        let names: Vec<String> = Migrator::migrations()
+            .iter()
+            .map(|migration| migration.name().to_owned())
+            .collect();
+        assert_eq!(names.first().unwrap(), "m20261222_000001_initial_schema");
+        assert!(
+            names.windows(2).all(|pair| pair[0] < pair[1]),
+            "not in order, or a name twice: {names:?}"
+        );
+    }
+}

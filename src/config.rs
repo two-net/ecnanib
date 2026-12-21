@@ -11,7 +11,7 @@
 //! The file holds some settings ahead of the code that uses them (CFG-004):
 //! the master key and the outbound addresses (issue #7), Administrators (#6),
 //! the catalog schedule (#8), per-user limits (#9), the initial role map
-//! (#11), cycle deadlines (#12), the risk profile (#13) and retention (#3).
+//! (#11), cycle deadlines (#12) and the risk profile (#13).
 
 use std::{
     collections::HashSet,
@@ -317,6 +317,8 @@ pub struct RetentionSettings {
     pub snapshots_days: NonZeroU32,
     pub provider_outputs_days: NonZeroU32,
     pub ai_calls_days: NonZeroU32,
+    /// How often the job runs.
+    pub cleanup_interval_hours: NonZeroU32,
 }
 
 impl Settings {
@@ -684,6 +686,7 @@ mod tests {
         assert_eq!(settings.retention.snapshots_days.get(), 30);
         assert_eq!(settings.retention.provider_outputs_days.get(), 90);
         assert_eq!(settings.retention.ai_calls_days.get(), 365);
+        assert_eq!(settings.retention.cleanup_interval_hours.get(), 24);
     }
 
     /// PRF-002: 90 seconds for 15m agents and 300 for the other timeframes.

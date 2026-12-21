@@ -8,6 +8,7 @@ use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use reqwest::StatusCode;
+use sea_orm::{DeriveActiveEnum, EnumIter};
 use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::config::{ProvidersSettings, Secret};
@@ -17,9 +18,11 @@ pub mod gemini;
 pub mod gpt;
 pub mod grok;
 
-/// In the configuration file a provider is written as it is displayed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+/// In the configuration file and in the database a provider is written as it
+/// is displayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, EnumIter, DeriveActiveEnum)]
 #[serde(rename_all = "lowercase")]
+#[sea_orm(rs_type = "String", db_type = "Text", rename_all = "lowercase")]
 pub enum ProviderId {
     Claude,
     Gemini,
@@ -41,6 +44,17 @@ impl fmt::Display for ProviderId {
             Self::Grok => "grok",
         })
     }
+}
+
+/// A responsibility within a decision (TEAM-002). In the database a role is
+/// written as its key in `[initial_roles]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumIter, DeriveActiveEnum)]
+#[sea_orm(rs_type = "String", db_type = "Text", rename_all = "snake_case")]
+pub enum Role {
+    MarketAnalyst,
+    SentimentNewsAnalyst,
+    Strategist,
+    RiskReviewer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

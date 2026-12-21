@@ -14,7 +14,9 @@ base64 = "0.23.1"
 chrono = "0.4.46"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "rustls"] }
 rust-embed = { version = "8.14.0", features = ["debug-embed", "mime-guess"] }
-sea-orm = { version = "2.0.4", default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls", "macros", "with-chrono"] }
+sea-orm = { version = "2.0.4", default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls", "macros", "with-chrono", "with-json", "with-rust_decimal"] }
+# Without its default features: they add a command line that reads `.env` (CFG-002).
+sea-orm-migration = { version = "2.0.4", default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls", "with-chrono", "with-json", "with-rust_decimal"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 serde_path_to_error = "0.1.20"

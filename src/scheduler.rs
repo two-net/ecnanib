@@ -8,15 +8,22 @@
 use std::{fmt, time::Duration};
 
 use chrono::{DateTime, TimeDelta, Utc};
+use sea_orm::{DeriveActiveEnum, EnumIter};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{AppState, agents};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// In the database a timeframe is written as it is displayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumIter, DeriveActiveEnum)]
+#[sea_orm(rs_type = "String", db_type = "Text")]
 pub enum Timeframe {
+    #[sea_orm(string_value = "15m")]
     M15,
+    #[sea_orm(string_value = "1H")]
     H1,
+    #[sea_orm(string_value = "4H")]
     H4,
+    #[sea_orm(string_value = "1D")]
     D1,
 }
 

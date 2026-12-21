@@ -104,6 +104,10 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
     };
     tracing::info!("instance lock acquired");
 
+    // Only the active instance changes the schema, and nothing is served
+    // until the schema is the one this build expects (DB-003).
+    db::migrate(&db).await?;
+
     let http = http_client(&settings.http)?;
     let state = AppState {
         exchange: Arc::new(Binance::new(&settings.exchange.binance, http.clone())),
@@ -136,6 +140,7 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
         shutdown.clone(),
         tasks.clone(),
     ));
+    tasks.spawn(db::retention::run(state.clone(), shutdown.clone()));
     tokio::spawn(cancel_on_signal(shutdown.clone()));
     tracing::info!(%address, "listening");
 

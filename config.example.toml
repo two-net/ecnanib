@@ -120,8 +120,11 @@ agents_per_user = 10
 running_agents_per_user = 5
 
 # How long high-volume records are kept, in days, before a scheduled job
-# removes or summarizes them.
+# removes them. AI call records are first summarized by day, so that lifetime
+# cost stays complete.
 [retention]
 snapshots_days = 30
 provider_outputs_days = 90
 ai_calls_days = 365
+# How often the job runs. It also runs at every start.
+cleanup_interval_hours = 24

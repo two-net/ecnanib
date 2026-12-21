@@ -1,5 +1,6 @@
-//! The one database (ARC-002) and the lock that keeps one instance active
-//! (ARC-003). Issue #3 adds the schema and its migrations.
+//! The one database (ARC-002, DB-001): the connection, the lock that keeps
+//! one instance active (ARC-003), the schema and its migrations (DB-002,
+//! DB-003) and the retention job (DB-005).
 
 use std::time::Duration;
 
@@ -11,9 +12,18 @@ use sea_orm::{
         postgres::{PgConnectOptions, PgPoolOptions},
     },
 };
+use sea_orm_migration::MigratorTrait;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::DatabaseSettings;
+
+// The data model is defined ahead of the issues that use it.
+#[allow(dead_code)]
+pub mod entity;
+pub mod migration;
+pub mod retention;
+#[cfg(test)]
+pub mod testing;
 
 const APPLICATION_NAME: &str = "ecnanib";
 
@@ -26,20 +36,39 @@ const LOCK_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const LOCK_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub async fn connect(settings: &DatabaseSettings) -> anyhow::Result<DatabaseConnection> {
+    connect_with(connect_options(settings), settings).await
+}
+
+fn connect_options(settings: &DatabaseSettings) -> PgConnectOptions {
     // The connection is built from separate settings, not from a URL: the
     // driver quotes a URL it cannot parse in its error, password included.
     // The driver's PG* defaults (host, port, user, password, database, TLS
     // mode, application name) are all replaced here. The PG* variables it
     // would apply regardless stop the application at start-up
     // (`config::check_environment`).
-    let options = PgConnectOptions::new_without_pgpass()
+    PgConnectOptions::new_without_pgpass()
         .host(&settings.host)
         .port(settings.port)
         .database(&settings.name)
         .username(&settings.user)
         .password(settings.password.expose())
         .ssl_mode(settings.ssl_mode)
-        .application_name(APPLICATION_NAME);
+        .application_name(APPLICATION_NAME)
+        .options([
+            // Times are stored as instants, which no time zone changes. This
+            // makes the dates and hours that SQL derives from them UTC as
+            // well, whatever the server's own time zone is (DB-006).
+            ("TimeZone", "UTC"),
+            // A notice tells what a statement skipped, such as a table that
+            // already exists. The driver would log each one.
+            ("client_min_messages", "warning"),
+        ])
+}
+
+async fn connect_with(
+    options: PgConnectOptions,
+    settings: &DatabaseSettings,
+) -> anyhow::Result<DatabaseConnection> {
     let pool = PgPoolOptions::new()
         .acquire_timeout(settings.connect_timeout)
         .connect_with(options)
@@ -55,6 +84,32 @@ pub async fn connect(settings: &DatabaseSettings) -> anyhow::Result<DatabaseConn
             )
         })?;
     Ok(SqlxPostgresConnector::from_sqlx_postgres_pool(pool))
+}
+
+/// Applies the pending migrations (DB-003). On an error the caller must not
+/// start serving.
+///
+/// PostgreSQL applies each migration in one transaction, so a migration that
+/// fails leaves nothing behind. A database that holds a migration this build
+/// does not know was migrated by a newer build, and is refused.
+pub async fn migrate(db: &DatabaseConnection) -> anyhow::Result<()> {
+    migrate_with::<migration::Migrator>(db).await
+}
+
+async fn migrate_with<M: MigratorTrait>(db: &DatabaseConnection) -> anyhow::Result<()> {
+    let failed = |error| anyhow!("database migration failed: {error}");
+    // Only looked up: a start on a current database changes nothing in it.
+    let pending = M::get_pending_migrations_read_only(db)
+        .await
+        .map_err(failed)?;
+    if pending.is_empty() {
+        tracing::info!("database schema is up to date");
+        return Ok(());
+    }
+    // The migrator logs each migration as it applies it.
+    M::up(db, None).await.map_err(failed)?;
+    tracing::info!(applied = pending.len(), "database schema migrated");
+    Ok(())
 }
 
 /// The session that holds the instance lock. PostgreSQL releases the lock
@@ -122,24 +177,183 @@ impl InstanceLock {
 
 #[cfg(test)]
 mod tests {
+    use sea_orm_migration::{
+        MigrationName, MigrationTrait, SchemaManager, schema::big_pk_auto, sea_orm::DbErr,
+        sea_query::Table,
+    };
+
     use super::*;
     use crate::config::Settings;
 
     // These tests need the database of `config.toml`, with no
     // instance running on it: `cargo test -- --ignored`
 
-    /// The tests share one lock, so they take turns.
-    static DATABASE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     async fn database() -> DatabaseConnection {
         let settings = Settings::load("config.toml".as_ref()).unwrap();
         connect(&settings.database).await.unwrap()
     }
 
+    /// A migration that creates a table and then fails.
+    struct Broken;
+
+    impl MigrationName for Broken {
+        fn name(&self) -> &str {
+            "m29990101_000001_broken"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MigrationTrait for Broken {
+        async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            let table = Table::create()
+                .table("half_done")
+                .col(big_pk_auto("id"))
+                .take();
+            manager.create_table(table).await?;
+            Err(DbErr::Migration("deliberately broken".to_owned()))
+        }
+    }
+
+    /// The real migrations, followed by one that fails.
+    struct BrokenMigrator;
+
+    impl MigratorTrait for BrokenMigrator {
+        fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+            let mut migrations = migration::Migrator::migrations();
+            migrations.push(Box::new(Broken));
+            migrations
+        }
+    }
+
+    /// A migration of a later build.
+    struct Later;
+
+    impl MigrationName for Later {
+        fn name(&self) -> &str {
+            "m29990101_000002_later"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MigrationTrait for Later {
+        async fn up(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
+            Ok(())
+        }
+    }
+
+    struct LaterMigrator;
+
+    impl MigratorTrait for LaterMigrator {
+        fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+            let mut migrations = migration::Migrator::migrations();
+            migrations.push(Box::new(Later));
+            migrations
+        }
+    }
+
+    async fn applied(db: &DatabaseConnection) -> Vec<String> {
+        testing::lines(db, "SELECT version::text FROM seaql_migrations ORDER BY 1").await
+    }
+
+    /// DB-003: an empty database gets the whole schema with no manual step,
+    /// and a start on a current database changes nothing.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn pending_migrations_are_applied_once() {
+        let _turn = testing::TURN.lock().await;
+        let db = testing::empty_schema(testing::SCHEMA).await;
+
+        migrate(&db).await.unwrap();
+        assert_eq!(
+            testing::tables(&db).await,
+            [
+                "agents",
+                "ai_call_summaries",
+                "ai_call_tokens",
+                "ai_calls",
+                "audit_events",
+                "credentials",
+                "decisions",
+                "experience_scores",
+                "lessons",
+                "model_prices",
+                "notifications",
+                "order_fills",
+                "orders",
+                "prompt_versions",
+                "provider_models",
+                "provider_outputs",
+                "role_assignments",
+                "snapshots",
+                "trades",
+                "users",
+            ]
+        );
+        let names: Vec<String> = migration::Migrator::migrations()
+            .iter()
+            .map(|migration| migration.name().to_owned())
+            .collect();
+        assert_eq!(applied(&db).await, names);
+
+        migrate(&db).await.unwrap();
+        assert_eq!(applied(&db).await, names);
+    }
+
+    /// DB-003: a migration that fails is reported and leaves nothing behind,
+    /// so the next start can try again.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_failed_migration_is_reported_and_leaves_nothing_behind() {
+        let _turn = testing::TURN.lock().await;
+        let db = testing::empty_schema(testing::SCHEMA).await;
+
+        let error = migrate_with::<BrokenMigrator>(&db)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("database migration failed") && error.contains("deliberately broken"),
+            "{error}"
+        );
+
+        // The migrations before it were applied. Its own table is gone, and
+        // it is not recorded as applied.
+        let tables = testing::tables(&db).await;
+        assert!(tables.contains(&"users".to_owned()), "{tables:?}");
+        assert!(!tables.contains(&"half_done".to_owned()), "{tables:?}");
+        assert!(!applied(&db).await.contains(&Broken.name().to_owned()));
+
+        migrate(&db).await.unwrap();
+    }
+
+    /// A database that a later build has migrated is not served by this one.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_database_of_a_later_build_is_refused() {
+        let _turn = testing::TURN.lock().await;
+        let db = testing::empty_schema(testing::SCHEMA).await;
+        migrate_with::<LaterMigrator>(&db).await.unwrap();
+
+        let error = migrate(&db).await.unwrap_err().to_string();
+        assert!(
+            error.starts_with("database migration failed") && error.contains(Later.name()),
+            "{error}"
+        );
+    }
+
+    /// DB-006: what SQL derives from a time is in UTC.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn sessions_work_in_utc() {
+        let _turn = testing::TURN.lock().await;
+        let db = database().await;
+        assert_eq!(testing::lines(&db, "SHOW TimeZone").await, ["UTC"]);
+    }
+
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
     async fn instance_lock_admits_one_holder() {
-        let _turn = DATABASE.lock().await;
+        let _turn = testing::TURN.lock().await;
         let first = database().await;
         let second = database().await;
 
@@ -159,7 +373,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
     async fn a_lost_lock_session_requests_shutdown() {
-        let _turn = DATABASE.lock().await;
+        let _turn = testing::TURN.lock().await;
         let db = database().await;
         let mut lock = acquire_instance_lock(&db)
             .await

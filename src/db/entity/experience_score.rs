@@ -1,0 +1,74 @@
+//! Experience score: the stance of one provider in one cycle, and its score
+//! once the evaluation horizon has passed (DXP-001, DXP-002).
+//!
+//! It also records, for the life of the decision record, which model and
+//! which prompt version held the role (PRM-006).
+
+use sea_orm::entity::prelude::*;
+
+use crate::{
+    exchange::MarketType,
+    provider::{ProviderId, Role},
+    scheduler::Timeframe,
+};
+
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[sea_orm(table_name = "experience_scores")]
+pub struct Model {
+    #[sea_orm(primary_key)]
+    pub id: i64,
+    pub user_id: i64,
+    pub agent_id: i64,
+    #[sea_orm(unique_key = "decision_role")]
+    pub decision_id: i64,
+    #[sea_orm(unique_key = "decision_role")]
+    pub role: Role,
+    pub provider: ProviderId,
+    pub provider_model_id: i64,
+    pub prompt_version_id: i64,
+    /// Paper and Live experience stay apart (DXP-008).
+    pub mode: super::agent::Mode,
+    pub market_type: MarketType,
+    pub timeframe: Timeframe,
+    pub pair: String,
+    /// Null if the provider gave no valid output.
+    pub stance: Option<Stance>,
+    /// From 0 to 1.
+    pub confidence: Option<Decimal>,
+    /// Null until the stance is scored.
+    pub outcome: Option<Outcome>,
+    /// The version of the scoring rule that gave `outcome`.
+    pub rule_version: Option<i32>,
+    pub scored_at: Option<DateTimeUtc>,
+    #[sea_orm(belongs_to, from = "user_id", to = "id", on_delete = "Cascade")]
+    pub user: BelongsTo<super::user::Entity>,
+    #[sea_orm(belongs_to, from = "agent_id", to = "id")]
+    pub agent: BelongsTo<super::agent::Entity>,
+    #[sea_orm(belongs_to, from = "decision_id", to = "id")]
+    pub decision: BelongsTo<super::decision::Entity>,
+    #[sea_orm(belongs_to, from = "provider_model_id", to = "id")]
+    pub provider_model: BelongsTo<super::provider_model::Entity>,
+    #[sea_orm(belongs_to, from = "prompt_version_id", to = "id")]
+    pub prompt_version: BelongsTo<super::prompt_version::Entity>,
+}
+
+impl ActiveModelBehavior for ActiveModel {}
+
+/// DEC-005.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
+#[sea_orm(rs_type = "String", db_type = "Text", rename_all = "snake_case")]
+pub enum Stance {
+    Bullish,
+    Bearish,
+    Neutral,
+}
+
+/// DXP-002.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
+#[sea_orm(rs_type = "String", db_type = "Text", rename_all = "snake_case")]
+pub enum Outcome {
+    Correct,
+    Incorrect,
+    Neutral,
+}
