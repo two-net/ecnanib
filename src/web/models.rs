@@ -23,7 +23,7 @@ use sea_orm::{DbErr, EntityTrait, QueryOrder, prelude::Decimal};
 use serde::Deserialize;
 
 use super::{
-    page,
+    minute, page,
     session::{Administrator, CurrentUser},
 };
 use crate::{
@@ -185,10 +185,6 @@ fn grouped(count: i64) -> String {
 
 fn day(at: DateTime<Utc>) -> String {
     at.format("%Y-%m-%d").to_string()
-}
-
-fn minute(at: DateTime<Utc>) -> String {
-    at.format("%Y-%m-%d %H:%M UTC").to_string()
 }
 
 /// The form of a price. What is missing is refused by the rules, with the

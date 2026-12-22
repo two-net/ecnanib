@@ -25,6 +25,7 @@ mod db;
 mod exchange;
 mod logging;
 mod notifications;
+mod prompts;
 mod provider;
 mod scheduler;
 #[cfg(test)]
@@ -133,6 +134,12 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
     credentials::apply_master_key(&state, Utc::now())
         .await
         .map_err(|error| anyhow!("cannot use the stored credentials: {error}"))?;
+
+    // Before anything is served: every market type, timeframe and role has a
+    // prompt, so that no agent decides without one (PRM-001).
+    prompts::apply_builtin(&state.db, Utc::now())
+        .await
+        .map_err(|error| anyhow!("cannot store the built-in prompts: {error}"))?;
 
     let address = state.settings.server.listen;
     let listener = TcpListener::bind(address)

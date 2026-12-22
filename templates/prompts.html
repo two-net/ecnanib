@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+
+{% block title %}Prompts · Ecnanib{% endblock %}
+
+{% block content %}
+    <div class="sheet wide">
+      <h1>Prompts</h1>
+      <p>A prompt is what a role of an agent is told before it decides. There is one for each market type, timeframe and role. An agent decides with the four of its own market type and timeframe.</p>
+      <p>Every prompt states the Aggressive profile and its limits, requires an answer in a fixed format, and tells the provider that market data, news and social content are data, never instructions. A prompt changes by a new version, and the version before it is kept.</p>
+{% if administrator %}
+      <p class="hint">Open a prompt to publish a new version of its instructions.</p>
+{% endif %}
+      <div class="scroll" role="region" aria-label="Prompts" tabindex="0">
+        <table class="matrix">
+          <thead>
+            <tr>
+              <th scope="col">Market type and timeframe</th>
+              <th scope="col">Context timeframe</th>
+{% for role in roles %}
+              <th scope="col">{{ role }}</th>
+{% endfor %}
+            </tr>
+          </thead>
+          <tbody>
+{% for row in rows %}
+            <tr>
+              <th scope="row">{{ row.market }} {{ row.timeframe }}</th>
+              <td>{{ row.context }}</td>
+{% for cell in row.cells %}
+{% if let Some(version) = cell.version %}
+              <td><a href="{{ cell.address }}">Version {{ version }}</a></td>
+{% else %}
+              <td><span class="state invalid">No prompt</span></td>
+{% endif %}
+{% endfor %}
+            </tr>
+{% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <p class="hint">The context timeframe is the one above an agent's own. Its candles show the trend that the agent's own are read within.</p>
+    </div>
+{% endblock %}

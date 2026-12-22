@@ -22,11 +22,11 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, prelude::Decimal};
 use serde::Deserialize;
 
-use super::{page, session::CurrentUser};
+use super::{minute, page, session::CurrentUser};
 use crate::{
     AppState,
     agents::{
@@ -72,7 +72,7 @@ pub fn routes() -> Router<AppState> {
 
 /// The agent that the address of a request names. An address that holds no
 /// number names none, and does not exist.
-struct Named(i64);
+pub(super) struct Named(pub(super) i64);
 
 impl<S: Send + Sync> FromRequestParts<S> for Named {
     type Rejection = StatusCode;
@@ -338,10 +338,6 @@ fn done(id: i64, word: &str) -> Response {
     Redirect::to(&format!("/agents/{id}?done={word}")).into_response()
 }
 
-fn minute(at: DateTime<Utc>) -> String {
-    at.format("%Y-%m-%d %H:%M UTC").to_string()
-}
-
 /// What to tell the user about an action that was not carried out. An error
 /// that is not the user's to mend is logged and answered as it is.
 fn refused(error: agents::Error) -> Result<(StatusCode, Refusal), Response> {
@@ -379,7 +375,7 @@ fn or_failed(built: Result<Response, DbErr>) -> Response {
 }
 
 /// The agent `id` of `current`, if they have it.
-async fn owned(
+pub(super) async fn owned(
     state: &AppState,
     current: &CurrentUser,
     id: i64,

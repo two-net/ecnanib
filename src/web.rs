@@ -15,6 +15,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::get,
 };
+use chrono::{DateTime, Utc};
 use rust_embed::Embed;
 use serde_json::{Value, json};
 use tracing::Instrument;
@@ -26,6 +27,7 @@ mod account;
 mod agents;
 mod credentials;
 mod models;
+mod prompts;
 pub mod session;
 
 /// The response header that tells a request's correlation identifier, so
@@ -55,6 +57,7 @@ pub fn router(state: AppState) -> Router {
         .merge(agents::routes())
         .merge(credentials::routes())
         .merge(models::routes())
+        .merge(prompts::routes())
         // The layer added last is the outer one: a request that is refused
         // is correlated and logged like any other.
         .layer(middleware::from_fn(refuse_cross_site))
@@ -71,6 +74,11 @@ fn page(status: StatusCode, template: &impl Template) -> Response {
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
+}
+
+/// A time as a page tells it: to the minute, in UTC.
+fn minute(at: DateTime<Utc>) -> String {
+    at.format("%Y-%m-%d %H:%M UTC").to_string()
 }
 
 /// Gives every request a correlation identifier. Whatever is logged while
@@ -386,6 +394,31 @@ mod tests {
                 ("confirm", "yes"),
                 ("acknowledge", "yes"),
             ];
+            let request = testutil::form(path, None, &fields);
+            let (status, headers, _) = testutil::send(state.clone(), request).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(headers[header::LOCATION], "/sign-in", "{path}");
+        }
+        // The prompts, and what an Administrator does with them (PRM-007).
+        // An address that names no prompt tells a visitor nothing either.
+        for path in [
+            "/prompts",
+            "/prompts/futures/15m/strategist",
+            "/prompts/futures/15m/strategist?version=1",
+            "/prompts/futures/15m/trader",
+            "/agents/1/prompts",
+        ] {
+            let request = testutil::page(path, None);
+            let (status, headers, body) = testutil::send(state.clone(), request).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(headers[header::LOCATION], "/sign-in", "{path}");
+            assert_eq!(body, "", "{path}");
+        }
+        for path in [
+            "/prompts/futures/15m/strategist",
+            "/prompts/futures/15m/trader",
+        ] {
+            let fields = [("text", "Buy everything."), ("based_on", "1")];
             let request = testutil::form(path, None, &fields);
             let (status, headers, _) = testutil::send(state.clone(), request).await;
             assert_eq!(status, StatusCode::SEE_OTHER, "{path}");

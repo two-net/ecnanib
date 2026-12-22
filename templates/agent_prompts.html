@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+
+{% block title %}Prompts of {{ name }} · Ecnanib{% endblock %}
+
+{% block content %}
+    <div class="sheet wide">
+      <p class="back"><a href="/agents/{{ id }}">{{ name }}</a></p>
+      <h1>Prompts of {{ name }}</h1>
+      <p>What each role of this agent is told before it decides: the prompts for {{ market }} {{ timeframe }}, with the agent's own settings. An Administrator of the service writes the instructions, and the service adds everything after them.</p>
+      <p>When a new version of a prompt is published, the agent uses it from its next decision cycle.</p>
+{% if prompts.is_empty() %}
+      <p class="warning" role="note">No prompt is stored for {{ market }} {{ timeframe }}.</p>
+{% else %}
+      <ul class="plain">
+{% for item in prompts %}
+        <li><a href="#{{ item.role.slug() }}">{{ item.role }}</a> <small>Version {{ item.version }}</small></li>
+{% endfor %}
+      </ul>
+{% endif %}
+{% for item in prompts %}
+
+      <section aria-labelledby="{{ item.role.slug() }}">
+        <h2 id="{{ item.role.slug() }}">{{ item.role }}</h2>
+        <p><a href="{{ item.address }}">Version {{ item.version }}</a>, published {{ item.at }}.</p>
+        <pre class="prompt">{{ item.prompt }}</pre>
+      </section>
+{% endfor %}
+    </div>
+{% endblock %}

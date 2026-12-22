@@ -67,7 +67,13 @@ impl Role {
         Self::RiskReviewer,
     ];
 
-    /// The role as the database, the configuration file and a form write it.
+    /// The role that `slug` names, if it names one.
+    pub fn named(slug: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|role| role.slug() == slug)
+    }
+
+    /// The role as the database, the configuration file, a form and the
+    /// address of a page write it.
     pub fn slug(self) -> &'static str {
         match self {
             Self::MarketAnalyst => "market_analyst",
@@ -315,7 +321,27 @@ pub mod fake {
 
 #[cfg(test)]
 mod tests {
+    use sea_orm::{ActiveEnum, Iterable};
+
     use super::*;
+
+    /// A role has one name in the database, in the configuration file and in
+    /// the address of a page.
+    #[test]
+    fn a_role_is_written_one_way() {
+        assert_eq!(Role::iter().collect::<Vec<_>>(), Role::ALL);
+        for role in Role::ALL {
+            assert_eq!(role.to_value(), role.slug());
+            assert_eq!(Role::named(role.slug()), Some(role));
+        }
+        for unknown in ["", "Strategist", "strategist ", "trader", "1"] {
+            assert_eq!(Role::named(unknown), None, "{unknown}");
+        }
+        assert_eq!(
+            Role::SentimentNewsAnalyst.to_string(),
+            "Sentiment & News Analyst"
+        );
+    }
 
     #[test]
     fn statuses_map_onto_the_contract() {

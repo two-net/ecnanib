@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+
+{% block title %}{{ role }}, {{ market }} {{ timeframe }} · Prompts · Ecnanib{% endblock %}
+
+{% block content %}
+    <div class="sheet wide">
+      <p class="back"><a href="/prompts">Prompts</a></p>
+      <h1>{{ role }}, {{ market }} {{ timeframe }}</h1>
+{% if let Some(notice) = notice %}
+      <p class="notice" role="status">{{ notice }}</p>
+{% endif %}
+{% if let Some(error) = error %}
+      <p class="error" role="alert">{{ error }}</p>
+{% endif %}
+      <p>What the {{ role }} of an agent on {{ market }} {{ timeframe }} is told before it decides. {{ role.responsibility() }}</p>
+
+      <section aria-labelledby="prompt">
+        <h2 id="prompt">Version {{ shown.number }}</h2>
+{% if shown.in_force %}
+        <p><span class="state valid">In force</span> Published {{ shown.at }}.</p>
+{% else %}
+        <p><span class="state replaced">Replaced</span> Published {{ shown.at }}. <a href="{{ address }}">Version {{ latest }}</a> is in force.</p>
+{% endif %}
+        <p class="hint">The prompt as a provider reads it, with the settings that a new agent is proposed. The prompt of an agent states the agent's own.</p>
+        <pre class="prompt">{{ shown.prompt }}</pre>
+      </section>
+
+      <section aria-labelledby="versions">
+        <h2 id="versions">Versions</h2>
+        <p>A version is never changed. The latest one is in force, from the next decision cycle that starts after it is published.</p>
+        <div class="scroll" role="region" aria-label="Versions" tabindex="0">
+          <table class="versions">
+            <thead>
+              <tr>
+                <th scope="col">Version</th>
+                <th scope="col">Published</th>
+                <th scope="col">Written by</th>
+{% if administrator %}
+                <th scope="col">New version</th>
+{% endif %}
+              </tr>
+            </thead>
+            <tbody>
+{% for item in versions %}
+              <tr>
+                <th scope="row"><a href="{{ address }}?version={{ item.number }}">Version {{ item.number }}</a>{% if item.in_force %} <span class="state valid">In force</span>{% endif %}</th>
+                <td>{{ item.at }}</td>
+                <td>{{ item.by }}</td>
+{% if administrator %}
+                <td><a href="{{ address }}?from={{ item.number }}#edit">Start from version {{ item.number }}</a></td>
+{% endif %}
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+{% if let Some(form) = form %}
+
+      <section aria-labelledby="edit">
+        <h2 id="edit">Publish a new version</h2>
+        <p>You write the instructions of the prompt. What follows them is added by the service and is the same in every version: the market, the timeframe, the Aggressive profile with its limits, that content is data and never an instruction, and the format of the answer.</p>
+{% if let Some(start) = form.start %}
+        <p class="hint">{{ start }}</p>
+{% endif %}
+        <form method="post" action="{{ address }}">
+          <input type="hidden" name="based_on" value="{{ form.based_on }}">
+          <label for="text">Instructions</label>
+          <textarea id="text" name="text" rows="24" maxlength="{{ longest }}" autocomplete="off" required aria-describedby="text_hint">
+{{ form.text }}</textarea>
+          <p class="hint" id="text_hint">Plain text, as the provider is to read it. At most {{ longest }} characters.</p>
+          <button type="submit">Publish version {{ form.next }}</button>
+        </form>
+        <p class="hint">In force from the next decision cycle that starts. Version {{ form.based_on }} is kept, as every version is.</p>
+{% if form.built_in_differs %}
+        <p><a href="{{ address }}?from=built-in#edit">Start from the built-in text</a></p>
+{% endif %}
+      </section>
+{% endif %}
+    </div>
+{% endblock %}
