@@ -30,3 +30,15 @@ h1 {
   font-size: 1.125rem;
   opacity: 0.7;
 }
+
+.service {
+  max-width: 34rem;
+  margin: 2.5rem auto 0;
+  padding: 0;
+  list-style: none;
+  text-align: start;
+}
+
+.service li + li {
+  margin-top: 1rem;
+}

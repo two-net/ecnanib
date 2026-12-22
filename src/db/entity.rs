@@ -49,7 +49,30 @@ mod tests {
     use super::*;
     use crate::db::testing::{self, lines};
 
-    // These tests need the database of `config.toml`:
+    /// The tables that the foreign keys of `entity` refer to.
+    fn refers_to<E: EntityTrait>(entity: E) -> Vec<String> {
+        let table = Schema::new(DbBackend::Postgres).create_table_from_entity(entity);
+        let keys = table.get_foreign_key_create_stmts().iter();
+        keys.map(|key| {
+            let to = key.get_foreign_key().get_ref_table();
+            to.expect("a key refers to a table")
+                .sea_orm_table()
+                .to_string()
+        })
+        .collect()
+    }
+
+    /// SVC-003: the service is organized around individual accounts only. A
+    /// user refers to no other table, so nothing stands above an account.
+    #[test]
+    fn an_account_belongs_to_nothing() {
+        let none: [&str; 0] = [];
+        assert_eq!(refers_to(user::Entity), none);
+        // The check does see a key where there is one.
+        assert_eq!(refers_to(agent::Entity), ["users"]);
+    }
+
+    // The tests below need the database of `config.toml`:
     // `cargo test -- --ignored`
 
     /// One line for each column: table, name, type, and whether it may be

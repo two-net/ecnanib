@@ -138,7 +138,9 @@ min_reward_to_risk = { default = 1.2, min = 1.0 }
 # Minimum Strategist confidence to act, from 0 to 1.
 min_confidence = { default = 0.55, min = 0.50 }
 
-# Fair-use limits for each user.
+# Fair-use limits for each user. They protect the service and are the same
+# for every account: nothing raises them for one user. The home page shows
+# them.
 [limits]
 agents_per_user = 10
 running_agents_per_user = 5

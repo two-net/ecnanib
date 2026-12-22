@@ -6,6 +6,22 @@ Ecnanib is one application. The same binary serves the web interface, runs the
 agents and schedules their decision cycles. Its only backing service is one
 PostgreSQL database.
 
+## Service model
+
+Ecnanib is a hosted service. The operator runs this application, and users
+reach it with a browser. There is no client, extension or app to install.
+
+- **Free.** The service has no payment, plan or billing function. Users pay
+  their AI providers and Binance themselves, through the keys they supply.
+  The operator's `catalog_api_key` only lists models.
+- **Individual accounts.** An account is one person. What a user owns
+  belongs to their account, and nothing stands above an account: no tenant,
+  organization or team.
+- **Fair use.** `[limits]` sets how many agents an account may have, and how
+  many of them may run at a time. The two values are the same for every
+  account, Administrators included, and nothing raises them for one account.
+  Set them by what the host can carry. The home page shows them.
+
 ## Run it
 
 You need Rust 1.94.1 or later and a PostgreSQL database.

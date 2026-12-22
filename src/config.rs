@@ -357,6 +357,9 @@ pub struct AtLeast<T> {
 }
 
 /// Fair-use limits for each user (AGT-011).
+///
+/// They protect the service and are the same for every account: there is one
+/// pair of values, and nothing about a user changes them (SVC-004).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LimitSettings {
@@ -1349,6 +1352,23 @@ mod tests {
             "running_agents_per_user = 10",
         );
         Settings::parse(&text).unwrap();
+    }
+
+    /// SVC-004: the file has one pair of limits. It can hold no other limit,
+    /// for a kind of user or for a plan.
+    #[test]
+    fn fair_use_limits_are_the_same_for_every_user() {
+        let error = error_after(
+            "agents_per_user = 10",
+            "agents_per_user = 10\nagents_per_supporter = 4242",
+        );
+        assert_names(&error, "limits.agents_per_supporter", "4242");
+
+        let error = error_after(
+            "[retention]",
+            "[limits.supporter]\nagents_per_user = 4242\n\n[retention]",
+        );
+        assert_names(&error, "limits.supporter", "4242");
     }
 
     #[test]
