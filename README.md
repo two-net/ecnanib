@@ -236,6 +236,60 @@ without an actor: the service pauses it, whoever asked.
 In code, `catalog::prices_in_force` gives the prices of every model at a time,
 and `Prices::is_priced` tells whether the cost of a call can be computed.
 
+## Agents
+
+An agent trades one pair on one market, and decides at the close of every
+candle of its timeframe. A user creates, edits, duplicates, starts, pauses,
+resumes, stops and archives their agents on the Agents page.
+
+- **Settings.** A name, the market (Spot or Futures), one pair, a timeframe
+  (15m, 1H, 4H or 1D), the allocated capital, the risk settings, an optional
+  daily and monthly AI budget, and a model of the catalog for each of the four
+  roles. A new agent is proposed the defaults of `[risk]`, and a value is
+  taken anywhere within its limits. The pair is written as Binance writes it,
+  such as `BTCUSDT`, and is checked for its shape only.
+- **Five states.** Draft, Running, Paused, Stopped or Error. Start leads from
+  Draft, Stopped and Error to Running, pause from Running to Paused, resume
+  from Paused to Running, and stop from Running, Paused and Error to Stopped.
+  Every other action is refused. Each change of state is written to the audit
+  trail with its time, its cause and its actor, whether the user or the
+  service made it, and the page of the agent shows them as its history.
+- **Starts only when it can run.** An agent starts, and resumes, only if each
+  role has a model that its provider still lists, a valid key is stored for
+  the provider of every role, and its settings are within the limits as they
+  are now. A Live agent also needs a valid Binance key that may trade on its
+  market. The page of an agent lists everything that stands in its way.
+- **Paper first.** A new agent, and a copy of one, trades on paper. Switching
+  it to Live takes an explicit confirmation on a page of its own, which shows
+  the risk disclosure. Before a user's first Live activation it also takes
+  their acknowledgement of the disclosure, which is recorded with its time.
+  Paper and Live are told apart by a word and by a color wherever an agent is
+  shown.
+- **Fixed while it trades.** The market, the pair, the timeframe and the mode
+  change only while the agent is a draft or stopped and holds no position. The
+  allocated capital changes only while it holds no position. The rest changes
+  at any time, but a change must put nothing in the way of an agent that runs.
+- **One pair, one Live agent.** A user has one Binance key. Two of their Live
+  agents do not trade the same pair on the same market: the second does not
+  start while the first runs, is paused, is in error or holds a position.
+- **Stop all.** One action stops every agent that runs, is paused or is in
+  error. A position stays open, under the protective orders it has at the
+  exchange.
+- **Archived.** An agent is archived while it is a draft or stopped and holds
+  no position. It keeps its records, takes no further action and cannot be
+  brought back, but it can be duplicated.
+- **Limits.** `limits.agents_per_user` is the number of agents an account may
+  have, archived ones not counted, and `limits.running_agents_per_user` the
+  number that may run at the same time.
+
+An agent holds a position while a trade of it is open. Closing a position
+from the interface comes with order placement, and so does the limit that
+keeps every order within the allocated capital.
+
+In code, `agents::blockers` tells what stands in the way of an agent running,
+`agents::act` takes it from one state to another, and every change of state
+goes through one function that records it.
+
 ## Logging
 
 The service logs with `tracing`. `[logging]` in the configuration file sets
@@ -331,13 +385,14 @@ service's own schema alone, but no instance may be running on the database.
 | `src/web/account.rs` | Sign-up, sign-in, password reset and account settings pages |
 | `src/web/credentials.rs` | The Credentials page |
 | `src/web/models.rs` | The Models page, with the Administrator's synchronization and prices |
+| `src/web/agents.rs` | The agent pages: the dashboard, the editor, the page of an agent and the switch to Live |
 | `src/accounts.rs`, `src/accounts/` | Account rules: registration, sessions, recovery, lockout, roles and deletion |
 | `src/credentials.rs`, `src/credentials/` | Credential rules: validation, encryption, masking, the agents that depend on a key, and the change of the master key |
 | `src/catalog.rs` | Catalog rules: synchronization with the providers, prices, and the agents that use a model that goes |
 | `src/audit.rs` | The audit trail: who did what, and when |
 | `src/notifications.rs` | What the service tells a user in the interface |
 | `src/scheduler.rs` | The candle clock that starts decision cycles |
-| `src/agents.rs` | Where agents run at each candle close, and how a running agent is paused |
+| `src/agents.rs`, `src/agents/` | Agent rules: settings and their limits, the five states and what changes them, what an agent needs to run, Live activation, and where agents run at each candle close |
 | `src/exchange.rs`, `src/exchange/` | Exchange contract and the Binance adapter |
 | `src/provider.rs`, `src/provider/` | AI provider contract and the Claude, Gemini, GPT and Grok adapters |
 | `templates/`, `static/` | Pages and assets, compiled into the binary |

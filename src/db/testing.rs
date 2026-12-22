@@ -105,10 +105,9 @@ pub struct Seed {
     pub catalog_sync: catalog_sync::Model,
 }
 
-/// Stores one row of every table: a user named `name`, everything a user can
-/// own, and the catalog rows those refer to. Every time in them is `at`.
-pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> Seed {
-    let user = user::ActiveModel {
+/// Stores a user named `name` who owns nothing yet. Every time in it is `at`.
+pub async fn account(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> user::Model {
+    user::ActiveModel {
         email: Set(format!("{name}@example.com")),
         password_hash: Set("$argon2id$not-a-real-hash".to_owned()),
         role: Set(user::Role::User),
@@ -126,7 +125,13 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
     }
     .insert(db)
     .await
-    .unwrap();
+    .unwrap()
+}
+
+/// Stores one row of every table: a user named `name`, everything a user can
+/// own, and the catalog rows those refer to. Every time in them is `at`.
+pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> Seed {
+    let user = account(db, name, at).await;
 
     let session = session::ActiveModel {
         user_id: Set(user.id),
@@ -220,6 +225,7 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         daily_ai_budget: Set(Some(decimal("3.50"))),
         monthly_ai_budget: Set(None),
         state: Set(agent::State::Draft),
+        archived_at: Set(None),
         created_at: Set(at),
         updated_at: Set(at),
         ..Default::default()

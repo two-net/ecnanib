@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+
+{% block title %}Agents · Ecnanib{% endblock %}
+
+{% block content %}
+    <div class="sheet wide">
+      <h1>Agents</h1>
+{% if let Some(notice) = notice %}
+      <p class="notice" role="status">{{ notice }}</p>
+{% endif %}
+{% if let Some(error) = error %}
+      <p class="error" role="alert">{{ error }}</p>
+{% endif %}
+      <p>An agent trades one pair on one market, and decides at the close of every candle of its timeframe. A new agent trades on paper. It trades with real funds only after you switch it to Live.</p>
+      <dl>
+        <dt>Agents</dt>
+        <dd>{{ in_use.0 }} of {{ in_use.1 }}</dd>
+        <dt>Running</dt>
+        <dd>{{ running.0 }} of {{ running.1 }}</dd>
+      </dl>
+      <div class="actions">
+{% if in_use.0 < in_use.1 as usize %}
+        <a class="button" href="/agents/new">New agent</a>
+{% endif %}
+{% if any_to_stop %}
+        <form method="post" action="/agents/stop-all">
+          <button type="submit" class="destructive">Stop all agents</button>
+        </form>
+{% endif %}
+      </div>
+{% if in_use.0 >= in_use.1 as usize %}
+      <p class="hint">Your account has as many agents as it may. Archive one to make room for another.</p>
+{% endif %}
+{% if any_to_stop %}
+      <p class="hint">Stops every agent that runs, is paused or is in error. A position that is open stays open, under the protective orders it has at the exchange.</p>
+{% endif %}
+{% if agents.is_empty() %}
+      <p>You have no agent yet.</p>
+{% else %}
+      <div class="scroll" role="region" aria-label="Your agents" tabindex="0">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Agent</th>
+              <th scope="col">Mode</th>
+              <th scope="col">State</th>
+              <th scope="col">Market</th>
+              <th scope="col">Pair</th>
+              <th scope="col">Timeframe</th>
+              <th scope="col">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+{% for agent in agents %}
+            <tr>
+              <th scope="row"><a href="/agents/{{ agent.id }}">{{ agent.name }}</a></th>
+              <td><span class="mode {{ agent.mode.slug() }}">{{ agent.mode }}</span></td>
+              <td><span class="state {{ agent.state.slug() }}">{{ agent.state }}</span></td>
+              <td>{{ agent.market }}</td>
+              <td translate="no">{{ agent.pair }}</td>
+              <td>{{ agent.timeframe }}</td>
+              <td>
+                <div class="actions inline">
+{% for action in agent.actions %}
+                  <form method="post" action="/agents/{{ agent.id }}/{{ action.slug() }}">
+                    <button type="submit" class="small">{{ action }}</button>
+                  </form>
+{% endfor %}
+                </div>
+              </td>
+            </tr>
+{% endfor %}
+          </tbody>
+        </table>
+      </div>
+{% endif %}
+{% if !archived.is_empty() %}
+
+      <section aria-labelledby="archived">
+        <h2 id="archived">Archived</h2>
+        <p>An archived agent keeps its records and takes no further action. It does not count against the number of agents your account may have.</p>
+        <ul class="plain">
+{% for agent in archived %}
+          <li><a href="/agents/{{ agent.id }}">{{ agent.name }}</a> <span class="mode {{ agent.mode.slug() }}">{{ agent.mode }}</span> {{ agent.market }} <span translate="no">{{ agent.pair }}</span> {{ agent.timeframe }}</li>
+{% endfor %}
+        </ul>
+      </section>
+{% endif %}
+    </div>
+{% endblock %}

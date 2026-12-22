@@ -28,9 +28,9 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    AppState, audit,
+    AppState, agents, audit,
     config::{self, AdministratorSettings, Secret},
-    db::entity::{Owned, agent, credential, session, user},
+    db::entity::{Owned, credential, session, user},
 };
 
 pub mod password;
@@ -414,14 +414,8 @@ pub async fn delete(
         .lock_exclusive()
         .one(&transaction)
         .await?;
-    let agents = agent::Entity::update_many()
-        .col_expr(agent::Column::State, Expr::value(agent::State::Stopped))
-        .col_expr(agent::Column::UpdatedAt, Expr::value(now))
-        .filter(agent::Entity::OWNER.eq(user.id))
-        .filter(agent::Column::State.ne(agent::State::Stopped))
-        .exec(&transaction)
-        .await?
-        .rows_affected;
+    // Each stop is a change of state, recorded as one (AGT-004).
+    let agents = agents::stop_for_deletion(&transaction, user.id, Some(user.id), now).await?;
     let credentials = credential::Entity::delete_many()
         .filter(credential::Entity::OWNER.eq(user.id))
         .exec(&transaction)
@@ -697,7 +691,10 @@ mod tests {
     use super::*;
     use crate::{
         config::Settings,
-        db::{entity::audit_event, retention, testing},
+        db::{
+            entity::{agent, audit_event},
+            retention, testing,
+        },
         testutil,
     };
 
@@ -1250,6 +1247,11 @@ mod tests {
         let mut running: agent::ActiveModel = leaving.agent.clone().into();
         running.state = Set(agent::State::Running);
         running.update(db).await.unwrap();
+        // Another agent of the account, which never ran.
+        let mut draft: agent::ActiveModel = leaving.agent.clone().into();
+        draft.id = sea_orm::NotSet;
+        draft.name = Set("Never started".to_owned());
+        let draft = draft.insert(db).await.unwrap();
         let session = sign_in(&state, email, PASSWORD, now()).await.unwrap();
 
         let refused = delete(&state, &user, WRONG_PASSWORD, now()).await;
@@ -1265,6 +1267,33 @@ mod tests {
         let agent = agent.unwrap().unwrap();
         assert_eq!(agent.state, agent::State::Stopped);
         assert_eq!(agent.updated_at, deleted_at);
+        // Each stop is recorded with its time, cause and actor (AGT-004):
+        // also the one of an agent that never ran, since none runs again.
+        let never_ran = agent::Entity::find_by_id(draft.id).one(db).await;
+        assert_eq!(never_ran.unwrap().unwrap().state, agent::State::Stopped);
+        let stops = audit_event::Entity::find()
+            .filter(audit_event::Column::Action.eq("agent_stopped"))
+            .order_by_asc(audit_event::Column::Id)
+            .all(db)
+            .await
+            .unwrap();
+        let stops: Vec<_> = stops
+            .into_iter()
+            .map(|event| (event.actor_user_id, event.occurred_at, event.details))
+            .collect();
+        let stop = |agent: i64, from: &str| {
+            let details = json!({
+                "user": user.id,
+                "agent": agent,
+                "cause": "account_deleted",
+                "from": from,
+            });
+            (Some(user.id), deleted_at, Some(details))
+        };
+        assert_eq!(
+            stops,
+            [stop(leaving.agent.id, "running"), stop(draft.id, "draft")]
+        );
         let owned = |id: i64| async move {
             let credentials = credential::Entity::owned_by(id).count(db).await.unwrap();
             let sessions = session::Entity::owned_by(id).count(db).await.unwrap();
@@ -1313,7 +1342,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(removed.unwrap(), expected);
-        assert_eq!(agent::Entity::owned_by(user.id).count(db).await.unwrap(), 1);
+        assert_eq!(agent::Entity::owned_by(user.id).count(db).await.unwrap(), 2);
 
         // A second later the account goes, and with it what it owns. The
         // session of the account that came back has lasted its 30 days.
@@ -1350,7 +1379,7 @@ mod tests {
         assert_eq!(deletion.occurred_at, deleted_at);
         assert_eq!(
             deletion.details,
-            Some(json!({ "agents_stopped": 1, "credentials_destroyed": 1 }))
+            Some(json!({ "agents_stopped": 2, "credentials_destroyed": 1 }))
         );
     }
 }

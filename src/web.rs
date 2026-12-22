@@ -23,6 +23,7 @@ use self::session::CurrentUser;
 use crate::{AppState, config::LimitSettings, logging};
 
 mod account;
+mod agents;
 mod credentials;
 mod models;
 pub mod session;
@@ -51,6 +52,7 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/static/{*path}", get(asset))
         .merge(account::routes())
+        .merge(agents::routes())
         .merge(credentials::routes())
         .merge(models::routes())
         // The layer added last is the outer one: a request that is refused
@@ -347,6 +349,43 @@ mod tests {
         assert_eq!(body, "");
         for path in ["/models/synchronize", "/models/1/prices"] {
             let fields = [("token_type", "input"), ("usd_per_million", "1")];
+            let request = testutil::form(path, None, &fields);
+            let (status, headers, _) = testutil::send(state.clone(), request).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(headers[header::LOCATION], "/sign-in", "{path}");
+        }
+        // The agents, and what is done with them (AGT-001).
+        for path in [
+            "/agents",
+            "/agents/new",
+            "/agents/1",
+            "/agents/1/edit",
+            "/agents/1/live",
+        ] {
+            let request = testutil::page(path, None);
+            let (status, headers, body) = testutil::send(state.clone(), request).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(headers[header::LOCATION], "/sign-in", "{path}");
+            assert_eq!(body, "", "{path}");
+        }
+        for path in [
+            "/agents",
+            "/agents/stop-all",
+            "/agents/1",
+            "/agents/1/duplicate",
+            "/agents/1/archive",
+            "/agents/1/live",
+            "/agents/1/paper",
+            "/agents/1/start",
+            "/agents/1/pause",
+            "/agents/1/resume",
+            "/agents/1/stop",
+        ] {
+            let fields = [
+                ("name", "Scalper"),
+                ("confirm", "yes"),
+                ("acknowledge", "yes"),
+            ];
             let request = testutil::form(path, None, &fields);
             let (status, headers, _) = testutil::send(state.clone(), request).await;
             assert_eq!(status, StatusCode::SEE_OTHER, "{path}");

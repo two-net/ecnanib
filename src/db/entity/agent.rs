@@ -3,6 +3,8 @@
 //! The provider and model of each role are in
 //! [`role_assignment`](super::role_assignment).
 
+use std::fmt;
+
 use sea_orm::entity::prelude::*;
 
 use crate::{exchange::MarketType, scheduler::Timeframe};
@@ -34,6 +36,10 @@ pub struct Model {
     pub daily_ai_budget: Option<Decimal>,
     pub monthly_ai_budget: Option<Decimal>,
     pub state: State,
+    /// When the user archived the agent (AGT-001). An archived agent keeps
+    /// its records, is shown apart and takes no further action. Archiving is
+    /// not a state: an agent is archived in the state it rests in (AGT-004).
+    pub archived_at: Option<DateTimeUtc>,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
     #[sea_orm(belongs_to, from = "user_id", to = "id", on_delete = "Cascade")]
@@ -51,6 +57,26 @@ pub enum Mode {
     Live,
 }
 
+impl Mode {
+    /// The mode as the database and the audit trail write it.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Paper => "paper",
+            Self::Live => "live",
+        }
+    }
+}
+
+/// The mode as a person reads it.
+impl fmt::Display for Mode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Paper => "Paper",
+            Self::Live => "Live",
+        })
+    }
+}
+
 /// AGT-004.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
 #[sea_orm(rs_type = "String", db_type = "Text", rename_all = "snake_case")]
@@ -60,4 +86,61 @@ pub enum State {
     Paused,
     Stopped,
     Error,
+}
+
+impl State {
+    /// The state as the database and the audit trail write it.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Stopped => "stopped",
+            Self::Error => "error",
+        }
+    }
+
+    /// Whether an agent in this state is stopped, as AGT-007 means it: it
+    /// was stopped, or it has never been started. No cycle runs for it, and
+    /// none is waiting to.
+    pub fn is_at_rest(self) -> bool {
+        matches!(self, Self::Draft | Self::Stopped)
+    }
+}
+
+/// The state as a person reads it.
+impl fmt::Display for State {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Draft => "Draft",
+            Self::Running => "Running",
+            Self::Paused => "Paused",
+            Self::Stopped => "Stopped",
+            Self::Error => "Error",
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::{ActiveEnum, Iterable};
+
+    use super::*;
+
+    /// A state and a mode have one name in the database and in the audit
+    /// trail.
+    #[test]
+    fn a_state_and_a_mode_are_written_one_way() {
+        for state in State::iter() {
+            assert_eq!(state.to_value(), state.slug());
+        }
+        for mode in Mode::iter() {
+            assert_eq!(mode.to_value(), mode.slug());
+        }
+        // AGT-004: these five, and no other.
+        let states: Vec<String> = State::iter().map(|state| state.to_string()).collect();
+        assert_eq!(states, ["Draft", "Running", "Paused", "Stopped", "Error"]);
+        let at_rest: Vec<State> = State::iter().filter(|state| state.is_at_rest()).collect();
+        assert_eq!(at_rest, [State::Draft, State::Stopped]);
+    }
 }

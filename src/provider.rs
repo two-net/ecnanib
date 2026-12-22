@@ -58,6 +58,51 @@ pub enum Role {
     RiskReviewer,
 }
 
+impl Role {
+    /// In the order a decision consults them (DEC-006).
+    pub const ALL: [Self; 4] = [
+        Self::MarketAnalyst,
+        Self::SentimentNewsAnalyst,
+        Self::Strategist,
+        Self::RiskReviewer,
+    ];
+
+    /// The role as the database, the configuration file and a form write it.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::MarketAnalyst => "market_analyst",
+            Self::SentimentNewsAnalyst => "sentiment_news_analyst",
+            Self::Strategist => "strategist",
+            Self::RiskReviewer => "risk_reviewer",
+        }
+    }
+
+    /// What the role does in a decision (Table 2).
+    pub fn responsibility(self) -> &'static str {
+        match self {
+            Self::MarketAnalyst => "Reads trend, structure and volatility from the snapshot.",
+            Self::SentimentNewsAnalyst => {
+                "Summarizes current news and social sentiment for the pair, using the model's \
+                 live search where it has one."
+            }
+            Self::Strategist => "Proposes the action: entry, stop-loss, take-profit and leverage.",
+            Self::RiskReviewer => "Challenges the proposal and approves, reduces or rejects it.",
+        }
+    }
+}
+
+/// The role as a person reads it (Table 2).
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MarketAnalyst => "Market Analyst",
+            Self::SentimentNewsAnalyst => "Sentiment & News Analyst",
+            Self::Strategist => "Strategist",
+            Self::RiskReviewer => "Risk Reviewer",
+        })
+    }
+}
+
 /// What a model's tokens are priced by (CAT-004), and what an AI call counts
 /// them by (COST-001). An adapter names the types of its provider with these
 /// words, whatever the provider calls them.

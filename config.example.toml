@@ -135,7 +135,8 @@ sync_interval_hours = 24
 1D = 300
 
 # The provider that holds each role until experience data exists: claude,
-# gemini, gpt or grok, each exactly once.
+# gemini, gpt or grok, each exactly once. The editor of an agent names it as
+# the suggestion for the role.
 [initial_roles]
 market_analyst = "gemini"
 sentiment_news_analyst = "grok"
@@ -143,7 +144,10 @@ strategist = "gpt"
 risk_reviewer = "claude"
 
 # The Aggressive profile. A new agent gets `default`. A user may set an
-# agent's value anywhere up to `max`, or down to `min`.
+# agent's value anywhere up to `max`, or down to `min`. The numbers are taken
+# exactly as written. An agent that was saved within a limit that is lowered
+# later keeps its value, and does not start until the value is within the
+# limit again.
 [risk]
 # Share of allocated capital lost if the stop-loss is hit.
 risk_per_trade_percent = { default = 2.0, max = 5.0 }
@@ -160,7 +164,8 @@ min_confidence = { default = 0.55, min = 0.50 }
 
 # Fair-use limits for each user. They protect the service and are the same
 # for every account: nothing raises them for one user. The home page shows
-# them.
+# them. An archived agent is not counted. A limit that is lowered stops and
+# removes nothing: it holds for the next agent that is created or started.
 [limits]
 agents_per_user = 10
 running_agents_per_user = 5

@@ -1,0 +1,121 @@
+{% extends "base.html" %}
+
+{% block title %}{{ name }} · Ecnanib{% endblock %}
+
+{% block content %}
+    <div class="sheet wide">
+      <p class="back"><a href="/agents">Agents</a></p>
+      <h1>{{ name }}</h1>
+{% if let Some(notice) = notice %}
+      <p class="notice" role="status">{{ notice }}</p>
+{% endif %}
+{% if let Some(error) = error %}
+      <p class="error" role="alert">{{ error }}</p>
+{% endif %}
+      <p class="badges"><span class="mode {{ mode.slug() }}">{{ mode }}</span> <span class="state {{ state.slug() }}">{{ state }}</span>{% if let Some(at) = archived %} <span class="state archived">Archived {{ at }}</span>{% endif %}</p>
+{% if archived.is_some() %}
+      <p>This agent is archived. It keeps its records and takes no further action. Duplicate it to work with its settings again.</p>
+{% endif %}
+      <div class="actions">
+{% for action in actions %}
+        <form method="post" action="/agents/{{ id }}/{{ action.slug() }}">
+          <button type="submit">{{ action }}</button>
+        </form>
+{% endfor %}
+{% if archived.is_none() %}
+        <a class="button quiet" href="/agents/{{ id }}/edit">Edit</a>
+{% endif %}
+        <form method="post" action="/agents/{{ id }}/duplicate">
+          <button type="submit" class="quiet">Duplicate</button>
+        </form>
+      </div>
+{% if !blockers.is_empty() %}
+
+      <section aria-labelledby="blockers">
+        <h2 id="blockers">{% if state == AgentState::Running %}What would keep it from starting again{% else %}Before it can run{% endif %}</h2>
+        <ul class="blockers">
+{% for blocker in blockers %}
+          <li>{{ blocker }}</li>
+{% endfor %}
+        </ul>
+      </section>
+{% endif %}
+
+      <section aria-labelledby="settings">
+        <h2 id="settings">Settings</h2>
+        <dl>
+{% for setting in settings %}
+          <dt>{{ setting.0 }}</dt>
+          <dd>{{ setting.1 }}</dd>
+{% endfor %}
+        </dl>
+{% if holds_position %}
+        <p class="warning" role="note">This agent holds an open position. Its market, pair, timeframe, mode and allocated capital stay as they are until the position is closed.</p>
+{% endif %}
+      </section>
+
+      <section aria-labelledby="team">
+        <h2 id="team">Team</h2>
+        <dl>
+{% for member in team %}
+          <dt>{{ member.role }}</dt>
+{% if let Some(model) = member.model %}
+          <dd>{{ model.name }} <small>{{ model.provider }}</small>{% if model.removed %} <span class="state removed">Removed</span>{% endif %}{% if model.deprecated %} <span class="state deprecated">Deprecated</span>{% endif %}{% if model.unpriced %} <span class="state unpriced">Unpriced</span>{% endif %}</dd>
+{% else %}
+          <dd><span class="state invalid">No model</span></dd>
+{% endif %}
+{% endfor %}
+        </dl>
+      </section>
+{% if archived.is_none() %}
+
+      <section aria-labelledby="mode">
+        <h2 id="mode">Mode</h2>
+{% if mode == Mode::Paper %}
+        <p><span class="mode paper">Paper</span> The agent decides as it would with real funds, and sends no order to the exchange.</p>
+{% if mode_changeable %}
+        <a class="button quiet" href="/agents/{{ id }}/live">Switch to Live</a>
+{% else %}
+        <p class="hint">The mode changes only while the agent is stopped and holds no position.</p>
+{% endif %}
+{% else %}
+        <p><span class="mode live">Live</span> When it runs, the agent trades with real funds on your Binance account.</p>
+{% if mode_changeable %}
+        <form method="post" action="/agents/{{ id }}/paper">
+          <button type="submit" class="quiet">Switch to Paper</button>
+        </form>
+{% else %}
+        <p class="hint">The mode changes only while the agent is stopped and holds no position.</p>
+{% endif %}
+{% endif %}
+      </section>
+{% endif %}
+
+      <section aria-labelledby="history">
+        <h2 id="history">History</h2>
+{% if history.is_empty() %}
+        <p>Nothing is recorded yet.</p>
+{% else %}
+        <ol class="history" reversed>
+{% for line in history %}
+          <li><time>{{ line.at }}</time> {{ line.what }}</li>
+{% endfor %}
+        </ol>
+{% endif %}
+      </section>
+{% if archived.is_none() %}
+
+      <section aria-labelledby="archive">
+        <h2 id="archive">Archive</h2>
+        <p>An archived agent keeps its records and takes no further action. It cannot be brought back, but it can be duplicated.</p>
+{% if can_archive %}
+        <form method="post" action="/agents/{{ id }}/archive">
+          <button type="submit" class="destructive">Archive {{ name }}</button>
+        </form>
+{% else %}
+        <p class="hint">An agent is archived only while it is stopped and holds no position.</p>
+{% endif %}
+      </section>
+{% endif %}
+    </div>
+{% endblock %}

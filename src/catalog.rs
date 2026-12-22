@@ -810,26 +810,37 @@ pub async fn set_price(
     Ok(())
 }
 
-/// The price that an Administrator typed: digits, with a decimal point if it
-/// has a fraction. Exact, and without the zeros that end a fraction.
+/// The price that an Administrator typed. Exact, and without the zeros that
+/// end a fraction.
 fn entered_price(text: &str) -> Result<Decimal, Refusal> {
-    let text = text.trim();
-    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
-    let digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
-    let shaped = !whole.is_empty()
-        && whole.len() <= 7
-        && fraction.len() <= PRICE_SCALE as usize
-        && digits(whole)
-        && digits(fraction)
-        && !text.ends_with('.');
-    if !shaped {
-        return Err(Refusal::Price);
-    }
-    let price: Decimal = text.parse().map_err(|_| Refusal::Price)?;
+    let price = plain_decimal(text, 7, PRICE_SCALE).ok_or(Refusal::Price)?;
     if price > Decimal::from(HIGHEST_PRICE) {
         return Err(Refusal::Price);
     }
-    Ok(price.normalize())
+    Ok(price)
+}
+
+/// A number as a person types it into a form: digits, with a decimal point
+/// if it has a fraction. At most `whole` digits before the point and `scale`
+/// after it. No sign, no exponent and no grouping: what is not plainly a
+/// number is none.
+///
+/// Exact, and without the zeros that end a fraction.
+pub fn plain_decimal(text: &str, whole: usize, scale: u32) -> Option<Decimal> {
+    let text = text.trim();
+    let (before, after) = text.split_once('.').unwrap_or((text, ""));
+    let digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
+    let shaped = !before.is_empty()
+        && before.len() <= whole
+        && after.len() <= scale as usize
+        && digits(before)
+        && digits(after)
+        && !text.ends_with('.');
+    if !shaped {
+        return None;
+    }
+    let number: Decimal = text.parse().ok()?;
+    Some(number.normalize())
 }
 
 #[cfg(test)]

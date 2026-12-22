@@ -886,10 +886,7 @@ async fn pause_dependents(
         Cause::Deleted => format!("your {service} key was deleted"),
         Cause::Invalid => format!("your {service} key is no longer valid"),
         Cause::CannotTrade(_) => {
-            let market = match agent.market_type {
-                MarketType::Spot => "Spot",
-                MarketType::Futures => "Futures",
-            };
+            let market = agent.market_type;
             format!("your {service} key may not trade on the {market} market")
         }
     };

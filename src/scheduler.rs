@@ -30,6 +30,13 @@ pub enum Timeframe {
 impl Timeframe {
     pub const ALL: [Self; 4] = [Self::M15, Self::H1, Self::H4, Self::D1];
 
+    /// The timeframe that `text` writes, as it is displayed.
+    pub fn named(text: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|timeframe| timeframe.to_string() == text)
+    }
+
     pub const fn seconds(self) -> i64 {
         match self {
             Self::M15 => 15 * 60,

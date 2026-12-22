@@ -1,17 +1,71 @@
-//! Where agents run (ARC-001), and how one that runs is paused.
+//! Agents (AGT-001 to AGT-011): what a user does with an agent, the state an
+//! agent is in, and what changes it. Also where agents run (ARC-001).
+//!
+//! An agent is in one of five states (AGT-004). An action leads from one
+//! state to another, and is refused from every other state:
+//!
+//! | Action | From | To |
+//! |---|---|---|
+//! | start | Draft, Stopped, Error | Running |
+//! | pause | Running | Paused |
+//! | resume | Paused | Running |
+//! | stop | Running, Paused, Error | Stopped |
+//!
+//! An agent runs only if nothing stands in its way (AGT-005, AGT-009,
+//! AGT-011): [`blockers`] names everything that does. A new agent trades on
+//! paper, and trades with real funds only after [`go_live`] (AGT-006).
+//!
+//! Every change of state is written to the audit trail with its time, its
+//! cause and its actor (AGT-004). The event is named after the action. It
+//! holds the state the agent came from where the action has more than one.
+//!
+//! Nothing here knows about a request, and every function takes the time it
+//! happens at, so that a test decides it.
+//!
+//! # Order of the locks
+//!
+//! Whatever changes an agent first holds the account of its owner, and then
+//! the agent. So one user's actions come one after the other, which the
+//! limits (AGT-011) and the rule of AGT-009 need. They also wait for a change
+//! of the user's credentials, and for the deletion of the account. A change
+//! that names models holds those before the account, which is the order of
+//! the synchronization of the catalog: a model is not removed unnoticed
+//! under an agent that runs.
+
+pub mod settings;
+
+use std::{
+    collections::{BTreeSet, HashMap},
+    fmt,
+};
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, QueryFilter, prelude::Expr,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    prelude::Expr,
+    sea_query::{ExprTrait, LockType, OnConflict},
 };
 use serde_json::{Value, json};
 
+pub use self::settings::{Invalid, Settings, Submitted};
 use crate::{
-    AppState, audit,
-    db::entity::{agent, notification},
+    AppState, audit, config,
+    db::entity::{
+        Owned,
+        agent::{self, Mode, State},
+        audit_event,
+        credential::{self, Service, ValidationState},
+        notification, provider_model, role_assignment, trade, user,
+    },
+    exchange::MarketType,
     notifications,
+    provider::Role,
     scheduler::Timeframe,
 };
+
+/// The cause of a change of state that the owner of the agent asked for.
+const BY_THE_USER: &str = "user";
 
 /// Called by the scheduler when a candle of `timeframe` closes.
 ///
@@ -19,6 +73,744 @@ use crate::{
 /// timeframe. Until then a candle close is only recorded.
 pub async fn on_candle_close(_state: AppState, timeframe: Timeframe, close_time: DateTime<Utc>) {
     tracing::info!(%timeframe, %close_time, "candle close");
+}
+
+/// What changes the state of an agent (AGT-001, AGT-004).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Start,
+    Pause,
+    Resume,
+    Stop,
+}
+
+impl Action {
+    pub const ALL: [Self; 4] = [Self::Start, Self::Pause, Self::Resume, Self::Stop];
+
+    /// The states that the action is taken from.
+    pub fn sources(self) -> &'static [State] {
+        match self {
+            Self::Start => &[State::Draft, State::Stopped, State::Error],
+            Self::Pause => &[State::Running],
+            Self::Resume => &[State::Paused],
+            Self::Stop => &[State::Running, State::Paused, State::Error],
+        }
+    }
+
+    /// The state that the action leads to.
+    pub fn leads_to(self) -> State {
+        match self {
+            Self::Start | Self::Resume => State::Running,
+            Self::Pause => State::Paused,
+            Self::Stop => State::Stopped,
+        }
+    }
+
+    /// The state that the action leads to from `state`, if it is taken from
+    /// there.
+    pub fn from(self, state: State) -> Option<State> {
+        self.sources().contains(&state).then(|| self.leads_to())
+    }
+
+    /// The action as an address and a form write it.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::Stop => "stop",
+        }
+    }
+
+    /// The name of its event in the audit trail.
+    fn recorded_as(self) -> &'static str {
+        match self {
+            Self::Start => "agent_started",
+            Self::Pause => "agent_paused",
+            Self::Resume => "agent_resumed",
+            Self::Stop => "agent_stopped",
+        }
+    }
+}
+
+/// The action as a button names it.
+impl fmt::Display for Action {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Start => "Start",
+            Self::Pause => "Pause",
+            Self::Resume => "Resume",
+            Self::Stop => "Stop",
+        })
+    }
+}
+
+/// Something that stands in the way of an agent running (AGT-005, AGT-009,
+/// AGT-011). The text is for the user, and says what to do about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Blocker {
+    /// A role has no model (TEAM-003).
+    NoModel(Role),
+    /// The provider no longer lists the model of a role (CAT-007).
+    ModelRemoved { role: Role, model: String },
+    /// No key is stored for a service that the agent needs.
+    NoKey(Service),
+    /// The stored key has not passed its check, or no longer passes it.
+    InvalidKey(Service),
+    /// The Binance key may not trade on the agent's market (KEY-007).
+    CannotTrade(MarketType),
+    /// A setting is outside the limits as they are now.
+    Setting(Invalid),
+    /// As many agents of the user run as an account may have. Holds the
+    /// limit.
+    TooManyRunning(u32),
+    /// Another Live agent of the user trades the pair on the market
+    /// (AGT-009). Holds its name.
+    SamePair {
+        name: String,
+        market: MarketType,
+        pair: String,
+    },
+}
+
+impl fmt::Display for Blocker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoModel(role) => write!(f, "The {role} has no model. Choose one."),
+            Self::ModelRemoved { role, model } => write!(
+                f,
+                "{model}, the model of the {role}, is no longer listed by its provider. Choose \
+                 another."
+            ),
+            Self::NoKey(service) => write!(
+                f,
+                "No {service} key is stored. Add one on the Credentials page."
+            ),
+            Self::InvalidKey(service) => write!(
+                f,
+                "Your {service} key is not valid. Check it or replace it on the Credentials page."
+            ),
+            Self::CannotTrade(market) => write!(
+                f,
+                "Your Binance key may not trade on the {market} market. Turn that on for the key \
+                 at Binance, then check the key on the Credentials page."
+            ),
+            Self::Setting(invalid) => write!(f, "{invalid}"),
+            Self::TooManyRunning(limit) => write!(
+                f,
+                "The limit of running agents for an account is {limit}, and yours is reached. \
+                 Pause or stop one first."
+            ),
+            Self::SamePair { name, market, pair } => write!(
+                f,
+                "{name} trades {pair} on the {market} market in Live mode already. Two Live \
+                 agents do not trade one pair on one market."
+            ),
+        }
+    }
+}
+
+/// Why an action on an agent is refused. The text is for the user.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Refusal {
+    #[error(transparent)]
+    Invalid(#[from] Invalid),
+    #[error("There is no such agent.")]
+    NoAgent,
+    #[error("This account no longer exists.")]
+    NoAccount,
+    #[error("This agent is archived. Duplicate it to work with its settings.")]
+    Archived,
+    #[error(
+        "The limit of agents for an account is {0}, and yours is reached. Archive one to make \
+         room."
+    )]
+    TooManyAgents(u32),
+    #[error("{}", not_from(*.0, *.1))]
+    NotFrom(Action, State),
+    #[error("{}", blocked(.0))]
+    Blocked(Vec<Blocker>),
+    /// AGT-007.
+    #[error(
+        "The market, the pair and the timeframe change only while the agent is stopped and \
+         holds no position."
+    )]
+    MarketFixed,
+    /// AGT-010: what a position committed is not taken from under it.
+    #[error("The allocated capital changes only while the agent holds no position.")]
+    CapitalFixed,
+    #[error("The mode changes only while the agent is stopped and holds no position.")]
+    ModeFixed,
+    #[error("An agent is archived only while it is stopped and holds no position.")]
+    NotAtRest,
+    #[error("This agent is in {0} mode already.")]
+    AlreadyIn(Mode),
+    /// AGT-006.
+    #[error("Confirm that this agent is to trade with real funds.")]
+    Unconfirmed,
+    /// LEG-002.
+    #[error("Acknowledge the risk disclosure. It is asked once, before your first Live agent.")]
+    Unacknowledged,
+}
+
+fn not_from(action: Action, state: State) -> String {
+    let action = action.to_string().to_lowercase();
+    let state = match state {
+        State::Draft => "a draft",
+        State::Running => "running",
+        State::Paused => "paused",
+        State::Stopped => "stopped",
+        State::Error => "in error",
+    };
+    format!("There is nothing to {action}: the agent is {state}.")
+}
+
+fn blocked(blockers: &[Blocker]) -> String {
+    let mut text = "The agent cannot run as it is.".to_owned();
+    for blocker in blockers {
+        text.push(' ');
+        text.push_str(&blocker.to_string());
+    }
+    text
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Refused(#[from] Refusal),
+    #[error("database: {0}")]
+    Database(#[from] DbErr),
+}
+
+impl From<Invalid> for Error {
+    fn from(invalid: Invalid) -> Self {
+        Self::Refused(invalid.into())
+    }
+}
+
+/// What of an agent can change as the agent is now (AGT-007, AGT-010).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Changeable {
+    /// The market, the pair and the timeframe, and the mode: only while the
+    /// agent is stopped and holds no position.
+    pub market: bool,
+    /// The allocated capital: only while the agent holds no position.
+    pub capital: bool,
+}
+
+impl Changeable {
+    /// For an agent in `state` that holds a position, or does not.
+    pub fn of(state: State, holds_position: bool) -> Self {
+        Self {
+            market: state.is_at_rest() && !holds_position,
+            capital: !holds_position,
+        }
+    }
+
+    /// For an agent that does not exist yet.
+    pub const ALL: Self = Self {
+        market: true,
+        capital: true,
+    };
+}
+
+/// What a user says to switch an agent to Live (AGT-006).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Consent {
+    /// The explicit confirmation that the agent is to trade with real funds.
+    pub confirmed: bool,
+    /// The acknowledgement of the risk disclosure (LEG-002). It is asked of
+    /// a user once.
+    pub acknowledged: bool,
+}
+
+/// Creates an agent of `user` with the settings that were submitted
+/// (AGT-001, AGT-002). It is a draft, and it trades on paper (AGT-006).
+pub async fn create(
+    state: &AppState,
+    user: &user::Model,
+    submitted: &Submitted,
+    now: DateTime<Utc>,
+) -> Result<agent::Model, Error> {
+    let settings = settings::validate(submitted, &state.settings.risk)?;
+    let transaction = state.db.begin().await?;
+    hold_models(&transaction, &settings).await?;
+    hold_account(&transaction, user.id).await?;
+    room_for_one_more(&transaction, &state.settings.limits, user.id).await?;
+
+    let mut row = new_agent(user.id, now);
+    settings.apply(&mut row);
+    let created = row.insert(&transaction).await?;
+    assign(&transaction, &created, &settings.models).await?;
+    let details = json!({ "user": user.id, "agent": created.id });
+    audit::record(
+        &transaction,
+        Some(user.id),
+        "agent_created",
+        Some(details),
+        now,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(created)
+}
+
+/// Stores the settings that were submitted for the agent `agent_id` of
+/// `user` (AGT-001).
+///
+/// The market, the pair and the timeframe change only while the agent is
+/// stopped and holds no position (AGT-007), and the allocated capital only
+/// while it holds no position (AGT-010).
+///
+/// An agent that runs keeps running, so a change must put nothing in its
+/// way (AGT-005): it is refused with what it would put there. What is in its
+/// way already, and not of this change, is not held against it.
+pub async fn save(
+    state: &AppState,
+    user: &user::Model,
+    agent_id: i64,
+    submitted: &Submitted,
+    now: DateTime<Utc>,
+) -> Result<agent::Model, Error> {
+    let settings = settings::validate(submitted, &state.settings.risk)?;
+    let transaction = state.db.begin().await?;
+    hold_models(&transaction, &settings).await?;
+    hold_account(&transaction, user.id).await?;
+    let stored = hold_agent(&transaction, user.id, agent_id).await?;
+
+    let position = holds_position(&transaction, stored.id).await?;
+    let changeable = Changeable::of(stored.state, position);
+    let same_market = settings.market_type == stored.market_type
+        && settings.pair == stored.pair
+        && settings.timeframe == stored.timeframe;
+    if !changeable.market && !same_market {
+        return Err(Refusal::MarketFixed.into());
+    }
+    if !changeable.capital && settings.allocated_capital != stored.allocated_capital {
+        return Err(Refusal::CapitalFixed.into());
+    }
+
+    let runs = stored.state == State::Running;
+    let in_the_way_before = match runs {
+        true => blockers(&transaction, &state.settings, &stored).await?,
+        false => Vec::new(),
+    };
+
+    let mut row: agent::ActiveModel = stored.into();
+    settings.apply(&mut row);
+    row.updated_at = Set(now);
+    let saved = row.update(&transaction).await?;
+    assign(&transaction, &saved, &settings.models).await?;
+    if runs {
+        let mut put_there = blockers(&transaction, &state.settings, &saved).await?;
+        put_there.retain(|blocker| !in_the_way_before.contains(blocker));
+        if !put_there.is_empty() {
+            // Nothing of this is stored: the transaction ends here.
+            return Err(Refusal::Blocked(put_there).into());
+        }
+    }
+    let details = json!({ "user": user.id, "agent": saved.id });
+    audit::record(
+        &transaction,
+        Some(user.id),
+        "agent_edited",
+        Some(details),
+        now,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(saved)
+}
+
+/// Makes a copy of the agent `agent_id` of `user`, with its settings and its
+/// team (AGT-001). The copy is a new agent: a draft that trades on paper
+/// (AGT-006), whatever the agent it is made from is.
+pub async fn duplicate(
+    state: &AppState,
+    user: &user::Model,
+    agent_id: i64,
+    now: DateTime<Utc>,
+) -> Result<agent::Model, Error> {
+    let transaction = state.db.begin().await?;
+    hold_account(&transaction, user.id).await?;
+    let source = find(&transaction, user.id, agent_id).await?;
+    room_for_one_more(&transaction, &state.settings.limits, user.id).await?;
+
+    let mut row = new_agent(user.id, now);
+    row.name = Set(copy_name(&source.name));
+    row.market_type = Set(source.market_type);
+    row.pair = Set(source.pair.clone());
+    row.timeframe = Set(source.timeframe);
+    row.allocated_capital = Set(source.allocated_capital);
+    row.risk_per_trade_percent = Set(source.risk_per_trade_percent);
+    row.leverage = Set(source.leverage);
+    row.daily_loss_percent = Set(source.daily_loss_percent);
+    row.max_drawdown_percent = Set(source.max_drawdown_percent);
+    row.min_reward_to_risk = Set(source.min_reward_to_risk);
+    row.min_confidence = Set(source.min_confidence);
+    row.daily_ai_budget = Set(source.daily_ai_budget);
+    row.monthly_ai_budget = Set(source.monthly_ai_budget);
+    let copy = row.insert(&transaction).await?;
+
+    // The team as it is. A model that was removed since is found when the
+    // copy is started (AGT-005).
+    let models: Vec<(Role, i64)> = team(&transaction, source.id)
+        .await?
+        .into_iter()
+        .filter_map(|(role, model)| Some((role, model?.id)))
+        .collect();
+    assign(&transaction, &copy, &models).await?;
+    let details = json!({ "user": user.id, "agent": copy.id, "copy_of": source.id });
+    audit::record(
+        &transaction,
+        Some(user.id),
+        "agent_created",
+        Some(details),
+        now,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(copy)
+}
+
+/// Starts, pauses, resumes or stops the agent `agent_id` of `user`
+/// (AGT-001). The change of state is recorded (AGT-004).
+///
+/// An agent runs only if nothing stands in its way: a start and a resume
+/// are refused with everything that does (AGT-005, AGT-009, AGT-011).
+pub async fn act(
+    state: &AppState,
+    user: &user::Model,
+    agent_id: i64,
+    action: Action,
+    now: DateTime<Utc>,
+) -> Result<agent::Model, Error> {
+    let transaction = state.db.begin().await?;
+    hold_account(&transaction, user.id).await?;
+    let agent = hold_agent(&transaction, user.id, agent_id).await?;
+    let Some(next) = action.from(agent.state) else {
+        return Err(Refusal::NotFrom(action, agent.state).into());
+    };
+    if next == State::Running {
+        let blockers = blockers(&transaction, &state.settings, &agent).await?;
+        if !blockers.is_empty() {
+            return Err(Refusal::Blocked(blockers).into());
+        }
+    }
+    let change = Change {
+        action,
+        cause: BY_THE_USER,
+        about: None,
+        actor: Some(user.id),
+    };
+    let this = Condition::all().add(agent::Column::Id.eq(agent.id));
+    let changed = change_state(&transaction, this, agent.state, &change, now).await?;
+    transaction.commit().await?;
+    // The agent is held, so it was in that state and is the one that changed.
+    changed
+        .into_iter()
+        .next()
+        .ok_or_else(|| Refusal::NotFrom(action, agent.state).into())
+}
+
+/// Stops every agent of `user` that runs, is paused or is in error, with one
+/// action (AGT-008). Returns how many it stopped.
+///
+/// A position stays as it is, under its protective orders at the exchange:
+/// closing one is another action.
+pub async fn stop_all(
+    state: &AppState,
+    user: &user::Model,
+    now: DateTime<Utc>,
+) -> Result<u64, Error> {
+    let transaction = state.db.begin().await?;
+    hold_account(&transaction, user.id).await?;
+    let actor = Some(user.id);
+    let stopped = stop_each(
+        &transaction,
+        user.id,
+        Action::Stop.sources(),
+        "stop_all",
+        actor,
+        now,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(stopped)
+}
+
+/// Stops every agent of the account `user_id`, which is being deleted
+/// (ACC-007): also one that never ran, since none shall run again. Returns
+/// how many it stopped.
+///
+/// The caller holds the account.
+pub async fn stop_for_deletion(
+    db: &impl ConnectionTrait,
+    user_id: i64,
+    actor: Option<i64>,
+    now: DateTime<Utc>,
+) -> Result<u64, DbErr> {
+    let not_stopped = [State::Running, State::Paused, State::Error, State::Draft];
+    stop_each(db, user_id, &not_stopped, "account_deleted", actor, now).await
+}
+
+/// Archives the agent `agent_id` of `user` (AGT-001). An archived agent
+/// keeps its records, takes no further action and no longer counts against
+/// the number of agents an account may have.
+pub async fn archive(
+    state: &AppState,
+    user: &user::Model,
+    agent_id: i64,
+    now: DateTime<Utc>,
+) -> Result<agent::Model, Error> {
+    let transaction = state.db.begin().await?;
+    hold_account(&transaction, user.id).await?;
+    let agent = hold_agent(&transaction, user.id, agent_id).await?;
+    let position = holds_position(&transaction, agent.id).await?;
+    if !agent.state.is_at_rest() || position {
+        return Err(Refusal::NotAtRest.into());
+    }
+    let mut row: agent::ActiveModel = agent.into();
+    row.archived_at = Set(Some(now));
+    row.updated_at = Set(now);
+    let archived = row.update(&transaction).await?;
+    let details = json!({ "user": user.id, "agent": archived.id });
+    audit::record(
+        &transaction,
+        Some(user.id),
+        "agent_archived",
+        Some(details),
+        now,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(archived)
+}
+
+/// Switches the agent `agent_id` of `user` to Live: from now on it trades
+/// with real funds (AGT-006).
+///
+/// It takes the user's explicit confirmation. Before the first Live
+/// activation of a user it also takes the acknowledgement of the risk
+/// disclosure, which is recorded with its time (LEG-002). Both are written
+/// to the audit trail (SEC-009).
+pub async fn go_live(
+    state: &AppState,
+    user: &user::Model,
+    agent_id: i64,
+    consent: Consent,
+    now: DateTime<Utc>,
+) -> Result<agent::Model, Error> {
+    let transaction = state.db.begin().await?;
+    // The account as it is now: another request may have acknowledged since
+    // `user` was read.
+    let account = hold_account(&transaction, user.id).await?;
+    let agent = hold_agent(&transaction, user.id, agent_id).await?;
+    check_mode_change(&transaction, &agent, Mode::Live).await?;
+    if !consent.confirmed {
+        return Err(Refusal::Unconfirmed.into());
+    }
+    let actor = Some(user.id);
+    if account.risk_acknowledged_at.is_none() {
+        if !consent.acknowledged {
+            return Err(Refusal::Unacknowledged.into());
+        }
+        let mut account: user::ActiveModel = account.into();
+        account.risk_acknowledged_at = Set(Some(now));
+        account.updated_at = Set(now);
+        account.update(&transaction).await?;
+        let details = json!({ "user": user.id });
+        audit::record(&transaction, actor, "risk_acknowledged", Some(details), now).await?;
+    }
+    let live = set_mode(&transaction, agent, Mode::Live, now).await?;
+    let details = json!({ "user": user.id, "agent": live.id });
+    audit::record(
+        &transaction,
+        actor,
+        "agent_live_activated",
+        Some(details),
+        now,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(live)
+}
+
+/// Switches the agent `agent_id` of `user` back to Paper: it sends no order
+/// to the exchange.
+pub async fn go_paper(
+    state: &AppState,
+    user: &user::Model,
+    agent_id: i64,
+    now: DateTime<Utc>,
+) -> Result<agent::Model, Error> {
+    let transaction = state.db.begin().await?;
+    hold_account(&transaction, user.id).await?;
+    let agent = hold_agent(&transaction, user.id, agent_id).await?;
+    check_mode_change(&transaction, &agent, Mode::Paper).await?;
+    let paper = set_mode(&transaction, agent, Mode::Paper, now).await?;
+    let details = json!({ "user": user.id, "agent": paper.id });
+    let actor = Some(user.id);
+    audit::record(
+        &transaction,
+        actor,
+        "agent_paper_activated",
+        Some(details),
+        now,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(paper)
+}
+
+/// Everything that stands in the way of `agent` running, as things are now
+/// (AGT-005, AGT-009, AGT-011). Nothing, if it can run.
+///
+/// - Every role has a model that its provider still lists.
+/// - A valid key is stored for the provider of every role. A Live agent also
+///   needs a valid Binance key that may trade on its market (KEY-007). A
+///   Paper agent sends no order and reads only public data (EXC-002).
+/// - Its settings are within the limits as they are now.
+/// - Fewer agents of its owner run than an account may have.
+/// - No other Live agent of its owner trades its pair on its market. A user
+///   has one Binance key, so those two would share it (AGT-009).
+pub async fn blockers(
+    db: &impl ConnectionTrait,
+    configuration: &config::Settings,
+    agent: &agent::Model,
+) -> Result<Vec<Blocker>, DbErr> {
+    let mut blockers = Vec::new();
+
+    let mut needed: Vec<Service> = Vec::new();
+    for (role, model) in team(db, agent.id).await? {
+        let Some(model) = model else {
+            blockers.push(Blocker::NoModel(role));
+            continue;
+        };
+        if !model.status.is_usable() {
+            blockers.push(Blocker::ModelRemoved {
+                role,
+                model: model.display_name.clone(),
+            });
+        }
+        let service = Service::from(model.provider);
+        if !needed.contains(&service) {
+            needed.push(service);
+        }
+    }
+    let live = agent.mode == Mode::Live;
+    if live {
+        needed.push(Service::Binance);
+    }
+    let keys: HashMap<Service, credential::Model> = credential::Entity::owned_by(agent.user_id)
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|key| (key.service, key))
+        .collect();
+    for service in needed {
+        match keys.get(&service) {
+            None => blockers.push(Blocker::NoKey(service)),
+            Some(key) if key.validation_state != ValidationState::Valid => {
+                blockers.push(Blocker::InvalidKey(service));
+            }
+            Some(key) if service == Service::Binance => {
+                let permitted = match agent.market_type {
+                    MarketType::Spot => key.spot_trading,
+                    MarketType::Futures => key.futures_trading,
+                };
+                if permitted != Some(true) {
+                    blockers.push(Blocker::CannotTrade(agent.market_type));
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    let outside = settings::outside_limits(agent, &configuration.risk);
+    blockers.extend(outside.into_iter().map(Blocker::Setting));
+
+    let others = || agent::Entity::owned_by(agent.user_id).filter(agent::Column::Id.ne(agent.id));
+    let limit = configuration.limits.running_agents_per_user.get();
+    let running = others()
+        .filter(agent::Column::State.eq(State::Running))
+        .count(db)
+        .await?;
+    if running >= u64::from(limit) {
+        blockers.push(Blocker::TooManyRunning(limit));
+    }
+
+    if live {
+        let same: Vec<agent::Model> = others()
+            .filter(agent::Column::Mode.eq(Mode::Live))
+            .filter(agent::Column::MarketType.eq(agent.market_type))
+            .filter(agent::Column::Pair.eq(agent.pair.as_str()))
+            .order_by_asc(agent::Column::Id)
+            .all(db)
+            .await?;
+        for other in same {
+            // It trades the pair while it is not stopped, and while it holds
+            // a position on it.
+            if !other.state.is_at_rest() || holds_position(db, other.id).await? {
+                blockers.push(Blocker::SamePair {
+                    name: other.name,
+                    market: other.market_type,
+                    pair: other.pair,
+                });
+                break;
+            }
+        }
+    }
+    Ok(blockers)
+}
+
+/// The team of the agent `agent_id`: for each of the four roles, the model
+/// that holds it, if one does (TEAM-003).
+pub async fn team(
+    db: &impl ConnectionTrait,
+    agent_id: i64,
+) -> Result<Vec<(Role, Option<provider_model::Model>)>, DbErr> {
+    let mut assigned: HashMap<Role, provider_model::Model> = role_assignment::Entity::find()
+        .filter(role_assignment::Column::AgentId.eq(agent_id))
+        .find_also_related(provider_model::Entity)
+        .all(db)
+        .await?
+        .into_iter()
+        .filter_map(|(assignment, model)| Some((assignment.role, model?)))
+        .collect();
+    Ok(Role::ALL
+        .into_iter()
+        .map(|role| (role, assigned.remove(&role)))
+        .collect())
+}
+
+/// Whether the agent `agent_id` holds a position: a trade of it is open.
+pub async fn holds_position(db: &impl ConnectionTrait, agent_id: i64) -> Result<bool, DbErr> {
+    let open = trade::Entity::find()
+        .filter(trade::Column::AgentId.eq(agent_id))
+        .filter(trade::Column::ClosedAt.is_null())
+        .count(db)
+        .await?;
+    Ok(open > 0)
+}
+
+/// What the audit trail holds about the agent `agent_id`, the newest first
+/// and at most `limit` events: its changes of state with their time, cause
+/// and actor (AGT-004), and what else was done with it.
+pub async fn history(
+    db: &impl ConnectionTrait,
+    agent_id: i64,
+    limit: u64,
+) -> Result<Vec<audit_event::Model>, DbErr> {
+    // Written as the index of the migration writes it.
+    let about = Expr::cust("(details -> 'agent')").eq(json!(agent_id));
+    audit_event::Entity::find()
+        .filter(about)
+        .order_by_desc(audit_event::Column::OccurredAt)
+        .order_by_desc(audit_event::Column::Id)
+        .limit(limit)
+        .all(db)
+        .await
 }
 
 /// Why agents are paused, as the audit trail holds it (AGT-004).
@@ -48,32 +840,1853 @@ pub async fn pause_running(
     why: impl Fn(&agent::Model) -> String,
     now: DateTime<Utc>,
 ) -> Result<Vec<agent::Model>, DbErr> {
-    let paused = agent::Entity::update_many()
-        .col_expr(agent::Column::State, Expr::value(agent::State::Paused))
-        .col_expr(agent::Column::UpdatedAt, Expr::value(now))
-        .filter(agent::Column::State.eq(agent::State::Running))
-        .filter(which)
-        .exec_with_returning(db)
-        .await?;
-
+    let change = Change {
+        action: Action::Pause,
+        cause: pause.cause,
+        about: Some(pause.about.clone()),
+        actor: pause.actor,
+    };
+    let paused = change_state(db, which, State::Running, &change, now).await?;
     for agent in &paused {
         let message = format!("{} is paused: {}.", agent.name, why(agent));
         let event = notification::Event::AgentPaused;
         notifications::notify(db, agent.user_id, Some(agent.id), event, message, now).await?;
-        let (about, value) = &pause.about;
+    }
+    Ok(paused)
+}
+
+/// A change of state, as the audit trail holds it (AGT-004).
+struct Change {
+    action: Action,
+    /// The name of the cause.
+    cause: &'static str,
+    /// What the cause is about, by name. An identifier, never an address or
+    /// a secret.
+    about: Option<(&'static str, Value)>,
+    /// The user whose action it is or follows from, or nobody for the
+    /// service itself.
+    actor: Option<i64>,
+}
+
+/// Takes the agents among `which` that are in the state `from` to the state
+/// that the action leads to, and returns them as they are then.
+///
+/// Every change of state goes through here, and each is written to the
+/// audit trail with its time, cause and actor (AGT-004). An agent that is
+/// not in the state `from` is left as it is.
+async fn change_state(
+    db: &impl ConnectionTrait,
+    which: Condition,
+    from: State,
+    change: &Change,
+    now: DateTime<Utc>,
+) -> Result<Vec<agent::Model>, DbErr> {
+    let action = change.action;
+    let changed = agent::Entity::update_many()
+        .col_expr(agent::Column::State, Expr::value(action.leads_to()))
+        .col_expr(agent::Column::UpdatedAt, Expr::value(now))
+        .filter(agent::Column::State.eq(from))
+        .filter(which)
+        .exec_with_returning(db)
+        .await?;
+
+    for agent in &changed {
         let mut details = json!({
             "user": agent.user_id,
             "agent": agent.id,
-            "cause": pause.cause,
+            "cause": change.cause,
         });
-        details[*about] = value.clone();
-        audit::record(db, pause.actor, "agent_paused", Some(details), now).await?;
+        // Where the action has one source, its name says where the agent
+        // came from.
+        if action.sources().len() > 1 {
+            details["from"] = json!(from.slug());
+        }
+        if let Some((about, value)) = &change.about {
+            details[*about] = value.clone();
+        }
+        audit::record(db, change.actor, action.recorded_as(), Some(details), now).await?;
         tracing::info!(
             user = agent.user_id,
             agent = agent.id,
-            cause = pause.cause,
-            "agent paused"
+            cause = change.cause,
+            from = from.slug(),
+            to = action.leads_to().slug(),
+            "agent changed state"
         );
     }
-    Ok(paused)
+    Ok(changed)
+}
+
+/// Stops the agents of the user `user_id` that are in one of the states
+/// `from`, and returns how many.
+async fn stop_each(
+    db: &impl ConnectionTrait,
+    user_id: i64,
+    from: &[State],
+    cause: &'static str,
+    actor: Option<i64>,
+    now: DateTime<Utc>,
+) -> Result<u64, DbErr> {
+    let change = Change {
+        action: Action::Stop,
+        cause,
+        about: None,
+        actor,
+    };
+    let mut stopped = 0;
+    for state in from {
+        let of_the_user = Condition::all().add(agent::Entity::OWNER.eq(user_id));
+        let these = change_state(db, of_the_user, *state, &change, now).await?;
+        stopped += these.len() as u64;
+    }
+    Ok(stopped)
+}
+
+/// Holds the account of the user `user_id` until the transaction ends, and
+/// returns it as it is now. An account that is deleted has no agents to
+/// change (ACC-007).
+///
+/// Every transaction that changes an agent of a user starts here, after the
+/// models it names. One user's changes wait for each other, for a change of
+/// the user's credentials and for the deletion of the account.
+async fn hold_account(db: &impl ConnectionTrait, user_id: i64) -> Result<user::Model, Error> {
+    let account = user::Entity::find_by_id(user_id)
+        .filter(user::Column::DeletedAt.is_null())
+        .lock(LockType::NoKeyUpdate)
+        .one(db)
+        .await?;
+    account.ok_or_else(|| Refusal::NoAccount.into())
+}
+
+/// Holds the agent `agent_id` of the user `user_id` until the transaction
+/// ends, and returns it as it is now. Another user's agent is no agent
+/// (ACC-004), and an archived one takes no action.
+async fn hold_agent(
+    db: &impl ConnectionTrait,
+    user_id: i64,
+    agent_id: i64,
+) -> Result<agent::Model, Error> {
+    let agent = agent::Entity::owned_by(user_id)
+        .filter(agent::Column::Id.eq(agent_id))
+        .lock(LockType::NoKeyUpdate)
+        .one(db)
+        .await?
+        .ok_or(Refusal::NoAgent)?;
+    if agent.archived_at.is_some() {
+        return Err(Refusal::Archived.into());
+    }
+    Ok(agent)
+}
+
+/// The agent `agent_id` of the user `user_id`, archived or not.
+async fn find(
+    db: &impl ConnectionTrait,
+    user_id: i64,
+    agent_id: i64,
+) -> Result<agent::Model, Error> {
+    let agent = agent::Entity::owned_by(user_id)
+        .filter(agent::Column::Id.eq(agent_id))
+        .one(db)
+        .await?;
+    agent.ok_or_else(|| Refusal::NoAgent.into())
+}
+
+/// Holds the catalog models that `settings` names as they are until the
+/// transaction ends. A model that the catalog does not hold, or that its
+/// provider no longer lists, is refused for its role (TEAM-003, CAT-007).
+async fn hold_models(db: &impl ConnectionTrait, settings: &Settings) -> Result<(), Error> {
+    let named: BTreeSet<i64> = settings.models.iter().map(|(_, model)| *model).collect();
+    let held: HashMap<i64, provider_model::Model> = provider_model::Entity::find()
+        .filter(provider_model::Column::Id.is_in(named))
+        .order_by_asc(provider_model::Column::Id)
+        .lock_shared()
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|model| (model.id, model))
+        .collect();
+    for (role, model) in &settings.models {
+        let usable = held
+            .get(model)
+            .is_some_and(|model| model.status.is_usable());
+        if !usable {
+            return Err(Invalid::Model(*role).into());
+        }
+    }
+    Ok(())
+}
+
+/// The agents of the user `user_id` that are not archived.
+fn not_archived(user_id: i64) -> sea_orm::Select<agent::Entity> {
+    agent::Entity::owned_by(user_id).filter(agent::Column::ArchivedAt.is_null())
+}
+
+/// Refuses one more agent for an account that has as many as it may
+/// (AGT-011). An archived agent is not counted.
+async fn room_for_one_more(
+    db: &impl ConnectionTrait,
+    limits: &config::LimitSettings,
+    user_id: i64,
+) -> Result<(), Error> {
+    let limit = limits.agents_per_user.get();
+    if not_archived(user_id).count(db).await? >= u64::from(limit) {
+        return Err(Refusal::TooManyAgents(limit).into());
+    }
+    Ok(())
+}
+
+/// A new agent of the user `user_id`, before its settings: a draft that
+/// trades on paper (AGT-006).
+fn new_agent(user_id: i64, now: DateTime<Utc>) -> agent::ActiveModel {
+    agent::ActiveModel {
+        user_id: Set(user_id),
+        mode: Set(Mode::Paper),
+        state: Set(State::Draft),
+        archived_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+}
+
+/// The name of a copy of the agent named `name`, no longer than a name may
+/// be.
+fn copy_name(name: &str) -> String {
+    format!("Copy of {name}")
+        .chars()
+        .take(settings::LONGEST_NAME)
+        .collect()
+}
+
+/// Gives each of the roles its model, in place of the one it had (TEAM-003).
+async fn assign(
+    db: &impl ConnectionTrait,
+    agent: &agent::Model,
+    models: &[(Role, i64)],
+) -> Result<(), DbErr> {
+    if models.is_empty() {
+        return Ok(());
+    }
+    let assignments = models
+        .iter()
+        .map(|(role, model)| role_assignment::ActiveModel {
+            user_id: Set(agent.user_id),
+            agent_id: Set(agent.id),
+            role: Set(*role),
+            provider_model_id: Set(*model),
+            ..Default::default()
+        });
+    let replace = OnConflict::columns([
+        role_assignment::Column::AgentId,
+        role_assignment::Column::Role,
+    ])
+    .update_column(role_assignment::Column::ProviderModelId)
+    .to_owned();
+    role_assignment::Entity::insert_many(assignments)
+        .on_conflict(replace)
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// Refuses a change of the mode of `agent` to `mode` unless the agent is
+/// stopped and holds no position: what it holds was opened in its mode.
+async fn check_mode_change(
+    db: &impl ConnectionTrait,
+    agent: &agent::Model,
+    mode: Mode,
+) -> Result<(), Error> {
+    if agent.mode == mode {
+        return Err(Refusal::AlreadyIn(mode).into());
+    }
+    let position = holds_position(db, agent.id).await?;
+    if !Changeable::of(agent.state, position).market {
+        return Err(Refusal::ModeFixed.into());
+    }
+    Ok(())
+}
+
+async fn set_mode(
+    db: &impl ConnectionTrait,
+    agent: agent::Model,
+    mode: Mode,
+    now: DateTime<Utc>,
+) -> Result<agent::Model, DbErr> {
+    let mut row: agent::ActiveModel = agent.into();
+    row.mode = Set(mode);
+    row.updated_at = Set(now);
+    row.update(db).await
+}
+
+#[cfg(test)]
+pub mod tests {
+    use std::sync::Arc;
+
+    use chrono::{TimeDelta, TimeZone};
+    use sea_orm::{DatabaseConnection, Iterable, prelude::Decimal};
+
+    use super::*;
+    use crate::{
+        config::{Secret, Settings as Configuration},
+        credentials,
+        db::testing,
+        exchange::{
+            KeyPermissions,
+            fake::{Answer as ExchangeAnswer, TRADING},
+        },
+        provider::ProviderId,
+        testutil::{self, Fakes},
+    };
+
+    // Keys of the shape that the services give out. None opens anything.
+    const BINANCE_KEY: &str = "vmPUZE6mv9SD5VNHk4HlWFsOr6aKE2zvsw0MuIgwCIPy6utIco14y7Ju91duEh8A";
+    const BINANCE_SECRET: &str = "NhqPtmdSJYdKjVHjA7PZj4Mge3R5YNiP1e3UZjInClVN65XAbvqqM6A7H5fATj0j";
+    const PROVIDER_KEY: &str = "sk-test-0123456789abcdefghijklmnopqrstuv";
+
+    /// The services whose models hold the roles of [`catalog`], in the order
+    /// of the roles.
+    pub const PROVIDERS: [Service; 4] = [
+        Service::Gemini,
+        Service::Grok,
+        Service::Gpt,
+        Service::Claude,
+    ];
+
+    pub fn now() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 22, 12, 0, 0).unwrap()
+    }
+
+    fn later() -> DateTime<Utc> {
+        at(1)
+    }
+
+    /// So many hours after [`now`].
+    fn at(hours: i64) -> DateTime<Utc> {
+        now() + TimeDelta::hours(hours)
+    }
+
+    fn decimal(text: &str) -> Decimal {
+        text.parse().unwrap()
+    }
+
+    /// Why `result` was refused.
+    fn refusal<T>(result: Result<T, Error>) -> Refusal {
+        match result {
+            Err(Error::Refused(refusal)) => refusal,
+            Err(error) => panic!("failed: {error}"),
+            Ok(_) => panic!("was not refused"),
+        }
+    }
+
+    /// A service on a scratch schema, with the configuration file `text`.
+    pub async fn service_with(text: &str) -> (AppState, Fakes) {
+        let (state, fakes) = testutil::state_with_fakes();
+        let state = AppState {
+            settings: Arc::new(Configuration::parse(text).unwrap()),
+            db: testing::migrated_schema(testing::SCHEMA).await,
+            ..state
+        };
+        (state, fakes)
+    }
+
+    pub async fn service() -> (AppState, Fakes) {
+        service_with(&testutil::config_text()).await
+    }
+
+    /// The configuration file with `setting` in place of what the template
+    /// holds for it.
+    pub fn config_with(template: &str, setting: &str) -> String {
+        let text = testutil::config_text();
+        assert!(text.contains(template), "{template}");
+        text.replace(template, setting)
+    }
+
+    /// The same service after a restart with the configuration file `text`.
+    fn restarted(state: &AppState, text: &str) -> AppState {
+        AppState {
+            settings: Arc::new(Configuration::parse(text).unwrap()),
+            ..state.clone()
+        }
+    }
+
+    /// Puts the model `id` of `provider` into the catalog.
+    pub async fn model(
+        db: &DatabaseConnection,
+        provider: ProviderId,
+        id: &str,
+    ) -> provider_model::Model {
+        provider_model::ActiveModel {
+            provider: Set(provider),
+            model_id: Set(id.to_owned()),
+            display_name: Set(format!("{id} (test)")),
+            status: Set(provider_model::Status::Active),
+            structured_output: Set(Some(true)),
+            live_search: Set(Some(false)),
+            context_tokens: Set(None),
+            first_seen_at: Set(now()),
+            last_seen_at: Set(now()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap()
+    }
+
+    /// Puts a model of each provider into the catalog, and returns them in
+    /// the order of the roles: each is of the provider that the template
+    /// gives that role.
+    pub async fn catalog(db: &DatabaseConnection) -> [provider_model::Model; 4] {
+        [
+            model(db, ProviderId::Gemini, "gemini-test-1").await,
+            model(db, ProviderId::Grok, "grok-test-1").await,
+            model(db, ProviderId::Gpt, "gpt-test-1").await,
+            model(db, ProviderId::Claude, "claude-test-1").await,
+        ]
+    }
+
+    /// Stores a key of `user` for each of `services`, as the Credentials
+    /// page does.
+    pub async fn keys(state: &AppState, user: &user::Model, services: &[Service]) {
+        for service in services {
+            let (key, secret) = match service {
+                Service::Binance => (BINANCE_KEY, BINANCE_SECRET),
+                _ => (PROVIDER_KEY, ""),
+            };
+            let (key, secret) = (Secret::new(key), Secret::new(secret));
+            credentials::save(state, user, *service, &key, &secret, now())
+                .await
+                .unwrap();
+        }
+    }
+
+    /// A form that is filled in, with the models `team` for the roles.
+    pub fn form(state: &AppState, team: &[provider_model::Model; 4]) -> Submitted {
+        let mut submitted = settings::tests::filled(&state.settings.risk);
+        for (role, model) in Role::ALL.into_iter().zip(team) {
+            *submitted.model_mut(role) = model.id.to_string();
+        }
+        submitted
+    }
+
+    /// A user with a key for every provider, the catalog, and one agent of
+    /// the user: all that an agent on paper needs to run.
+    pub struct Ready {
+        pub user: user::Model,
+        pub team: [provider_model::Model; 4],
+        pub agent: agent::Model,
+    }
+
+    pub async fn ready(state: &AppState) -> Ready {
+        let user = testing::account(&state.db, "ada", now()).await;
+        let team = catalog(&state.db).await;
+        keys(state, &user, &PROVIDERS).await;
+        let agent = create(state, &user, &form(state, &team), now())
+            .await
+            .unwrap();
+        Ready { user, team, agent }
+    }
+
+    /// Another agent of `user`, named `name`.
+    async fn another(
+        state: &AppState,
+        ready: &Ready,
+        user: &user::Model,
+        name: &str,
+    ) -> agent::Model {
+        let submitted = Submitted {
+            name: name.to_owned(),
+            ..form(state, &ready.team)
+        };
+        create(state, user, &submitted, now()).await.unwrap()
+    }
+
+    pub async fn set_state(db: &DatabaseConnection, agent: &agent::Model, state: State) {
+        let mut changed: agent::ActiveModel = agent.clone().into();
+        changed.state = Set(state);
+        changed.update(db).await.unwrap();
+    }
+
+    async fn reload(db: &DatabaseConnection, agent: &agent::Model) -> agent::Model {
+        let found = agent::Entity::find_by_id(agent.id).one(db).await.unwrap();
+        found.expect("the agent exists")
+    }
+
+    async fn state_of(db: &DatabaseConnection, agent: &agent::Model) -> State {
+        reload(db, agent).await.state
+    }
+
+    /// How many agents the user has that are not archived, and how many of
+    /// the user's agents run: the two numbers that are limited (AGT-011).
+    async fn in_use(db: &DatabaseConnection, user: &user::Model) -> (u64, u64) {
+        let agents = not_archived(user.id).count(db).await.unwrap();
+        let running = agent::Entity::owned_by(user.id)
+            .filter(agent::Column::State.eq(State::Running))
+            .count(db)
+            .await
+            .unwrap();
+        (agents, running)
+    }
+
+    /// Opens a position of `agent`.
+    pub async fn open_trade(db: &DatabaseConnection, agent: &agent::Model) -> trade::Model {
+        trade::ActiveModel {
+            user_id: Set(agent.user_id),
+            agent_id: Set(agent.id),
+            mode: Set(agent.mode),
+            market_type: Set(agent.market_type),
+            pair: Set(agent.pair.clone()),
+            direction: Set(trade::Direction::Long),
+            entry_decision_id: Set(None),
+            strategist_model_id: Set(None),
+            risk_reviewer_model_id: Set(None),
+            quantity: Set(decimal("0.015")),
+            entry_price: Set(decimal("67123.4")),
+            exit_price: Set(None),
+            result: Set(None),
+            fees: Set(decimal("0.4")),
+            funding: Set(decimal("0")),
+            opened_at: Set(now()),
+            closed_at: Set(None),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap()
+    }
+
+    async fn close_trade(db: &DatabaseConnection, trade: trade::Model) {
+        let mut closed: trade::ActiveModel = trade.into();
+        closed.closed_at = Set(Some(later()));
+        closed.update(db).await.unwrap();
+    }
+
+    async fn set_validity(
+        db: &DatabaseConnection,
+        user: &user::Model,
+        service: Service,
+        validity: ValidationState,
+    ) {
+        credential::Entity::update_many()
+            .col_expr(credential::Column::ValidationState, Expr::value(validity))
+            .filter(credential::Entity::OWNER.eq(user.id))
+            .filter(credential::Column::Service.eq(service))
+            .exec(db)
+            .await
+            .unwrap();
+    }
+
+    async fn set_status(
+        db: &DatabaseConnection,
+        model: &provider_model::Model,
+        status: provider_model::Status,
+    ) {
+        let mut changed: provider_model::ActiveModel = model.clone().into();
+        changed.status = Set(status);
+        changed.update(db).await.unwrap();
+    }
+
+    /// The models that hold the roles of `agent`, in the order of the roles.
+    async fn models_of(db: &DatabaseConnection, agent: &agent::Model) -> Vec<Option<i64>> {
+        let team = team(db, agent.id).await.unwrap();
+        team.into_iter()
+            .map(|(_, model)| model.map(|model| model.id))
+            .collect()
+    }
+
+    type Event = (String, Option<i64>, DateTime<Utc>, Value);
+
+    /// What the audit trail holds about agents, in the order it was written.
+    async fn audited(db: &DatabaseConnection) -> Vec<Event> {
+        let about_agents = Condition::any()
+            .add(audit_event::Column::Action.starts_with("agent_"))
+            .add(audit_event::Column::Action.eq("risk_acknowledged"));
+        audit_event::Entity::find()
+            .filter(about_agents)
+            .order_by_asc(audit_event::Column::Id)
+            .all(db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|event| {
+                let details = event.details.unwrap_or_default();
+                (
+                    event.action,
+                    event.actor_user_id,
+                    event.occurred_at,
+                    details,
+                )
+            })
+            .collect()
+    }
+
+    fn event(action: &str, actor: &user::Model, at: DateTime<Utc>, details: Value) -> Event {
+        (action.to_owned(), Some(actor.id), at, details)
+    }
+
+    const CONSENT: Consent = Consent {
+        confirmed: true,
+        acknowledged: true,
+    };
+
+    /// AGT-004: an action leads from some states to one, and from no other.
+    #[test]
+    fn an_action_is_taken_from_its_states_and_no_others() {
+        use Action::{Pause, Resume, Start, Stop};
+        use State::{Draft, Error, Paused, Running, Stopped};
+        let table = [
+            (Start, Draft, Some(Running)),
+            (Start, Running, None),
+            (Start, Paused, None),
+            (Start, Stopped, Some(Running)),
+            (Start, Error, Some(Running)),
+            (Pause, Draft, None),
+            (Pause, Running, Some(Paused)),
+            (Pause, Paused, None),
+            (Pause, Stopped, None),
+            (Pause, Error, None),
+            (Resume, Draft, None),
+            (Resume, Running, None),
+            (Resume, Paused, Some(Running)),
+            (Resume, Stopped, None),
+            (Resume, Error, None),
+            (Stop, Draft, None),
+            (Stop, Running, Some(Stopped)),
+            (Stop, Paused, Some(Stopped)),
+            (Stop, Stopped, None),
+            (Stop, Error, Some(Stopped)),
+        ];
+        assert_eq!(table.len(), Action::ALL.len() * State::iter().count());
+        for (action, from, to) in table {
+            assert_eq!(action.from(from), to, "{action} from {from}");
+        }
+        // No action leads to a draft or to an error: an agent is a draft
+        // until it first runs, and only the service finds an error.
+        for action in Action::ALL {
+            assert!(![Draft, Error].contains(&action.leads_to()), "{action}");
+        }
+        let names = Action::ALL.map(|action| (action.slug(), action.recorded_as()));
+        assert_eq!(
+            names,
+            [
+                ("start", "agent_started"),
+                ("pause", "agent_paused"),
+                ("resume", "agent_resumed"),
+                ("stop", "agent_stopped"),
+            ]
+        );
+    }
+
+    /// AGT-007, AGT-010.
+    #[test]
+    fn what_of_an_agent_can_change_follows_its_state_and_its_position() {
+        for state in State::iter() {
+            let at_rest = matches!(state, State::Draft | State::Stopped);
+            let free = Changeable::of(state, false);
+            assert_eq!((free.market, free.capital), (at_rest, true), "{state}");
+            let held = Changeable::of(state, true);
+            assert_eq!((held.market, held.capital), (false, false), "{state}");
+        }
+        // An agent that does not exist yet is as free as a draft.
+        assert_eq!(Changeable::ALL, Changeable::of(State::Draft, false));
+    }
+
+    #[test]
+    fn a_refusal_tells_the_user_what_is_in_the_way() {
+        assert_eq!(
+            Refusal::NotFrom(Action::Pause, State::Stopped).to_string(),
+            "There is nothing to pause: the agent is stopped."
+        );
+        assert_eq!(
+            Refusal::NotFrom(Action::Start, State::Running).to_string(),
+            "There is nothing to start: the agent is running."
+        );
+        let blockers = vec![
+            Blocker::NoKey(Service::Gemini),
+            Blocker::CannotTrade(MarketType::Futures),
+        ];
+        assert_eq!(
+            Refusal::Blocked(blockers).to_string(),
+            "The agent cannot run as it is. No Gemini key is stored. Add one on the Credentials \
+             page. Your Binance key may not trade on the Futures market. Turn that on for the \
+             key at Binance, then check the key on the Credentials page."
+        );
+        let same = Blocker::SamePair {
+            name: "Scalper".to_owned(),
+            market: MarketType::Spot,
+            pair: "BTCUSDT".to_owned(),
+        };
+        assert!(
+            same.to_string()
+                .starts_with("Scalper trades BTCUSDT on the Spot market in Live mode already.")
+        );
+        assert_eq!(
+            Refusal::TooManyAgents(10).to_string(),
+            "The limit of agents for an account is 10, and yours is reached. Archive one to make \
+             room."
+        );
+        // A setting is refused in the words of its own rule.
+        let invalid = Invalid::Leverage(10);
+        assert_eq!(
+            Refusal::from(invalid.clone()).to_string(),
+            invalid.to_string()
+        );
+        assert_eq!(
+            Blocker::Setting(invalid.clone()).to_string(),
+            invalid.to_string()
+        );
+    }
+
+    #[test]
+    fn a_copy_is_named_after_what_it_copies() {
+        assert_eq!(copy_name("Scalper"), "Copy of Scalper");
+        let longest = "é".repeat(settings::LONGEST_NAME);
+        let copy = copy_name(&longest);
+        assert_eq!(copy.chars().count(), settings::LONGEST_NAME);
+        assert!(copy.starts_with("Copy of é"));
+    }
+
+    /// AGT-001, AGT-002, AGT-006: a new agent is a draft that trades on
+    /// paper, with a model for each role.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_new_agent_is_a_draft_on_paper_with_its_team() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let user = testing::account(db, "ada", now()).await;
+        let team = catalog(db).await;
+
+        let submitted = Submitted {
+            market_type: "futures".to_owned(),
+            pair: "ethusdt".to_owned(),
+            timeframe: "4H".to_owned(),
+            daily_ai_budget: "3.50".to_owned(),
+            ..form(&state, &team)
+        };
+        let agent = create(&state, &user, &submitted, now()).await.unwrap();
+        assert_eq!(agent.user_id, user.id);
+        assert_eq!((agent.state, agent.mode), (State::Draft, Mode::Paper));
+        assert_eq!(agent.archived_at, None);
+        assert_eq!((agent.created_at, agent.updated_at), (now(), now()));
+        assert_eq!(agent.name, "Scalper");
+        assert_eq!(agent.market_type, MarketType::Futures);
+        assert_eq!(agent.pair, "ETHUSDT");
+        assert_eq!(agent.timeframe, Timeframe::H4);
+        assert_eq!(agent.allocated_capital, decimal("1000"));
+        assert_eq!(agent.risk_per_trade_percent, decimal("2"));
+        assert_eq!(agent.leverage, 5);
+        assert_eq!(agent.daily_loss_percent, decimal("6"));
+        assert_eq!(agent.max_drawdown_percent, decimal("25"));
+        assert_eq!(agent.min_reward_to_risk, decimal("1.2"));
+        assert_eq!(agent.min_confidence, decimal("0.55"));
+        assert_eq!(agent.daily_ai_budget, Some(decimal("3.5")));
+        assert_eq!(agent.monthly_ai_budget, None);
+        assert_eq!(reload(db, &agent).await, agent);
+
+        // TEAM-003: each role has one model, and each assignment is the
+        // user's own (ACC-004).
+        let expected: Vec<Option<i64>> = team.iter().map(|model| Some(model.id)).collect();
+        assert_eq!(models_of(db, &agent).await, expected);
+        let owners = role_assignment::Entity::owned_by(user.id).count(db).await;
+        assert_eq!(owners.unwrap(), 4);
+        // What it was typed as is what its form shows again.
+        let models: Vec<(Role, i64)> = Role::ALL
+            .into_iter()
+            .zip(team.iter().map(|model| model.id))
+            .collect();
+        let shown = Submitted::of(&agent, &models);
+        let typed = Submitted {
+            pair: "ETHUSDT".to_owned(),
+            daily_ai_budget: "3.5".to_owned(),
+            ..submitted.clone()
+        };
+        assert_eq!(shown, typed);
+
+        let created = json!({ "user": user.id, "agent": agent.id });
+        assert_eq!(
+            audited(db).await,
+            [event("agent_created", &user, now(), created)]
+        );
+
+        // What is refused stores nothing.
+        let unknown = Submitted {
+            strategist: "999999".to_owned(),
+            ..submitted.clone()
+        };
+        let refused = create(&state, &user, &unknown, now()).await;
+        let no_model = |role| Refusal::Invalid(Invalid::Model(role));
+        assert_eq!(refusal(refused), no_model(Role::Strategist));
+        // A model that its provider no longer lists is not chosen (CAT-007).
+        set_status(db, &team[3], provider_model::Status::Removed).await;
+        let refused = create(&state, &user, &submitted, now()).await;
+        assert_eq!(refusal(refused), no_model(Role::RiskReviewer));
+        // One that is deprecated still is.
+        set_status(db, &team[3], provider_model::Status::Deprecated).await;
+        let nameless = Submitted {
+            name: " ".to_owned(),
+            ..submitted.clone()
+        };
+        let refused = create(&state, &user, &nameless, now()).await;
+        assert_eq!(refusal(refused), Refusal::Invalid(Invalid::Name));
+        assert_eq!(agent::Entity::find().count(db).await.unwrap(), 1);
+        assert_eq!(role_assignment::Entity::find().count(db).await.unwrap(), 4);
+        create(&state, &user, &submitted, now()).await.unwrap();
+
+        // An account that is deleted gets no agent (ACC-007).
+        let mut account: user::ActiveModel = user.clone().into();
+        account.deleted_at = Set(Some(now()));
+        account.update(db).await.unwrap();
+        let refused = create(&state, &user, &submitted, later()).await;
+        assert_eq!(refusal(refused), Refusal::NoAccount);
+        let refused = act(&state, &user, agent.id, Action::Start, later()).await;
+        assert_eq!(refusal(refused), Refusal::NoAccount);
+        assert_eq!(agent::Entity::find().count(db).await.unwrap(), 2);
+    }
+
+    /// AGT-011: the number of agents of a user is limited by the
+    /// configuration file.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn an_account_holds_no_more_agents_than_it_may() {
+        let _turn = testing::TURN.lock().await;
+        // No more may run than there may be.
+        let text = config_with("agents_per_user = 10", "agents_per_user = 2")
+            .replace("running_agents_per_user = 5", "running_agents_per_user = 2");
+        let (state, _) = service_with(&text).await;
+        let db = &state.db;
+        let ada = testing::account(db, "ada", now()).await;
+        let grace = testing::account(db, "grace", now()).await;
+        let team = catalog(db).await;
+        let submitted = form(&state, &team);
+
+        let first = create(&state, &ada, &submitted, now()).await.unwrap();
+        create(&state, &ada, &submitted, now()).await.unwrap();
+        assert_eq!(in_use(db, &ada).await, (2, 0));
+        let refused = create(&state, &ada, &submitted, now()).await;
+        assert_eq!(refusal(refused), Refusal::TooManyAgents(2));
+        let refused = duplicate(&state, &ada, first.id, now()).await;
+        assert_eq!(refusal(refused), Refusal::TooManyAgents(2));
+        assert_eq!(agent::Entity::owned_by(ada.id).count(db).await.unwrap(), 2);
+
+        // The limit is each user's own.
+        create(&state, &grace, &submitted, now()).await.unwrap();
+
+        // An archived agent makes room: it is not counted.
+        archive(&state, &ada, first.id, later()).await.unwrap();
+        assert_eq!(in_use(db, &ada).await, (1, 0));
+        // It can still be copied.
+        let copy = duplicate(&state, &ada, first.id, later()).await.unwrap();
+        assert_eq!(copy.archived_at, None);
+        let refused = create(&state, &ada, &submitted, later()).await;
+        assert_eq!(refusal(refused), Refusal::TooManyAgents(2));
+        assert_eq!(agent::Entity::owned_by(ada.id).count(db).await.unwrap(), 3);
+    }
+
+    /// AGT-005: an agent starts only if every credential it needs is valid,
+    /// every model it uses is usable and its settings are within limits.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn an_agent_starts_only_when_nothing_stands_in_its_way() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let user = testing::account(db, "ada", now()).await;
+        let team = catalog(db).await;
+        let submitted = form(&state, &team);
+        let agent = create(&state, &user, &submitted, now()).await.unwrap();
+        let in_the_way = async |state: &AppState| {
+            let found = blockers(db, &state.settings, &agent).await.unwrap();
+            // A start is refused with exactly what is found, and changes
+            // nothing.
+            if !found.is_empty() {
+                let refused = act(state, &user, agent.id, Action::Start, later()).await;
+                assert_eq!(refusal(refused), Refusal::Blocked(found.clone()));
+                assert_eq!(state_of(db, &agent).await, State::Draft);
+            }
+            found
+        };
+
+        // No key for the provider of any role.
+        let no_keys = PROVIDERS.map(Blocker::NoKey);
+        assert_eq!(in_the_way(&state).await, no_keys);
+        keys(&state, &user, &PROVIDERS[..3]).await;
+        assert_eq!(in_the_way(&state).await, [Blocker::NoKey(Service::Claude)]);
+        keys(&state, &user, &PROVIDERS[3..]).await;
+        assert_eq!(in_the_way(&state).await, []);
+
+        // A key that does not pass its check, or has not passed one.
+        for validity in [ValidationState::Invalid, ValidationState::Unchecked] {
+            set_validity(db, &user, Service::Grok, validity).await;
+            let invalid = [Blocker::InvalidKey(Service::Grok)];
+            assert_eq!(in_the_way(&state).await, invalid, "{validity:?}");
+        }
+        set_validity(db, &user, Service::Grok, ValidationState::Valid).await;
+
+        // A model that its provider no longer lists (CAT-007). One that is
+        // deprecated is still usable.
+        set_status(db, &team[2], provider_model::Status::Removed).await;
+        let removed = Blocker::ModelRemoved {
+            role: Role::Strategist,
+            model: "gpt-test-1 (test)".to_owned(),
+        };
+        assert_eq!(in_the_way(&state).await, [removed]);
+        set_status(db, &team[2], provider_model::Status::Deprecated).await;
+        assert_eq!(in_the_way(&state).await, []);
+
+        // A role without a model (TEAM-003).
+        role_assignment::Entity::delete_many()
+            .filter(role_assignment::Column::AgentId.eq(agent.id))
+            .filter(role_assignment::Column::Role.eq(Role::MarketAnalyst))
+            .exec(db)
+            .await
+            .unwrap();
+        let no_model = [Blocker::NoModel(Role::MarketAnalyst)];
+        assert_eq!(in_the_way(&state).await, no_model);
+        save(&state, &user, agent.id, &submitted, now())
+            .await
+            .unwrap();
+        assert_eq!(in_the_way(&state).await, []);
+
+        // Settings that were within the limits when they were saved, and are
+        // not since the operator lowered a limit.
+        let text = config_with(
+            "leverage = { default = 5, max = 10 }",
+            "leverage = { default = 2, max = 3 }",
+        );
+        let stricter = restarted(&state, &text);
+        let outside = [Blocker::Setting(Invalid::Leverage(3))];
+        assert_eq!(in_the_way(&stricter).await, outside);
+
+        // With nothing in the way it starts.
+        let running = act(&state, &user, agent.id, Action::Start, later()).await;
+        let running = running.unwrap();
+        assert_eq!(
+            (running.state, running.updated_at),
+            (State::Running, later())
+        );
+        assert_eq!(reload(db, &agent).await, running);
+        let started = json!({
+            "user": user.id,
+            "agent": agent.id,
+            "cause": "user",
+            "from": "draft",
+        });
+        let events = audited(db).await;
+        assert_eq!(
+            events.last(),
+            Some(&event("agent_started", &user, later(), started))
+        );
+    }
+
+    /// AGT-005, KEY-007: an agent that trades with real funds needs a valid
+    /// Binance key that may trade on its market. One on paper needs none.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_live_agent_needs_a_binance_key_that_trades_on_its_market() {
+        let _turn = testing::TURN.lock().await;
+        let (state, fakes) = service().await;
+        let db = &state.db;
+        let user = testing::account(db, "ada", now()).await;
+        let team = catalog(db).await;
+        keys(&state, &user, &PROVIDERS).await;
+        let submitted = Submitted {
+            market_type: "futures".to_owned(),
+            ..form(&state, &team)
+        };
+        let agent = create(&state, &user, &submitted, now()).await.unwrap();
+        let in_the_way = async || {
+            let agent = reload(db, &agent).await;
+            blockers(db, &state.settings, &agent).await.unwrap()
+        };
+
+        // On paper nothing is missing.
+        assert_eq!(in_the_way().await, []);
+        go_live(&state, &user, agent.id, CONSENT, now())
+            .await
+            .unwrap();
+        assert_eq!(in_the_way().await, [Blocker::NoKey(Service::Binance)]);
+
+        // A key that trades on the other market only.
+        let spot_only = KeyPermissions {
+            futures_trading: false,
+            ..TRADING
+        };
+        fakes
+            .exchange
+            .answer(ExchangeAnswer::Permissions(spot_only));
+        keys(&state, &user, &[Service::Binance]).await;
+        let cannot = [Blocker::CannotTrade(MarketType::Futures)];
+        assert_eq!(in_the_way().await, cannot);
+        let refused = act(&state, &user, agent.id, Action::Start, now()).await;
+        assert_eq!(refusal(refused), Refusal::Blocked(cannot.to_vec()));
+
+        fakes.exchange.answer(ExchangeAnswer::Permissions(TRADING));
+        keys(&state, &user, &[Service::Binance]).await;
+        assert_eq!(in_the_way().await, []);
+        set_validity(db, &user, Service::Binance, ValidationState::Invalid).await;
+        assert_eq!(in_the_way().await, [Blocker::InvalidKey(Service::Binance)]);
+        set_validity(db, &user, Service::Binance, ValidationState::Valid).await;
+        let started = act(&state, &user, agent.id, Action::Start, now()).await;
+        assert_eq!(started.unwrap().state, State::Running);
+
+        // The key is deleted: the service pauses the agent (KEY-009), and
+        // the agent does not resume without one.
+        let paused = credentials::delete(&state, &user, Service::Binance, later()).await;
+        assert_eq!(paused.unwrap(), 1);
+        assert_eq!(state_of(db, &agent).await, State::Paused);
+        let refused = act(&state, &user, agent.id, Action::Resume, later()).await;
+        let no_key = vec![Blocker::NoKey(Service::Binance)];
+        assert_eq!(refusal(refused), Refusal::Blocked(no_key));
+        assert_eq!(state_of(db, &agent).await, State::Paused);
+        keys(&state, &user, &[Service::Binance]).await;
+        let resumed = act(&state, &user, agent.id, Action::Resume, later()).await;
+        assert_eq!(resumed.unwrap().state, State::Running);
+    }
+
+    /// AGT-001, AGT-004: an agent is started, paused, resumed and stopped,
+    /// and every change of state is recorded with its time, cause and actor.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn every_change_of_state_is_recorded_with_its_time_cause_and_actor() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let Ready { user, agent, .. } = ready(&state).await;
+
+        use Action::{Pause, Resume, Start, Stop};
+        use State::{Draft, Error, Paused, Running, Stopped};
+        let steps = [
+            (Start, Draft, Running),
+            (Pause, Running, Paused),
+            (Resume, Paused, Running),
+            (Stop, Running, Stopped),
+            (Start, Stopped, Running),
+            (Pause, Running, Paused),
+            (Stop, Paused, Stopped),
+            // Only the service finds an error. The user stops the agent, or
+            // starts it again.
+            (Stop, Error, Stopped),
+            (Start, Error, Running),
+        ];
+        let created = json!({ "user": user.id, "agent": agent.id });
+        let mut expected = vec![event("agent_created", &user, now(), created)];
+        for (hour, (action, from, to)) in (1..).zip(steps) {
+            if from == Error {
+                set_state(db, &agent, Error).await;
+            }
+            assert_eq!(state_of(db, &agent).await, from);
+            let changed = act(&state, &user, agent.id, action, at(hour)).await;
+            let changed = changed.unwrap();
+            assert_eq!((changed.state, changed.updated_at), (to, at(hour)));
+            assert_eq!(reload(db, &agent).await, changed);
+
+            let mut details = json!({ "user": user.id, "agent": agent.id, "cause": "user" });
+            // The name of the event says where a pause and a resume came
+            // from. A start and a stop have more than one source.
+            if matches!(action, Start | Stop) {
+                details["from"] = json!(from.slug());
+            }
+            expected.push(event(action.recorded_as(), &user, at(hour), details));
+        }
+        assert_eq!(audited(db).await, expected);
+        // What the user does is on the page: it is no notification.
+        let notified = notification::Entity::find().count(db).await.unwrap();
+        assert_eq!(notified, 0);
+    }
+
+    /// AGT-004: an action that the state of the agent does not allow is
+    /// refused, and nothing changes.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn an_action_is_refused_from_a_state_it_is_not_taken_from() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let Ready { user, agent, .. } = ready(&state).await;
+
+        let mut refusals = 0;
+        for from in State::iter() {
+            set_state(db, &agent, from).await;
+            for action in Action::ALL {
+                if action.from(from).is_some() {
+                    continue;
+                }
+                let refused = act(&state, &user, agent.id, action, later()).await;
+                assert_eq!(refusal(refused), Refusal::NotFrom(action, from));
+                assert_eq!(state_of(db, &agent).await, from);
+                refusals += 1;
+            }
+        }
+        assert_eq!(refusals, 12);
+        let actions: Vec<String> = audited(db).await.into_iter().map(|event| event.0).collect();
+        assert_eq!(actions, ["agent_created"]);
+    }
+
+    /// AGT-011: the number of running agents of a user is limited by the
+    /// configuration file.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn no_more_agents_of_an_account_run_than_may() {
+        let _turn = testing::TURN.lock().await;
+        let text = config_with("running_agents_per_user = 5", "running_agents_per_user = 1");
+        let (state, _) = service_with(&text).await;
+        let db = &state.db;
+        let ready = ready(&state).await;
+        let (user, first) = (&ready.user, &ready.agent);
+        let second = another(&state, &ready, user, "Swing").await;
+        let grace = testing::account(db, "grace", now()).await;
+        keys(&state, &grace, &PROVIDERS).await;
+        let hers = another(&state, &ready, &grace, "Hers").await;
+        let too_many = || Refusal::Blocked(vec![Blocker::TooManyRunning(1)]);
+
+        act(&state, user, first.id, Action::Start, now())
+            .await
+            .unwrap();
+        let refused = act(&state, user, second.id, Action::Start, now()).await;
+        assert_eq!(refusal(refused), too_many());
+        assert_eq!(state_of(db, &second).await, State::Draft);
+        // The limit is each user's own.
+        act(&state, &grace, hers.id, Action::Start, now())
+            .await
+            .unwrap();
+
+        // A paused agent does not run: another may. Then it does not resume.
+        act(&state, user, first.id, Action::Pause, now())
+            .await
+            .unwrap();
+        act(&state, user, second.id, Action::Start, now())
+            .await
+            .unwrap();
+        let refused = act(&state, user, first.id, Action::Resume, now()).await;
+        assert_eq!(refusal(refused), too_many());
+        assert_eq!(state_of(db, first).await, State::Paused);
+        act(&state, user, second.id, Action::Stop, now())
+            .await
+            .unwrap();
+        act(&state, user, first.id, Action::Resume, now())
+            .await
+            .unwrap();
+        assert_eq!(in_use(db, user).await, (2, 1));
+
+        // The agent that runs is not in its own way.
+        let running = reload(db, first).await;
+        let found = blockers(db, &state.settings, &running).await.unwrap();
+        assert_eq!(found, []);
+    }
+
+    /// AGT-011: two starts at the same moment are one after the other.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn starts_at_the_same_moment_do_not_pass_the_limit() {
+        let _turn = testing::TURN.lock().await;
+        let text = config_with("running_agents_per_user = 5", "running_agents_per_user = 1");
+        let (state, _) = service_with(&text).await;
+        let db = &state.db;
+        let ready = ready(&state).await;
+        let (user, first) = (&ready.user, &ready.agent);
+        let second = another(&state, &ready, user, "Swing").await;
+
+        let (one, other) = tokio::join!(
+            act(&state, user, first.id, Action::Start, now()),
+            act(&state, user, second.id, Action::Start, now()),
+        );
+        let (started, refused) = match (one, other) {
+            (Ok(started), refused @ Err(_)) | (refused @ Err(_), Ok(started)) => (started, refused),
+            (one, other) => panic!("{one:?}, {other:?}"),
+        };
+        assert_eq!(started.state, State::Running);
+        let too_many = vec![Blocker::TooManyRunning(1)];
+        assert_eq!(refusal(refused), Refusal::Blocked(too_many));
+        assert_eq!(in_use(db, user).await, (2, 1));
+    }
+
+    /// AGT-008: a user stops all of their agents with one action.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn all_agents_of_a_user_are_stopped_with_one_action() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let ready = ready(&state).await;
+        let user = &ready.user;
+        let grace = testing::account(db, "grace", now()).await;
+        let hers = another(&state, &ready, &grace, "Hers").await;
+        set_state(db, &hers, State::Running).await;
+
+        let mut agents = vec![(ready.agent.clone(), State::Draft)];
+        for from in [State::Running, State::Paused, State::Stopped, State::Error] {
+            let agent = another(&state, &ready, user, &from.to_string()).await;
+            set_state(db, &agent, from).await;
+            agents.push((agent, from));
+        }
+        let position = open_trade(db, &agents[1].0).await;
+
+        let stopped = stop_all(&state, user, later()).await.unwrap();
+        assert_eq!(stopped, 3);
+        for (agent, from) in &agents {
+            let now_in = match from {
+                State::Draft => State::Draft,
+                _ => State::Stopped,
+            };
+            assert_eq!(state_of(db, agent).await, now_in, "{from}");
+        }
+        // Each stop is recorded as one (AGT-004).
+        let stops: Vec<Event> = audited(db)
+            .await
+            .into_iter()
+            .filter(|(action, ..)| action == "agent_stopped")
+            .collect();
+        let stop = |index: usize| {
+            let (agent, from) = &agents[index];
+            let details = json!({
+                "user": user.id,
+                "agent": agent.id,
+                "cause": "stop_all",
+                "from": from.slug(),
+            });
+            event("agent_stopped", user, later(), details)
+        };
+        assert_eq!(stops, [stop(1), stop(2), stop(4)]);
+
+        // A position stays open: closing it is another action. Another
+        // user's agent runs on.
+        let open = trade::Entity::find_by_id(position.id)
+            .one(db)
+            .await
+            .unwrap();
+        assert_eq!(open.unwrap().closed_at, None);
+        assert_eq!(state_of(db, &hers).await, State::Running);
+        // With nothing left to stop, nothing happens.
+        assert_eq!(stop_all(&state, user, later()).await.unwrap(), 0);
+    }
+
+    /// AGT-007: market type, trading pair and timeframe change only while
+    /// the agent is stopped and holds no position. AGT-010: the allocated
+    /// capital changes only while it holds no position.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_market_of_an_agent_changes_only_while_it_is_stopped_with_no_position() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let Ready { user, team, agent } = ready(&state).await;
+        let stored = form(&state, &team);
+        let market: [fn(&mut Submitted); 3] = [
+            |form| form.market_type = "futures".to_owned(),
+            |form| form.pair = "ETHUSDT".to_owned(),
+            |form| form.timeframe = "1D".to_owned(),
+        ];
+        let rest: [fn(&mut Submitted); 4] = [
+            |form| form.name = "Renamed".to_owned(),
+            |form| form.leverage = "3".to_owned(),
+            |form| form.monthly_ai_budget = "40".to_owned(),
+            |form| form.allocated_capital = "2500".to_owned(),
+        ];
+        let try_each = async |changes: &[fn(&mut Submitted)]| {
+            let mut outcomes = Vec::new();
+            for change in changes {
+                let mut submitted = stored.clone();
+                change(&mut submitted);
+                let outcome = save(&state, &user, agent.id, &submitted, later()).await;
+                outcomes.push(
+                    outcome
+                        .map(|_| ())
+                        .map_err(|error| refusal::<()>(Err(error))),
+                );
+                // Back to what it was, by the row itself: this is not about
+                // what can be saved.
+                let mut row: agent::ActiveModel = agent.clone().into();
+                row.state = sea_orm::NotSet;
+                row.reset(agent::Column::Name);
+                row.reset(agent::Column::MarketType);
+                row.reset(agent::Column::Pair);
+                row.reset(agent::Column::Timeframe);
+                row.reset(agent::Column::Leverage);
+                row.reset(agent::Column::MonthlyAiBudget);
+                row.reset(agent::Column::AllocatedCapital);
+                row.update(db).await.unwrap();
+            }
+            outcomes
+        };
+
+        for from in State::iter() {
+            set_state(db, &agent, from).await;
+            let outcomes = try_each(&market).await;
+            let expected = match from {
+                State::Draft | State::Stopped => Ok(()),
+                State::Running | State::Paused | State::Error => Err(Refusal::MarketFixed),
+            };
+            assert_eq!(outcomes, vec![expected; 3], "{from}");
+            // The rest changes in every state.
+            assert_eq!(try_each(&rest).await, vec![Ok(()); 4], "{from}");
+        }
+
+        // With a position, also while it is stopped.
+        let position = open_trade(db, &agent).await;
+        for from in [State::Stopped, State::Running] {
+            set_state(db, &agent, from).await;
+            let fixed = vec![Err(Refusal::MarketFixed); 3];
+            assert_eq!(try_each(&market).await, fixed, "{from}");
+            let capital_fixed = vec![Ok(()), Ok(()), Ok(()), Err(Refusal::CapitalFixed)];
+            assert_eq!(try_each(&rest).await, capital_fixed, "{from}");
+        }
+        // The same capital, written another way, is no change of it.
+        let same = Submitted {
+            allocated_capital: "1000.00".to_owned(),
+            ..stored.clone()
+        };
+        save(&state, &user, agent.id, &same, later()).await.unwrap();
+
+        // The position is closed: a stopped agent is free again.
+        close_trade(db, position).await;
+        set_state(db, &agent, State::Stopped).await;
+        assert_eq!(try_each(&market).await, vec![Ok(()); 3]);
+        assert_eq!(try_each(&rest).await, vec![Ok(()); 4]);
+
+        // What is saved is stored, with its time and in the trail.
+        let changed = Submitted {
+            name: "Day trader".to_owned(),
+            market_type: "futures".to_owned(),
+            pair: "ETHUSDT".to_owned(),
+            timeframe: "1D".to_owned(),
+            allocated_capital: "2500".to_owned(),
+            strategist: team[3].id.to_string(),
+            ..stored.clone()
+        };
+        let saved = save(&state, &user, agent.id, &changed, at(2))
+            .await
+            .unwrap();
+        assert_eq!(saved.name, "Day trader");
+        assert_eq!(saved.market_type, MarketType::Futures);
+        assert_eq!(saved.pair, "ETHUSDT");
+        assert_eq!(saved.timeframe, Timeframe::D1);
+        assert_eq!(saved.allocated_capital, decimal("2500"));
+        assert_eq!((saved.created_at, saved.updated_at), (now(), at(2)));
+        // Its state and its mode are not settings.
+        assert_eq!((saved.state, saved.mode), (State::Stopped, Mode::Paper));
+        assert_eq!(reload(db, &agent).await, saved);
+        let models = [team[0].id, team[1].id, team[3].id, team[3].id].map(Some);
+        assert_eq!(models_of(db, &agent).await, models);
+        let edited = json!({ "user": user.id, "agent": agent.id });
+        let events = audited(db).await;
+        assert_eq!(
+            events.last(),
+            Some(&event("agent_edited", &user, at(2), edited))
+        );
+    }
+
+    /// AGT-005: an agent that runs keeps running, so what is saved for it is
+    /// something it can run with.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_running_agent_is_saved_only_with_what_it_can_run_with() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let Ready { user, team, agent } = ready(&state).await;
+        let stored = form(&state, &team);
+        act(&state, &user, agent.id, Action::Start, now())
+            .await
+            .unwrap();
+        let before = reload(db, &agent).await;
+        let models_before = models_of(db, &agent).await;
+
+        // A model of a provider that the user has a key for.
+        let other_gpt = model(db, ProviderId::Gpt, "gpt-test-2").await;
+        // The user has no key for Claude any more.
+        credentials::delete(&state, &user, Service::Claude, now())
+            .await
+            .unwrap();
+        assert_eq!(state_of(db, &agent).await, State::Paused);
+        // While it is paused, anything valid is saved: it is checked again
+        // when it resumes.
+        save(&state, &user, agent.id, &stored, now()).await.unwrap();
+        let refused = act(&state, &user, agent.id, Action::Resume, now()).await;
+        let no_key = vec![Blocker::NoKey(Service::Claude)];
+        assert_eq!(refusal(refused), Refusal::Blocked(no_key.clone()));
+
+        // The Risk Reviewer moves to a model that the user has a key for,
+        // and the agent resumes.
+        let moved = Submitted {
+            risk_reviewer: other_gpt.id.to_string(),
+            ..stored.clone()
+        };
+        save(&state, &user, agent.id, &moved, now()).await.unwrap();
+        act(&state, &user, agent.id, Action::Resume, now())
+            .await
+            .unwrap();
+
+        // Back to Claude while it runs: refused, and nothing of it is
+        // stored.
+        let renamed = Submitted {
+            name: "Renamed".to_owned(),
+            ..stored.clone()
+        };
+        let refused = save(&state, &user, agent.id, &renamed, later()).await;
+        assert_eq!(refusal(refused), Refusal::Blocked(no_key));
+        let after = reload(db, &agent).await;
+        assert_eq!(
+            (after.name.as_str(), after.state),
+            ("Scalper", State::Running)
+        );
+        assert_eq!(after.updated_at, before.updated_at);
+        let models = models_of(db, &agent).await;
+        assert_eq!(models[3], Some(other_gpt.id));
+        assert_eq!(models[..3], models_before[..3]);
+
+        // What it can run with is saved while it runs.
+        let renamed = Submitted {
+            name: "Renamed".to_owned(),
+            ..moved.clone()
+        };
+        // Also when something is in its way that is not of this change: the
+        // operator has lowered a limit, and more agents run than may now.
+        let other = Submitted {
+            name: "Swing".to_owned(),
+            ..moved.clone()
+        };
+        let other = create(&state, &user, &other, later()).await.unwrap();
+        act(&state, &user, other.id, Action::Start, later())
+            .await
+            .unwrap();
+        let text = config_with("running_agents_per_user = 5", "running_agents_per_user = 1");
+        let state = restarted(&state, &text);
+        let running = reload(db, &agent).await;
+        let found = blockers(db, &state.settings, &running).await.unwrap();
+        assert_eq!(found, [Blocker::TooManyRunning(1)]);
+        let saved = save(&state, &user, agent.id, &renamed, later())
+            .await
+            .unwrap();
+        assert_eq!(
+            (saved.name.as_str(), saved.state),
+            ("Renamed", State::Running)
+        );
+    }
+
+    /// AGT-006, LEG-002, SEC-009: Live takes an explicit confirmation, and
+    /// before a user's first Live activation the acknowledgement of the risk
+    /// disclosure, which is recorded.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn live_takes_a_confirmation_and_the_first_time_an_acknowledgement() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let ready = ready(&state).await;
+        let (user, agent) = (&ready.user, &ready.agent);
+        let second = another(&state, &ready, user, "Swing").await;
+        let account = async || {
+            user::Entity::find_by_id(user.id)
+                .one(db)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let confirmed = Consent {
+            confirmed: true,
+            acknowledged: false,
+        };
+        let acknowledged = Consent {
+            confirmed: false,
+            acknowledged: true,
+        };
+
+        for (consent, refusal_) in [
+            (Consent::default(), Refusal::Unconfirmed),
+            (acknowledged, Refusal::Unconfirmed),
+            (confirmed, Refusal::Unacknowledged),
+        ] {
+            let refused = go_live(&state, user, agent.id, consent, now()).await;
+            assert_eq!(refusal(refused), refusal_);
+        }
+        assert_eq!(reload(db, agent).await.mode, Mode::Paper);
+        assert_eq!(account().await.risk_acknowledged_at, None);
+
+        let live = go_live(&state, user, agent.id, CONSENT, later())
+            .await
+            .unwrap();
+        assert_eq!((live.mode, live.state), (Mode::Live, State::Draft));
+        assert_eq!(live.updated_at, later());
+        assert_eq!(reload(db, agent).await, live);
+        assert_eq!(account().await.risk_acknowledged_at, Some(later()));
+        let refused = go_live(&state, user, agent.id, CONSENT, later()).await;
+        assert_eq!(refusal(refused), Refusal::AlreadyIn(Mode::Live));
+
+        // The acknowledgement is asked once. The confirmation is asked for
+        // every agent, every time.
+        let refused = go_live(&state, user, second.id, acknowledged, at(2)).await;
+        assert_eq!(refusal(refused), Refusal::Unconfirmed);
+        // `user` is the account as it was read before it acknowledged.
+        assert_eq!(user.risk_acknowledged_at, None);
+        go_live(&state, user, second.id, confirmed, at(2))
+            .await
+            .unwrap();
+        assert_eq!(account().await.risk_acknowledged_at, Some(later()));
+
+        // Back to paper takes neither.
+        let paper = go_paper(&state, user, second.id, at(3)).await.unwrap();
+        assert_eq!((paper.mode, paper.updated_at), (Mode::Paper, at(3)));
+        let refused = go_paper(&state, user, second.id, at(3)).await;
+        assert_eq!(refusal(refused), Refusal::AlreadyIn(Mode::Paper));
+
+        let about = |agent: &agent::Model| json!({ "user": user.id, "agent": agent.id });
+        let events: Vec<Event> = audited(db)
+            .await
+            .into_iter()
+            .filter(|(action, ..)| action != "agent_created")
+            .collect();
+        assert_eq!(
+            events,
+            [
+                event(
+                    "risk_acknowledged",
+                    user,
+                    later(),
+                    json!({ "user": user.id })
+                ),
+                event("agent_live_activated", user, later(), about(agent)),
+                event("agent_live_activated", user, at(2), about(&second)),
+                event("agent_paper_activated", user, at(3), about(&second)),
+            ]
+        );
+
+        // The mode changes only while the agent is stopped and holds no
+        // position: what it holds was opened in its mode.
+        for from in [State::Running, State::Paused, State::Error] {
+            set_state(db, agent, from).await;
+            set_state(db, &second, from).await;
+            let refused = go_paper(&state, user, agent.id, at(4)).await;
+            assert_eq!(refusal(refused), Refusal::ModeFixed, "{from}");
+            let refused = go_live(&state, user, second.id, CONSENT, at(4)).await;
+            assert_eq!(refusal(refused), Refusal::ModeFixed, "{from}");
+        }
+        set_state(db, agent, State::Stopped).await;
+        set_state(db, &second, State::Stopped).await;
+        let position = open_trade(db, agent).await;
+        let refused = go_paper(&state, user, agent.id, at(4)).await;
+        assert_eq!(refusal(refused), Refusal::ModeFixed);
+        close_trade(db, position).await;
+        go_paper(&state, user, agent.id, at(4)).await.unwrap();
+        go_live(&state, user, second.id, confirmed, at(4))
+            .await
+            .unwrap();
+    }
+
+    /// AGT-009: two Live agents of a user, who has one Binance credential,
+    /// do not trade the same pair on the same market type.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn two_live_agents_do_not_trade_one_pair_on_one_market() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let ready = ready(&state).await;
+        let (user, first) = (&ready.user, &ready.agent);
+        keys(&state, user, &[Service::Binance]).await;
+        let second = another(&state, &ready, user, "Swing").await;
+        let grace = testing::account(db, "grace", now()).await;
+        keys(&state, &grace, &PROVIDERS).await;
+        keys(&state, &grace, &[Service::Binance]).await;
+        let hers = another(&state, &ready, &grace, "Hers").await;
+        for (owner, agent) in [(user, first), (user, &second), (&grace, &hers)] {
+            go_live(&state, owner, agent.id, CONSENT, now())
+                .await
+                .unwrap();
+        }
+        let start = async |owner: &user::Model, agent: &agent::Model| {
+            act(&state, owner, agent.id, Action::Start, now()).await
+        };
+        let same_pair = || {
+            Refusal::Blocked(vec![Blocker::SamePair {
+                name: "Scalper".to_owned(),
+                market: MarketType::Spot,
+                pair: "BTCUSDT".to_owned(),
+            }])
+        };
+
+        start(user, first).await.unwrap();
+        assert_eq!(refusal(start(user, &second).await), same_pair());
+        // Another user has another credential.
+        start(&grace, &hers).await.unwrap();
+
+        // While the first is paused or in error it has not let go of the
+        // pair.
+        for held in [State::Paused, State::Error] {
+            set_state(db, first, held).await;
+            assert_eq!(refusal(start(user, &second).await), same_pair(), "{held}");
+        }
+        // Nor while it is stopped with a position on the pair.
+        set_state(db, first, State::Stopped).await;
+        let position = open_trade(db, first).await;
+        assert_eq!(refusal(start(user, &second).await), same_pair());
+        close_trade(db, position).await;
+
+        // The other market, or another pair, is another matter. So is paper:
+        // it sends no order.
+        let stored = form(&state, &ready.team);
+        let swing = |change: fn(&mut Submitted)| {
+            let mut submitted = Submitted {
+                name: "Swing".to_owned(),
+                ..stored.clone()
+            };
+            change(&mut submitted);
+            submitted
+        };
+        set_state(db, first, State::Running).await;
+        let on_futures = swing(|form| form.market_type = "futures".to_owned());
+        save(&state, user, second.id, &on_futures, now())
+            .await
+            .unwrap();
+        start(user, &second).await.unwrap();
+        act(&state, user, second.id, Action::Stop, now())
+            .await
+            .unwrap();
+        let other_pair = swing(|form| form.pair = "ETHUSDT".to_owned());
+        save(&state, user, second.id, &other_pair, now())
+            .await
+            .unwrap();
+        start(user, &second).await.unwrap();
+        act(&state, user, second.id, Action::Stop, now())
+            .await
+            .unwrap();
+        save(&state, user, second.id, &swing(|_| ()), now())
+            .await
+            .unwrap();
+        assert_eq!(refusal(start(user, &second).await), same_pair());
+        go_paper(&state, user, second.id, now()).await.unwrap();
+        start(user, &second).await.unwrap();
+        act(&state, user, second.id, Action::Stop, now())
+            .await
+            .unwrap();
+        go_live(&state, user, second.id, CONSENT, now())
+            .await
+            .unwrap();
+
+        // The first is stopped and holds nothing: the second takes the pair,
+        // and then the first does not start.
+        act(&state, user, first.id, Action::Stop, now())
+            .await
+            .unwrap();
+        start(user, &second).await.unwrap();
+        let taken = Refusal::Blocked(vec![Blocker::SamePair {
+            name: "Swing".to_owned(),
+            market: MarketType::Spot,
+            pair: "BTCUSDT".to_owned(),
+        }]);
+        assert_eq!(refusal(start(user, first).await), taken);
+    }
+
+    /// AGT-001, AGT-006: a copy is a new agent, so it is a draft that trades
+    /// on paper.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_copy_of_an_agent_is_a_new_draft_on_paper() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let Ready { user, team, agent } = ready(&state).await;
+        keys(&state, &user, &[Service::Binance]).await;
+        go_live(&state, &user, agent.id, CONSENT, now())
+            .await
+            .unwrap();
+        act(&state, &user, agent.id, Action::Start, now())
+            .await
+            .unwrap();
+        let source = reload(db, &agent).await;
+        assert_eq!((source.mode, source.state), (Mode::Live, State::Running));
+
+        let copy = duplicate(&state, &user, agent.id, later()).await.unwrap();
+        assert_ne!(copy.id, source.id);
+        let expected = agent::Model {
+            id: copy.id,
+            name: "Copy of Scalper".to_owned(),
+            mode: Mode::Paper,
+            state: State::Draft,
+            created_at: later(),
+            updated_at: later(),
+            ..source.clone()
+        };
+        assert_eq!(copy, expected);
+        assert_eq!(reload(db, &copy).await, copy);
+        assert_eq!(models_of(db, &copy).await, models_of(db, &source).await);
+        // The agent it was made from is as it was.
+        assert_eq!(reload(db, &agent).await, source);
+        let created = json!({ "user": user.id, "agent": copy.id, "copy_of": source.id });
+        let events = audited(db).await;
+        assert_eq!(
+            events.last(),
+            Some(&event("agent_created", &user, later(), created))
+        );
+
+        // A model that was removed since is copied with the rest, and is in
+        // the way of a start.
+        set_status(db, &team[0], provider_model::Status::Removed).await;
+        let copy = duplicate(&state, &user, agent.id, later()).await.unwrap();
+        let found = blockers(db, &state.settings, &copy).await.unwrap();
+        let removed = Blocker::ModelRemoved {
+            role: Role::MarketAnalyst,
+            model: "gemini-test-1 (test)".to_owned(),
+        };
+        assert_eq!(found, [removed]);
+    }
+
+    /// AGT-001: an agent is archived while it is stopped and holds no
+    /// position. Then it takes no further action.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn an_agent_is_archived_only_while_stopped_with_no_position() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let Ready { user, team, agent } = ready(&state).await;
+
+        for from in [State::Running, State::Paused, State::Error] {
+            set_state(db, &agent, from).await;
+            let refused = archive(&state, &user, agent.id, later()).await;
+            assert_eq!(refusal(refused), Refusal::NotAtRest, "{from}");
+        }
+        set_state(db, &agent, State::Stopped).await;
+        let position = open_trade(db, &agent).await;
+        let refused = archive(&state, &user, agent.id, later()).await;
+        assert_eq!(refusal(refused), Refusal::NotAtRest);
+        assert_eq!(reload(db, &agent).await.archived_at, None);
+        close_trade(db, position).await;
+
+        let archived = archive(&state, &user, agent.id, later()).await.unwrap();
+        // Archiving is no state: the agent is archived in the state it
+        // rests in (AGT-004).
+        assert_eq!(archived.state, State::Stopped);
+        assert_eq!(archived.archived_at, Some(later()));
+        assert_eq!(archived.updated_at, later());
+        assert_eq!(reload(db, &agent).await, archived);
+        let details = json!({ "user": user.id, "agent": agent.id });
+        let events = audited(db).await;
+        assert_eq!(
+            events.last(),
+            Some(&event("agent_archived", &user, later(), details))
+        );
+
+        // It takes no further action.
+        let stored = form(&state, &team);
+        let id = agent.id;
+        let refused = [
+            act(&state, &user, id, Action::Start, at(2))
+                .await
+                .map(|_| ()),
+            save(&state, &user, id, &stored, at(2)).await.map(|_| ()),
+            archive(&state, &user, id, at(2)).await.map(|_| ()),
+            go_live(&state, &user, id, CONSENT, at(2)).await.map(|_| ()),
+            go_paper(&state, &user, id, at(2)).await.map(|_| ()),
+        ];
+        for outcome in refused {
+            assert_eq!(refusal(outcome), Refusal::Archived);
+        }
+        assert_eq!(reload(db, &agent).await, archived);
+        assert_eq!(stop_all(&state, &user, at(2)).await.unwrap(), 0);
+        let account = user::Entity::find_by_id(user.id).one(db).await.unwrap();
+        assert_eq!(account.unwrap().risk_acknowledged_at, None);
+        // A draft is archived as well: it rests too.
+        let draft = create(&state, &user, &stored, at(2)).await.unwrap();
+        let archived = archive(&state, &user, draft.id, at(2)).await.unwrap();
+        assert_eq!(archived.state, State::Draft);
+    }
+
+    /// ACC-004: another user's agent is no agent.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn another_users_agent_is_no_agent() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let Ready { team, agent, .. } = ready(&state).await;
+        let other = testing::account(db, "grace", now()).await;
+        keys(&state, &other, &PROVIDERS).await;
+        let stored = form(&state, &team);
+        let id = agent.id;
+
+        let mut refused = vec![
+            save(&state, &other, id, &stored, later()).await.map(|_| ()),
+            duplicate(&state, &other, id, later()).await.map(|_| ()),
+            archive(&state, &other, id, later()).await.map(|_| ()),
+            go_live(&state, &other, id, CONSENT, later())
+                .await
+                .map(|_| ()),
+            go_paper(&state, &other, id, later()).await.map(|_| ()),
+        ];
+        for action in Action::ALL {
+            let outcome = act(&state, &other, id, action, later()).await;
+            refused.push(outcome.map(|_| ()));
+        }
+        // Nor is one that does not exist.
+        refused.push(
+            act(&state, &other, id + 100, Action::Start, later())
+                .await
+                .map(|_| ()),
+        );
+        for outcome in refused {
+            assert_eq!(refusal(outcome), Refusal::NoAgent);
+        }
+        assert_eq!(reload(db, &agent).await, agent);
+        assert_eq!(agent::Entity::find().count(db).await.unwrap(), 1);
+        assert_eq!(stop_all(&state, &other, later()).await.unwrap(), 0);
+        // Nothing of it is in the other user's trail, and the other user
+        // has acknowledged nothing.
+        let actors: Vec<Option<i64>> = audited(db).await.into_iter().map(|event| event.1).collect();
+        assert_eq!(actors, [Some(agent.user_id)]);
+        let account = user::Entity::find_by_id(other.id).one(db).await.unwrap();
+        assert_eq!(account.unwrap().risk_acknowledged_at, None);
+    }
+
+    /// AGT-004: the changes of state of an agent are read from the audit
+    /// trail, whoever caused them.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_history_of_an_agent_is_what_the_trail_holds_about_it() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let ready = ready(&state).await;
+        let (user, agent) = (&ready.user, &ready.agent);
+        let other = another(&state, &ready, user, "Swing").await;
+
+        act(&state, user, agent.id, Action::Start, at(1))
+            .await
+            .unwrap();
+        act(&state, user, other.id, Action::Start, at(1))
+            .await
+            .unwrap();
+        // The service pauses both: a key they need is deleted (KEY-009).
+        let paused = credentials::delete(&state, user, Service::Grok, at(2)).await;
+        assert_eq!(paused.unwrap(), 2);
+        act(&state, user, agent.id, Action::Stop, at(3))
+            .await
+            .unwrap();
+
+        let told = async |limit: u64| {
+            let events = history(db, agent.id, limit).await.unwrap();
+            events
+                .into_iter()
+                .map(|event| {
+                    let details = event.details.unwrap_or_default();
+                    let cause = details["cause"].as_str().map(str::to_owned);
+                    assert_eq!(details["agent"], json!(agent.id));
+                    (event.action, event.occurred_at, cause)
+                })
+                .collect::<Vec<_>>()
+        };
+        let line = |action: &str, hour: i64, cause: Option<&str>| {
+            (action.to_owned(), at(hour), cause.map(str::to_owned))
+        };
+        // The newest first, and nothing of the other agent.
+        let all = [
+            line("agent_stopped", 3, Some("user")),
+            line("agent_paused", 2, Some("credential_deleted")),
+            line("agent_started", 1, Some("user")),
+            line("agent_created", 0, None),
+        ];
+        assert_eq!(told(50).await, all);
+        assert_eq!(told(2).await, all[..2]);
+        assert_eq!(history(db, other.id, 50).await.unwrap().len(), 3);
+        assert_eq!(history(db, other.id + 100, 50).await.unwrap().len(), 0);
+    }
 }

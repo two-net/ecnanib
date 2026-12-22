@@ -9,8 +9,9 @@
 //! environment (CFG-002).
 //!
 //! The file holds some settings ahead of the code that uses them (CFG-004):
-//! per-user limits (issue #9), the initial role map (#11), cycle deadlines
-//! (#12) and the risk profile (#13).
+//! the initial role map as a default (#11) and cycle deadlines (#12). Of the
+//! risk profile, an agent's settings are held to the limits (issue #9); the
+//! Risk Guard that checks orders against them is #13's.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -26,11 +27,14 @@ use std::{
 
 use anyhow::{Context, anyhow, bail};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
-use sea_orm::sqlx::postgres::PgSslMode;
+use sea_orm::{prelude::Decimal, sqlx::postgres::PgSslMode};
 use serde::{Deserialize, Deserializer, de::Error as _};
 use zeroize::Zeroize;
 
-use crate::{provider::ProviderId, scheduler::Timeframe};
+use crate::{
+    provider::{ProviderId, Role},
+    scheduler::Timeframe,
+};
 
 /// A value that must never appear in a log or an error message (LOG-004).
 #[derive(Clone, Deserialize)]
@@ -381,21 +385,33 @@ pub struct InitialRoles {
     pub risk_reviewer: ProviderId,
 }
 
+impl InitialRoles {
+    pub fn get(&self, role: Role) -> ProviderId {
+        match role {
+            Role::MarketAnalyst => self.market_analyst,
+            Role::SentimentNewsAnalyst => self.sentiment_news_analyst,
+            Role::Strategist => self.strategist,
+            Role::RiskReviewer => self.risk_reviewer,
+        }
+    }
+}
+
 /// The Aggressive profile (RSK-003). Percentages are written as percentages:
-/// 2.0 is 2%. Issue #13 may move them to exact decimals with the Risk Guard.
+/// 2.0 is 2%. Every number is exact, as the file writes it: an agent's value
+/// is compared with its limit as a decimal (DB-006).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RiskSettings {
     /// Share of allocated capital lost if the stop-loss is hit.
-    pub risk_per_trade_percent: AtMost<f64>,
+    pub risk_per_trade_percent: AtMost<Decimal>,
     /// Futures leverage.
     pub leverage: AtMost<NonZeroU32>,
-    pub daily_loss_percent: AtMost<f64>,
-    pub max_drawdown_percent: AtMost<f64>,
+    pub daily_loss_percent: AtMost<Decimal>,
+    pub max_drawdown_percent: AtMost<Decimal>,
     /// Minimum reward-to-risk ratio at entry.
-    pub min_reward_to_risk: AtLeast<f64>,
+    pub min_reward_to_risk: AtLeast<Decimal>,
     /// Minimum Strategist confidence to act, from 0 to 1.
-    pub min_confidence: AtLeast<f64>,
+    pub min_confidence: AtLeast<Decimal>,
 }
 
 /// A parameter with an upper limit: an agent's value may be anywhere up to
@@ -609,7 +625,7 @@ impl Settings {
 
 impl RiskSettings {
     fn validate(&self) -> anyhow::Result<()> {
-        let percent = |value: f64| value > 0.0 && value <= 100.0;
+        let percent = |value: Decimal| value > Decimal::ZERO && value <= Decimal::ONE_HUNDRED;
         let percent_range = "must be above 0 and at most 100";
         self.risk_per_trade_percent.validate(
             "risk.risk_per_trade_percent",
@@ -624,12 +640,12 @@ impl RiskSettings {
             .validate("risk.max_drawdown_percent", percent, percent_range)?;
         self.min_reward_to_risk.validate(
             "risk.min_reward_to_risk",
-            |value| value > 0.0 && value.is_finite(),
+            |value| value > Decimal::ZERO,
             "must be above 0",
         )?;
         self.min_confidence.validate(
             "risk.min_confidence",
-            |value| (0.0..=1.0).contains(&value),
+            |value| (Decimal::ZERO..=Decimal::ONE).contains(&value),
             "must be between 0 and 1",
         )
     }
@@ -906,17 +922,23 @@ mod tests {
     #[test]
     fn template_holds_the_aggressive_profile() {
         let risk = testutil::settings().risk;
-        let at_most = |parameter: AtMost<f64>| (parameter.default, parameter.max);
-        let at_least = |parameter: AtLeast<f64>| (parameter.default, parameter.min);
-        assert_eq!(at_most(risk.risk_per_trade_percent), (2.0, 5.0));
+        // Exact, as the file writes them: 0.55 is not the nearest binary
+        // fraction to it.
+        let at_most =
+            |parameter: AtMost<Decimal>| (parameter.default.to_string(), parameter.max.to_string());
+        let at_least = |parameter: AtLeast<Decimal>| {
+            (parameter.default.to_string(), parameter.min.to_string())
+        };
+        let pair = |first: &str, second: &str| (first.to_owned(), second.to_owned());
+        assert_eq!(at_most(risk.risk_per_trade_percent), pair("2", "5"));
         assert_eq!(
             (risk.leverage.default.get(), risk.leverage.max.get()),
             (5, 10)
         );
-        assert_eq!(at_most(risk.daily_loss_percent), (6.0, 15.0));
-        assert_eq!(at_most(risk.max_drawdown_percent), (25.0, 50.0));
-        assert_eq!(at_least(risk.min_reward_to_risk), (1.2, 1.0));
-        assert_eq!(at_least(risk.min_confidence), (0.55, 0.50));
+        assert_eq!(at_most(risk.daily_loss_percent), pair("6", "15"));
+        assert_eq!(at_most(risk.max_drawdown_percent), pair("25", "50"));
+        assert_eq!(at_least(risk.min_reward_to_risk), pair("1.2", "1"));
+        assert_eq!(at_least(risk.min_confidence), pair("0.55", "0.5"));
     }
 
     /// SEC-008: the template holds no secret, so it does not start a service.

@@ -4,6 +4,8 @@
 //! to Binance stays in [`binance`]. Issue #14 adds market data, account data
 //! and orders to the trait.
 
+use std::fmt;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sea_orm::{DeriveActiveEnum, EnumIter};
@@ -17,6 +19,33 @@ pub mod binance;
 pub enum MarketType {
     Spot,
     Futures,
+}
+
+impl MarketType {
+    pub const ALL: [Self; 2] = [Self::Spot, Self::Futures];
+
+    /// The market as the database and a form write it.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Spot => "spot",
+            Self::Futures => "futures",
+        }
+    }
+
+    /// The market that `slug` names, if it names one.
+    pub fn named(slug: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|market| market.slug() == slug)
+    }
+}
+
+/// The market as a person reads it.
+impl fmt::Display for MarketType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Spot => "Spot",
+            Self::Futures => "Futures",
+        })
+    }
 }
 
 /// A user's API key for the exchange, and its secret (KEY-001). The adapter

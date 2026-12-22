@@ -361,3 +361,173 @@ td details {
   min-width: 14rem;
   margin-top: 0.5rem;
 }
+
+/* Agents. */
+
+/* Paper and Live, wherever an agent is shown: told by the word, and by its
+   color and its shape too. */
+.mode {
+  display: inline-block;
+  padding: 0.05rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  font-size: 0.8125rem;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.mode.paper {
+  border-style: dashed;
+}
+
+.mode.live {
+  border-color: var(--danger);
+  background: var(--danger);
+  color: var(--on-danger);
+  text-transform: uppercase;
+}
+
+/* The state of an agent. */
+.state.running {
+  color: var(--ok);
+}
+
+.state.paused {
+  color: var(--caution);
+}
+
+/* A word in a line, where `.error` alone is the message of a refused form. */
+.state.error {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--danger);
+}
+
+.state.draft,
+.state.stopped,
+.state.archived {
+  opacity: 0.7;
+}
+
+.badges {
+  margin: 0 0 1rem;
+}
+
+.back {
+  margin: 0 0 0.25rem;
+  font-size: 0.875rem;
+}
+
+.back a::before {
+  content: "\2190\00a0";
+}
+
+/* Buttons side by side. */
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  margin-top: 1.25rem;
+}
+
+.actions form {
+  margin: 0;
+}
+
+.actions button,
+.actions .button,
+section > .button {
+  margin-top: 0;
+}
+
+.actions.inline {
+  margin-top: 0;
+  gap: 0.35rem 0.5rem;
+}
+
+button.small {
+  padding: 0.2rem 0.6rem;
+  font-size: 0.875rem;
+}
+
+button.quiet,
+.button.quiet {
+  background: Canvas;
+  color: CanvasText;
+}
+
+fieldset {
+  min-width: 0;
+  margin: 1.5rem 0 0;
+  padding: 0 1rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+}
+
+legend {
+  padding: 0 0.4rem;
+  font-weight: 650;
+}
+
+fieldset > .hint:first-of-type {
+  margin-top: 0.75rem;
+}
+
+input[readonly],
+select:disabled {
+  opacity: 0.6;
+}
+
+/* A box to tick, with what ticking it says. */
+label.check {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.6rem;
+  align-items: start;
+  font-weight: 400;
+}
+
+label.check input {
+  width: auto;
+  margin-top: 0.3rem;
+}
+
+/* What stands in the way of an agent running. */
+.blockers {
+  margin: 0;
+  padding: 0.6rem 0.8rem 0.6rem 2rem;
+  border-inline-start: 0.25rem solid var(--caution);
+  background: color-mix(in srgb, var(--caution) 12%, Canvas);
+}
+
+.blockers li + li {
+  margin-top: 0.35rem;
+}
+
+.history,
+ul.plain {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.history li,
+ul.plain li {
+  padding: 0.35rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.history time {
+  margin-inline-end: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  opacity: 0.7;
+}
+
+dd small {
+  opacity: 0.7;
+}

@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+
+{% block title %}Switch {{ name }} to Live · Ecnanib{% endblock %}
+
+{% block content %}
+    <div class="sheet">
+      <p class="back"><a href="/agents/{{ id }}">{{ name }}</a></p>
+      <h1>Switch {{ name }} to Live</h1>
+{% if let Some(error) = error %}
+      <p class="error" role="alert">{{ error }}</p>
+{% endif %}
+{% if let Some(fixed) = fixed %}
+      <p class="warning" role="note">{{ fixed }}</p>
+{% else %}
+      <p><span class="mode live">Live</span> In Live mode the agent sends real orders to Binance with your key, and trades with your funds. Until now it has traded on paper.</p>
+
+      <section aria-labelledby="disclosure">
+        <h2 id="disclosure">Risk disclosure</h2>
+        <ul>
+          <li>Ecnanib gives no financial advice. What an agent decides is no recommendation.</li>
+          <li>Ecnanib guarantees no profit. Results on paper and results in the past say nothing certain about results with real funds.</li>
+          <li><strong>You can lose all the capital that you allocate to an agent.</strong> With leverage, losses come faster.</li>
+          <li>The agent decides by AI models, which can be wrong, and trades without asking you first.</li>
+          <li>You are responsible for your Binance account, for your keys and for the trades that your agents make.</li>
+        </ul>
+      </section>
+{% if !blockers.is_empty() %}
+
+      <section aria-labelledby="blockers">
+        <h2 id="blockers">Before it can run in Live mode</h2>
+        <ul class="blockers">
+{% for blocker in blockers %}
+          <li>{{ blocker }}</li>
+{% endfor %}
+        </ul>
+        <p class="hint">None of this keeps you from switching now. The agent is checked again when you start it.</p>
+      </section>
+{% endif %}
+
+      <form method="post" action="/agents/{{ id }}/live">
+        <label class="check"><input type="checkbox" name="confirm" value="yes" required> <span>I want {{ name }} to trade <span translate="no">{{ pair }}</span> on the {{ market }} market with real funds, up to its allocated capital of {{ capital }}.</span></label>
+{% if !acknowledged %}
+        <label class="check"><input type="checkbox" name="acknowledge" value="yes" required> <span>I have read the risk disclosure, and I accept the risk.</span></label>
+{% endif %}
+        <button type="submit" class="destructive">Switch to Live</button>
+      </form>
+{% endif %}
+    </div>
+{% endblock %}

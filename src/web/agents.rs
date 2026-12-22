@@ -1,0 +1,2010 @@
+//! The agent pages (AGT-001 to AGT-011): the dashboard of a user's agents,
+//! the editor of an agent, the page of one, and the switch to Live.
+//!
+//! The rules are in [`agents`]. A form that is refused comes back with what
+//! was typed and with the reason. An action that was carried out leads to
+//! the page of the agent, so that reloading repeats nothing.
+//!
+//! An agent is addressed by its identifier and is always read as the
+//! signed-in user's: another user's agent does not exist here (ACC-004), for
+//! an Administrator either (ADM-002).
+//!
+//! Paper and Live are told apart by a word and by a color wherever an agent
+//! is shown (UI-004).
+
+use std::collections::HashMap;
+
+use askama::Template;
+use axum::{
+    Form, Router,
+    extract::{FromRequestParts, Path, Query, State},
+    http::{StatusCode, request::Parts},
+    response::{IntoResponse, Redirect, Response},
+    routing::{get, post},
+};
+use chrono::{DateTime, Utc};
+use sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, prelude::Decimal};
+use serde::Deserialize;
+
+use super::{page, session::CurrentUser};
+use crate::{
+    AppState,
+    agents::{
+        self, Action, Blocker, Changeable, Consent, Refusal, Submitted,
+        settings::{LONGEST_NAME, LONGEST_PAIR, written},
+    },
+    catalog::{self, Prices},
+    db::entity::{
+        agent::{self, Mode, State as AgentState},
+        audit_event,
+        credential::Service,
+        provider_model,
+    },
+    exchange::MarketType,
+    provider::{ProviderId, Role},
+    scheduler::Timeframe,
+};
+
+/// How many events of its history the page of an agent shows.
+const HISTORY: u64 = 50;
+
+pub fn routes() -> Router<AppState> {
+    let mut routes = Router::new()
+        .route("/agents", get(dashboard_page).post(create))
+        .route("/agents/new", get(new_page))
+        .route("/agents/stop-all", post(stop_all))
+        .route("/agents/{id}", get(agent_page).post(save))
+        .route("/agents/{id}/edit", get(edit_page))
+        .route("/agents/{id}/duplicate", post(duplicate))
+        .route("/agents/{id}/archive", post(archive))
+        .route("/agents/{id}/live", get(live_page).post(go_live))
+        .route("/agents/{id}/paper", post(go_paper));
+    for action in Action::ALL {
+        let path = format!("/agents/{{id}}/{}", action.slug());
+        let handler =
+            move |State(state): State<AppState>, current: CurrentUser, Named(id): Named| {
+                act(state, current, id, action)
+            };
+        routes = routes.route(&path, post(handler));
+    }
+    routes
+}
+
+/// The agent that the address of a request names. An address that holds no
+/// number names none, and does not exist.
+struct Named(i64);
+
+impl<S: Send + Sync> FromRequestParts<S> for Named {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, StatusCode> {
+        let named = Path::<String>::from_request_parts(parts, state).await;
+        named
+            .ok()
+            .filter(|Path(id)| id.len() <= 18 && id.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|Path(id)| id.parse().ok())
+            .map(Self)
+            .ok_or(StatusCode::NOT_FOUND)
+    }
+}
+
+#[derive(Template)]
+#[template(path = "agents.html")]
+struct DashboardPage<'a> {
+    account: Option<&'a str>,
+    notice: Option<String>,
+    error: Option<String>,
+    agents: Vec<Row>,
+    archived: Vec<Row>,
+    /// How many agents the user has and may have, and how many of them run
+    /// and may run (AGT-011).
+    in_use: (usize, u32),
+    running: (usize, u32),
+    /// Whether an agent runs, is paused or is in error: one that "Stop all
+    /// agents" stops (AGT-008).
+    any_to_stop: bool,
+}
+
+/// An agent on the dashboard.
+struct Row {
+    id: i64,
+    name: String,
+    market: MarketType,
+    pair: String,
+    timeframe: Timeframe,
+    mode: Mode,
+    state: AgentState,
+    /// What its state allows.
+    actions: Vec<Action>,
+}
+
+impl Row {
+    fn of(agent: agent::Model) -> Self {
+        let actions = if agent.archived_at.is_some() {
+            Vec::new()
+        } else {
+            allowed(agent.state)
+        };
+        Self {
+            id: agent.id,
+            name: agent.name,
+            market: agent.market_type,
+            pair: agent.pair,
+            timeframe: agent.timeframe,
+            mode: agent.mode,
+            state: agent.state,
+            actions,
+        }
+    }
+}
+
+/// The actions that are taken from `state`.
+fn allowed(state: AgentState) -> Vec<Action> {
+    Action::ALL
+        .into_iter()
+        .filter(|action| action.from(state).is_some())
+        .collect()
+}
+
+#[derive(Template)]
+#[template(path = "agent.html")]
+struct AgentPage<'a> {
+    account: Option<&'a str>,
+    notice: Option<String>,
+    error: Option<String>,
+    id: i64,
+    name: &'a str,
+    mode: Mode,
+    state: AgentState,
+    /// When it was archived, in UTC.
+    archived: Option<String>,
+    actions: Vec<Action>,
+    /// What stands in the way of it running (AGT-005).
+    blockers: Vec<String>,
+    settings: Vec<(&'static str, String)>,
+    team: Vec<Member>,
+    holds_position: bool,
+    /// Whether its mode can change as it is now.
+    mode_changeable: bool,
+    can_archive: bool,
+    history: Vec<Told>,
+}
+
+/// A role of an agent's team, and the model that holds it.
+struct Member {
+    role: Role,
+    model: Option<MemberModel>,
+}
+
+struct MemberModel {
+    name: String,
+    provider: Service,
+    deprecated: bool,
+    removed: bool,
+    unpriced: bool,
+}
+
+/// A line of the history of an agent.
+struct Told {
+    /// When, in UTC.
+    at: String,
+    what: String,
+}
+
+#[derive(Template)]
+#[template(path = "agent_editor.html")]
+struct EditorPage<'a> {
+    account: Option<&'a str>,
+    error: Option<String>,
+    /// The agent that is edited: its identifier and its name as stored. None
+    /// for a new one.
+    editing: Option<(i64, &'a str)>,
+    form: &'a Submitted,
+    changeable: Changeable,
+    markets: Vec<Choice>,
+    timeframes: Vec<Choice>,
+    risk: Vec<Field>,
+    budgets: Vec<Field>,
+    roles: Vec<RoleField>,
+    /// The catalog holds no model that can be chosen.
+    catalog_empty: bool,
+    longest_name: usize,
+    longest_pair: usize,
+}
+
+/// One of the values of a setting that has a few.
+struct Choice {
+    value: String,
+    label: String,
+    selected: bool,
+}
+
+/// A setting that is a number.
+struct Field {
+    name: &'static str,
+    label: &'static str,
+    value: String,
+    /// What the number may be.
+    hint: String,
+    required: bool,
+}
+
+/// The model of a role, to choose from the catalog (AGT-003, TEAM-003).
+struct RoleField {
+    role: Role,
+    /// The provider that the operator suggests for the role.
+    suggested: Service,
+    /// Why the model that held the role is not among the choices.
+    gone: Option<String>,
+    providers: Vec<ProviderChoices>,
+}
+
+struct ProviderChoices {
+    provider: Service,
+    models: Vec<Choice>,
+}
+
+#[derive(Template)]
+#[template(path = "agent_live.html")]
+struct LivePage<'a> {
+    account: Option<&'a str>,
+    error: Option<String>,
+    id: i64,
+    name: &'a str,
+    market: MarketType,
+    pair: &'a str,
+    capital: String,
+    /// Why the agent cannot change its mode as it is now. Then there is
+    /// nothing to confirm.
+    fixed: Option<String>,
+    /// The user has acknowledged the risk disclosure before (LEG-002).
+    acknowledged: bool,
+    /// What would stand in the way of the agent running in Live mode.
+    blockers: Vec<String>,
+}
+
+/// What a user says to switch an agent to Live. A box that is not ticked
+/// sends nothing.
+#[derive(Deserialize)]
+struct LiveForm {
+    #[serde(default)]
+    confirm: String,
+    #[serde(default)]
+    acknowledge: String,
+}
+
+/// What an action that was carried out leaves in the address of the page it
+/// leads to.
+#[derive(Deserialize)]
+struct Done {
+    done: Option<String>,
+    count: Option<String>,
+}
+
+impl Done {
+    /// What was done with the agent named `name`. Only what is known is
+    /// said: nothing of the address reaches the page.
+    fn with_agent(&self, name: &str) -> Option<String> {
+        let said = match self.done.as_deref()? {
+            "created" => format!(
+                "{name} is created: a draft that trades on paper. Start it when it is ready."
+            ),
+            "copied" => format!("{name} is a copy: a draft that trades on paper."),
+            "saved" => format!("The settings of {name} are saved."),
+            "started" => format!("{name} is running."),
+            "paused" => format!("{name} is paused."),
+            "resumed" => format!("{name} is running again."),
+            "stopped" => format!("{name} is stopped."),
+            "live" => {
+                format!("{name} is in Live mode. When it runs, it trades with real funds.")
+            }
+            "paper" => format!("{name} is in Paper mode. It sends no order to the exchange."),
+            _ => return None,
+        };
+        Some(said)
+    }
+
+    /// What was done with the agents of the user.
+    fn with_all(&self) -> Option<String> {
+        match self.done.as_deref()? {
+            "archived" => Some("The agent is archived.".to_owned()),
+            "stopped-all" => {
+                let count: u64 = self.count.as_deref()?.parse().ok()?;
+                Some(match count {
+                    0 => "No agent was running, paused or in error: there was nothing to stop."
+                        .to_owned(),
+                    1 => "1 agent is stopped.".to_owned(),
+                    count => format!("{count} agents are stopped."),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The word that the address holds after `action` was carried out.
+fn done_word(action: Action) -> &'static str {
+    match action {
+        Action::Start => "started",
+        Action::Pause => "paused",
+        Action::Resume => "resumed",
+        Action::Stop => "stopped",
+    }
+}
+
+/// Where an action that was carried out on the agent `id` leads: to its
+/// page, so that reloading it repeats nothing.
+fn done(id: i64, word: &str) -> Response {
+    Redirect::to(&format!("/agents/{id}?done={word}")).into_response()
+}
+
+fn minute(at: DateTime<Utc>) -> String {
+    at.format("%Y-%m-%d %H:%M UTC").to_string()
+}
+
+/// What to tell the user about an action that was not carried out. An error
+/// that is not the user's to mend is logged and answered as it is.
+fn refused(error: agents::Error) -> Result<(StatusCode, Refusal), Response> {
+    match error {
+        // Deleted while the request was under way. Its session is gone too.
+        agents::Error::Refused(Refusal::NoAccount) => Err(Redirect::to("/sign-in").into_response()),
+        agents::Error::Refused(Refusal::NoAgent) => Err(StatusCode::NOT_FOUND.into_response()),
+        agents::Error::Refused(refusal) => {
+            let status = match refusal {
+                // The agent is not as the page that asked had shown it.
+                Refusal::NotFrom(..)
+                | Refusal::Archived
+                | Refusal::MarketFixed
+                | Refusal::CapitalFixed
+                | Refusal::ModeFixed
+                | Refusal::NotAtRest
+                | Refusal::AlreadyIn(_) => StatusCode::CONFLICT,
+                _ => StatusCode::UNPROCESSABLE_ENTITY,
+            };
+            Ok((status, refusal))
+        }
+        error => {
+            tracing::error!(%error, "an agent action failed");
+            Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+    }
+}
+
+/// A page that could not be read is logged and answered as it is.
+fn or_failed(built: Result<Response, DbErr>) -> Response {
+    built.unwrap_or_else(|error| {
+        tracing::error!(%error, "reading the agents of an account");
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    })
+}
+
+/// The agent `id` of `current`, if they have it.
+async fn owned(
+    state: &AppState,
+    current: &CurrentUser,
+    id: i64,
+) -> Result<Option<agent::Model>, DbErr> {
+    current
+        .find::<agent::Entity>()
+        .filter(agent::Column::Id.eq(id))
+        .one(&state.db)
+        .await
+}
+
+/// The dashboard of `current`, after an action that was carried out
+/// (`notice`), one that was not (`error`), or neither.
+async fn dashboard(
+    state: &AppState,
+    current: &CurrentUser,
+    status: StatusCode,
+    notice: Option<String>,
+    error: Option<String>,
+) -> Result<Response, DbErr> {
+    let all = current
+        .find::<agent::Entity>()
+        .order_by_asc(agent::Column::Id)
+        .all(&state.db)
+        .await?;
+    let (archived, agents): (Vec<_>, Vec<_>) = all
+        .into_iter()
+        .partition(|agent| agent.archived_at.is_some());
+    let running = agents
+        .iter()
+        .filter(|agent| agent.state == AgentState::Running)
+        .count();
+    let any_to_stop = agents
+        .iter()
+        .any(|agent| Action::Stop.from(agent.state).is_some());
+    let limits = &state.settings.limits;
+    let view = DashboardPage {
+        account: Some(&current.user.email),
+        notice,
+        error,
+        in_use: (agents.len(), limits.agents_per_user.get()),
+        running: (running, limits.running_agents_per_user.get()),
+        any_to_stop,
+        agents: agents.into_iter().map(Row::of).collect(),
+        archived: archived.into_iter().map(Row::of).collect(),
+    };
+    Ok(page(status, &view))
+}
+
+/// The page of `agent`, after an action that was carried out (`notice`),
+/// one that was not (`error`), or neither.
+async fn agent_view(
+    state: &AppState,
+    current: &CurrentUser,
+    agent: &agent::Model,
+    status: StatusCode,
+    notice: Option<String>,
+    error: Option<String>,
+) -> Result<Response, DbErr> {
+    let db = &state.db;
+    let archived = agent.archived_at.is_some();
+    let holds_position = agents::holds_position(db, agent.id).await?;
+    let changeable = Changeable::of(agent.state, holds_position);
+    let blockers = if archived {
+        Vec::new()
+    } else {
+        agents::blockers(db, &state.settings, agent).await?
+    };
+    let prices = catalog::prices_in_force(db, Utc::now()).await?;
+    let team = agents::team(db, agent.id)
+        .await?
+        .into_iter()
+        .map(|(role, model)| Member {
+            role,
+            model: model.map(|model| MemberModel {
+                unpriced: !is_priced(&prices, model.id),
+                deprecated: model.status == provider_model::Status::Deprecated,
+                removed: !model.status.is_usable(),
+                provider: Service::from(model.provider),
+                name: model.display_name,
+            }),
+        })
+        .collect();
+    let history = agents::history(db, agent.id, HISTORY)
+        .await?
+        .iter()
+        .filter_map(told)
+        .collect();
+    let view = AgentPage {
+        account: Some(&current.user.email),
+        notice,
+        error,
+        id: agent.id,
+        name: &agent.name,
+        mode: agent.mode,
+        state: agent.state,
+        archived: agent.archived_at.map(minute),
+        actions: if archived {
+            Vec::new()
+        } else {
+            allowed(agent.state)
+        },
+        blockers: blockers.iter().map(Blocker::to_string).collect(),
+        settings: shown_settings(agent),
+        team,
+        holds_position,
+        mode_changeable: !archived && changeable.market,
+        can_archive: !archived && agent.state.is_at_rest() && !holds_position,
+        history,
+    };
+    Ok(page(status, &view))
+}
+
+/// Whether what a call to the model costs can be told (CAT-005).
+fn is_priced(prices: &HashMap<i64, Prices>, model: i64) -> bool {
+    prices.get(&model).is_some_and(Prices::is_priced)
+}
+
+/// The settings of `agent` as its page lists them (AGT-002).
+fn shown_settings(agent: &agent::Model) -> Vec<(&'static str, String)> {
+    let percent = |value| format!("{}%", written(value));
+    // An amount of money, to the cent.
+    let budget = |budget: Option<Decimal>| match budget {
+        Some(budget) => format!("${budget:.2}"),
+        None => "None".to_owned(),
+    };
+    vec![
+        ("Market", agent.market_type.to_string()),
+        ("Pair", agent.pair.clone()),
+        ("Timeframe", agent.timeframe.to_string()),
+        ("Allocated capital", written(agent.allocated_capital)),
+        ("Risk per trade", percent(agent.risk_per_trade_percent)),
+        ("Leverage", format!("{}×", agent.leverage)),
+        ("Daily loss limit", percent(agent.daily_loss_percent)),
+        ("Maximum drawdown", percent(agent.max_drawdown_percent)),
+        ("Minimum reward-to-risk", written(agent.min_reward_to_risk)),
+        ("Minimum confidence", written(agent.min_confidence)),
+        ("Daily AI budget", budget(agent.daily_ai_budget)),
+        ("Monthly AI budget", budget(agent.monthly_ai_budget)),
+    ]
+}
+
+/// What an event of the audit trail tells about an agent (AGT-004): what
+/// happened, and its cause. An event that the page has no words for is left
+/// out. Nothing of the event reaches the page but through these words.
+fn told(event: &audit_event::Model) -> Option<Told> {
+    let details = event.details.as_ref();
+    let detail = |name: &str| details.and_then(|details| details.get(name));
+    let cause = detail("cause").and_then(|cause| cause.as_str());
+    let service = detail("service")
+        .and_then(|service| service.as_str())
+        .and_then(Service::named);
+    // Why the service changed the state of the agent, or that the user did.
+    let why = match (cause, service) {
+        (Some("user"), _) => " by you".to_owned(),
+        (Some("stop_all"), _) => " by you, with all your agents".to_owned(),
+        (Some("credential_deleted"), Some(service)) => {
+            format!(": your {service} key was deleted")
+        }
+        (Some("credential_invalid"), Some(service)) => {
+            format!(": your {service} key is no longer valid")
+        }
+        (Some("market_not_permitted"), Some(service)) => {
+            format!(": your {service} key may not trade on its market")
+        }
+        (Some("model_removed"), _) => {
+            ": a model it uses is no longer listed by its provider".to_owned()
+        }
+        _ => String::new(),
+    };
+    let what = match event.action.as_str() {
+        "agent_created" if detail("copy_of").is_some() => "Created as a copy".to_owned(),
+        "agent_created" => "Created".to_owned(),
+        "agent_edited" => "Settings saved".to_owned(),
+        "agent_started" => format!("Started{why}"),
+        "agent_paused" => format!("Paused{why}"),
+        "agent_resumed" => format!("Resumed{why}"),
+        "agent_stopped" => format!("Stopped{why}"),
+        "agent_archived" => "Archived".to_owned(),
+        "agent_live_activated" => "Switched to Live".to_owned(),
+        "agent_paper_activated" => "Switched to Paper".to_owned(),
+        _ => return None,
+    };
+    Some(Told {
+        at: minute(event.occurred_at),
+        what,
+    })
+}
+
+/// The editor: of a new agent, or of `editing`. `form` is what it holds:
+/// what is stored, or what was typed and refused with `error`.
+async fn editor(
+    state: &AppState,
+    current: &CurrentUser,
+    editing: Option<&agent::Model>,
+    form: &Submitted,
+    status: StatusCode,
+    error: Option<String>,
+) -> Result<Response, DbErr> {
+    let db = &state.db;
+    let changeable = match editing {
+        Some(agent) => {
+            let holds_position = agents::holds_position(db, agent.id).await?;
+            Changeable::of(agent.state, holds_position)
+        }
+        None => Changeable::ALL,
+    };
+    let models = provider_model::Entity::find()
+        .order_by_asc(provider_model::Column::DisplayName)
+        .order_by_asc(provider_model::Column::ModelId)
+        .all(db)
+        .await?;
+    let prices = catalog::prices_in_force(db, Utc::now()).await?;
+    let roles = Role::ALL
+        .into_iter()
+        .map(|role| role_field(role, form.model(role), &models, &prices, state))
+        .collect();
+    let catalog_empty = !models.iter().any(|model| model.status.is_usable());
+
+    let choice = |value: String, label: String, chosen: &str| Choice {
+        selected: value == chosen.trim(),
+        value,
+        label,
+    };
+    let markets = MarketType::ALL
+        .into_iter()
+        .map(|market| {
+            choice(
+                market.slug().to_owned(),
+                market.to_string(),
+                &form.market_type,
+            )
+        })
+        .collect();
+    let timeframes = Timeframe::ALL
+        .into_iter()
+        .map(|timeframe| {
+            choice(
+                timeframe.to_string(),
+                timeframe.to_string(),
+                &form.timeframe,
+            )
+        })
+        .collect();
+
+    let limits = &state.settings.risk;
+    let field = |name, label, value: &str, hint: String, required| Field {
+        name,
+        label,
+        value: value.to_owned(),
+        hint,
+        required,
+    };
+    let risk = vec![
+        field(
+            "risk_per_trade_percent",
+            "Risk per trade, %",
+            &form.risk_per_trade_percent,
+            format!(
+                "The share of the allocated capital that is lost if the stop-loss is hit. Above \
+                 0, at most {}.",
+                limits.risk_per_trade_percent.max
+            ),
+            true,
+        ),
+        field(
+            "leverage",
+            "Leverage",
+            &form.leverage,
+            format!(
+                "On Futures. A whole number from 1 to {}.",
+                limits.leverage.max
+            ),
+            true,
+        ),
+        field(
+            "daily_loss_percent",
+            "Daily loss limit, %",
+            &form.daily_loss_percent,
+            format!("Above 0, at most {}.", limits.daily_loss_percent.max),
+            true,
+        ),
+        field(
+            "max_drawdown_percent",
+            "Maximum drawdown, %",
+            &form.max_drawdown_percent,
+            format!("Above 0, at most {}.", limits.max_drawdown_percent.max),
+            true,
+        ),
+        field(
+            "min_reward_to_risk",
+            "Minimum reward-to-risk ratio",
+            &form.min_reward_to_risk,
+            format!("At least {}.", limits.min_reward_to_risk.min),
+            true,
+        ),
+        field(
+            "min_confidence",
+            "Minimum confidence",
+            &form.min_confidence,
+            format!(
+                "How sure the Strategist must be to act. From {} to 1.",
+                limits.min_confidence.min
+            ),
+            true,
+        ),
+    ];
+    let optional = "In US dollars. Leave it empty for no budget.".to_owned();
+    let budgets = vec![
+        field(
+            "daily_ai_budget",
+            "Daily AI budget, $",
+            &form.daily_ai_budget,
+            optional.clone(),
+            false,
+        ),
+        field(
+            "monthly_ai_budget",
+            "Monthly AI budget, $",
+            &form.monthly_ai_budget,
+            optional,
+            false,
+        ),
+    ];
+
+    let view = EditorPage {
+        account: Some(&current.user.email),
+        error,
+        editing: editing.map(|agent| (agent.id, agent.name.as_str())),
+        form,
+        changeable,
+        markets,
+        timeframes,
+        risk,
+        budgets,
+        roles,
+        catalog_empty,
+        longest_name: LONGEST_NAME,
+        longest_pair: LONGEST_PAIR,
+    };
+    Ok(page(status, &view))
+}
+
+/// The choice of the model of `role`, with `chosen` selected: the models of
+/// the catalog by provider, without those that their provider no longer
+/// lists (CAT-007). A model without a price is flagged as unpriced, and a
+/// deprecated one as deprecated (CAT-005).
+fn role_field(
+    role: Role,
+    chosen: &str,
+    models: &[provider_model::Model],
+    prices: &HashMap<i64, Prices>,
+    state: &AppState,
+) -> RoleField {
+    let chosen = chosen.trim();
+    let providers = ProviderId::ALL
+        .into_iter()
+        .map(|provider| ProviderChoices {
+            provider: Service::from(provider),
+            models: models
+                .iter()
+                .filter(|model| model.provider == provider && model.status.is_usable())
+                .map(|model| {
+                    let mut label = model.display_name.clone();
+                    if model.status == provider_model::Status::Deprecated {
+                        label.push_str(" · Deprecated");
+                    }
+                    if !is_priced(prices, model.id) {
+                        label.push_str(" · Unpriced");
+                    }
+                    let value = model.id.to_string();
+                    Choice {
+                        selected: value == chosen,
+                        value,
+                        label,
+                    }
+                })
+                .collect(),
+        })
+        .filter(|choices: &ProviderChoices| !choices.models.is_empty())
+        .collect();
+    let gone = models
+        .iter()
+        .find(|model| model.id.to_string() == chosen && !model.status.is_usable())
+        .map(|model| {
+            format!(
+                "{} held this role, and {} no longer lists it. Choose another model.",
+                model.display_name,
+                Service::from(model.provider)
+            )
+        });
+    RoleField {
+        role,
+        suggested: Service::from(state.settings.initial_roles.get(role)),
+        gone,
+        providers,
+    }
+}
+
+/// The page that switches `agent` to Live (AGT-006): the risk disclosure,
+/// the confirmation and, the first time, the acknowledgement (LEG-002).
+async fn live_view(
+    state: &AppState,
+    current: &CurrentUser,
+    agent: &agent::Model,
+    status: StatusCode,
+    error: Option<String>,
+) -> Result<Response, DbErr> {
+    let db = &state.db;
+    let holds_position = agents::holds_position(db, agent.id).await?;
+    let fixed = if agent.archived_at.is_some() {
+        Some(Refusal::Archived)
+    } else if agent.mode == Mode::Live {
+        Some(Refusal::AlreadyIn(Mode::Live))
+    } else if !Changeable::of(agent.state, holds_position).market {
+        Some(Refusal::ModeFixed)
+    } else {
+        None
+    };
+    // What would be in the way of the agent once it is Live. It does not
+    // hold back the switch: the agent is stopped, and is checked when it
+    // starts.
+    let blockers = if fixed.is_none() {
+        let as_live = agent::Model {
+            mode: Mode::Live,
+            ..agent.clone()
+        };
+        agents::blockers(db, &state.settings, &as_live).await?
+    } else {
+        Vec::new()
+    };
+    let view = LivePage {
+        account: Some(&current.user.email),
+        error,
+        id: agent.id,
+        name: &agent.name,
+        market: agent.market_type,
+        pair: &agent.pair,
+        capital: written(agent.allocated_capital),
+        fixed: fixed.map(|refusal| refusal.to_string()),
+        acknowledged: current.user.risk_acknowledged_at.is_some(),
+        blockers: blockers.iter().map(Blocker::to_string).collect(),
+    };
+    Ok(page(status, &view))
+}
+
+/// What the page of an agent says about an action that was refused. What
+/// stands in the way of a start is listed on the page itself.
+fn said_on_its_page(refusal: &Refusal) -> String {
+    match refusal {
+        Refusal::Blocked(_) => {
+            "The agent cannot run as it is. What stands in the way is listed below.".to_owned()
+        }
+        refusal => refusal.to_string(),
+    }
+}
+
+/// Where an action on the agent `id` leads: to its page, with what was done
+/// (`Ok` holds the word for it) or with why it was not.
+async fn outcome(
+    state: &AppState,
+    current: &CurrentUser,
+    id: i64,
+    acted: Result<(i64, &'static str), agents::Error>,
+) -> Response {
+    match acted.map_err(refused) {
+        Ok((id, word)) => done(id, word),
+        Err(Ok((status, refusal))) => {
+            let error = Some(said_on_its_page(&refusal));
+            match owned(state, current, id).await {
+                Ok(Some(agent)) => {
+                    or_failed(agent_view(state, current, &agent, status, None, error).await)
+                }
+                Ok(None) => StatusCode::NOT_FOUND.into_response(),
+                Err(error) => or_failed(Err(error)),
+            }
+        }
+        Err(Err(response)) => response,
+    }
+}
+
+async fn dashboard_page(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Query(done): Query<Done>,
+) -> Response {
+    let notice = done.with_all();
+    or_failed(dashboard(&state, &current, StatusCode::OK, notice, None).await)
+}
+
+async fn new_page(State(state): State<AppState>, current: CurrentUser) -> Response {
+    let form = Submitted::new(&state.settings.risk);
+    or_failed(editor(&state, &current, None, &form, StatusCode::OK, None).await)
+}
+
+async fn create(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Form(form): Form<Submitted>,
+) -> Response {
+    let created = agents::create(&state, &current.user, &form, Utc::now()).await;
+    match created.map_err(refused) {
+        Ok(agent) => done(agent.id, "created"),
+        Err(Ok((status, refusal))) => {
+            let error = Some(refusal.to_string());
+            or_failed(editor(&state, &current, None, &form, status, error).await)
+        }
+        Err(Err(response)) => response,
+    }
+}
+
+async fn agent_page(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Named(id): Named,
+    Query(done): Query<Done>,
+) -> Response {
+    let found = async {
+        let Some(agent) = owned(&state, &current, id).await? else {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        };
+        let notice = done.with_agent(&agent.name);
+        agent_view(&state, &current, &agent, StatusCode::OK, notice, None).await
+    };
+    or_failed(found.await)
+}
+
+async fn edit_page(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Named(id): Named,
+) -> Response {
+    let found = async {
+        let Some(agent) = owned(&state, &current, id).await? else {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        };
+        if agent.archived_at.is_some() {
+            // There is nothing to edit: its page says that it is archived.
+            return Ok(Redirect::to(&format!("/agents/{id}")).into_response());
+        }
+        let models: Vec<(Role, i64)> = agents::team(&state.db, agent.id)
+            .await?
+            .into_iter()
+            .filter_map(|(role, model)| Some((role, model?.id)))
+            .collect();
+        let form = Submitted::of(&agent, &models);
+        editor(&state, &current, Some(&agent), &form, StatusCode::OK, None).await
+    };
+    or_failed(found.await)
+}
+
+async fn save(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Named(id): Named,
+    Form(form): Form<Submitted>,
+) -> Response {
+    let saved = agents::save(&state, &current.user, id, &form, Utc::now()).await;
+    match saved.map_err(refused) {
+        Ok(agent) => done(agent.id, "saved"),
+        Err(Ok((status, refusal))) => {
+            let error = Some(refusal.to_string());
+            match owned(&state, &current, id).await {
+                Ok(Some(agent)) if agent.archived_at.is_some() => {
+                    let error = Some(said_on_its_page(&refusal));
+                    or_failed(agent_view(&state, &current, &agent, status, None, error).await)
+                }
+                Ok(Some(agent)) => {
+                    or_failed(editor(&state, &current, Some(&agent), &form, status, error).await)
+                }
+                Ok(None) => StatusCode::NOT_FOUND.into_response(),
+                Err(error) => or_failed(Err(error)),
+            }
+        }
+        Err(Err(response)) => response,
+    }
+}
+
+async fn act(state: AppState, current: CurrentUser, id: i64, action: Action) -> Response {
+    let acted = agents::act(&state, &current.user, id, action, Utc::now()).await;
+    let acted = acted.map(|agent| (agent.id, done_word(action)));
+    outcome(&state, &current, id, acted).await
+}
+
+async fn duplicate(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Named(id): Named,
+) -> Response {
+    let copied = agents::duplicate(&state, &current.user, id, Utc::now()).await;
+    // To the page of the copy.
+    let copied = copied.map(|copy| (copy.id, "copied"));
+    outcome(&state, &current, id, copied).await
+}
+
+async fn archive(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Named(id): Named,
+) -> Response {
+    let archived = agents::archive(&state, &current.user, id, Utc::now()).await;
+    match archived {
+        // It has left the dashboard, which says so.
+        Ok(_) => Redirect::to("/agents?done=archived").into_response(),
+        Err(error) => outcome(&state, &current, id, Err(error)).await,
+    }
+}
+
+async fn stop_all(State(state): State<AppState>, current: CurrentUser) -> Response {
+    let stopped = agents::stop_all(&state, &current.user, Utc::now()).await;
+    match stopped.map_err(refused) {
+        Ok(count) => {
+            Redirect::to(&format!("/agents?done=stopped-all&count={count}")).into_response()
+        }
+        Err(Ok((status, refusal))) => {
+            let error = Some(refusal.to_string());
+            or_failed(dashboard(&state, &current, status, None, error).await)
+        }
+        Err(Err(response)) => response,
+    }
+}
+
+async fn live_page(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Named(id): Named,
+) -> Response {
+    let found = async {
+        let Some(agent) = owned(&state, &current, id).await? else {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        };
+        live_view(&state, &current, &agent, StatusCode::OK, None).await
+    };
+    or_failed(found.await)
+}
+
+async fn go_live(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Named(id): Named,
+    Form(form): Form<LiveForm>,
+) -> Response {
+    let consent = Consent {
+        confirmed: !form.confirm.is_empty(),
+        acknowledged: !form.acknowledge.is_empty(),
+    };
+    let live = agents::go_live(&state, &current.user, id, consent, Utc::now()).await;
+    match live.map_err(refused) {
+        Ok(agent) => done(agent.id, "live"),
+        Err(Ok((status, refusal))) => {
+            // What was ticked is not kept: a refused form is confirmed anew.
+            let error = match refusal {
+                Refusal::Unconfirmed | Refusal::Unacknowledged => Some(refusal.to_string()),
+                // The page says itself why the mode is fixed.
+                _ => None,
+            };
+            match owned(&state, &current, id).await {
+                Ok(Some(agent)) => {
+                    or_failed(live_view(&state, &current, &agent, status, error).await)
+                }
+                Ok(None) => StatusCode::NOT_FOUND.into_response(),
+                Err(error) => or_failed(Err(error)),
+            }
+        }
+        Err(Err(response)) => response,
+    }
+}
+
+async fn go_paper(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Named(id): Named,
+) -> Response {
+    let paper = agents::go_paper(&state, &current.user, id, Utc::now()).await;
+    let paper = paper.map(|agent| (agent.id, "paper"));
+    outcome(&state, &current, id, paper).await
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::{HeaderMap, header};
+    use sea_orm::{ActiveModelTrait, DatabaseConnection, PaginatorTrait, Set};
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::{
+        agents::tests::{PROVIDERS, catalog, form as filled, keys, model, now, service, set_state},
+        db::{
+            entity::{model_price, user},
+            testing,
+        },
+        testutil,
+    };
+
+    const PASSWORD: &str = "correct horse battery";
+
+    const PAPER: &str = r#"<span class="mode paper">Paper</span>"#;
+    const LIVE: &str = r#"<span class="mode live">Live</span>"#;
+    const CANNOT_RUN: &str =
+        "The agent cannot run as it is. What stands in the way is listed below.";
+
+    fn done(word: Option<&str>, count: Option<&str>) -> Done {
+        Done {
+            done: word.map(str::to_owned),
+            count: count.map(str::to_owned),
+        }
+    }
+
+    /// Only a fixed vocabulary of the address reaches the page.
+    #[test]
+    fn a_notice_says_only_what_is_known() {
+        let with_agent = |word: &str| done(Some(word), None).with_agent("Scalper");
+        assert_eq!(
+            with_agent("created").unwrap(),
+            "Scalper is created: a draft that trades on paper. Start it when it is ready."
+        );
+        assert_eq!(with_agent("started").unwrap(), "Scalper is running.");
+        assert_eq!(with_agent("resumed").unwrap(), "Scalper is running again.");
+        assert_eq!(
+            with_agent("live").unwrap(),
+            "Scalper is in Live mode. When it runs, it trades with real funds."
+        );
+        // Every action that leads to the page of an agent has its words.
+        for action in Action::ALL {
+            assert!(with_agent(done_word(action)).is_some(), "{action}");
+        }
+        for word in ["copied", "saved", "paper"] {
+            assert!(with_agent(word).is_some(), "{word}");
+        }
+        for word in ["", "Started", "archived", "stopped-all", "<b>started</b>"] {
+            assert_eq!(with_agent(word), None, "{word}");
+        }
+        assert_eq!(done(None, Some("2")).with_agent("Scalper"), None);
+
+        let with_all = |word: &str, count: Option<&str>| done(Some(word), count).with_all();
+        assert_eq!(
+            with_all("archived", None).unwrap(),
+            "The agent is archived."
+        );
+        assert_eq!(
+            with_all("stopped-all", Some("0")).unwrap(),
+            "No agent was running, paused or in error: there was nothing to stop."
+        );
+        assert_eq!(
+            with_all("stopped-all", Some("1")).unwrap(),
+            "1 agent is stopped."
+        );
+        assert_eq!(
+            with_all("stopped-all", Some("4")).unwrap(),
+            "4 agents are stopped."
+        );
+        // What is not a count is no count.
+        for count in [None, Some(""), Some("-1"), Some("many"), Some("<b>2</b>")] {
+            assert_eq!(with_all("stopped-all", count), None, "{count:?}");
+        }
+        for word in ["", "started", "Archived", "<script>"] {
+            assert_eq!(with_all(word, Some("2")), None, "{word}");
+        }
+    }
+
+    /// AGT-004: the history tells a change of state with its time and its
+    /// cause, in words of its own.
+    #[test]
+    fn the_history_tells_what_happened_and_why() {
+        let line = |action: &str, details: Value| {
+            let event = audit_event::Model {
+                id: 1,
+                actor_user_id: Some(7),
+                action: action.to_owned(),
+                details: Some(details),
+                occurred_at: now(),
+            };
+            told(&event).map(|told| {
+                assert_eq!(told.at, "2026-12-22 12:00 UTC");
+                told.what
+            })
+        };
+        let by = |cause: &str| json!({ "user": 7, "agent": 3, "cause": cause });
+        let about = |cause: &str, service: &str| json!({ "user": 7, "agent": 3, "cause": cause, "service": service });
+        let said = |action: &str, details: Value| line(action, details).unwrap();
+
+        assert_eq!(said("agent_created", json!({ "agent": 3 })), "Created");
+        let copy = json!({ "agent": 3, "copy_of": 2 });
+        assert_eq!(said("agent_created", copy), "Created as a copy");
+        assert_eq!(
+            said("agent_edited", json!({ "agent": 3 })),
+            "Settings saved"
+        );
+        assert_eq!(said("agent_started", by("user")), "Started by you");
+        assert_eq!(said("agent_paused", by("user")), "Paused by you");
+        assert_eq!(said("agent_resumed", by("user")), "Resumed by you");
+        assert_eq!(said("agent_stopped", by("user")), "Stopped by you");
+        assert_eq!(
+            said("agent_stopped", by("stop_all")),
+            "Stopped by you, with all your agents"
+        );
+        assert_eq!(
+            said("agent_paused", about("credential_deleted", "grok")),
+            "Paused: your Grok key was deleted"
+        );
+        assert_eq!(
+            said("agent_paused", about("credential_invalid", "binance")),
+            "Paused: your Binance key is no longer valid"
+        );
+        assert_eq!(
+            said("agent_paused", about("market_not_permitted", "binance")),
+            "Paused: your Binance key may not trade on its market"
+        );
+        let removed = json!({ "agent": 3, "cause": "model_removed", "model": 12 });
+        assert_eq!(
+            said("agent_paused", removed),
+            "Paused: a model it uses is no longer listed by its provider"
+        );
+        assert_eq!(said("agent_archived", json!({ "agent": 3 })), "Archived");
+        assert_eq!(
+            said("agent_live_activated", json!({ "agent": 3 })),
+            "Switched to Live"
+        );
+        assert_eq!(
+            said("agent_paper_activated", json!({ "agent": 3 })),
+            "Switched to Paper"
+        );
+
+        // A cause that has no words is not told, and nothing of an event
+        // reaches the page as it is.
+        assert_eq!(said("agent_paused", by("<script>")), "Paused");
+        assert_eq!(
+            said("agent_paused", about("credential_deleted", "<b>")),
+            "Paused"
+        );
+        assert_eq!(said("agent_stopped", json!({ "agent": 3 })), "Stopped");
+        // Nor an event that the page has no words for.
+        assert_eq!(line("credential_saved", json!({ "agent": 3 })), None);
+        assert_eq!(line("<script>", by("user")), None);
+    }
+
+    #[test]
+    fn the_actions_of_an_agent_are_the_ones_its_state_allows() {
+        use Action::{Pause, Resume, Start, Stop};
+        assert_eq!(allowed(AgentState::Draft), [Start]);
+        assert_eq!(allowed(AgentState::Running), [Pause, Stop]);
+        assert_eq!(allowed(AgentState::Paused), [Resume, Stop]);
+        assert_eq!(allowed(AgentState::Stopped), [Start]);
+        assert_eq!(allowed(AgentState::Error), [Start, Stop]);
+    }
+
+    // The tests below need the database of `config.toml`:
+    // `cargo test -- --ignored`
+
+    async fn get(
+        state: &AppState,
+        path: &str,
+        token: Option<&str>,
+    ) -> (StatusCode, HeaderMap, String) {
+        testutil::send(state.clone(), testutil::page(path, token)).await
+    }
+
+    async fn post(
+        state: &AppState,
+        path: &str,
+        token: Option<&str>,
+        fields: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, String) {
+        testutil::send(state.clone(), testutil::form(path, token, fields)).await
+    }
+
+    /// Signs up at the page. Returns the session token and the account.
+    async fn signed_up(state: &AppState, email: &str) -> (String, user::Model) {
+        let fields = [("email", email), ("password", PASSWORD)];
+        let (status, headers, body) = post(state, "/sign-up", None, &fields).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let user = user::Entity::find()
+            .filter(user::Column::Email.eq(email))
+            .one(&state.db)
+            .await
+            .unwrap();
+        (
+            testutil::session_token(&headers).unwrap(),
+            user.expect("the account exists"),
+        )
+    }
+
+    /// Where a response leads.
+    fn location(headers: &HeaderMap) -> &str {
+        headers[header::LOCATION].to_str().unwrap()
+    }
+
+    fn count(page: &str, part: &str) -> usize {
+        page.matches(part).count()
+    }
+
+    /// A form as a browser sends it.
+    fn fields(form: &Submitted) -> Vec<(&'static str, &str)> {
+        vec![
+            ("name", &form.name),
+            ("market_type", &form.market_type),
+            ("pair", &form.pair),
+            ("timeframe", &form.timeframe),
+            ("allocated_capital", &form.allocated_capital),
+            ("risk_per_trade_percent", &form.risk_per_trade_percent),
+            ("leverage", &form.leverage),
+            ("daily_loss_percent", &form.daily_loss_percent),
+            ("max_drawdown_percent", &form.max_drawdown_percent),
+            ("min_reward_to_risk", &form.min_reward_to_risk),
+            ("min_confidence", &form.min_confidence),
+            ("daily_ai_budget", &form.daily_ai_budget),
+            ("monthly_ai_budget", &form.monthly_ai_budget),
+            ("market_analyst", &form.market_analyst),
+            ("sentiment_news_analyst", &form.sentiment_news_analyst),
+            ("strategist", &form.strategist),
+            ("risk_reviewer", &form.risk_reviewer),
+        ]
+    }
+
+    /// Creates an agent at the page, and returns its identifier.
+    async fn created(state: &AppState, token: &str, form: &Submitted) -> i64 {
+        let (status, headers, body) = post(state, "/agents", Some(token), &fields(form)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        let page = location(&headers);
+        let id = page
+            .strip_prefix("/agents/")
+            .and_then(|rest| rest.strip_suffix("?done=created"));
+        id.expect(page).parse().unwrap()
+    }
+
+    async fn stored(db: &DatabaseConnection, id: i64) -> agent::Model {
+        let found = agent::Entity::find_by_id(id).one(db).await.unwrap();
+        found.expect("the agent exists")
+    }
+
+    /// Gives `model` a price for what every call reads and writes. The page
+    /// asks for the prices that are in force as it is served.
+    async fn priced(db: &DatabaseConnection, model: &provider_model::Model) {
+        let since = Utc::now() - chrono::TimeDelta::days(1);
+        for token_type in ["input", "output"] {
+            model_price::ActiveModel {
+                provider_model_id: Set(model.id),
+                token_type: Set(token_type.to_owned()),
+                usd_per_million: Set(testing::decimal("1.25")),
+                source: Set(model_price::Source::Administrator),
+                effective_from: Set(since),
+                created_at: Set(since),
+                ..Default::default()
+            }
+            .insert(db)
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn set_status(
+        db: &DatabaseConnection,
+        model: &provider_model::Model,
+        status: provider_model::Status,
+    ) {
+        let mut changed: provider_model::ActiveModel = model.clone().into();
+        changed.status = Set(status);
+        changed.update(db).await.unwrap();
+    }
+
+    /// AGT-001, AGT-011, ACC-004: the dashboard lists the agents of the
+    /// signed-in user, with what can be done with each.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_dashboard_lists_the_agents_of_the_user_and_no_others() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let (ada, ada_account) = signed_up(&state, "ada@example.com").await;
+        let (grace, _) = signed_up(&state, "grace@example.com").await;
+        let team = catalog(db).await;
+
+        let (status, headers, page) = get(&state, "/agents", Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert!(page.contains("<p>You have no agent yet.</p>"), "{page}");
+        assert!(page.contains("<dd>0 of 10</dd>"), "{page}");
+        assert!(page.contains("<dd>0 of 5</dd>"), "{page}");
+        assert!(
+            page.contains(r#"href="/agents/new">New agent</a>"#),
+            "{page}"
+        );
+        assert!(!page.contains("Stop all agents"), "{page}");
+        // Every page of a signed-in user leads here.
+        assert!(page.contains(r#"<a href="/agents">Agents</a>"#), "{page}");
+
+        let first = created(&state, &ada, &filled(&state, &team)).await;
+        let swing = Submitted {
+            name: "Swing <trader>".to_owned(),
+            market_type: "futures".to_owned(),
+            pair: "ethusdt".to_owned(),
+            timeframe: "4H".to_owned(),
+            ..filled(&state, &team)
+        };
+        let second = created(&state, &ada, &swing).await;
+        set_state(db, &stored(db, second).await, AgentState::Running).await;
+
+        let (_, _, page) = get(&state, "/agents", Some(&ada)).await;
+        assert!(page.contains("<dd>2 of 10</dd>"), "{page}");
+        assert!(page.contains("<dd>1 of 5</dd>"), "{page}");
+        let link = format!(r#"<a href="/agents/{first}">Scalper</a>"#);
+        assert_eq!(count(&page, &link), 1, "{page}");
+        // A name is text, whatever it holds.
+        let link = format!(r#"<a href="/agents/{second}">Swing &#60;trader&#62;</a>"#);
+        assert_eq!(count(&page, &link), 1, "{page}");
+        assert!(!page.contains("<trader>"), "{page}");
+        // UI-004: the mode is told by its word, and by its look.
+        assert_eq!(count(&page, PAPER), 2, "{page}");
+        assert_eq!(count(&page, r#"<span class="state draft">Draft</span>"#), 1);
+        assert_eq!(
+            count(&page, r#"<span class="state running">Running</span>"#),
+            1
+        );
+        for told in [
+            "<td>Spot</td>",
+            "<td>Futures</td>",
+            ">BTCUSDT</td>",
+            ">ETHUSDT</td>",
+        ] {
+            assert_eq!(count(&page, told), 1, "{told}");
+        }
+        for told in ["<td>1H</td>", "<td>4H</td>"] {
+            assert_eq!(count(&page, told), 1, "{told}");
+        }
+        // What the state of each allows, and nothing else.
+        let action = |id: i64, action: &str| format!(r#"action="/agents/{id}/{action}""#);
+        for (id, offered) in [(first, ["start"].as_slice()), (second, &["pause", "stop"])] {
+            for name in ["start", "pause", "resume", "stop"] {
+                let times = usize::from(offered.contains(&name));
+                assert_eq!(count(&page, &action(id, name)), times, "{id} {name}");
+            }
+        }
+        // AGT-008: one action stops them all.
+        assert_eq!(count(&page, r#"action="/agents/stop-all""#), 1, "{page}");
+
+        // Another user has none of them.
+        let (_, _, page) = get(&state, "/agents", Some(&grace)).await;
+        assert!(page.contains("<p>You have no agent yet.</p>"), "{page}");
+        assert!(!page.contains("Scalper"), "{page}");
+
+        let (status, headers, _) = post(&state, "/agents/stop-all", Some(&ada), &[]).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(location(&headers), "/agents?done=stopped-all&count=1");
+        let (_, _, page) = get(&state, location(&headers), Some(&ada)).await;
+        assert!(page.contains("1 agent is stopped."), "{page}");
+        assert!(!page.contains("Stop all agents"), "{page}");
+        assert_eq!(stored(db, second).await.state, AgentState::Stopped);
+
+        // An archived agent is listed apart, and no longer counted.
+        let (status, headers, _) =
+            post(&state, &format!("/agents/{first}/archive"), Some(&ada), &[]).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(location(&headers), "/agents?done=archived");
+        let (_, _, page) = get(&state, location(&headers), Some(&ada)).await;
+        assert!(page.contains("The agent is archived."), "{page}");
+        assert!(page.contains("<dd>1 of 10</dd>"), "{page}");
+        assert!(
+            page.contains(r#"<h2 id="archived">Archived</h2>"#),
+            "{page}"
+        );
+        assert_eq!(count(&page, &action(first, "start")), 0, "{page}");
+        assert_eq!(count(&page, &format!(r#"href="/agents/{first}""#)), 1);
+        assert_eq!(agent::Entity::find().count(db).await.unwrap(), 2);
+        let _ = ada_account;
+    }
+
+    /// AGT-002, AGT-003, CAT-005, CAT-007: the editor offers the settings of
+    /// an agent and, for each role, the models of the catalog.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_editor_offers_the_catalog_and_flags_what_has_no_price() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let (ada, _) = signed_up(&state, "ada@example.com").await;
+
+        // Without a catalog there is nothing to choose.
+        let (status, _, page) = get(&state, "/agents/new", Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("The catalog holds no model yet"), "{page}");
+
+        let team = catalog(db).await;
+        priced(db, &team[2]).await;
+        let deprecated = model(db, ProviderId::Claude, "claude-test-0").await;
+        set_status(db, &deprecated, provider_model::Status::Deprecated).await;
+        priced(db, &deprecated).await;
+        let removed = model(db, ProviderId::Gpt, "gpt-test-0").await;
+        set_status(db, &removed, provider_model::Status::Removed).await;
+
+        let (_, _, page) = get(&state, "/agents/new", Some(&ada)).await;
+        assert!(!page.contains("The catalog holds no model yet"), "{page}");
+        // Each of the four roles is offered every model that can be chosen,
+        // by provider.
+        let option = |model: &provider_model::Model, flags: &str| {
+            format!(
+                r#"<option value="{}">{}{flags}</option>"#,
+                model.id, model.display_name
+            )
+        };
+        assert_eq!(count(&page, &option(&team[2], "")), 4, "{page}");
+        for unpriced in [&team[0], &team[1], &team[3]] {
+            assert_eq!(count(&page, &option(unpriced, " · Unpriced")), 4, "{page}");
+        }
+        assert_eq!(count(&page, &option(&deprecated, " · Deprecated")), 4);
+        assert!(!page.contains("gpt-test-0"), "{page}");
+        for provider in ["Claude", "Gemini", "GPT", "Grok"] {
+            let group = format!(r#"<optgroup label="{provider}">"#);
+            assert_eq!(count(&page, &group), 4, "{provider}");
+        }
+        // Nothing is chosen for the user: only the market and the timeframe
+        // have a value to start from.
+        assert_eq!(count(&page, " selected>"), 2, "{page}");
+        assert!(page.contains(r#"<option value="spot" selected>Spot</option>"#));
+        assert!(page.contains(r#"<option value="1H" selected>1H</option>"#));
+        assert_eq!(
+            count(&page, r#"<option value="">Choose a model</option>"#),
+            4
+        );
+        // The provider that the operator suggests for a role is named.
+        for suggested in ["Gemini", "Grok", "GPT", "Claude"] {
+            let hint = format!("Suggested provider: {suggested}.");
+            assert_eq!(count(&page, &hint), 1, "{suggested}");
+        }
+        // RSK-003: the defaults of the profile, and its limits.
+        for (name, default) in [
+            ("risk_per_trade_percent", "2"),
+            ("leverage", "5"),
+            ("daily_loss_percent", "6"),
+            ("max_drawdown_percent", "25"),
+            ("min_reward_to_risk", "1.2"),
+            ("min_confidence", "0.55"),
+            ("daily_ai_budget", ""),
+        ] {
+            let field =
+                format!(r#"name="{name}" type="text" inputmode="decimal" value="{default}""#);
+            assert_eq!(count(&page, &field), 1, "{name}");
+        }
+        assert!(page.contains("Above 0, at most 5."), "{page}");
+        assert!(page.contains("A whole number from 1 to 10."), "{page}");
+        assert!(page.contains("From 0.5 to 1."), "{page}");
+        assert!(page.contains(r#"action="/agents""#), "{page}");
+
+        // What is refused comes back as it was typed, with the reason, and
+        // stores nothing.
+        let typed = Submitted {
+            name: "Trend rider".to_owned(),
+            timeframe: "1D".to_owned(),
+            allocated_capital: "0".to_owned(),
+            monthly_ai_budget: "40".to_owned(),
+            ..filled(&state, &team)
+        };
+        let (status, _, page) = post(&state, "/agents", Some(&ada), &fields(&typed)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            page.contains(r#"<p class="error" role="alert">Enter the capital"#),
+            "{page}"
+        );
+        assert!(
+            page.contains(r#"name="name" type="text" value="Trend rider""#),
+            "{page}"
+        );
+        assert!(
+            page.contains(r#"<option value="1D" selected>1D</option>"#),
+            "{page}"
+        );
+        assert!(
+            page.contains(r#"name="monthly_ai_budget" type="text" inputmode="decimal" value="40""#)
+        );
+        for chosen in &team {
+            let selected = format!(r#"<option value="{}" selected>"#, chosen.id);
+            assert_eq!(count(&page, &selected), 1, "{page}");
+        }
+        // A model that is not offered is not taken either.
+        let with_removed = Submitted {
+            strategist: removed.id.to_string(),
+            ..filled(&state, &team)
+        };
+        let sent = fields(&with_removed);
+        let (status, _, page) = post(&state, "/agents", Some(&ada), &sent).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(page.contains("The model chosen for the Strategist is not in the catalog"));
+        assert!(page.contains("gpt-test-0 (test) held this role, and GPT no longer lists it."));
+        assert_eq!(agent::Entity::find().count(db).await.unwrap(), 0);
+
+        // What is valid is created, and leads to the page of the agent.
+        let valid = Submitted {
+            allocated_capital: "2500.50".to_owned(),
+            ..typed
+        };
+        let id = created(&state, &ada, &valid).await;
+        let agent = stored(db, id).await;
+        assert_eq!((agent.state, agent.mode), (AgentState::Draft, Mode::Paper));
+        let path = format!("/agents/{id}?done=created");
+        let (status, _, page) = get(&state, &path, Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("Trend rider is created: a draft that trades on paper."));
+        assert!(page.contains("<dd>2500.5</dd>"), "{page}");
+        assert!(page.contains("<dd>$40.00</dd>"), "{page}");
+        // CAT-005: a model without a price is flagged where it is shown.
+        assert_eq!(
+            count(&page, r#"<span class="state unpriced">Unpriced</span>"#),
+            3
+        );
+
+        // The editor of the agent holds what is stored.
+        let (status, _, page) = get(&state, &format!("/agents/{id}/edit"), Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            page.contains(&format!(r#"action="/agents/{id}""#)),
+            "{page}"
+        );
+        assert!(
+            page.contains(r#"name="name" type="text" value="Trend rider""#),
+            "{page}"
+        );
+        assert!(
+            page.contains(r#"inputmode="decimal" value="2500.5""#),
+            "{page}"
+        );
+        for chosen in &team {
+            let selected = format!(r#"<option value="{}" selected>"#, chosen.id);
+            assert_eq!(count(&page, &selected), 1, "{page}");
+        }
+        assert!(!page.contains("disabled"), "{page}");
+        assert!(!page.contains("readonly"), "{page}");
+
+        // A model that was removed since is no longer offered, and the role
+        // says so.
+        set_status(db, &team[0], provider_model::Status::Removed).await;
+        let (_, _, page) = get(&state, &format!("/agents/{id}/edit"), Some(&ada)).await;
+        assert!(
+            page.contains("gemini-test-1 (test) held this role, and Gemini no longer lists it.")
+        );
+        assert_eq!(
+            count(&page, &format!(r#"<option value="{}""#, team[0].id)),
+            0
+        );
+    }
+
+    /// AGT-001, AGT-004, AGT-005, AGT-007: the page of an agent shows what
+    /// is in its way, what its state allows, and what happened to it.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_page_of_an_agent_tells_what_is_in_its_way_and_what_happened() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let (ada, account) = signed_up(&state, "ada@example.com").await;
+        let team = catalog(db).await;
+        let form = filled(&state, &team);
+        let id = created(&state, &ada, &form).await;
+        let path = format!("/agents/{id}");
+        let act =
+            async |action: &str| post(&state, &format!("{path}/{action}"), Some(&ada), &[]).await;
+
+        // No key is stored yet: the page says what is missing, and a start
+        // is refused.
+        let (status, headers, page) = get(&state, &path, Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert!(
+            page.contains(r#"<h2 id="blockers">Before it can run</h2>"#),
+            "{page}"
+        );
+        for provider in ["Gemini", "Grok", "GPT", "Claude"] {
+            let missing =
+                format!("<li>No {provider} key is stored. Add one on the Credentials page.</li>");
+            assert_eq!(count(&page, &missing), 1, "{page}");
+        }
+        assert!(page.contains(PAPER), "{page}");
+        assert!(
+            page.contains(r#"<span class="state draft">Draft</span>"#),
+            "{page}"
+        );
+        let (status, _, page) = act("start").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(page.contains(CANNOT_RUN), "{page}");
+        assert!(page.contains("<li>No Gemini key is stored."), "{page}");
+        assert_eq!(stored(db, id).await.state, AgentState::Draft);
+
+        keys(&state, &account, &PROVIDERS).await;
+        let (_, _, page) = get(&state, &path, Some(&ada)).await;
+        assert!(!page.contains(r#"id="blockers""#), "{page}");
+        let (status, headers, _) = act("start").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(location(&headers), format!("{path}?done=started"));
+        let (_, _, page) = get(&state, location(&headers), Some(&ada)).await;
+        assert!(page.contains(r#"<p class="notice" role="status">Scalper is running.</p>"#));
+        assert!(
+            page.contains(r#"<span class="state running">Running</span>"#),
+            "{page}"
+        );
+        for (action, offered) in [("start", 0), ("pause", 1), ("resume", 0), ("stop", 1)] {
+            let form = format!(r#"action="{path}/{action}""#);
+            assert_eq!(count(&page, &form), offered, "{action}");
+        }
+        assert!(page.contains("UTC</time> Started by you</li>"), "{page}");
+        assert!(page.contains("UTC</time> Created</li>"), "{page}");
+
+        // What its state does not allow is refused, and says so.
+        let (status, _, page) = act("start").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            page.contains("There is nothing to start: the agent is running."),
+            "{page}"
+        );
+        let (status, _, _) = act("resume").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // AGT-007: while it runs, its market is fixed. The editor shows it
+        // so, and a change of it is refused with what was typed.
+        let (_, _, page) = get(&state, &format!("{path}/edit"), Some(&ada)).await;
+        assert!(page.contains(r#"<input type="hidden" name="market_type" value="spot">"#));
+        assert!(page.contains(r#"<input type="hidden" name="timeframe" value="1H">"#));
+        assert_eq!(count(&page, " disabled>"), 2, "{page}");
+        assert_eq!(count(&page, " readonly>"), 1, "{page}");
+        let moved = Submitted {
+            name: "Renamed".to_owned(),
+            pair: "ETHUSDT".to_owned(),
+            ..form.clone()
+        };
+        let (status, _, page) = post(&state, &path, Some(&ada), &fields(&moved)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(page.contains("change only while the agent is stopped and holds no position"));
+        assert!(
+            page.contains(r#"name="name" type="text" value="Renamed""#),
+            "{page}"
+        );
+        assert_eq!(stored(db, id).await.name, "Scalper");
+        // The rest is saved while it runs.
+        let renamed = Submitted {
+            name: "Renamed".to_owned(),
+            leverage: "3".to_owned(),
+            ..form.clone()
+        };
+        let (status, headers, _) = post(&state, &path, Some(&ada), &fields(&renamed)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(location(&headers), format!("{path}?done=saved"));
+        let (_, _, page) = get(&state, location(&headers), Some(&ada)).await;
+        assert!(
+            page.contains("The settings of Renamed are saved."),
+            "{page}"
+        );
+        assert!(page.contains("<dd>3×</dd>"), "{page}");
+        assert!(page.contains("UTC</time> Settings saved</li>"), "{page}");
+
+        // Paused, resumed and stopped, each from the page.
+        for (action, word, now_in) in [
+            ("pause", "paused", AgentState::Paused),
+            ("resume", "resumed", AgentState::Running),
+            ("stop", "stopped", AgentState::Stopped),
+        ] {
+            let (status, headers, _) = act(action).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{action}");
+            assert_eq!(location(&headers), format!("{path}?done={word}"));
+            assert_eq!(stored(db, id).await.state, now_in);
+        }
+        let (_, _, page) = get(&state, &path, Some(&ada)).await;
+        for told in ["Stopped by you", "Resumed by you", "Paused by you"] {
+            assert_eq!(
+                count(&page, &format!("UTC</time> {told}</li>")),
+                1,
+                "{told}"
+            );
+        }
+
+        // A copy is a new agent, and its page is where the copy leads.
+        let (status, headers, _) = act("duplicate").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let copy = location(&headers).to_owned();
+        assert_eq!(copy, format!("/agents/{}?done=copied", id + 1));
+        let (_, _, page) = get(&state, &copy, Some(&ada)).await;
+        assert!(page.contains("Copy of Renamed is a copy: a draft that trades on paper."));
+        assert!(page.contains("UTC</time> Created as a copy</li>"), "{page}");
+
+        // Archived: its page says so, offers nothing but a copy, and takes
+        // no action.
+        let (status, _, _) = act("archive").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (status, _, page) = get(&state, &path, Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            page.contains(r#"<span class="state archived">Archived "#),
+            "{page}"
+        );
+        assert!(page.contains("UTC</time> Archived</li>"), "{page}");
+        for gone in ["start", "edit", "archive", "live", "paper"] {
+            assert_eq!(count(&page, &format!(r#""{path}/{gone}""#)), 0, "{gone}");
+        }
+        assert_eq!(count(&page, &format!(r#"action="{path}/duplicate""#)), 1);
+        let (status, headers, _) = get(&state, &format!("{path}/edit"), Some(&ada)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(location(&headers), path);
+        let (status, _, page) = act("start").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(page.contains("This agent is archived."), "{page}");
+        let (status, _, page) = post(&state, &path, Some(&ada), &fields(&form)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(page.contains("This agent is archived."), "{page}");
+    }
+
+    /// AGT-006, LEG-002, UI-004: an agent is switched to Live on a page of
+    /// its own, with the risk disclosure, the confirmation and, the first
+    /// time, the acknowledgement.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn an_agent_goes_live_with_the_confirmation_and_the_acknowledgement() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let (ada, account) = signed_up(&state, "ada@example.com").await;
+        let team = catalog(db).await;
+        keys(&state, &account, &PROVIDERS).await;
+        let form = filled(&state, &team);
+        let id = created(&state, &ada, &form).await;
+        let path = format!("/agents/{id}");
+        let live = format!("{path}/live");
+        let acknowledged = async || {
+            let account = user::Entity::find_by_id(account.id).one(db).await.unwrap();
+            account.unwrap().risk_acknowledged_at
+        };
+        const CONFIRM: &str = r#"<input type="checkbox" name="confirm" value="yes" required>"#;
+        const ACKNOWLEDGE: &str =
+            r#"<input type="checkbox" name="acknowledge" value="yes" required>"#;
+
+        // The page of the agent leads to the switch.
+        let (_, _, page) = get(&state, &path, Some(&ada)).await;
+        assert_eq!(
+            count(&page, &format!(r#"href="{live}">Switch to Live</a>"#)),
+            1
+        );
+
+        let (status, headers, page) = get(&state, &live, Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert!(
+            page.contains(r#"<h2 id="disclosure">Risk disclosure</h2>"#),
+            "{page}"
+        );
+        assert!(page.contains("You can lose all the capital that you allocate to an agent."));
+        assert!(
+            page.contains("Ecnanib gives no financial advice."),
+            "{page}"
+        );
+        assert!(page.contains("Ecnanib guarantees no profit."), "{page}");
+        assert_eq!(count(&page, CONFIRM), 1, "{page}");
+        assert_eq!(count(&page, ACKNOWLEDGE), 1, "{page}");
+        assert!(
+            page.contains(
+                "on the Spot market with real funds, up to its allocated capital of 1000."
+            )
+        );
+        // What it would still need in Live mode is told beforehand.
+        assert!(page.contains("<li>No Binance key is stored."), "{page}");
+
+        // Neither box, or only one of them, switches nothing.
+        for (sent, reason) in [
+            (
+                vec![],
+                "Confirm that this agent is to trade with real funds.",
+            ),
+            (
+                vec![("acknowledge", "yes")],
+                "Confirm that this agent is to trade with real funds.",
+            ),
+            (vec![("confirm", "yes")], "Acknowledge the risk disclosure."),
+        ] {
+            let (status, _, page) = post(&state, &live, Some(&ada), &sent).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{sent:?}");
+            assert!(page.contains(reason), "{page}");
+            // What was ticked is confirmed anew.
+            assert_eq!(count(&page, CONFIRM), 1, "{page}");
+            assert_eq!(count(&page, ACKNOWLEDGE), 1, "{page}");
+        }
+        assert_eq!(stored(db, id).await.mode, Mode::Paper);
+        assert_eq!(acknowledged().await, None);
+
+        let both = [("confirm", "yes"), ("acknowledge", "yes")];
+        let (status, headers, _) = post(&state, &live, Some(&ada), &both).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(location(&headers), format!("{path}?done=live"));
+        assert_eq!(stored(db, id).await.mode, Mode::Live);
+        let at = acknowledged().await;
+        assert!(at.is_some());
+        let (_, _, page) = get(&state, location(&headers), Some(&ada)).await;
+        assert!(page.contains("Scalper is in Live mode. When it runs, it trades with real funds."));
+        // UI-004: Live does not look like Paper.
+        assert_eq!(count(&page, LIVE), 2, "{page}");
+        assert_eq!(count(&page, PAPER), 0, "{page}");
+        assert!(page.contains("UTC</time> Switched to Live</li>"), "{page}");
+        // It does not run without a Binance key (AGT-005).
+        assert!(page.contains("<li>No Binance key is stored."), "{page}");
+        let (_, _, page) = get(&state, "/agents", Some(&ada)).await;
+        assert_eq!(count(&page, LIVE), 1, "{page}");
+
+        // It is Live already: there is nothing to confirm.
+        let (status, _, page) = get(&state, &live, Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            page.contains("This agent is in Live mode already."),
+            "{page}"
+        );
+        assert_eq!(count(&page, CONFIRM), 0, "{page}");
+        let (status, _, page) = post(&state, &live, Some(&ada), &both).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            page.contains("This agent is in Live mode already."),
+            "{page}"
+        );
+
+        // The acknowledgement is asked once. The confirmation is asked for
+        // every agent.
+        let other = Submitted {
+            name: "Swing".to_owned(),
+            ..form.clone()
+        };
+        let second = created(&state, &ada, &other).await;
+        let second_live = format!("/agents/{second}/live");
+        let (_, _, page) = get(&state, &second_live, Some(&ada)).await;
+        assert_eq!(count(&page, CONFIRM), 1, "{page}");
+        assert_eq!(count(&page, ACKNOWLEDGE), 0, "{page}");
+        let (status, _, _) = post(&state, &second_live, Some(&ada), &[]).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let confirmed = [("confirm", "yes")];
+        let (status, _, _) = post(&state, &second_live, Some(&ada), &confirmed).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(stored(db, second).await.mode, Mode::Live);
+        assert_eq!(acknowledged().await, at);
+
+        // Back to paper from its page, with neither.
+        let (status, headers, _) = post(&state, &format!("{path}/paper"), Some(&ada), &[]).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(location(&headers), format!("{path}?done=paper"));
+        assert_eq!(stored(db, id).await.mode, Mode::Paper);
+        let (_, _, page) = get(&state, location(&headers), Some(&ada)).await;
+        assert!(page.contains("Scalper is in Paper mode. It sends no order to the exchange."));
+        assert!(page.contains("UTC</time> Switched to Paper</li>"), "{page}");
+
+        // While it runs, its mode is fixed: the page says so and asks
+        // nothing.
+        set_state(db, &stored(db, id).await, AgentState::Running).await;
+        let (_, _, page) = get(&state, &live, Some(&ada)).await;
+        assert!(
+            page.contains("The mode changes only while the agent is stopped"),
+            "{page}"
+        );
+        assert_eq!(count(&page, CONFIRM), 0, "{page}");
+        let (status, _, _) = post(&state, &live, Some(&ada), &both).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(stored(db, id).await.mode, Mode::Paper);
+    }
+
+    /// ACC-004, ADM-002: another user's agent does not exist, at any
+    /// address and for an Administrator too.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn another_users_agent_does_not_exist() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let (ada, account) = signed_up(&state, "ada@example.com").await;
+        let (grace, other) = signed_up(&state, "grace@example.com").await;
+        let team = catalog(db).await;
+        keys(&state, &account, &PROVIDERS).await;
+        keys(&state, &other, &PROVIDERS).await;
+        let form = filled(&state, &team);
+        let id = created(&state, &ada, &form).await;
+        let before = stored(db, id).await;
+        let mut administrator: user::ActiveModel = other.into();
+        administrator.role = Set(user::Role::Administrator);
+        administrator.update(db).await.unwrap();
+
+        let pages = ["", "/edit", "/live"];
+        let actions = [
+            "",
+            "/duplicate",
+            "/archive",
+            "/live",
+            "/paper",
+            "/start",
+            "/pause",
+            "/resume",
+            "/stop",
+        ];
+        let sent = [
+            fields(&form),
+            vec![("confirm", "yes"), ("acknowledge", "yes")],
+        ]
+        .concat();
+        // The agent of another user, an agent that does not exist, and what
+        // is no identifier.
+        let other_id = (id + 100).to_string();
+        for named in [
+            id.to_string().as_str(),
+            other_id.as_str(),
+            "abc",
+            "-1",
+            "1x",
+            "+1",
+            "0x1",
+        ] {
+            for page in pages {
+                let path = format!("/agents/{named}{page}");
+                let (status, _, body) = get(&state, &path, Some(&grace)).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+                assert!(!body.contains("Scalper"), "{path}");
+            }
+            for action in actions {
+                let path = format!("/agents/{named}{action}");
+                let (status, _, body) = post(&state, &path, Some(&grace), &sent).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+                assert!(!body.contains("Scalper"), "{path}");
+            }
+        }
+        assert_eq!(stored(db, id).await, before);
+        assert_eq!(agent::Entity::find().count(db).await.unwrap(), 1);
+        let (_, _, page) = post(&state, "/agents/stop-all", Some(&grace), &[]).await;
+        assert_eq!(page, "");
+        assert_eq!(stored(db, id).await, before);
+
+        // Its owner has it at every one of them.
+        for page in pages {
+            let path = format!("/agents/{id}{page}");
+            let (status, _, _) = get(&state, &path, Some(&ada)).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+        }
+    }
+}

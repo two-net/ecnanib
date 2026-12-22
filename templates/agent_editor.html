@@ -1,0 +1,103 @@
+{% extends "base.html" %}
+
+{% block title %}{% if let Some(agent) = editing %}Edit {{ agent.1 }}{% else %}New agent{% endif %} · Ecnanib{% endblock %}
+
+{% block content %}
+    <div class="sheet">
+{% if let Some(agent) = editing %}
+      <p class="back"><a href="/agents/{{ agent.0 }}">{{ agent.1 }}</a></p>
+      <h1>Edit {{ agent.1 }}</h1>
+{% else %}
+      <p class="back"><a href="/agents">Agents</a></p>
+      <h1>New agent</h1>
+{% endif %}
+{% if let Some(error) = error %}
+      <p class="error" role="alert">{{ error }}</p>
+{% endif %}
+{% if editing.is_none() %}
+      <p>A new agent is a draft that trades on paper: it sends no order to the exchange. You start it, and switch it to Live, on its own page.</p>
+{% endif %}
+      <form method="post" action="{% if let Some(agent) = editing %}/agents/{{ agent.0 }}{% else %}/agents{% endif %}">
+        <label for="name">Name</label>
+        <input id="name" name="name" type="text" value="{{ form.name }}" maxlength="{{ longest_name }}" autocomplete="off" required>
+
+        <fieldset>
+          <legend>Market</legend>
+{% if !changeable.market %}
+          <p class="hint">The market, the pair and the timeframe change only while the agent is stopped and holds no position.</p>
+          <input type="hidden" name="market_type" value="{{ form.market_type }}">
+          <input type="hidden" name="timeframe" value="{{ form.timeframe }}">
+{% endif %}
+          <label for="market_type">Market type</label>
+          <select id="market_type" name="market_type"{% if !changeable.market %} disabled{% endif %}>
+{% for market in markets %}
+            <option value="{{ market.value }}"{% if market.selected %} selected{% endif %}>{{ market.label }}</option>
+{% endfor %}
+          </select>
+          <label for="pair">Trading pair</label>
+          <input id="pair" name="pair" type="text" value="{{ form.pair }}" maxlength="{{ longest_pair }}" autocomplete="off" autocapitalize="characters" spellcheck="false" translate="no" aria-describedby="pair_hint" required{% if !changeable.market %} readonly{% endif %}>
+          <p class="hint" id="pair_hint">As Binance writes it: the two assets with nothing between them, such as BTCUSDT.</p>
+          <label for="timeframe">Timeframe</label>
+          <select id="timeframe" name="timeframe" aria-describedby="timeframe_hint"{% if !changeable.market %} disabled{% endif %}>
+{% for timeframe in timeframes %}
+            <option value="{{ timeframe.value }}"{% if timeframe.selected %} selected{% endif %}>{{ timeframe.label }}</option>
+{% endfor %}
+          </select>
+          <p class="hint" id="timeframe_hint">The agent decides once at the close of every candle of this length.</p>
+        </fieldset>
+
+        <fieldset>
+          <legend>Capital</legend>
+          <label for="allocated_capital">Allocated capital</label>
+          <input id="allocated_capital" name="allocated_capital" type="text" inputmode="decimal" value="{{ form.allocated_capital }}" autocomplete="off" aria-describedby="allocated_capital_hint" required{% if !changeable.capital %} readonly{% endif %}>
+          <p class="hint" id="allocated_capital_hint">The most that the agent may commit, in the quote asset of the pair: USDT for BTCUSDT.{% if !changeable.capital %} It changes only while the agent holds no position.{% endif %}</p>
+        </fieldset>
+
+        <fieldset>
+          <legend>Risk</legend>
+{% for field in risk %}
+          <label for="{{ field.name }}">{{ field.label }}</label>
+          <input id="{{ field.name }}" name="{{ field.name }}" type="text" inputmode="decimal" value="{{ field.value }}" autocomplete="off" aria-describedby="{{ field.name }}_hint"{% if field.required %} required{% endif %}>
+          <p class="hint" id="{{ field.name }}_hint">{{ field.hint }}</p>
+{% endfor %}
+        </fieldset>
+
+        <fieldset>
+          <legend>AI budget</legend>
+{% for field in budgets %}
+          <label for="{{ field.name }}">{{ field.label }}</label>
+          <input id="{{ field.name }}" name="{{ field.name }}" type="text" inputmode="decimal" value="{{ field.value }}" autocomplete="off" aria-describedby="{{ field.name }}_hint"{% if field.required %} required{% endif %}>
+          <p class="hint" id="{{ field.name }}_hint">{{ field.hint }}</p>
+{% endfor %}
+        </fieldset>
+
+        <fieldset>
+          <legend>Team</legend>
+          <p class="hint">Four roles decide together. Choose the model of each. The agent starts once you have stored your own key for the provider of every model, on the Credentials page.</p>
+{% if catalog_empty %}
+          <p class="warning" role="note">The catalog holds no model yet, so there is none to choose. Models appear here once the catalog is synchronized with the providers.</p>
+{% endif %}
+{% for field in roles %}
+          <label for="{{ field.role.slug() }}">{{ field.role }}</label>
+          <select id="{{ field.role.slug() }}" name="{{ field.role.slug() }}" aria-describedby="{{ field.role.slug() }}_hint" required>
+            <option value="">Choose a model</option>
+{% for choices in field.providers %}
+            <optgroup label="{{ choices.provider }}">
+{% for model in choices.models %}
+              <option value="{{ model.value }}"{% if model.selected %} selected{% endif %}>{{ model.label }}</option>
+{% endfor %}
+            </optgroup>
+{% endfor %}
+          </select>
+          <p class="hint" id="{{ field.role.slug() }}_hint">{{ field.role.responsibility() }} Suggested provider: {{ field.suggested }}.</p>
+{% if let Some(gone) = field.gone %}
+          <p class="warning" role="note">{{ gone }}</p>
+{% endif %}
+{% endfor %}
+          <p class="hint">Unpriced: no price is known for the model, so what its calls cost cannot be told. Deprecated: its provider is going to remove it.</p>
+        </fieldset>
+
+        <button type="submit">{% if editing.is_some() %}Save{% else %}Create agent{% endif %}</button>
+      </form>
+    </div>
+{% endblock %}
