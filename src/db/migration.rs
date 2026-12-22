@@ -16,6 +16,7 @@ mod m20261222_000003_credentials;
 mod m20261222_000004_catalog;
 mod m20261222_000005_agents;
 mod m20261222_000006_team;
+mod m20261222_000007_risk;
 
 pub struct Migrator;
 
@@ -29,6 +30,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261222_000004_catalog::Migration),
             Box::new(m20261222_000005_agents::Migration),
             Box::new(m20261222_000006_team::Migration),
+            Box::new(m20261222_000007_risk::Migration),
         ]
     }
 }

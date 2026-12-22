@@ -29,6 +29,7 @@ mod credentials;
 mod decisions;
 mod models;
 mod prompts;
+mod risk;
 pub mod session;
 
 /// The response header that tells a request's correlation identifier, so
@@ -60,6 +61,7 @@ pub fn router(state: AppState) -> Router {
         .merge(decisions::routes())
         .merge(models::routes())
         .merge(prompts::routes())
+        .merge(risk::routes())
         // The layer added last is the outer one: a request that is refused
         // is correlated and logged like any other.
         .layer(middleware::from_fn(refuse_cross_site))

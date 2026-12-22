@@ -786,6 +786,8 @@ mod tests {
             automatic_roles: false,
             state: agent::State::Draft,
             archived_at: None,
+            paused_until: None,
+            drawdown_from: None,
             created_at: testutil::exchange_time(),
             updated_at: testutil::exchange_time(),
         };

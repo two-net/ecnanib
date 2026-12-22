@@ -16,6 +16,9 @@
 {% if archived.is_some() %}
       <p>This agent is archived. It keeps its records and takes no further action. Duplicate it to work with its settings again.</p>
 {% endif %}
+{% if halted %}
+      <p class="warning" role="note"><strong>New positions are halted</strong> for the whole service. This agent opens none, and goes on managing a position that it holds. The <a href="/risk">Risk page</a> tells more.</p>
+{% endif %}
       <div class="actions">
 {% for action in actions %}
         <form method="post" action="/agents/{{ id }}/{{ action.slug() }}">

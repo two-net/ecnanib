@@ -149,6 +149,13 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
         .await
         .context("cannot end the decision cycles that the last stop interrupted")?;
 
+    // Before anything is served: an agent that the daily loss limit paused
+    // runs again if its day passed while the service was down (RSK-006).
+    let resumed = agents::resume_after_daily_loss(&state, None, Utc::now()).await;
+    if resumed > 0 {
+        tracing::info!(resumed, "agents resumed after their daily loss limit");
+    }
+
     let address = state.settings.server.listen;
     let listener = TcpListener::bind(address)
         .await

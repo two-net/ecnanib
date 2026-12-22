@@ -4,6 +4,10 @@
 //! to Binance stays in [`binance`]. The trait reads the public market data
 //! that a decision needs (DEC-002). Issue #14 adds trading rules, account
 //! data and orders to it.
+//!
+//! The contract has no method that withdraws or transfers funds, and none is
+//! added to it (RSK-009). A key that could withdraw is not accepted either
+//! (KEY-007).
 
 use std::fmt;
 
@@ -110,6 +114,20 @@ pub struct Funding {
     pub next_at: DateTime<Utc>,
 }
 
+/// The exchange's trading rules for one pair on one market (EXC-003). The
+/// Risk Guard checks a plan against them (RSK-002). Issue #14 reads them
+/// from the exchange and forms every order to them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TradingRules {
+    /// A price is a multiple of this.
+    pub price_step: Decimal,
+    /// A quantity is a multiple of this.
+    pub quantity_step: Decimal,
+    /// The least that an order is worth: its quantity times its price, in
+    /// the quote asset.
+    pub min_order_value: Decimal,
+}
+
 impl Interval {
     pub const fn seconds(self) -> i64 {
         match self {
@@ -153,6 +171,8 @@ pub enum ExchangeError {
     InvalidResponse(String),
 }
 
+/// What the service asks of the exchange. Nothing here moves funds out of
+/// an account or between accounts (RSK-009).
 #[async_trait]
 pub trait Exchange: Send + Sync {
     /// The exchange's clock. Public market data: no credential (EXC-002).

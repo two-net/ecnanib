@@ -9,8 +9,8 @@
 //! environment (CFG-002).
 //!
 //! The file holds some settings ahead of the code that uses them (CFG-004):
-//! of the risk profile, an agent's settings are held to the limits (issue
-//! #9); the Risk Guard that checks orders against them is #13's.
+//! of the risk profile, the time a stop-loss may be missing and the bound of
+//! a market order are applied where an order is sent (issue #14).
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -465,6 +465,17 @@ pub struct RiskSettings {
     pub min_reward_to_risk: AtLeast<Decimal>,
     /// Minimum Strategist confidence to act, from 0 to 1.
     pub min_confidence: AtLeast<Decimal>,
+    /// How long after an entry its stop-loss order may be missing. After
+    /// that the position is closed (RSK-004).
+    #[serde(rename = "stop_loss_deadline_seconds", deserialize_with = "seconds")]
+    pub stop_loss_deadline: Duration,
+    /// How far short of its liquidation price the stop-loss of a Futures
+    /// position must lie, as a percentage of the distance from the entry to
+    /// the liquidation price (RSK-005).
+    pub liquidation_safety_percent: Decimal,
+    /// How far the price may have moved from the price at the decision when
+    /// a market order is sent, as a percentage of it (RSK-007).
+    pub market_entry_max_move_percent: Decimal,
 }
 
 /// A parameter with an upper limit: an agent's value may be anywhere up to
@@ -719,7 +730,19 @@ impl RiskSettings {
             "risk.min_confidence",
             |value| (Decimal::ZERO..=Decimal::ONE).contains(&value),
             "must be between 0 and 1",
-        )
+        )?;
+        // At 100 no stop-loss would be far enough from the liquidation price.
+        let safety = self.liquidation_safety_percent;
+        if safety <= Decimal::ZERO || safety >= Decimal::ONE_HUNDRED {
+            return Err(invalid(
+                "risk.liquidation_safety_percent",
+                "must be above 0 and below 100",
+            ));
+        }
+        if !percent(self.market_entry_max_move_percent) {
+            return Err(invalid("risk.market_entry_max_move_percent", percent_range));
+        }
+        Ok(())
     }
 }
 
@@ -1125,6 +1148,58 @@ mod tests {
         assert_eq!(at_most(risk.max_drawdown_percent), pair("25", "50"));
         assert_eq!(at_least(risk.min_reward_to_risk), pair("1.2", "1"));
         assert_eq!(at_least(risk.min_confidence), pair("0.55", "0.5"));
+        // RSK-004, RSK-005, RSK-007: the safeguards that no agent sets.
+        assert_eq!(risk.stop_loss_deadline, Duration::from_secs(10));
+        assert_eq!(risk.liquidation_safety_percent.to_string(), "25");
+        assert_eq!(risk.market_entry_max_move_percent.to_string(), "0.5");
+    }
+
+    /// RSK-004, RSK-005, RSK-007: each safeguard is a setting of the file,
+    /// and is held to its range.
+    #[test]
+    fn the_safeguards_stay_within_their_range() {
+        for (line, key, setting, wrong) in [
+            (
+                "stop_loss_deadline_seconds = 10",
+                "stop_loss_deadline_seconds",
+                "risk.stop_loss_deadline_seconds",
+                vec!["0", "-4242", "42.42", "\"4242\""],
+            ),
+            (
+                "liquidation_safety_percent = 25.0",
+                "liquidation_safety_percent",
+                "risk.liquidation_safety_percent",
+                vec!["0.0", "-42.5", "100.0", "142.5", "nan"],
+            ),
+            (
+                "market_entry_max_move_percent = 0.5",
+                "market_entry_max_move_percent",
+                "risk.market_entry_max_move_percent",
+                vec!["0.0", "-42.5", "142.5", "inf"],
+            ),
+        ] {
+            for wrong in wrong {
+                let error = error_after(line, &format!("{key} = {wrong}"));
+                assert_names(&error, setting, "42");
+            }
+            // None has a default outside the file.
+            let error = error_after(line, "");
+            assert!(error.contains(&format!("`{key}`")), "{error}");
+        }
+
+        // The widest values that are taken.
+        let text = testutil::config_text()
+            .replace(
+                "liquidation_safety_percent = 25.0",
+                "liquidation_safety_percent = 99.9",
+            )
+            .replace(
+                "market_entry_max_move_percent = 0.5",
+                "market_entry_max_move_percent = 100",
+            );
+        let risk = Settings::parse(&text).unwrap().risk;
+        assert_eq!(risk.liquidation_safety_percent.to_string(), "99.9");
+        assert_eq!(risk.market_entry_max_move_percent.to_string(), "100");
     }
 
     /// SEC-008: the template holds no secret, so it does not start a service.

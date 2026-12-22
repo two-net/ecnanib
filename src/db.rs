@@ -276,6 +276,7 @@ mod tests {
                 "credentials",
                 "decisions",
                 "experience_scores",
+                "halts",
                 "lessons",
                 "model_prices",
                 "notifications",
@@ -299,6 +300,33 @@ mod tests {
 
         migrate(&db).await.unwrap();
         assert_eq!(applied(&db).await, names);
+    }
+
+    /// The migration of issue #13 is taken back whole, and applied again.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_risk_migration_is_reverted_and_applied_again() {
+        let _turn = testing::TURN.lock().await;
+        let db = testing::migrated_schema(testing::SCHEMA).await;
+        let columns = "SELECT column_name::text FROM information_schema.columns \
+                       WHERE table_schema = current_schema() AND table_name = 'agents' \
+                       AND column_name IN ('paused_until', 'drawdown_from') ORDER BY 1";
+        let added = ["drawdown_from", "paused_until"];
+        assert_eq!(testing::lines(&db, columns).await, added);
+        assert!(testing::tables(&db).await.contains(&"halts".to_owned()));
+        let last = applied(&db).await.pop().unwrap();
+        assert_eq!(last, "m20261222_000007_risk");
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(testing::lines(&db, columns).await.is_empty());
+        assert!(!testing::tables(&db).await.contains(&"halts".to_owned()));
+        assert!(!applied(&db).await.contains(&last));
+        // The tables of the issues before are as they were.
+        assert!(testing::tables(&db).await.contains(&"agents".to_owned()));
+
+        migrate(&db).await.unwrap();
+        assert_eq!(testing::lines(&db, columns).await, added);
+        assert_eq!(applied(&db).await.pop(), Some(last));
     }
 
     /// DB-003: a migration that fails is reported and leaves nothing behind,

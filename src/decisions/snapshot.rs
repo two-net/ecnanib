@@ -461,6 +461,8 @@ pub mod tests {
             automatic_roles: false,
             state: State::Running,
             archived_at: None,
+            paused_until: None,
+            drawdown_from: None,
             created_at: close(),
             updated_at: close(),
         }
@@ -489,7 +491,7 @@ pub mod tests {
         }
     }
 
-    fn stop_loss(agent: &agent::Model) -> order::Model {
+    pub fn stop_loss(agent: &agent::Model) -> order::Model {
         order::Model {
             id: 9,
             user_id: agent.user_id,

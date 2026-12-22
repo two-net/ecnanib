@@ -416,6 +416,11 @@ fn plan(decided: &Value) -> Vec<(&'static str, String)> {
         row("Loss at the stop-loss", size, "risk_amount", "");
         row("Reward to risk", size, "reward_to_risk", "");
         row("Leverage", size, "leverage", "x");
+        // AGT-010: why the position loses less than the risk per trade.
+        if size.get("capped_by_capital").and_then(Value::as_bool) == Some(true) {
+            let held = "By the allocated capital, which carries less than the risk per trade";
+            rows.push(("Sized", held.to_owned()));
+        }
     }
     rows
 }
@@ -906,14 +911,34 @@ mod tests {
         assert_eq!(told, ["Something that this build does not know"; 2]);
         assert!(said(&json!({ "stance": "neutral" })).is_empty());
 
+        // AGT-010: a position that the allocated capital held smaller is
+        // told as one.
+        let sized = |capped: bool| {
+            let decided = json!({ "plan": { "size": {
+                "quantity": "0.02", "leverage": 1, "capped_by_capital": capped
+            } } });
+            let rows = plan(&decided);
+            rows.iter().any(|(label, _)| *label == "Sized")
+        };
+        assert!(sized(true));
+        assert!(!sized(false));
+        assert!(plan(&json!({ "plan": { "size": { "quantity": "0.02" } } })).len() == 1);
+
         // RSK-002: the Risk Guard's result, as it was recorded.
         let result = json!({
             "passed": false,
-            "refusals": [{ "rule": "not_built", "detail": "No check is built yet." }]
+            "refusals": [
+                { "rule": "halted", "detail": "New positions are halted." },
+                { "rule": "leverage", "detail": "A position on Spot has no leverage." },
+            ]
         });
         let view = guard(&result);
         assert!(!view.passed);
-        assert_eq!(view.refusals, ["No check is built yet."]);
+        let details = [
+            "New positions are halted.",
+            "A position on Spot has no leverage.",
+        ];
+        assert_eq!(view.refusals, details);
         assert!(guard(&json!({ "passed": true, "refusals": [] })).passed);
         assert!(!guard(&json!({})).passed);
     }

@@ -258,7 +258,12 @@ resumes, stops and archives their agents on the Agents page.
   role has a model that its provider still lists, a valid key is stored for
   the provider of every role, and its settings are within the limits as they
   are now. A Live agent also needs a valid Binance key that may trade on its
-  market. The page of an agent lists everything that stands in its way.
+  market. An agent that has reached its daily loss limit does not run before
+  the next UTC day. The page of an agent lists everything that stands in its
+  way.
+- **Paused and stopped by its loss limits.** An agent that reaches its daily
+  loss limit is paused until the next UTC day, and one that reaches its
+  maximum drawdown is stopped: see [Risk](#risk).
 - **Paper first.** A new agent, and a copy of one, trades on paper. Switching
   it to Live takes an explicit confirmation on a page of its own, which shows
   the risk disclosure. Before a user's first Live activation it also takes
@@ -283,12 +288,12 @@ resumes, stops and archives their agents on the Agents page.
   number that may run at the same time.
 
 An agent holds a position while a trade of it is open. Closing a position
-from the interface comes with order placement, and so does the limit that
-keeps every order within the allocated capital.
+from the interface comes with order placement.
 
 In code, `agents::blockers` tells what stands in the way of an agent running,
-`agents::act` takes it from one state to another, and every change of state
-goes through one function that records it.
+`agents::act` takes it from one state to another, `agents::apply_loss_limits`
+holds it to its loss limits, and every change of state goes through one
+function that records it.
 
 ## Team
 
@@ -455,17 +460,18 @@ the four roles of the agent, and records what they said and what came of it.
   provider's live search, unless the catalog says that its model has none.
 - **A model proposes, the service computes.** The Strategist proposes an
   action and its prices. The size of the position is the service's: the
-  quantity at which the stop-loss loses the agent's risk per trade. The Risk
-  Reviewer can approve with a lower risk, and the position is then sized
-  again by the same rule.
+  quantity at which the stop-loss loses the agent's risk per trade, and never
+  more than the allocated capital carries. The Risk Reviewer can approve with
+  a lower risk, and the position is then sized again by the same rule.
 - **Answers are checked.** An answer must be the JSON object that its prompt
   demands. One that is not is asked for once more, with what was wrong. A
   second one fails the call.
 - **Three gates.** An order is planned only when the Strategist proposes it,
-  the Risk Reviewer approves it and the Risk Guard passes it. In every other
-  case the agent holds. The Risk Guard and order placement are not built yet.
-  Until then the Risk Guard passes nothing: every cycle ends as hold, and no
-  order is sent or simulated.
+  the Risk Reviewer approves it and the [Risk Guard](#risk) passes it. In
+  every other case the agent holds, and the decision record names every rule
+  that the plan broke. Order placement is not built yet, and the Risk Guard
+  passes no plan to open or adjust without the exchange's trading rules, which
+  come with it. Until then no order is sent or simulated.
 - **Bounded.** `decision.call_timeout_seconds` limits one call, and a call
   that failed is made again `decision.call_retries` times. A cycle ends
   within `decision.deadline_seconds` of the candle close. A call that fails
@@ -488,8 +494,74 @@ agents that depend on it and tells the user.
 In code, `decisions::run_due` runs the cycles of a candle close,
 `decisions::snapshot` takes the snapshot, `decisions::sizing` sizes a
 position, `prompts::output::checked` checks an answer, `decisions::settle`
-tells what a cycle ends as, and `risk::guard` is where the checks of the Risk
-Guard go.
+tells what a cycle ends as, and `risk::guard` is the Risk Guard.
+
+## Risk
+
+Every agent trades with one posture, Aggressive. It acts on a valid setup
+without waiting for full confirmation, accepts a higher risk on a trade, and
+may open a position again right after a stop-loss was hit. On Futures it uses
+leverage and trades long and short. On Spot it trades long only. The Risk page
+states the posture, the profile and the safeguards to every user.
+
+- **Profile.** `[risk]` holds a default and a limit for the risk per trade,
+  the leverage, the daily loss limit, the maximum drawdown, the minimum
+  reward-to-risk ratio and the minimum confidence. A user sets an agent's own
+  values anywhere within the limits.
+- **Risk Guard.** Fixed program logic checks every plan before an order. It
+  is given the plan that the service computed and what the service's records
+  say, and of the models' answers only the Strategist's confidence, as a
+  number. Nothing that a model answers changes it or passes an order by it.
+  It refuses a plan to open a position:
+  - while new positions are halted, or once the agent has reached its daily
+    loss limit or its maximum drawdown,
+  - with a setting of the agent outside the limits in force, or a Strategist
+    less confident than the agent's minimum,
+  - while the agent holds a position, and a short on Spot,
+  - without a stop-loss and a take-profit on their sides of the entry, or
+    with a reward-to-risk ratio below the agent's minimum,
+  - that would lose more at its stop-loss than the agent's risk per trade,
+  - with any leverage on Spot, or more than the agent's on Futures,
+  - that would tie up more than the agent's allocated capital that is free,
+  - on Futures, with a stop-loss closer to the liquidation price than
+    `risk.liquidation_safety_percent` allows,
+  - with a price or a quantity off the exchange's steps, or an order below
+    the least value that the exchange takes.
+
+  A plan to move the stop-loss and the take-profit of an open position is
+  held to the same rules for its settings, confidence, prices and risk. A
+  stop-loss that comes closer to the entry is always allowed. A close is never
+  refused. What is unknown passes nothing.
+- **Loss limits.** Both are measured on the trades that have closed, by their
+  result after fees and funding, as a share of the allocated capital. An
+  agent that has lost its daily loss limit in one UTC day is paused until the
+  next UTC day, and the service resumes it then. Nothing runs it before: not
+  its user, a stop and a start, or a higher limit. An agent whose results
+  have fallen by its maximum drawdown from their highest point is stopped. It
+  runs again only when its user starts it, and its drawdown is measured anew
+  from then. Each is checked at the candle close of the agent's timeframe,
+  written to the audit trail, and told to the user. A position stays open
+  under its protective orders.
+- **Halt.** An Administrator halts the opening of new positions for the whole
+  service on the Risk page, with a reason for every user, and resumes it
+  there. A halt closes no position and stops no agent: agents go on managing
+  the positions they hold. Both are written to the audit trail.
+- **Safeguards.** The same for every agent, in `[risk]`:
+  `stop_loss_deadline_seconds`, `liquidation_safety_percent` and
+  `market_entry_max_move_percent`.
+- **No withdrawal.** The service never withdraws or transfers funds, and has
+  no function that does. A test holds the Binance adapter to the list of the
+  endpoints it calls.
+
+Not built yet, with order placement: reading the exchange's trading rules,
+isolated margin on Futures, closing a position whose stop-loss could not be
+placed in time, and abandoning a market order after the price has moved. The
+rules for the last two are in `risk::execution`.
+
+In code, `risk::guard` checks a plan, `risk::limits` measures the two loss
+limits, `risk::halt` halts and resumes new positions, and
+`agents::on_candle_close` holds the agents of a timeframe to their limits
+before they decide.
 
 ## Logging
 
@@ -589,6 +661,7 @@ service's own schema alone, but no instance may be running on the database.
 | `src/web/agents.rs` | The agent pages: the dashboard, the editor, the page of an agent and the switch to Live |
 | `src/web/prompts.rs` | The Prompts page, the page of a prompt with the Administrator's form, and the prompts of an agent |
 | `src/web/decisions.rs` | The decisions of an agent, and the page of a decision record |
+| `src/web/risk.rs` | The Risk page, with the Administrator's halt of new positions |
 | `src/accounts.rs`, `src/accounts/` | Account rules: registration, sessions, recovery, lockout, roles and deletion |
 | `src/credentials.rs`, `src/credentials/` | Credential rules: validation, encryption, masking, the agents that depend on a key, and the change of the master key |
 | `src/catalog.rs` | Catalog rules: synchronization with the providers, prices, and the agents that use a model that goes |
@@ -599,7 +672,7 @@ service's own schema alone, but no instance may be running on the database.
 | `src/agents/team.rs` | Team rules: the strength of a model in a role, the recommended team, and the team that a new agent is proposed |
 | `src/prompts.rs`, `src/prompts/` | Prompt rules: the thirty-two definitions and their versions, the built-in texts, what every prompt states, and the format of an answer with its check |
 | `src/decisions.rs`, `src/decisions/` | Decision cycles: the snapshot and its indicators, the order of the four roles, position sizing, the three gates before an order, and the decision record |
-| `src/risk.rs` | The Risk Guard, which checks a plan before an order. It passes nothing yet |
+| `src/risk.rs`, `src/risk/` | The Aggressive profile's safeguards: the Risk Guard, which checks a plan before an order, the two loss limits, the halt of new positions, and the rules for where an order is sent |
 | `src/exchange.rs`, `src/exchange/` | Exchange contract and the Binance adapter |
 | `src/provider.rs`, `src/provider/` | AI provider contract and the Claude, Gemini, GPT and Grok adapters |
 | `templates/`, `static/` | Pages and assets, compiled into the binary |

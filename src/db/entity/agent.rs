@@ -44,6 +44,13 @@ pub struct Model {
     /// its records, is shown apart and takes no further action. Archiving is
     /// not a state: an agent is archived in the state it rests in (AGT-004).
     pub archived_at: Option<DateTimeUtc>,
+    /// Until when the daily loss limit keeps the agent paused (RSK-006).
+    /// Null unless that limit paused it: the service resumes it then.
+    pub paused_until: Option<DateTimeUtc>,
+    /// Since when the drawdown of the agent is measured (RSK-006). Null:
+    /// since its first trade. A start after the maximum drawdown was reached
+    /// sets it, so that the agent is measured anew.
+    pub drawdown_from: Option<DateTimeUtc>,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
     #[sea_orm(belongs_to, from = "user_id", to = "id", on_delete = "Cascade")]

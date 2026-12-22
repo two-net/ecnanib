@@ -12,6 +12,9 @@
       <p class="error" role="alert">{{ error }}</p>
 {% endif %}
       <p>An agent trades one pair on one market, and decides at the close of every candle of its timeframe. A new agent trades on paper. It trades with real funds only after you switch it to Live.</p>
+{% if halted %}
+      <p class="warning" role="note"><strong>New positions are halted</strong> for the whole service. Your agents open none, and go on managing the positions they hold. The <a href="/risk">Risk page</a> tells more.</p>
+{% endif %}
       <dl>
         <dt>Agents</dt>
         <dd>{{ in_use.0 }} of {{ in_use.1 }}</dd>

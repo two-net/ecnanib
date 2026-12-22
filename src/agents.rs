@@ -19,6 +19,21 @@
 //! cause and its actor (AGT-004). The event is named after the action. It
 //! holds the state the agent came from where the action has more than one.
 //!
+//! The two loss limits of an agent change its state without its user
+//! (RSK-006). How they are measured is in `risk::limits`.
+//!
+//! - An agent that has reached its **daily loss limit** is paused until the
+//!   next UTC day, and then resumed by the service. Until then nothing
+//!   starts or resumes it: not its user, and not a stop and a start, or a
+//!   higher limit, either.
+//! - An agent that has reached its **maximum drawdown** is stopped. It runs
+//!   again only when its user starts it, and its drawdown is measured anew
+//!   from that moment.
+//!
+//! [`on_candle_close`] holds the agents of the timeframe to both before they
+//! decide, and the Risk Guard opens no position for an agent that has
+//! reached one, whatever state it is in.
+//!
 //! The four roles of an agent each hold one model of the catalog (TEAM-003).
 //! A role takes a model only of a provider that the user holds a valid key
 //! for (TEAM-005), and one provider holds more than one role only by the
@@ -48,7 +63,7 @@ use std::{
     fmt,
 };
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait,
     QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
@@ -72,6 +87,7 @@ use crate::{
     exchange::MarketType,
     notifications,
     provider::Role,
+    risk::limits::{self, Standing},
     scheduler::Timeframe,
 };
 
@@ -82,12 +98,29 @@ const BY_THE_USER: &str = "user";
 /// an agent with automatic role assignment (TEAM-007).
 const AUTOMATIC: &str = "automatic";
 
+/// The cause of the pause of an agent that has reached its daily loss limit
+/// (RSK-006).
+const DAILY_LOSS_LIMIT: &str = "daily_loss_limit";
+
+/// The cause of the stop of an agent that has reached its maximum drawdown
+/// (RSK-006).
+const MAX_DRAWDOWN: &str = "max_drawdown";
+
+/// The cause of the resume that ends a pause by the daily loss limit.
+const NEXT_UTC_DAY: &str = "next_utc_day";
+
 /// Called by the scheduler when a candle of `timeframe` closes. Returns when
 /// what the close started has ended.
 ///
 /// Every running agent of that timeframe decides once (DEC-001). Before
-/// that, an agent with automatic role assignment gets the team that its
-/// measurements recommend (TEAM-007), so that its cycle decides with it.
+/// that:
+///
+/// - An agent that the daily loss limit paused is resumed, once its day has
+///   passed (RSK-006). Every timeframe has a close at midnight UTC.
+/// - An agent that has reached its daily loss limit is paused, and one that
+///   has reached its maximum drawdown is stopped (RSK-006).
+/// - An agent with automatic role assignment gets the team that its
+///   measurements recommend (TEAM-007), so that its cycle decides with it.
 ///
 /// `shutdown` ends the cycles that still run (REL-003).
 pub async fn on_candle_close(
@@ -97,6 +130,14 @@ pub async fn on_candle_close(
     shutdown: CancellationToken,
 ) {
     tracing::info!(%timeframe, %close_time, "candle close");
+    let resumed = resume_after_daily_loss(&state, Some(timeframe), close_time).await;
+    if resumed > 0 {
+        tracing::info!(%timeframe, resumed, "agents resumed after their daily loss limit");
+    }
+    let held = hold_to_loss_limits(&state, timeframe, close_time).await;
+    if held > 0 {
+        tracing::info!(%timeframe, held, "agents paused or stopped by a loss limit");
+    }
     let reassigned = reassign_automatically(&state, timeframe, close_time).await;
     if reassigned > 0 {
         tracing::info!(%timeframe, reassigned, "teams reassigned automatically");
@@ -200,6 +241,9 @@ pub enum Blocker {
         market: MarketType,
         pair: String,
     },
+    /// The agent has reached its daily loss limit (RSK-006). Holds when the
+    /// next UTC day begins: it can run again then.
+    DailyLoss { until: DateTime<Utc> },
 }
 
 impl fmt::Display for Blocker {
@@ -235,8 +279,18 @@ impl fmt::Display for Blocker {
                 "{name} trades {pair} on the {market} market in Live mode already. Two Live \
                  agents do not trade one pair on one market."
             ),
+            Self::DailyLoss { until } => write!(
+                f,
+                "The agent has reached its daily loss limit. It can run again on {}.",
+                midnight(*until)
+            ),
         }
     }
+}
+
+/// A midnight as a person reads it: its day, and that it is in UTC.
+pub fn midnight(at: DateTime<Utc>) -> String {
+    at.format("%-d %B %Y at %H:%M UTC").to_string()
 }
 
 /// Why an action on an agent is refused. The text is for the user.
@@ -452,7 +506,7 @@ pub async fn save(
 
     let runs = stored.state == State::Running;
     let in_the_way_before = match runs {
-        true => blockers(&transaction, &state.settings, &stored).await?,
+        true => blockers(&transaction, &state.settings, &stored, now).await?,
         false => Vec::new(),
     };
 
@@ -464,7 +518,14 @@ pub async fn save(
     if runs {
         // Nothing of this is stored if it is refused: the transaction ends
         // here.
-        nothing_put_in_the_way(&transaction, &state.settings, &saved, &in_the_way_before).await?;
+        nothing_put_in_the_way(
+            &transaction,
+            &state.settings,
+            &saved,
+            &in_the_way_before,
+            now,
+        )
+        .await?;
     }
     let details = json!({ "user": user.id, "agent": saved.id });
     audit::record(
@@ -551,18 +612,34 @@ pub async fn act(
         return Err(Refusal::NotFrom(action, agent.state).into());
     };
     if next == State::Running {
-        let blockers = blockers(&transaction, &state.settings, &agent).await?;
+        let blockers = blockers(&transaction, &state.settings, &agent, now).await?;
         if !blockers.is_empty() {
             return Err(Refusal::Blocked(blockers).into());
+        }
+    }
+    let this = Condition::all().add(agent::Column::Id.eq(agent.id));
+    // RSK-006: an agent that reached its maximum drawdown runs again only
+    // by this, and is measured anew from now. Or it would be stopped again
+    // at once, by the losses that stopped it before.
+    let mut about = None;
+    if action == Action::Start {
+        let standing = Standing::read(&transaction, &agent, now).await?;
+        if standing.max_drawdown_reached(&agent, &state.settings.risk) {
+            agent::Entity::update_many()
+                .col_expr(agent::Column::DrawdownFrom, Expr::value(Some(now)))
+                .filter(this.clone())
+                .exec(&transaction)
+                .await?;
+            about = Some(("drawdown", json!("measured_anew")));
         }
     }
     let change = Change {
         action,
         cause: BY_THE_USER,
-        about: None,
+        about,
         actor: Some(user.id),
+        until: None,
     };
-    let this = Condition::all().add(agent::Column::Id.eq(agent.id));
     let changed = change_state(&transaction, this, agent.state, &change, now).await?;
     transaction.commit().await?;
     // The agent is held, so it was in that state and is the one that changed.
@@ -834,12 +911,19 @@ async fn reassign(
     // way of an agent that runs. It is checked all the same (AGT-005).
     let runs = agent.state == State::Running;
     let in_the_way_before = match runs {
-        true => blockers(&transaction, &state.settings, &agent).await?,
+        true => blockers(&transaction, &state.settings, &agent, now).await?,
         false => Vec::new(),
     };
     assign(&transaction, &agent, &moves).await?;
     if runs {
-        nothing_put_in_the_way(&transaction, &state.settings, &agent, &in_the_way_before).await?;
+        nothing_put_in_the_way(
+            &transaction,
+            &state.settings,
+            &agent,
+            &in_the_way_before,
+            now,
+        )
+        .await?;
     }
     let mut row: agent::ActiveModel = agent.into();
     row.updated_at = Set(now);
@@ -894,10 +978,13 @@ async fn reassign(
 /// - Fewer agents of its owner run than an account may have.
 /// - No other Live agent of its owner trades its pair on its market. A user
 ///   has one Binance key, so those two would share it (AGT-009).
+/// - It has not reached its daily loss limit in the UTC day of `now`, and
+///   that limit does not hold it paused (RSK-006).
 pub async fn blockers(
     db: &impl ConnectionTrait,
     configuration: &config::Settings,
     agent: &agent::Model,
+    now: DateTime<Utc>,
 ) -> Result<Vec<Blocker>, DbErr> {
     let mut blockers = Vec::new();
 
@@ -980,6 +1067,15 @@ pub async fn blockers(
                 break;
             }
         }
+    }
+
+    // RSK-006: until the next UTC day. What the limit holds is kept on the
+    // agent, so that a limit that the user raises since does not end it.
+    let held = agent.paused_until.filter(|until| *until > now);
+    let standing = Standing::read(db, agent, now).await?;
+    let reached = standing.daily_loss_reached(agent, &configuration.risk);
+    if let Some(until) = held.or_else(|| reached.then(|| limits::next_day(now))) {
+        blockers.push(Blocker::DailyLoss { until });
     }
     Ok(blockers)
 }
@@ -1065,6 +1161,7 @@ pub async fn pause_running(
         cause: pause.cause,
         about: Some(pause.about.clone()),
         actor: pause.actor,
+        until: None,
     };
     let paused = change_state(db, which, State::Running, &change, now).await?;
     for agent in &paused {
@@ -1073,6 +1170,250 @@ pub async fn pause_running(
         notifications::notify(db, agent.user_id, Some(agent.id), event, message, now).await?;
     }
     Ok(paused)
+}
+
+/// What a loss limit did to an agent (RSK-006).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitReached {
+    /// The daily loss limit paused it until the next UTC day. Holds when
+    /// that begins.
+    DailyLoss { until: DateTime<Utc> },
+    /// The maximum drawdown stopped it.
+    MaxDrawdown,
+}
+
+/// Holds the agents of `timeframe` that run or are paused to their loss
+/// limits (RSK-006), as their closed trades tell at `now`. Returns how many
+/// it paused or stopped.
+///
+/// One agent's failure holds up no other: it is logged, and the Risk Guard
+/// opens no position for an agent that has reached a limit, whatever state
+/// it is in.
+pub async fn hold_to_loss_limits(
+    state: &AppState,
+    timeframe: Timeframe,
+    now: DateTime<Utc>,
+) -> u64 {
+    let active = agent::Entity::find()
+        .filter(agent::Column::State.is_in([State::Running, State::Paused]))
+        .filter(agent::Column::Timeframe.eq(timeframe))
+        .filter(agent::Column::ArchivedAt.is_null())
+        .order_by_asc(agent::Column::Id)
+        .all(&state.db)
+        .await;
+    let agents = match active {
+        Ok(agents) => agents,
+        Err(error) => {
+            tracing::error!(%error, %timeframe, "reading the agents to hold to their loss limits");
+            return 0;
+        }
+    };
+    let mut held = 0;
+    for agent in agents {
+        let (user, id) = (agent.user_id, agent.id);
+        // Most have reached nothing: they are not held up for that.
+        let reached = match Standing::read(&state.db, &agent, now).await {
+            Ok(standing) => {
+                let limits = &state.settings.risk;
+                standing.daily_loss_reached(&agent, limits)
+                    || standing.max_drawdown_reached(&agent, limits)
+            }
+            Err(error) => {
+                tracing::warn!(user, agent = id, %error, "reading the losses of an agent failed");
+                continue;
+            }
+        };
+        if !reached {
+            continue;
+        }
+        match apply_loss_limits(state, user, id, now).await {
+            Ok(Some(_)) => held += 1,
+            Ok(None) => {}
+            // The agent changed meanwhile. The next candle close looks again.
+            Err(Error::Refused(refusal)) => {
+                tracing::debug!(user, agent = id, %refusal, "loss limits not applied");
+            }
+            Err(error) => {
+                tracing::warn!(user, agent = id, %error, "applying the loss limits failed");
+            }
+        }
+    }
+    held
+}
+
+/// Holds the agent `agent_id` of the user `user_id` to its loss limits
+/// (RSK-006), as its closed trades tell at `now`, and says what that did.
+///
+/// - Its maximum drawdown is reached: it is stopped, from running or
+///   paused. It runs again only when its user starts it.
+/// - Its daily loss limit is reached while it runs: it is paused until the
+///   next UTC day, when [`resume_after_daily_loss`] resumes it.
+///
+/// Each is written to the audit trail with its cause (AGT-004), and the
+/// owner is notified (NTF-001). A position stays as it is, under its
+/// protective orders. Issue #14 also calls this when a trade closes.
+pub async fn apply_loss_limits(
+    state: &AppState,
+    user_id: i64,
+    agent_id: i64,
+    now: DateTime<Utc>,
+) -> Result<Option<LimitReached>, Error> {
+    let transaction = state.db.begin().await?;
+    hold_account(&transaction, user_id).await?;
+    let agent = hold_agent(&transaction, user_id, agent_id).await?;
+    let risk = &state.settings.risk;
+    let standing = Standing::read(&transaction, &agent, now).await?;
+    let this = Condition::all().add(agent::Column::Id.eq(agent.id));
+    let active = matches!(agent.state, State::Running | State::Paused);
+
+    let (reached, change, message) = if active && standing.max_drawdown_reached(&agent, risk) {
+        let change = Change {
+            action: Action::Stop,
+            cause: MAX_DRAWDOWN,
+            about: None,
+            actor: None,
+            until: None,
+        };
+        let message = format!(
+            "{} is stopped: its drawdown is {}% of its allocated capital, and its maximum \
+             drawdown is {}%. It runs again only when you start it.",
+            agent.name,
+            settings::written(standing.drawdown_percent(&agent)),
+            settings::written(limits::max_drawdown_limit(&agent, risk)),
+        );
+        (LimitReached::MaxDrawdown, change, message)
+    } else if agent.state == State::Running && standing.daily_loss_reached(&agent, risk) {
+        let until = limits::next_day(now);
+        let change = Change {
+            action: Action::Pause,
+            cause: DAILY_LOSS_LIMIT,
+            about: Some((
+                "until",
+                json!(until.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            )),
+            actor: None,
+            until: Some(until),
+        };
+        let message = format!(
+            "{} is paused until {}: it has lost {}% of its allocated capital in this UTC day, \
+             and its daily loss limit is {}%.",
+            agent.name,
+            midnight(until),
+            settings::written(standing.loss_today_percent(&agent)),
+            settings::written(limits::daily_loss_limit(&agent, risk)),
+        );
+        (LimitReached::DailyLoss { until }, change, message)
+    } else {
+        return Ok(None);
+    };
+    change_state(&transaction, this, agent.state, &change, now).await?;
+    let event = notification::Event::RiskLimit;
+    notifications::notify(&transaction, user_id, Some(agent.id), event, message, now).await?;
+    transaction.commit().await?;
+    Ok(Some(reached))
+}
+
+/// Resumes the agents that the daily loss limit paused, once the UTC day in
+/// which they reached it has passed (RSK-006). Returns how many it resumed.
+///
+/// `timeframe`: those of one timeframe, at its candle close. None: all of
+/// them, at start-up, so that a midnight that the service missed is made up
+/// for.
+///
+/// An agent runs only if nothing stands in its way (AGT-005): one that
+/// cannot run stays paused, and its owner is told why.
+pub async fn resume_after_daily_loss(
+    state: &AppState,
+    timeframe: Option<Timeframe>,
+    now: DateTime<Utc>,
+) -> u64 {
+    let mut due = agent::Entity::find()
+        .filter(agent::Column::State.eq(State::Paused))
+        .filter(agent::Column::PausedUntil.lte(now))
+        .filter(agent::Column::ArchivedAt.is_null())
+        .order_by_asc(agent::Column::Id);
+    if let Some(timeframe) = timeframe {
+        due = due.filter(agent::Column::Timeframe.eq(timeframe));
+    }
+    let agents = match due.all(&state.db).await {
+        Ok(agents) => agents,
+        Err(error) => {
+            tracing::error!(%error, "reading the agents to resume after their daily loss limit");
+            return 0;
+        }
+    };
+    let mut resumed = 0;
+    for agent in agents {
+        let (user, id) = (agent.user_id, agent.id);
+        match resume_when_due(state, user, id, now).await {
+            Ok(true) => resumed += 1,
+            Ok(false) => {}
+            // The agent, or its account, changed meanwhile.
+            Err(Error::Refused(refusal)) => {
+                tracing::debug!(user, agent = id, %refusal, "not resumed after its daily loss");
+            }
+            Err(error) => {
+                tracing::warn!(user, agent = id, %error, "resuming after a daily loss failed");
+            }
+        }
+    }
+    resumed
+}
+
+/// Resumes the agent `agent_id` of the user `user_id`, if the daily loss
+/// limit paused it and its day has passed at `now`, and says whether it
+/// runs again.
+async fn resume_when_due(
+    state: &AppState,
+    user_id: i64,
+    agent_id: i64,
+    now: DateTime<Utc>,
+) -> Result<bool, Error> {
+    let transaction = state.db.begin().await?;
+    hold_account(&transaction, user_id).await?;
+    let agent = hold_agent(&transaction, user_id, agent_id).await?;
+    let due = agent.paused_until.is_some_and(|until| until <= now);
+    if agent.state != State::Paused || !due {
+        return Ok(false);
+    }
+    let in_the_way = blockers(&transaction, &state.settings, &agent, now).await?;
+    if in_the_way.is_empty() {
+        let change = Change {
+            action: Action::Resume,
+            cause: NEXT_UTC_DAY,
+            about: None,
+            actor: None,
+            until: None,
+        };
+        let this = Condition::all().add(agent::Column::Id.eq(agent.id));
+        change_state(&transaction, this, State::Paused, &change, now).await?;
+        transaction.commit().await?;
+        return Ok(true);
+    }
+    // It stays paused, and is not looked at again: its user resumes it
+    // once nothing is in its way. Unless it is the limit again, by a
+    // position that closed since midnight: then until the day after.
+    let again = in_the_way.iter().find_map(|blocker| match blocker {
+        Blocker::DailyLoss { until } => Some(*until),
+        _ => None,
+    });
+    let (name, id) = (agent.name.clone(), agent.id);
+    let mut row: agent::ActiveModel = agent.into();
+    row.paused_until = Set(again);
+    row.updated_at = Set(now);
+    row.update(&transaction).await?;
+    let mut message = format!(
+        "{name} stays paused. The day in which it reached its daily loss limit has passed, but \
+         it cannot run as it is."
+    );
+    for blocker in &in_the_way {
+        message.push(' ');
+        message.push_str(&blocker.to_string());
+    }
+    let event = notification::Event::AgentPaused;
+    notifications::notify(&transaction, user_id, Some(id), event, message, now).await?;
+    transaction.commit().await?;
+    Ok(false)
 }
 
 /// A change of state, as the audit trail holds it (AGT-004).
@@ -1086,6 +1427,9 @@ struct Change {
     /// The user whose action it is or follows from, or nobody for the
     /// service itself.
     actor: Option<i64>,
+    /// Until when the daily loss limit holds the agent paused (RSK-006).
+    /// None for every change but that pause.
+    until: Option<DateTime<Utc>>,
 }
 
 /// Takes the agents among `which` that are in the state `from` to the state
@@ -1102,9 +1446,16 @@ async fn change_state(
     now: DateTime<Utc>,
 ) -> Result<Vec<agent::Model>, DbErr> {
     let action = change.action;
-    let changed = agent::Entity::update_many()
+    let mut update = agent::Entity::update_many()
         .col_expr(agent::Column::State, Expr::value(action.leads_to()))
-        .col_expr(agent::Column::UpdatedAt, Expr::value(now))
+        .col_expr(agent::Column::UpdatedAt, Expr::value(now));
+    // RSK-006: a stop keeps what the daily loss limit holds, so that a stop
+    // and a start do not end the pause before its day has passed. Whatever
+    // lets the agent run ends it.
+    if action != Action::Stop {
+        update = update.col_expr(agent::Column::PausedUntil, Expr::value(change.until));
+    }
+    let changed = update
         .filter(agent::Column::State.eq(from))
         .filter(which)
         .exec_with_returning(db)
@@ -1152,6 +1503,7 @@ async fn stop_each(
         cause,
         about: None,
         actor,
+        until: None,
     };
     let mut stopped = 0;
     for state in from {
@@ -1302,8 +1654,9 @@ async fn nothing_put_in_the_way(
     configuration: &config::Settings,
     agent: &agent::Model,
     before: &[Blocker],
+    now: DateTime<Utc>,
 ) -> Result<(), Error> {
-    let mut put_there = blockers(db, configuration, agent).await?;
+    let mut put_there = blockers(db, configuration, agent, now).await?;
     put_there.retain(|blocker| !before.contains(blocker));
     if put_there.is_empty() {
         Ok(())
@@ -1340,6 +1693,8 @@ fn new_agent(user_id: i64, now: DateTime<Utc>) -> agent::ActiveModel {
         automatic_roles: Set(false),
         state: Set(State::Draft),
         archived_at: Set(None),
+        paused_until: Set(None),
+        drawdown_from: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
         ..Default::default()
@@ -1649,6 +2004,36 @@ pub mod tests {
         .insert(db)
         .await
         .unwrap()
+    }
+
+    /// A trade of `agent` that closed at `closed_at` with `result`, before
+    /// fees of 0.4 and funding of 0.1.
+    pub async fn closed_trade(
+        db: &DatabaseConnection,
+        agent: &agent::Model,
+        closed_at: DateTime<Utc>,
+        result: &str,
+    ) -> trade::Model {
+        let mut closed: trade::ActiveModel = open_trade(db, agent).await.into();
+        closed.opened_at = Set(closed_at - TimeDelta::hours(1));
+        closed.closed_at = Set(Some(closed_at));
+        closed.exit_price = Set(Some(decimal("66000")));
+        closed.result = Set(Some(decimal(result)));
+        closed.funding = Set(decimal("0.1"));
+        closed.update(db).await.unwrap()
+    }
+
+    /// The notifications so far, oldest first: the agent, the event and the
+    /// message of each.
+    async fn notified(db: &DatabaseConnection) -> Vec<(Option<i64>, notification::Event, String)> {
+        notification::Entity::find()
+            .order_by_asc(notification::Column::Id)
+            .all(db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|told| (told.agent_id, told.event, told.message))
+            .collect()
     }
 
     async fn close_trade(db: &DatabaseConnection, trade: trade::Model) {
@@ -2005,7 +2390,7 @@ pub mod tests {
             .await
             .unwrap();
         let in_the_way = async |state: &AppState| {
-            let found = blockers(db, &state.settings, &agent).await.unwrap();
+            let found = blockers(db, &state.settings, &agent, now()).await.unwrap();
             // A start is refused with exactly what is found, and changes
             // nothing.
             if !found.is_empty() {
@@ -2106,7 +2491,7 @@ pub mod tests {
         let agent = create(&state, &user, &submitted, now()).await.unwrap();
         let in_the_way = async || {
             let agent = reload(db, &agent).await;
-            blockers(db, &state.settings, &agent).await.unwrap()
+            blockers(db, &state.settings, &agent, now()).await.unwrap()
         };
 
         // On paper nothing is missing.
@@ -2280,7 +2665,9 @@ pub mod tests {
 
         // The agent that runs is not in its own way.
         let running = reload(db, first).await;
-        let found = blockers(db, &state.settings, &running).await.unwrap();
+        let found = blockers(db, &state.settings, &running, now())
+            .await
+            .unwrap();
         assert_eq!(found, []);
     }
 
@@ -2573,7 +2960,9 @@ pub mod tests {
         let text = config_with("running_agents_per_user = 5", "running_agents_per_user = 1");
         let state = restarted(&state, &text);
         let running = reload(db, &agent).await;
-        let found = blockers(db, &state.settings, &running).await.unwrap();
+        let found = blockers(db, &state.settings, &running, now())
+            .await
+            .unwrap();
         assert_eq!(found, [Blocker::TooManyRunning(1)]);
         let saved = save(&state, &user, agent.id, &renamed, later())
             .await
@@ -2843,7 +3232,7 @@ pub mod tests {
         // the way of a start.
         set_status(db, &team[0], provider_model::Status::Removed).await;
         let copy = duplicate(&state, &user, agent.id, later()).await.unwrap();
-        let found = blockers(db, &state.settings, &copy).await.unwrap();
+        let found = blockers(db, &state.settings, &copy, now()).await.unwrap();
         let removed = Blocker::ModelRemoved {
             role: Role::MarketAnalyst,
             model: "gemini-test-1 (test)".to_owned(),
@@ -3102,7 +3491,7 @@ pub mod tests {
         assert_eq!(saved.unwrap().name, "Renamed");
         assert_eq!(models_of(db, &agent).await[2], Some(other_gpt.id));
         assert_eq!(models_of(db, &agent).await[1], Some(team[1].id));
-        let found = blockers(db, &state.settings, &agent).await.unwrap();
+        let found = blockers(db, &state.settings, &agent, now()).await.unwrap();
         assert_eq!(found, [Blocker::InvalidKey(Service::Grok)]);
 
         // With the key valid again the role moves.
@@ -3249,7 +3638,12 @@ pub mod tests {
                 Some(gpt.id)
             ]
         );
-        assert_eq!(blockers(db, &state.settings, &applied).await.unwrap(), []);
+        assert_eq!(
+            blockers(db, &state.settings, &applied, now())
+                .await
+                .unwrap(),
+            []
+        );
         let reassigned = json!({
             "user": user.id,
             "agent": agent.id,
@@ -3415,5 +3809,383 @@ pub mod tests {
             .unwrap();
         assert!(!copy.automatic_roles);
         assert!(reload(db, &automatic).await.automatic_roles);
+    }
+
+    /// When the UTC day after [`now`] begins: twelve hours after it.
+    fn midnight_after() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 23, 0, 0, 0).unwrap()
+    }
+
+    /// RSK-006: an agent that reaches its daily loss limit is paused until
+    /// the next UTC day, and resumed by the service then. Nothing resumes
+    /// it before: not its user, and not a higher limit.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn an_agent_that_reaches_its_daily_loss_limit_is_paused_until_the_next_utc_day() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let Ready { user, team, agent } = ready(&state).await;
+        act(&state, &user, agent.id, Action::Start, now())
+            .await
+            .unwrap();
+        assert_eq!(midnight_after(), at(12));
+
+        // 6% of 1000 is 60. A trade loses its result, its fees and its
+        // funding: 59.49 and 0.5 are 59.99.
+        closed_trade(db, &agent, at(1), "-59.49").await;
+        assert_eq!(hold_to_loss_limits(&state, Timeframe::H1, at(1)).await, 0);
+        assert_eq!(state_of(db, &agent).await, State::Running);
+        // A trade that won gives the day room again, and one that lost
+        // yesterday takes none.
+        closed_trade(db, &agent, at(1), "20.5").await;
+        closed_trade(db, &agent, now() - TimeDelta::hours(13), "-30").await;
+        closed_trade(db, &agent, at(2), "-19.5").await;
+        assert_eq!(hold_to_loss_limits(&state, Timeframe::H1, at(2)).await, 0);
+        // The limit is reached at the limit: 0.01 more.
+        closed_trade(db, &agent, at(2), "0.49").await;
+        // An agent is held at the close of its own timeframe.
+        assert_eq!(hold_to_loss_limits(&state, Timeframe::M15, at(2)).await, 0);
+        assert_eq!(state_of(db, &agent).await, State::Running);
+        let events = audited(db).await.len();
+        assert_eq!(hold_to_loss_limits(&state, Timeframe::H1, at(2)).await, 1);
+
+        let paused = reload(db, &agent).await;
+        assert_eq!(paused.state, State::Paused);
+        assert_eq!(paused.paused_until, Some(midnight_after()));
+        assert_eq!(paused.updated_at, at(2));
+        // AGT-004: with its time, its cause and nobody as its actor.
+        let details = json!({
+            "user": user.id,
+            "agent": agent.id,
+            "cause": "daily_loss_limit",
+            "until": "2026-12-23T00:00:00Z",
+        });
+        let by_the_limit = ("agent_paused".to_owned(), None, at(2), details);
+        assert_eq!(audited(db).await[events..], [by_the_limit]);
+        // NTF-001.
+        let message = "Scalper is paused until 23 December 2026 at 00:00 UTC: it has lost 6% of \
+                       its allocated capital in this UTC day, and its daily loss limit is 6%.";
+        let told = (
+            Some(agent.id),
+            notification::Event::RiskLimit,
+            message.to_owned(),
+        );
+        assert_eq!(notified(db).await, [told]);
+        // Once.
+        assert_eq!(hold_to_loss_limits(&state, Timeframe::H1, at(3)).await, 0);
+        assert_eq!(notified(db).await.len(), 1);
+
+        // Its user does not resume it before the day has passed.
+        let held = Refusal::Blocked(vec![Blocker::DailyLoss {
+            until: midnight_after(),
+        }]);
+        let refused = act(&state, &user, agent.id, Action::Resume, at(3)).await;
+        assert_eq!(refusal(refused), held);
+        assert_eq!(
+            held.to_string(),
+            "The agent cannot run as it is. The agent has reached its daily loss limit. It can \
+             run again on 23 December 2026 at 00:00 UTC."
+        );
+        // Nor does a higher limit end it.
+        let raised = Submitted {
+            daily_loss_percent: "15".to_owned(),
+            ..form(&state, &team)
+        };
+        let saved = save(&state, &user, agent.id, &raised, at(4)).await.unwrap();
+        assert_eq!(saved.paused_until, Some(midnight_after()));
+        let refused = act(&state, &user, agent.id, Action::Resume, at(4)).await;
+        assert_eq!(refusal(refused), held);
+        // Nor the service, a moment before midnight.
+        let before = midnight_after() - TimeDelta::seconds(1);
+        assert_eq!(resume_after_daily_loss(&state, None, before).await, 0);
+        assert_eq!(state_of(db, &agent).await, State::Paused);
+
+        // At midnight UTC it runs again, by the service.
+        let events = audited(db).await.len();
+        let resumed = resume_after_daily_loss(&state, Some(Timeframe::M15), midnight_after());
+        assert_eq!(resumed.await, 0);
+        let resumed = resume_after_daily_loss(&state, Some(Timeframe::H1), midnight_after());
+        assert_eq!(resumed.await, 1);
+        let running = reload(db, &agent).await;
+        assert_eq!(running.state, State::Running);
+        assert_eq!(running.paused_until, None);
+        let details = json!({ "user": user.id, "agent": agent.id, "cause": "next_utc_day" });
+        let next_day = ("agent_resumed".to_owned(), None, midnight_after(), details);
+        assert_eq!(audited(db).await[events..], [next_day]);
+        assert_eq!(notified(db).await.len(), 1);
+        // What it lost yesterday is not lost today.
+        let today = midnight_after();
+        assert_eq!(hold_to_loss_limits(&state, Timeframe::H1, today).await, 0);
+        assert_eq!(resume_after_daily_loss(&state, None, today).await, 0);
+        assert_eq!(state_of(db, &agent).await, State::Running);
+    }
+
+    /// RSK-006: the pause of the daily loss limit outlasts a stop and a
+    /// start. An agent that was not running when it reached the limit does
+    /// not run before the next UTC day either.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn nothing_runs_an_agent_past_its_daily_loss_limit_before_the_next_utc_day() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let ready = ready(&state).await;
+        let (user, agent) = (&ready.user, &ready.agent);
+        let other = another(&state, &ready, user, "Swing").await;
+        for agent in [agent, &other] {
+            act(&state, user, agent.id, Action::Start, now())
+                .await
+                .unwrap();
+        }
+        // The other one is paused by its user when its position closes.
+        act(&state, user, other.id, Action::Pause, at(1))
+            .await
+            .unwrap();
+        closed_trade(db, agent, at(2), "-70").await;
+        closed_trade(db, &other, at(2), "-70").await;
+        let reached = apply_loss_limits(&state, user.id, agent.id, at(2)).await;
+        let until = midnight_after();
+        assert_eq!(reached.unwrap(), Some(LimitReached::DailyLoss { until }));
+        // Not twice, and not for an agent that does not run.
+        let again = apply_loss_limits(&state, user.id, agent.id, at(2)).await;
+        assert_eq!(again.unwrap(), None);
+        let paused = apply_loss_limits(&state, user.id, other.id, at(2)).await;
+        assert_eq!(paused.unwrap(), None);
+        assert_eq!(reload(db, &other).await.paused_until, None);
+        assert_eq!(notified(db).await.len(), 1);
+
+        let held = Refusal::Blocked(vec![Blocker::DailyLoss { until }]);
+        // A stop is always allowed, and keeps what the limit holds.
+        let stopped = act(&state, user, agent.id, Action::Stop, at(3)).await;
+        assert_eq!(stopped.unwrap().paused_until, Some(until));
+        let refused = act(&state, user, agent.id, Action::Start, at(3)).await;
+        assert_eq!(refusal(refused), held);
+        // The one that its user paused has lost as much today.
+        let refused = act(&state, user, other.id, Action::Resume, at(3)).await;
+        assert_eq!(refusal(refused), held);
+        let found = blockers(db, &state.settings, &other, at(3)).await.unwrap();
+        assert_eq!(found, [Blocker::DailyLoss { until }]);
+
+        // The service resumes only what it paused: neither of these.
+        assert_eq!(resume_after_daily_loss(&state, None, until).await, 0);
+        assert_eq!(state_of(db, agent).await, State::Stopped);
+        assert_eq!(state_of(db, &other).await, State::Paused);
+        // Their user runs both again on the next UTC day.
+        let started = act(&state, user, agent.id, Action::Start, until).await;
+        let started = started.unwrap();
+        assert_eq!(
+            (started.state, started.paused_until),
+            (State::Running, None)
+        );
+        // The losses of one day are far from the maximum drawdown: nothing
+        // is measured anew.
+        assert_eq!(started.drawdown_from, None);
+        let resumed = act(&state, user, other.id, Action::Resume, until).await;
+        assert_eq!(resumed.unwrap().state, State::Running);
+    }
+
+    /// RSK-006, AGT-005: an agent that cannot run when its day has passed
+    /// stays paused, and its owner is told why, once.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn an_agent_that_cannot_run_stays_paused_after_its_daily_loss() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let Ready { user, agent, .. } = ready(&state).await;
+        act(&state, &user, agent.id, Action::Start, now())
+            .await
+            .unwrap();
+        closed_trade(db, &agent, at(1), "-80").await;
+        assert_eq!(hold_to_loss_limits(&state, Timeframe::H1, at(1)).await, 1);
+        // Meanwhile a key that it needs is no longer valid.
+        set_validity(db, &user, Service::Gpt, ValidationState::Invalid).await;
+
+        let events = audited(db).await.len();
+        let midnight = midnight_after();
+        assert_eq!(resume_after_daily_loss(&state, None, midnight).await, 0);
+        let paused = reload(db, &agent).await;
+        assert_eq!((paused.state, paused.paused_until), (State::Paused, None));
+        assert_eq!(audited(db).await.len(), events);
+        let told = notified(db).await;
+        assert_eq!(told.len(), 2);
+        assert_eq!(told[1].1, notification::Event::AgentPaused);
+        assert_eq!(
+            told[1].2,
+            "Scalper stays paused. The day in which it reached its daily loss limit has passed, \
+             but it cannot run as it is. Your GPT key is not valid. Check it or replace it on \
+             the Credentials page."
+        );
+        // It is an agent that is paused, like any other: the service does
+        // not look at it again, and its user resumes it.
+        let later = midnight + TimeDelta::hours(1);
+        assert_eq!(resume_after_daily_loss(&state, None, later).await, 0);
+        assert_eq!(notified(db).await.len(), 2);
+        set_validity(db, &user, Service::Gpt, ValidationState::Valid).await;
+        let resumed = act(&state, &user, agent.id, Action::Resume, later).await;
+        assert_eq!(resumed.unwrap().state, State::Running);
+
+        // A position that closed since midnight with a loss beyond the
+        // limit holds the agent for another day.
+        closed_trade(db, &agent, later, "-90").await;
+        assert_eq!(hold_to_loss_limits(&state, Timeframe::H1, later).await, 1);
+        let day_after = midnight + TimeDelta::days(1);
+        assert_eq!(reload(db, &agent).await.paused_until, Some(day_after));
+        closed_trade(db, &agent, day_after + TimeDelta::minutes(5), "-90").await;
+        let late = day_after + TimeDelta::minutes(10);
+        assert_eq!(resume_after_daily_loss(&state, None, late).await, 0);
+        let held = reload(db, &agent).await;
+        let third_day = day_after + TimeDelta::days(1);
+        assert_eq!(
+            (held.state, held.paused_until),
+            (State::Paused, Some(third_day))
+        );
+    }
+
+    /// RSK-006: an agent that reaches its maximum drawdown is stopped. It
+    /// runs again only when its user starts it, and is measured anew then.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn an_agent_that_reaches_its_maximum_drawdown_is_stopped_until_its_user_starts_it() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let ready = ready(&state).await;
+        let (user, agent) = (&ready.user, &ready.agent);
+        let other = another(&state, &ready, user, "Swing").await;
+        for agent in [agent, &other] {
+            act(&state, user, agent.id, Action::Start, now())
+                .await
+                .unwrap();
+        }
+        act(&state, user, other.id, Action::Pause, now())
+            .await
+            .unwrap();
+
+        // 25% of 1000 is 250. It won 100, and then lost 249.99 of where
+        // that took it, over three days: each trade also costs 0.5 of fees
+        // and funding.
+        let days = |count: i64| now() - TimeDelta::days(count);
+        closed_trade(db, agent, days(4), "100.5").await;
+        closed_trade(db, agent, days(3), "-99.5").await;
+        closed_trade(db, agent, days(2), "-99.5").await;
+        closed_trade(db, agent, at(1), "-49.49").await;
+        assert_eq!(hold_to_loss_limits(&state, Timeframe::H1, at(1)).await, 0);
+        // The same losses stop an agent that is paused.
+        closed_trade(db, &other, days(2), "-299.5").await;
+        closed_trade(db, agent, at(1), "0.49").await;
+        let events = audited(db).await.len();
+        assert_eq!(hold_to_loss_limits(&state, Timeframe::H1, at(2)).await, 2);
+
+        let stopped = reload(db, agent).await;
+        assert_eq!(
+            (stopped.state, stopped.paused_until),
+            (State::Stopped, None)
+        );
+        assert_eq!(state_of(db, &other).await, State::Stopped);
+        let by_the_limit = |agent: &agent::Model, from: &str| {
+            let details = json!({
+                "user": user.id,
+                "agent": agent.id,
+                "cause": "max_drawdown",
+                "from": from,
+            });
+            ("agent_stopped".to_owned(), None, at(2), details)
+        };
+        let expected = [
+            by_the_limit(agent, "running"),
+            by_the_limit(&other, "paused"),
+        ];
+        assert_eq!(audited(db).await[events..], expected);
+        let told = notified(db).await;
+        assert_eq!(told.len(), 2);
+        assert_eq!(
+            told[0],
+            (
+                Some(agent.id),
+                notification::Event::RiskLimit,
+                "Scalper is stopped: its drawdown is 25% of its allocated capital, and its \
+                 maximum drawdown is 25%. It runs again only when you start it."
+                    .to_owned()
+            )
+        );
+        assert!(
+            told[1]
+                .2
+                .starts_with("Swing is stopped: its drawdown is 30%")
+        );
+
+        // The service does not run it again, on no day.
+        let next_day = midnight_after();
+        assert_eq!(resume_after_daily_loss(&state, None, next_day).await, 0);
+        assert_eq!(
+            hold_to_loss_limits(&state, Timeframe::H1, next_day).await,
+            0
+        );
+        assert_eq!(state_of(db, agent).await, State::Stopped);
+        assert_eq!(audited(db).await.len(), events + 2);
+
+        // Its user does, and its drawdown is measured anew from then.
+        let started = act(&state, user, agent.id, Action::Start, next_day).await;
+        let started = started.unwrap();
+        assert_eq!(started.state, State::Running);
+        assert_eq!(started.drawdown_from, Some(next_day));
+        let details = json!({
+            "user": user.id,
+            "agent": agent.id,
+            "cause": "user",
+            "from": "stopped",
+            "drawdown": "measured_anew",
+        });
+        let by_the_user = ("agent_started".to_owned(), Some(user.id), next_day, details);
+        assert_eq!(audited(db).await.last(), Some(&by_the_user));
+        let standing = Standing::read(db, &started, next_day).await.unwrap();
+        assert_eq!(standing, Standing::default());
+        let after = next_day + TimeDelta::hours(1);
+        assert_eq!(hold_to_loss_limits(&state, Timeframe::H1, after).await, 0);
+        assert_eq!(state_of(db, agent).await, State::Running);
+        // What it loses from here counts again.
+        closed_trade(db, agent, after, "-39.5").await;
+        let standing = Standing::read(db, &started, after).await.unwrap();
+        assert_eq!(standing.drawdown, decimal("40"));
+        assert_eq!(standing.loss_today, decimal("40"));
+        // A start that finds no drawdown reached leaves the measure as it
+        // is.
+        act(&state, user, agent.id, Action::Stop, after)
+            .await
+            .unwrap();
+        let again = act(&state, user, agent.id, Action::Start, after).await;
+        assert_eq!(again.unwrap().drawdown_from, Some(next_day));
+    }
+
+    /// RSK-006, DEC-001: at a candle close, an agent is held to its loss
+    /// limits before it decides, and one whose day has passed runs and
+    /// decides again.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_candle_close_holds_an_agent_to_its_loss_limits_before_it_decides() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let Ready { user, agent, .. } = ready(&state).await;
+        act(&state, &user, agent.id, Action::Start, now())
+            .await
+            .unwrap();
+        closed_trade(db, &agent, at(1), "-75").await;
+
+        let shutdown = CancellationToken::new();
+        on_candle_close(state.clone(), Timeframe::H1, at(2), shutdown.clone()).await;
+        assert_eq!(state_of(db, &agent).await, State::Paused);
+        let decided = decisions::timeline(db, agent.id, None, 10).await.unwrap();
+        assert!(decided.is_empty(), "{decided:?}");
+
+        // Every timeframe has a close at midnight UTC.
+        let midnight = midnight_after();
+        on_candle_close(state.clone(), Timeframe::H1, midnight, shutdown).await;
+        assert_eq!(state_of(db, &agent).await, State::Running);
+        let decided = decisions::timeline(db, agent.id, None, 10).await.unwrap();
+        assert_eq!(decided.len(), 1);
+        assert_eq!(decided[0].candle_close_at, midnight);
     }
 }

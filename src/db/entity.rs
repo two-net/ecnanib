@@ -27,6 +27,7 @@ pub mod catalog_sync;
 pub mod credential;
 pub mod decision;
 pub mod experience_score;
+pub mod halt;
 pub mod lesson;
 pub mod model_price;
 pub mod notification;
@@ -134,7 +135,8 @@ mod tests {
             lesson,
             notification,
             audit_event,
-            catalog_sync
+            catalog_sync,
+            halt
         )
     }
 
@@ -175,7 +177,7 @@ mod tests {
     #[test]
     fn no_table_relates_one_user_to_another() {
         let tables = defined_tables();
-        assert_eq!(tables.len(), 22);
+        assert_eq!(tables.len(), 23);
         for table in &tables {
             let users = references(table).iter().filter(|to| *to == "users").count();
             assert!(users <= 1, "{} refers to {users} users", name_of(table));
@@ -317,6 +319,7 @@ mod tests {
             .register(notification::Entity)
             .register(audit_event::Entity)
             .register(catalog_sync::Entity)
+            .register(halt::Entity)
             .apply(&defined)
             .await
             .unwrap();
@@ -379,7 +382,8 @@ mod tests {
             lesson,
             notification,
             audit_event,
-            catalog_sync
+            catalog_sync,
+            halt
         );
 
         // Twenty significant digits survive, and the database calculates
@@ -473,6 +477,7 @@ mod tests {
             [
                 "audit_events",
                 "catalog_syncs",
+                "halts",
                 "model_prices",
                 "prompt_versions",
                 "provider_models",
@@ -538,6 +543,14 @@ mod tests {
         assert_eq!(provider_model::Entity::find().count(&db).await.unwrap(), 2);
         assert_eq!(model_price::Entity::find().count(&db).await.unwrap(), 2);
         assert_eq!(catalog_sync::Entity::find().count(&db).await.unwrap(), 2);
+        // So does a halt of new positions, without the Administrator who made it.
+        assert_eq!(halt::Entity::find().count(&db).await.unwrap(), 2);
+        let halt = halt::Entity::find_by_id(leaving.halt.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(halt.actor_user_id, None);
         let prompt = prompt_version::Entity::find_by_id(leaving.prompt_version.id)
             .one(&db)
             .await

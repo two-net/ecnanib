@@ -1175,6 +1175,8 @@ mod tests {
             automatic_roles: false,
             state: agent::State::Draft,
             archived_at: None,
+            paused_until: None,
+            drawdown_from: None,
             created_at: december(1),
             updated_at: december(1),
         };
@@ -1364,6 +1366,8 @@ mod tests {
             automatic_roles: Set(false),
             state: Set(agent::State::Draft),
             archived_at: Set(None),
+            paused_until: Set(None),
+            drawdown_from: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
             ..Default::default()

@@ -47,8 +47,10 @@
 //! | failed | hold | `deadline`, `shutdown`, `restart`, `internal` |
 //! | skipped | none | `previous_running` |
 //!
-//! No order is sent here. Issue #13 writes the Risk Guard, which passes
-//! nothing until then, and issue #14 turns an approved plan into orders.
+//! No order is sent here. The Risk Guard of `risk` passes no plan to open
+//! or adjust without the exchange's trading rules, and issue #14 reads
+//! those and turns an approved plan into orders. Until then a cycle ends
+//! as `approved` only to close a position.
 //!
 //! A cycle is given the time it starts at, so that a test decides it. What
 //! passes after that is measured.
@@ -88,7 +90,7 @@ use crate::{
         output::{self, Answer, name},
     },
     provider::{ProviderError, Question, Reply, Role},
-    risk::{self, Plan, Verdict},
+    risk::{self, Facts, Plan, Verdict, limits::Standing},
     scheduler::Timeframe,
 };
 
@@ -931,7 +933,29 @@ impl Cycle {
         if let Some(halt) = self.limits.halted() {
             return Ok(halt.ending());
         }
-        let guard = |plan: &Plan| risk::guard(&self.agent, plan, &self.state.settings.risk);
+        // RSK-002: the Risk Guard is given what the records say now, after
+        // the time that the roles took, and of the roles' answers only the
+        // Strategist's confidence.
+        let now = self.limits.clock.now();
+        let holdings = Holdings::read(db, &self.agent).await?;
+        let position = holdings.position.as_ref();
+        let resting = position
+            .and_then(|position| risk::execution::resting_stop_loss(position, &holdings.orders));
+        let facts = Facts {
+            agent: &self.agent,
+            limits: &self.state.settings.risk,
+            confidence: proposal.confidence(),
+            position,
+            resting_stop_loss: resting.and_then(|order| order.stop_price),
+            committed: holdings.committed(&self.agent),
+            price: market.price,
+            standing: Standing::read(db, &self.agent, now).await?,
+            halted: risk::halt::current(db).await?.is_some(),
+            // Issue #14 reads the exchange's trading rules (EXC-003). Until
+            // then there are none, and the guard passes no order.
+            rules: None,
+        };
+        let guard = |plan: &Plan| risk::guard(&facts, plan);
         Ok(settle(&self.agent, &proposal, &review, planned, guard))
     }
 
@@ -1334,7 +1358,9 @@ pub fn plan_of(
 fn computed(planned: &Result<Option<Plan>, Unfit>) -> Value {
     const NOTE: &str = "Computed by the system from the Strategist's proposal and the agent's \
                         settings. A position is sized so that its stop-loss loses the risk \
-                        amount. A market entry is sized at the current price.";
+                        amount, and never ties up more than the allocated capital: where \
+                        capped_by_capital is true, the position is smaller and loses less than \
+                        the risk amount. A market entry is sized at the current price.";
     match planned {
         Ok(plan) => json!({
             "note": NOTE,
@@ -1568,12 +1594,16 @@ pub mod tests {
     use crate::{
         agents::{
             Submitted,
-            tests::{PROVIDERS, Ready, catalog, form, keys, now, service_with, set_state},
+            tests::{
+                PROVIDERS, Ready, catalog, closed_trade, form, keys, now, service_with, set_state,
+            },
         },
+        config::RiskSettings,
         db::{
             entity::{model_price, notification, user},
             testing,
         },
+        exchange::TradingRules,
         provider::{
             ProviderId,
             fake::{FakeProvider, Fault, TOKENS},
@@ -1633,6 +1663,24 @@ pub mod tests {
         panic!("the Risk Guard was asked")
     }
 
+    /// What the Risk Guard is told of an agent that holds nothing and has
+    /// lost nothing, as a cycle tells it: the exchange's trading rules are
+    /// not read yet.
+    fn facts<'a>(agent: &'a agent::Model, limits: &'a RiskSettings, price: Decimal) -> Facts<'a> {
+        Facts {
+            agent,
+            limits,
+            confidence: decimal("0.7"),
+            position: None,
+            resting_stop_loss: None,
+            committed: Decimal::ZERO,
+            price,
+            standing: Standing::default(),
+            halted: false,
+            rules: None,
+        }
+    }
+
     /// An agent on Futures 1H: 1000 allocated, 2% a trade, 5x.
     fn futures() -> agent::Model {
         snapshot::tests::agent(MarketType::Futures, Timeframe::H1)
@@ -1670,16 +1718,17 @@ pub mod tests {
                     "risk_per_trade_percent": "2",
                     "leverage": 5,
                     "reward_to_risk": "3",
+                    "capped_by_capital": false,
                 },
             })
         );
 
-        // A market entry is sized at the current price: 20 over 100.
+        // A market entry is sized at the current price: 20 over 500.
         let short = proposal(
             MarketType::Futures,
             json!({
-                "action": "open_short", "entry_type": "market", "stop_loss": "50200",
-                "take_profit": "49900", "leverage": 2
+                "action": "open_short", "entry_type": "market", "stop_loss": "50600",
+                "take_profit": "49100", "leverage": 2
             }),
         );
         let plan = plan_of(&agent, &short, None, price).unwrap().unwrap();
@@ -1688,9 +1737,11 @@ pub mod tests {
         assert_eq!(plan.entry_at_limit, Some(false));
         assert_eq!(plan.entry_price, Some(price));
         let size = plan.size.unwrap();
-        assert_eq!(size.quantity, decimal("0.2"));
-        assert_eq!(size.notional, decimal("10020"));
-        assert_eq!(size.margin, decimal("5010"));
+        // AGT-010: that is 0.04, which at 2x would tie up 1002 of the 1000.
+        // So it is the largest that the capital carries.
+        assert!(size.capped_by_capital);
+        assert_eq!(size.quantity, decimal("0.03992015"));
+        assert!(size.margin <= agent.allocated_capital, "{}", size.margin);
         assert_eq!(size.reward_to_risk, decimal("2"));
 
         // On Spot nothing is borrowed.
@@ -1704,7 +1755,9 @@ pub mod tests {
         );
         let size = plan_of(&spot, &buy, None, price).unwrap().unwrap().size;
         let size = size.unwrap();
-        assert_eq!((size.leverage, size.quantity), (1, decimal("0.04")));
+        // The risk asks for 0.04, and the capital buys 1000 / 50100.
+        assert!(size.capped_by_capital);
+        assert_eq!((size.leverage, size.quantity), (1, decimal("0.01996007")));
         assert_eq!(size.margin, size.notional);
 
         // To hold takes nothing.
@@ -1796,9 +1849,11 @@ pub mod tests {
         assert_eq!(decided["verdict"], "approve");
         assert_eq!(decided["plan"]["size"]["quantity"], "0.04");
 
-        // The Risk Guard as it is: not built, so nothing passes it.
-        let risk = testutil::settings().risk;
-        let guard = |plan: &Plan| risk::guard(&agent, plan, &risk);
+        // The Risk Guard as a cycle asks it for now: the exchange's trading
+        // rules are not read yet, so nothing is opened.
+        let limits = testutil::settings().risk;
+        let known = facts(&agent, &limits, price);
+        let guard = |plan: &Plan| risk::guard(&known, plan);
         let ending = settle(&agent, &long(), &approve, planned.clone(), guard);
         assert_eq!(
             told(&ending),
@@ -1806,7 +1861,52 @@ pub mod tests {
         );
         let verdict = ending.risk_guard.clone().unwrap();
         assert!(!verdict.passed);
-        assert_eq!(verdict.refusals[0].rule, risk::NOT_BUILT);
+        let broken: Vec<&str> = verdict
+            .refusals
+            .iter()
+            .map(|refusal| refusal.rule)
+            .collect();
+        assert_eq!(broken, [risk::rule::TRADING_RULES]);
+        // With them, the same plan passes all three gates.
+        let rules = TradingRules {
+            price_step: decimal("0.1"),
+            quantity_step: decimal("0.001"),
+            min_order_value: decimal("100"),
+        };
+        let known = Facts {
+            rules: Some(&rules),
+            ..known
+        };
+        let guard = |plan: &Plan| risk::guard(&known, plan);
+        let opened = settle(&agent, &long(), &approve, planned.clone(), guard);
+        assert_eq!(
+            told(&opened),
+            (Status::Completed, Some(Action::OpenLong), Reason::Approved)
+        );
+        // RSK-002: what the roles say cannot pass a plan. A Strategist that
+        // asks for more leverage than the agent's is refused, though the
+        // Risk Reviewer approves.
+        let greedy = proposal(
+            MarketType::Futures,
+            json!({
+                "action": "open_long", "entry_type": "limit", "entry_price": "50000",
+                "stop_loss": "49500", "take_profit": "51500", "leverage": 20
+            }),
+        );
+        let overdone = plan_of(&agent, &greedy, None, price);
+        let guard = |plan: &Plan| risk::guard(&known, plan);
+        let refused = settle(&agent, &greedy, &approve, overdone, guard);
+        assert_eq!(
+            told(&refused),
+            (Status::Completed, Some(Action::Hold), Reason::RiskGuard)
+        );
+        let verdict = refused.risk_guard.clone().unwrap();
+        let broken: Vec<&str> = verdict
+            .refusals
+            .iter()
+            .map(|refusal| refusal.rule)
+            .collect();
+        assert_eq!(broken, [risk::rule::LEVERAGE]);
         let decided = ending.to_json();
         assert_eq!(decided["action"], "hold");
         assert_eq!(decided["reason"], "risk_guard");
@@ -1930,8 +2030,9 @@ pub mod tests {
         let agent = futures();
         let approve = review(output::APPROVE, None);
         let planned = plan_of(&agent, &long(), None, decimal("50100"));
-        let risk = testutil::settings().risk;
-        let guard = |plan: &Plan| risk::guard(&agent, plan, &risk);
+        let limits = testutil::settings().risk;
+        let known = facts(&agent, &limits, decimal("50100"));
+        let guard = |plan: &Plan| risk::guard(&known, plan);
         let held = settle(&agent, &long(), &approve, planned.clone(), guard);
         assert_eq!(
             why(&held.to_json()),
@@ -2276,9 +2377,12 @@ pub mod tests {
         assert_eq!(plan["size"]["quantity"], "0.01997004");
         assert_eq!(plan["size"]["leverage"], 1);
         assert_eq!(plan["size"]["margin"], plan["size"]["notional"]);
+        // RSK-002: the exchange's trading rules are not read yet (#14),
+        // and nothing else is wrong with the plan.
         let guard = decision.risk_guard.as_ref().unwrap();
         assert_eq!(guard["passed"], false);
-        assert_eq!(guard["refusals"][0]["rule"], "not_built");
+        assert_eq!(guard["refusals"].as_array().unwrap().len(), 1, "{guard}");
+        assert_eq!(guard["refusals"][0]["rule"], "trading_rules");
         // Four calls of 1000 tokens at 2 and 200 at 10, for a million each.
         assert_eq!(decision.ai_cost, Some(decimal("0.016")));
         assert_eq!(order::Entity::find().count(db).await.unwrap(), 0);
@@ -2656,6 +2760,63 @@ pub mod tests {
             (&json!("strategist"), &json!("unavailable"))
         );
         assert_eq!(desk.asked(), [1, 1, 1, 0]);
+    }
+
+    /// RSK-002, RSK-006, RSK-008: the Risk Guard of a cycle is told what
+    /// the service's records say: that new positions are halted, and what
+    /// the agent has lost. All four roles agree, and nothing is opened.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_risk_guard_of_a_cycle_knows_the_halt_and_the_losses() {
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        let db = &desk.state.db;
+        desk.agree();
+        let administrator = testing::account(db, "grace", now()).await;
+        let halted_at = close() - hours(1);
+        risk::halt::halt(&desk.state, &administrator, "", halted_at)
+            .await
+            .unwrap();
+        // 6% of the 1000, in the UTC day of the close.
+        closed_trade(db, &desk.ready.agent, close() - hours(2), "-59.5").await;
+
+        desk.run(close(), seconds(2)).await;
+        let decision = desk.decision().await;
+        assert_eq!(
+            ended(&decision),
+            (Status::Completed, Some(Action::Hold), "risk_guard")
+        );
+        let decided = decision.final_decision.as_ref().unwrap();
+        assert_eq!(decided["proposed"], "open_long");
+        assert_eq!(decided["verdict"], "approve");
+        let guard = decision.risk_guard.as_ref().unwrap();
+        assert_eq!(guard["passed"], false);
+        let broken: Vec<&str> = guard["refusals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|refusal| refusal["rule"].as_str().unwrap())
+            .collect();
+        assert_eq!(broken, ["halted", "daily_loss", "trading_rules"]);
+        assert_eq!(
+            guard["refusals"][1]["detail"],
+            "The agent has lost 6% of its allocated capital in this UTC day, and its daily loss \
+             limit is 6%."
+        );
+        assert_eq!(order::Entity::find().count(db).await.unwrap(), 0);
+        // RSK-008: the halt changes no agent. It runs, and decides again
+        // once new positions are resumed.
+        let agent = agent::Entity::find_by_id(desk.ready.agent.id).one(db).await;
+        assert_eq!(agent.unwrap().unwrap().state, agent::State::Running);
+        risk::halt::resume(&desk.state, &administrator, close())
+            .await
+            .unwrap();
+        desk.candle(close() + hours(24));
+        desk.run(close() + hours(24), seconds(2)).await;
+        let decided = desk.decisions().await;
+        let guard = decided[1].risk_guard.as_ref().unwrap();
+        assert_eq!(guard["refusals"].as_array().unwrap().len(), 1, "{guard}");
+        assert_eq!(guard["refusals"][0]["rule"], "trading_rules");
     }
 
     /// DEC-010: a cycle that misses its deadline ends as hold. No call

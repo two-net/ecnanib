@@ -30,7 +30,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, prelude::Decimal};
 use serde::Deserialize;
 
@@ -52,6 +52,7 @@ use crate::{
     decisions,
     exchange::MarketType,
     provider::{ProviderId, Role},
+    risk,
     scheduler::Timeframe,
 };
 
@@ -117,6 +118,8 @@ struct DashboardPage<'a> {
     /// Whether an agent runs, is paused or is in error: one that "Stop all
     /// agents" stops (AGT-008).
     any_to_stop: bool,
+    /// Whether new positions are halted for the whole service (RSK-008).
+    halted: bool,
 }
 
 /// An agent on the dashboard.
@@ -194,6 +197,8 @@ struct AgentPage<'a> {
     /// The latest decisions (DEC-014).
     decisions: Vec<Line>,
     history: Vec<Told>,
+    /// Whether new positions are halted for the whole service (RSK-008).
+    halted: bool,
 }
 
 /// A role of an agent's team, and the model that holds it.
@@ -456,6 +461,7 @@ async fn dashboard(
         in_use: (agents.len(), limits.agents_per_user.get()),
         running: (running, limits.running_agents_per_user.get()),
         any_to_stop,
+        halted: risk::halt::current(&state.db).await?.is_some(),
         agents: agents.into_iter().map(Row::of).collect(),
         archived: archived.into_iter().map(Row::of).collect(),
     };
@@ -479,7 +485,7 @@ async fn agent_view(
     let blockers = if archived {
         Vec::new()
     } else {
-        agents::blockers(db, &state.settings, agent).await?
+        agents::blockers(db, &state.settings, agent, Utc::now()).await?
     };
     let prices = catalog::prices_in_force(db, Utc::now()).await?;
     let min_scored = state.settings.team.min_scored_decisions.get();
@@ -552,6 +558,8 @@ async fn agent_view(
         can_archive: !archived && agent.state.is_at_rest() && !holds_position,
         decisions: decided.iter().map(Line::of).collect(),
         history,
+        // An archived agent opens nothing anyway.
+        halted: !archived && risk::halt::current(db).await?.is_some(),
     };
     Ok(page(status, &view))
 }
@@ -638,6 +646,23 @@ fn told(event: &audit_event::Model) -> Option<Told> {
         (Some("model_removed"), _) => {
             ": a model it uses is no longer listed by its provider".to_owned()
         }
+        // RSK-006.
+        (Some("daily_loss_limit"), _) => {
+            let until = detail("until")
+                .and_then(|until| until.as_str())
+                .and_then(|until| DateTime::parse_from_rfc3339(until).ok())
+                .map(|until| agents::midnight(until.to_utc()));
+            match until {
+                Some(until) => format!(": it reached its daily loss limit. Paused until {until}"),
+                None => ": it reached its daily loss limit".to_owned(),
+            }
+        }
+        (Some("max_drawdown"), _) => {
+            ": it reached its maximum drawdown. It runs again only when you start it".to_owned()
+        }
+        (Some("next_utc_day"), _) => {
+            ": the day in which it reached its daily loss limit has passed".to_owned()
+        }
         _ => String::new(),
     };
     // The roles that a reassignment moved, in the order of the roles.
@@ -661,6 +686,11 @@ fn told(event: &audit_event::Model) -> Option<Told> {
             format!("Team reassigned automatically{}", moved())
         }
         "agent_team_reassigned" => format!("Team reassigned by you, as recommended{}", moved()),
+        "agent_started"
+            if detail("drawdown").and_then(|how| how.as_str()) == Some("measured_anew") =>
+        {
+            format!("Started{why}. Its drawdown is measured anew from here")
+        }
         "agent_started" => format!("Started{why}"),
         "agent_paused" => format!("Paused{why}"),
         "agent_resumed" => format!("Resumed{why}"),
@@ -941,7 +971,7 @@ async fn live_view(
             mode: Mode::Live,
             ..agent.clone()
         };
-        agents::blockers(db, &state.settings, &as_live).await?
+        agents::blockers(db, &state.settings, &as_live, Utc::now()).await?
     } else {
         Vec::new()
     };
@@ -1402,6 +1432,34 @@ mod tests {
             said("agent_paused", removed),
             "Paused: a model it uses is no longer listed by its provider"
         );
+        // RSK-006: what a loss limit did, and what ended it.
+        let until = json!({
+            "user": 7, "agent": 3, "cause": "daily_loss_limit", "until": "2026-12-23T00:00:00Z"
+        });
+        assert_eq!(
+            said("agent_paused", until),
+            "Paused: it reached its daily loss limit. Paused until 23 December 2026 at 00:00 UTC"
+        );
+        let unknown = json!({ "agent": 3, "cause": "daily_loss_limit", "until": "<b>" });
+        assert_eq!(
+            said("agent_paused", unknown),
+            "Paused: it reached its daily loss limit"
+        );
+        assert_eq!(
+            said("agent_resumed", by("next_utc_day")),
+            "Resumed: the day in which it reached its daily loss limit has passed"
+        );
+        assert_eq!(
+            said("agent_stopped", by("max_drawdown")),
+            "Stopped: it reached its maximum drawdown. It runs again only when you start it"
+        );
+        let anew = json!({ "agent": 3, "cause": "user", "drawdown": "measured_anew" });
+        assert_eq!(
+            said("agent_started", anew),
+            "Started by you. Its drawdown is measured anew from here"
+        );
+        let other = json!({ "agent": 3, "cause": "user", "drawdown": "<b>" });
+        assert_eq!(said("agent_started", other), "Started by you");
         assert_eq!(said("agent_archived", json!({ "agent": 3 })), "Archived");
         assert_eq!(
             said("agent_live_activated", json!({ "agent": 3 })),

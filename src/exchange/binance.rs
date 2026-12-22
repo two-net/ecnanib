@@ -824,4 +824,121 @@ mod tests {
             Err(ExchangeError::InvalidResponse(_))
         ));
     }
+
+    /// The source of the service outside its tests: every file of `src` up
+    /// to its `tests` module, which is the last thing in a file. The two
+    /// files that only tests use are left out.
+    fn sources() -> Vec<(String, String)> {
+        fn gather(folder: &std::path::Path, found: &mut Vec<(String, String)>) {
+            let tests =
+                regex::Regex::new(r"#\[cfg\(test\)\]\s*(?:pub(?:\(\w+\))? )?mod tests \{").unwrap();
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.display().to_string();
+                if path.is_dir() {
+                    gather(&path, found);
+                } else if name.ends_with("src/testutil.rs") || name.ends_with("db/testing.rs") {
+                    continue;
+                } else if name.ends_with(".rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let end = tests.find(&text).map_or(text.len(), |tests| tests.start());
+                    found.push((name, text[..end].to_owned()));
+                }
+            }
+        }
+        let mut found = Vec::new();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        gather(&src, &mut found);
+        assert!(found.len() > 40, "{}", found.len());
+        // The whole of a file that has no tests, and of the entry point up
+        // to its own.
+        let main = found.iter().find(|(file, _)| file.ends_with("src/main.rs"));
+        assert!(main.is_some_and(|(_, code)| code.contains("async fn serve(")));
+        found
+    }
+
+    /// RSK-009: the service never withdraws or transfers funds, and holds no
+    /// function that does. It calls these endpoints of Binance and no
+    /// other, and none of them moves funds out of an account or between
+    /// accounts.
+    ///
+    /// An endpoint is added to the list on purpose, with the code that
+    /// calls it. One that withdraws or transfers is never added.
+    #[test]
+    fn no_function_withdraws_or_transfers_funds() {
+        const CALLED: [&str; 8] = [
+            "/api/v3/klines",
+            "/api/v3/ticker/price",
+            "/api/v3/time",
+            "/fapi/v1/klines",
+            "/fapi/v1/premiumIndex",
+            "/fapi/v1/time",
+            "/fapi/v2/ticker/price",
+            // Reads what a key may do, so that one that could withdraw is
+            // refused (KEY-007).
+            "/sapi/v1/account/apiRestrictions",
+        ];
+        // What moves funds at Binance: withdrawals, transfers between
+        // wallets and accounts, loans and their repayment, conversions,
+        // and whatever else the wallet and the sub-accounts offer.
+        const MOVES_FUNDS: [&str; 12] = [
+            "withdraw",
+            "transfer",
+            "/capital/",
+            "/asset/",
+            "/sub-account/",
+            "/margin/",
+            "/loan",
+            "/convert/",
+            "/fiat/",
+            "/pay/",
+            "/giftcard/",
+            "/broker/",
+        ];
+        let endpoint =
+            regex::Regex::new(r"/(?:api|sapi|fapi|dapi|eapi|papi)/v\d+/[A-Za-z0-9/_-]+").unwrap();
+        let named = regex::Regex::new(r"(?i)\bfn\s+\w*(?:withdraw|transfer)\w*").unwrap();
+
+        let sources = sources();
+        let mut called = std::collections::BTreeSet::new();
+        for (file, code) in &sources {
+            for found in endpoint.find_iter(code) {
+                // Every call of Binance is in its adapter (EXC-001).
+                assert!(
+                    file.ends_with("exchange/binance.rs"),
+                    "{file}: {}",
+                    found.as_str()
+                );
+                called.insert(found.as_str().to_owned());
+            }
+            let moves: Vec<&str> = named.find_iter(code).map(|found| found.as_str()).collect();
+            assert!(moves.is_empty(), "{file}: {moves:?}");
+        }
+        let called: Vec<&str> = called.iter().map(String::as_str).collect();
+        assert_eq!(called, CALLED);
+        for path in CALLED {
+            let lower = path.to_lowercase();
+            let moves = MOVES_FUNDS
+                .iter()
+                .find(|part| lower.contains(&part.to_lowercase()));
+            assert_eq!(moves, None, "{path}");
+        }
+        // The adapter only reads so far: it sends no request but a GET.
+        let adapter = sources
+            .iter()
+            .find(|(file, _)| file.ends_with("exchange/binance.rs"))
+            .map(|(_, code)| code.as_str())
+            .unwrap();
+        for verb in [".post(", ".put(", ".delete(", ".patch(", ".request("] {
+            assert!(!adapter.contains(verb), "{verb}");
+        }
+        // The contract that agent logic depends on has no such method
+        // either.
+        let contract = sources
+            .iter()
+            .find(|(file, _)| file.ends_with("src/exchange.rs"))
+            .map(|(_, code)| code.to_lowercase())
+            .unwrap();
+        assert!(!contract.contains("fn withdraw") && !contract.contains("fn transfer"));
+    }
 }

@@ -150,7 +150,7 @@ impl Definition {
 /// operators, the byte order mark and the tag characters. The joiners and
 /// the two direction marks are none of them: scripts and emoji are written
 /// with them.
-fn unseen(character: char) -> bool {
+pub fn unseen(character: char) -> bool {
     match character {
         '\n' | '\t' => false,
         '\u{200b}'

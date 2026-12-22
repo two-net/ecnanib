@@ -10,7 +10,7 @@ use serde_json::json;
 
 use super::entity::{
     agent, ai_call, ai_call_summary, ai_call_token, audit_event, catalog_sync, credential,
-    decision, experience_score, lesson, model_price, notification, order, order_fill,
+    decision, experience_score, halt, lesson, model_price, notification, order, order_fill,
     prompt_version, provider_model, provider_output, role_assignment, session, snapshot, trade,
     user,
 };
@@ -103,6 +103,7 @@ pub struct Seed {
     pub notification: notification::Model,
     pub audit_event: audit_event::Model,
     pub catalog_sync: catalog_sync::Model,
+    pub halt: halt::Model,
 }
 
 /// Stores a user named `name` who owns nothing yet. Every time in it is `at`.
@@ -227,6 +228,8 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         automatic_roles: Set(false),
         state: Set(agent::State::Draft),
         archived_at: Set(None),
+        paused_until: Set(Some(at)),
+        drawdown_from: Set(None),
         created_at: Set(at),
         updated_at: Set(at),
         ..Default::default()
@@ -471,6 +474,17 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
     .await
     .unwrap();
 
+    let halt = halt::ActiveModel {
+        halted: Set(true),
+        actor_user_id: Set(Some(user.id)),
+        reason: Set(Some("Binance is under maintenance.".to_owned())),
+        changed_at: Set(at),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap();
+
     Seed {
         user,
         session,
@@ -494,5 +508,6 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         notification,
         audit_event,
         catalog_sync,
+        halt,
     }
 }

@@ -14,9 +14,13 @@
 //! - **Reward to risk**: the distance to the take-profit over the distance
 //!   to the stop-loss.
 //!
+//! A position never ties up more than the allocated capital (AGT-010). Where
+//! the quantity by the risk amount would need more margin than that, the
+//! quantity is the largest that the capital carries, and the position risks
+//! less than the risk amount. The Risk Guard checks it again (RSK-002).
+//!
 //! The quantity is rounded down to eight decimal places. The exchange's own
-//! steps are applied where an order is formed (issue #14), and the Risk
-//! Guard holds a position to the allocated capital (issue #13).
+//! steps are applied where an order is formed (issue #14).
 
 use sea_orm::prelude::Decimal;
 use serde_json::{Value, json};
@@ -57,17 +61,29 @@ impl Levels {
         if prices.iter().any(|price| *price <= Decimal::ZERO) {
             return Err(WrongLevels::NotAPrice);
         }
-        let (stop_loses, target_wins) = match self.direction {
-            Direction::Long => (self.stop_loss < self.entry, self.take_profit > self.entry),
-            Direction::Short => (self.stop_loss > self.entry, self.take_profit < self.entry),
-        };
-        if !stop_loses {
+        if !self.stop_loses() {
             return Err(WrongLevels::StopLoss);
         }
-        if !target_wins {
+        if !self.target_wins() {
             return Err(WrongLevels::TakeProfit);
         }
         Ok(())
+    }
+
+    /// Whether the stop-loss is on the losing side of the entry.
+    pub fn stop_loses(&self) -> bool {
+        match self.direction {
+            Direction::Long => self.stop_loss < self.entry,
+            Direction::Short => self.stop_loss > self.entry,
+        }
+    }
+
+    /// Whether the take-profit is on the winning side of the entry.
+    pub fn target_wins(&self) -> bool {
+        match self.direction {
+            Direction::Long => self.take_profit > self.entry,
+            Direction::Short => self.take_profit < self.entry,
+        }
     }
 
     /// The distance to the take-profit over the distance to the stop-loss.
@@ -94,12 +110,20 @@ pub struct Size {
     pub risk_percent: Decimal,
     pub leverage: u32,
     pub reward_to_risk: Decimal,
+    /// Whether the allocated capital carries less than the risk per trade
+    /// asked for (AGT-010): the quantity is then the largest that it
+    /// carries, and the position loses less at its stop-loss.
+    pub capped_by_capital: bool,
 }
 
 /// The size of a position with `levels`, for an agent with `allocated`
 /// capital that risks `risk_percent` of it on one trade, at `leverage`.
 ///
 /// `risk_percent` is a percentage: 2 is 2%. `leverage` is 1 on Spot.
+///
+/// The margin of the position is never more than `allocated` (AGT-010): an
+/// agent opens a position only while it holds none, so all of its capital
+/// is free then.
 pub fn size(
     allocated: Decimal,
     risk_percent: Decimal,
@@ -110,18 +134,29 @@ pub fn size(
     let amount = |value: Decimal| value.round_dp(AMOUNT_PLACES).normalize();
     let risk_amount = allocated * risk_percent / Decimal::ONE_HUNDRED;
     let distance = (levels.entry - levels.stop_loss).abs();
-    // Down, never up: a rounded quantity risks no more than was asked.
-    let quantity = (risk_amount / distance).trunc_with_scale(QUANTITY_PLACES);
-    let notional = quantity * levels.entry;
     let leverage = leverage.max(1);
+    // Down, never up: a rounded quantity risks no more than was asked, and
+    // ties up no more than there is.
+    let by_risk = (risk_amount / distance).trunc_with_scale(QUANTITY_PLACES);
+    let carried = allocated * Decimal::from(leverage) / levels.entry;
+    let by_capital = carried.trunc_with_scale(QUANTITY_PLACES);
+    let capped_by_capital = by_capital < by_risk;
+    let quantity = by_risk.min(by_capital).max(Decimal::ZERO);
+    let notional = quantity * levels.entry;
+    let lost_at_stop = if capped_by_capital {
+        quantity * distance
+    } else {
+        risk_amount
+    };
     Ok(Size {
         quantity: quantity.normalize(),
         notional: amount(notional),
         margin: amount(notional / Decimal::from(leverage)),
-        risk_amount: amount(risk_amount),
+        risk_amount: amount(lost_at_stop),
         risk_percent: risk_percent.normalize(),
         leverage,
         reward_to_risk,
+        capped_by_capital,
     })
 }
 
@@ -157,6 +192,7 @@ impl Size {
             "risk_per_trade_percent": self.risk_percent.to_string(),
             "leverage": self.leverage,
             "reward_to_risk": self.reward_to_risk.to_string(),
+            "capped_by_capital": self.capped_by_capital,
         })
     }
 }
@@ -204,8 +240,10 @@ mod tests {
                 "risk_per_trade_percent": "2",
                 "leverage": 5,
                 "reward_to_risk": "3",
+                "capped_by_capital": false,
             })
         );
+        assert!(!size.capped_by_capital);
     }
 
     /// A short loses above its entry and wins below it.
@@ -225,7 +263,7 @@ mod tests {
     #[test]
     fn a_reduced_risk_makes_a_smaller_position() {
         let long = levels(Direction::Long, "50000", "49500", "51500");
-        let whole = size(decimal("1000"), decimal("2"), 1, &long).unwrap();
+        let whole = size(decimal("1000"), decimal("2"), 2, &long).unwrap();
         let reduced = size(decimal("1000"), decimal("0.5"), 1, &long).unwrap();
         assert_eq!(reduced.risk_amount, decimal("5"));
         assert_eq!(reduced.quantity, decimal("0.01"));
@@ -243,15 +281,61 @@ mod tests {
     fn a_quantity_is_rounded_down() {
         // 20 / 300 = 0.0666…
         let long = levels(Direction::Long, "50000", "49700", "50900");
-        let size = size(decimal("1000"), decimal("2"), 2, &long).unwrap();
+        let size = size(decimal("1000"), decimal("2"), 5, &long).unwrap();
         assert_eq!(size.quantity, decimal("0.06666666"));
         assert!(size.quantity * decimal("300") <= size.risk_amount);
         assert_eq!(size.notional, decimal("3333.333"));
-        assert_eq!(size.margin, decimal("1666.6665"));
+        assert_eq!(size.margin, decimal("666.6666"));
         assert_eq!(size.reward_to_risk, decimal("3"));
         // 7 / 3, to eight places.
         let odd = levels(Direction::Long, "100", "97", "107");
         assert_eq!(odd.reward_to_risk().unwrap(), decimal("2.33333333"));
+    }
+
+    /// AGT-010, MNT-001: a position ties up no more than the allocated
+    /// capital. Where the risk per trade would take more, the position is
+    /// the largest that the capital carries.
+    #[test]
+    fn a_position_is_capped_at_the_allocated_capital() {
+        // 2% of 1000 is 20, and the stop is 100 below the entry: 0.2, worth
+        // 10000. On Spot the capital buys 0.02.
+        let tight = levels(Direction::Long, "50000", "49900", "50400");
+        let spot = size(decimal("1000"), decimal("2"), 1, &tight).unwrap();
+        assert!(spot.capped_by_capital);
+        assert_eq!(spot.quantity, decimal("0.02"));
+        assert_eq!(spot.notional, decimal("1000"));
+        assert_eq!(spot.margin, decimal("1000"));
+        // It loses 2 at its stop-loss, and not the 20 that were asked for.
+        assert_eq!(spot.risk_amount, decimal("2"));
+        assert_eq!(spot.risk_percent, decimal("2"));
+        assert_eq!(spot.to_json()["capped_by_capital"], true);
+
+        // At 5x the capital carries 0.1, worth 5000.
+        let leveraged = size(decimal("1000"), decimal("2"), 5, &tight).unwrap();
+        assert!(leveraged.capped_by_capital);
+        assert_eq!(leveraged.quantity, decimal("0.1"));
+        assert_eq!(leveraged.margin, decimal("1000"));
+        assert_eq!(leveraged.risk_amount, decimal("10"));
+
+        // At 10x it carries all that the risk asks for, exactly.
+        let enough = size(decimal("1000"), decimal("2"), 10, &tight).unwrap();
+        assert!(!enough.capped_by_capital);
+        assert_eq!(enough.quantity, decimal("0.2"));
+        assert_eq!(enough.margin, decimal("1000"));
+        assert_eq!(enough.risk_amount, decimal("20"));
+
+        // What the capital carries is rounded down too: 1000 / 30000.
+        let odd = levels(Direction::Short, "30000", "30030", "29900");
+        let short = size(decimal("1000"), decimal("5"), 1, &odd).unwrap();
+        assert!(short.capped_by_capital);
+        assert_eq!(short.quantity, decimal("0.03333333"));
+        assert!(short.margin <= decimal("1000"), "{}", short.margin);
+        assert_eq!(short.margin, decimal("999.9999"));
+
+        // An agent without capital opens nothing.
+        let none = size(Decimal::ZERO, decimal("2"), 5, &tight).unwrap();
+        assert_eq!(none.quantity, Decimal::ZERO);
+        assert_eq!(none.margin, Decimal::ZERO);
     }
 
     /// Levels on the wrong side of the entry are not those of a position,

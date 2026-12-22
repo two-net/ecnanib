@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+
+{% block title %}Risk · Ecnanib{% endblock %}
+
+{% block content %}
+    <div class="sheet wide">
+      <h1>Risk</h1>
+{% if let Some(notice) = notice %}
+      <p class="notice" role="status">{{ notice }}</p>
+{% endif %}
+{% if let Some(error) = error %}
+      <p class="error" role="alert">{{ error }}</p>
+{% endif %}
+      <p>Every agent trades with one posture, <strong>Aggressive</strong>. An agent acts on a valid setup without waiting for full confirmation, accepts a higher risk on a trade, and may open a position again right after a stop-loss was hit. On Futures it uses leverage and trades long and short. On Spot it trades long only.</p>
+      <p>A Risk Guard checks every order that an agent plans before it is sent. It is fixed program logic: nothing that an AI model answers can change it or pass an order by it. The service never withdraws or transfers funds, and has no function that does.</p>
+
+      <section aria-labelledby="halt">
+        <h2 id="halt">New positions</h2>
+{% if let Some(halt) = halt %}
+        <p class="warning" role="note"><strong>New positions are halted</strong> for the whole service since {{ halt.since }}. No agent opens a position. Open positions are managed as before: agents close them and move their stop-loss and take-profit.</p>
+{% if let Some(reason) = halt.reason %}
+        <p>Reason: {{ reason }}</p>
+{% endif %}
+{% if administrator %}
+{% if let Some(by) = halt.by %}
+        <p>Halted by {{ by }}.</p>
+{% endif %}
+        <form method="post" action="/risk/resume">
+          <button type="submit">Resume new positions</button>
+        </form>
+        <p class="hint">Agents open positions again from their next decision.</p>
+{% endif %}
+{% else %}
+        <p>Agents open new positions.</p>
+{% if administrator %}
+        <form method="post" action="/risk/halt">
+          <label for="reason">Reason, for every user</label>
+          <input id="reason" name="reason" type="text" value="{{ reason }}" maxlength="{{ longest_reason }}" autocomplete="off" aria-describedby="reason_hint">
+          <p class="hint" id="reason_hint">Optional. Every user reads it on this page.</p>
+          <button type="submit">Halt new positions</button>
+        </form>
+        <p class="hint">Halts the opening of new positions for every agent of every user. No position is closed and no agent is stopped: agents go on managing the positions they hold.</p>
+{% endif %}
+{% endif %}
+      </section>
+
+      <section aria-labelledby="profile">
+        <h2 id="profile">The Aggressive profile</h2>
+        <p>A new agent gets the defaults. You set an agent's own values anywhere within the limits, on the page of the agent.</p>
+        <div class="scroll" role="region" aria-label="The Aggressive profile" tabindex="0">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Parameter</th>
+                <th scope="col" class="number">Default</th>
+                <th scope="col">Limit</th>
+              </tr>
+            </thead>
+            <tbody>
+{% for parameter in profile %}
+              <tr>
+                <th scope="row">{{ parameter.name }}</th>
+                <td class="number">{{ parameter.default }}</td>
+                <td>{{ parameter.limit }}</td>
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section aria-labelledby="limits">
+        <h2 id="limits">Loss limits</h2>
+        <p>Both limits are measured on the trades that have closed, by their result after fees and funding, as a share of the capital allocated to the agent.</p>
+        <dl>
+          <dt>Daily loss limit</dt>
+          <dd>An agent that has lost this share in one UTC day is paused until the next UTC day begins, and runs again then. Nothing starts or resumes it before.</dd>
+          <dt>Maximum drawdown</dt>
+          <dd>An agent whose results have fallen by this share from their highest point is stopped. It runs again only when you start it, and its drawdown is measured anew from then.</dd>
+        </dl>
+        <p>A position that is open when a limit is reached stays open, under its stop-loss and take-profit.</p>
+      </section>
+
+      <section aria-labelledby="safeguards">
+        <h2 id="safeguards">Safeguards</h2>
+        <p>These are the same for every agent. No user changes them.</p>
+        <dl>
+{% for safeguard in safeguards %}
+          <dt>{{ safeguard.name }}: {{ safeguard.value }}</dt>
+          <dd>{{ safeguard.does }}</dd>
+{% endfor %}
+        </dl>
+      </section>
+    </div>
+{% endblock %}
