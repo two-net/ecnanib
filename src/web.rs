@@ -28,6 +28,7 @@ mod agents;
 mod credentials;
 mod decisions;
 mod models;
+mod orders;
 mod prompts;
 mod risk;
 pub mod session;

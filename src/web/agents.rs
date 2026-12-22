@@ -19,6 +19,10 @@
 //! where one provider holds more than one role (TEAM-008). The page of an
 //! agent also lists its latest decisions, each with why the agent acted or
 //! held (DEC-014).
+//!
+//! The page of an agent shows its position, the orders that rest for it and
+//! its last trades, and closes the position at once when its user asks for
+//! it (AGT-008).
 
 use std::collections::{HashMap, HashSet};
 
@@ -34,7 +38,13 @@ use chrono::{DateTime, Utc};
 use sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, prelude::Decimal};
 use serde::Deserialize;
 
-use super::{decisions::Line, minute, page, session::CurrentUser};
+use super::{
+    decisions::Line,
+    minute,
+    orders::{OrderRow, PositionView, TradeRow},
+    page,
+    session::CurrentUser,
+};
 use crate::{
     AppState,
     agents::{
@@ -51,6 +61,7 @@ use crate::{
     },
     decisions,
     exchange::MarketType,
+    orders::{self, Closing},
     provider::{ProviderId, Role},
     risk,
     scheduler::Timeframe,
@@ -62,6 +73,9 @@ const HISTORY: u64 = 50;
 /// How many of its latest decisions the page of an agent shows.
 const LATEST_DECISIONS: u64 = 10;
 
+/// How many of its last closed trades the page of an agent shows.
+const LAST_TRADES: u64 = 10;
+
 pub fn routes() -> Router<AppState> {
     let mut routes = Router::new()
         .route("/agents", get(dashboard_page).post(create))
@@ -72,6 +86,7 @@ pub fn routes() -> Router<AppState> {
         .route("/agents/{id}/duplicate", post(duplicate))
         .route("/agents/{id}/archive", post(archive))
         .route("/agents/{id}/team", post(apply_team))
+        .route("/agents/{id}/close-position", post(close_position))
         .route("/agents/{id}/live", get(live_page).post(go_live))
         .route("/agents/{id}/paper", post(go_paper));
     for action in Action::ALL {
@@ -191,6 +206,12 @@ struct AgentPage<'a> {
     /// How many scored decisions a model needs in a role to be measured.
     min_scored: u32,
     holds_position: bool,
+    /// The position that it holds, with its levels and what it has cost.
+    position: Option<PositionView>,
+    /// Its orders that rest or are on their way.
+    resting: Vec<OrderRow>,
+    /// Its last closed trades, the newest first.
+    trades: Vec<TradeRow>,
     /// Whether its mode can change as it is now.
     mode_changeable: bool,
     can_archive: bool,
@@ -340,6 +361,11 @@ impl Done {
                 format!("{name} is in Live mode. When it runs, it trades with real funds.")
             }
             "paper" => format!("{name} is in Paper mode. It sends no order to the exchange."),
+            "closed" => format!("The position of {name} is closed."),
+            "closing" => format!(
+                "The order that closes the position of {name} is sent. The position is closed \
+                 when the order is filled."
+            ),
             _ => return None,
         };
         Some(said)
@@ -529,6 +555,15 @@ async fn agent_view(
         .filter_map(told)
         .collect();
     let decided = decisions::timeline(db, agent.id, None, LATEST_DECISIONS).await?;
+    let open = orders::open_orders(db, agent.id).await?;
+    let position = match orders::position(db, agent.id).await? {
+        Some(position) => {
+            let held = orders::left(db, &position).await?;
+            Some(PositionView::of(&position, held, &open))
+        }
+        None => None,
+    };
+    let trades = orders::closed_trades(db, agent.id, LAST_TRADES).await?;
     let view = AgentPage {
         account: Some(&current.user.email),
         notice,
@@ -554,6 +589,9 @@ async fn agent_view(
         automatic: agent.automatic_roles,
         min_scored,
         holds_position,
+        position,
+        resting: open.iter().map(OrderRow::of).collect(),
+        trades: trades.iter().map(TradeRow::of).collect(),
         mode_changeable: !archived && changeable.market,
         can_archive: !archived && agent.state.is_at_rest() && !holds_position,
         decisions: decided.iter().map(Line::of).collect(),
@@ -663,7 +701,41 @@ fn told(event: &audit_event::Model) -> Option<Told> {
         (Some("next_utc_day"), _) => {
             ": the day in which it reached its daily loss limit has passed".to_owned()
         }
+        // EXC-006.
+        (Some("hedge_mode"), _) => {
+            ": your Binance Futures account is in hedge mode, not in one-way mode".to_owned()
+        }
+        // EXC-007.
+        (Some("reconciliation"), _) => {
+            ": its records differed from Binance, by something that Ecnanib did not do".to_owned()
+        }
         _ => String::new(),
+    };
+    // What a reconciliation found (EXC-008), in the order it found it.
+    let differed = || {
+        let found = detail("differences").and_then(|found| found.as_array());
+        let found: Vec<String> = found
+            .into_iter()
+            .flatten()
+            .filter_map(|slug| {
+                Some(match slug.as_str()? {
+                    "stop_loss_cancelled" => "its stop-loss order was cancelled there",
+                    "take_profit_cancelled" => "its take-profit order was cancelled there",
+                    "entry_cancelled" => "its entry order was cancelled there",
+                    "position_reduced" => "a part of its position was closed there",
+                    "position_closed" => "its position was closed there",
+                    "foreign_position" => {
+                        "the account holds a position on its pair that its orders do not explain"
+                    }
+                    _ => return None,
+                })
+            })
+            .map(str::to_owned)
+            .collect();
+        match found.is_empty() {
+            true => String::new(),
+            false => format!(": {}", in_words(&found)),
+        }
     };
     // The roles that a reassignment moved, in the order of the roles.
     let moved = || {
@@ -695,6 +767,28 @@ fn told(event: &audit_event::Model) -> Option<Told> {
         "agent_paused" => format!("Paused{why}"),
         "agent_resumed" => format!("Resumed{why}"),
         "agent_stopped" => format!("Stopped{why}"),
+        // RSK-004.
+        "agent_error" if cause == Some("unprotected_position") => {
+            "In error: its position had no stop-loss on the exchange, and could not be closed"
+                .to_owned()
+        }
+        "agent_error" => "In error".to_owned(),
+        "reconciliation_difference" => {
+            format!("Its records differed from Binance{}", differed())
+        }
+        // AGT-008.
+        "position_close_requested" => {
+            match detail("outcome").and_then(|outcome| outcome.as_str()) {
+                Some("closed") => "Position closed by you".to_owned(),
+                Some("on_its_way") => {
+                    "You asked to close the position: the order was sent".to_owned()
+                }
+                Some("refused" | "unavailable") => {
+                    "You asked to close the position, and it could not be closed".to_owned()
+                }
+                _ => return None,
+            }
+        }
         "agent_archived" => "Archived".to_owned(),
         "agent_live_activated" => "Switched to Live".to_owned(),
         "agent_paper_activated" => "Switched to Paper".to_owned(),
@@ -1133,6 +1227,61 @@ async fn act(state: AppState, current: CurrentUser, id: i64, action: Action) -> 
     outcome(&state, &current, id, acted).await
 }
 
+/// Closes the position of the agent at once, at the market (AGT-008). The
+/// agent stays in the state it is in.
+///
+/// What was not done is said on the page of the agent, with what its user
+/// can do about it: a position that Ecnanib cannot close is still theirs to
+/// close on Binance.
+async fn close_position(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Named(id): Named,
+) -> Response {
+    let closing = orders::close_position(&state, current.user.id, id, Utc::now()).await;
+    let (status, error) = match closing {
+        Ok(Closing::Closed) => return done(id, "closed"),
+        Ok(Closing::OnItsWay) => return done(id, "closing"),
+        Ok(Closing::NoPosition) => (
+            StatusCode::CONFLICT,
+            "There is no position to close: the agent holds none.".to_owned(),
+        ),
+        Ok(Closing::Refused(why)) => (
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "The position is not closed: {why}. It is as it was, with its protective orders."
+            ),
+        ),
+        Ok(Closing::Unavailable) => (StatusCode::SERVICE_UNAVAILABLE, NOT_CLOSED_NOW.to_owned()),
+        Err(orders::Error::Agent(agents::Error::Refused(Refusal::NoAgent))) => {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(orders::Error::NoKey) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "The position is not closed: no valid Binance key is stored. Check your key on the \
+             Credentials page, or close the position on Binance yourself."
+                .to_owned(),
+        ),
+        Err(error) => {
+            let (user, agent) = (current.user.id, id);
+            tracing::error!(user, agent, %error, "closing a position failed");
+            (StatusCode::SERVICE_UNAVAILABLE, NOT_CLOSED_NOW.to_owned())
+        }
+    };
+    match owned(&state, &current, id).await {
+        Ok(Some(agent)) => {
+            or_failed(agent_view(&state, &current, &agent, status, None, Some(error)).await)
+        }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => or_failed(Err(error)),
+    }
+}
+
+/// What is said when a position could not be closed, and nothing tells
+/// that it is the user's to mend.
+const NOT_CLOSED_NOW: &str = "The position is not closed: Binance could not be asked now. Try \
+                              again, or close the position on Binance yourself.";
+
 /// Applies the team that the page of the agent showed as recommended
 /// (TEAM-007). The form names each role that moves, with the model that the
 /// page showed for it.
@@ -1312,9 +1461,13 @@ mod tests {
         for action in Action::ALL {
             assert!(with_agent(done_word(action)).is_some(), "{action}");
         }
-        for word in ["copied", "saved", "paper"] {
+        for word in ["copied", "saved", "paper", "closed", "closing"] {
             assert!(with_agent(word).is_some(), "{word}");
         }
+        assert_eq!(
+            with_agent("closed").unwrap(),
+            "The position of Scalper is closed."
+        );
         assert_eq!(
             with_agent("reassigned").unwrap(),
             "The team of Scalper is reassigned as recommended."
@@ -2244,6 +2397,7 @@ mod tests {
             "/team",
             "/live",
             "/paper",
+            "/close-position",
             "/start",
             "/pause",
             "/resume",
@@ -2291,6 +2445,124 @@ mod tests {
             let (status, _, _) = get(&state, &path, Some(&ada)).await;
             assert_eq!(status, StatusCode::OK, "{path}");
         }
+    }
+
+    /// AGT-008, EXC-010: the page of an agent shows its position, with the
+    /// orders that rest for it, and closes it at once when its user asks.
+    /// The agent stays as it is, and the trade is listed with what closed
+    /// it.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_user_closes_the_position_at_the_page_of_the_agent() {
+        use crate::decisions::tests::{close, desk_for};
+
+        const BUTTON: &str = r#"<button type="submit" class="destructive">Close position</button>"#;
+        const NO_POSITION: &str = "<p>The agent holds no position.</p>";
+
+        let _turn = testing::TURN.lock().await;
+        let (state, fakes) = service().await;
+        let (ada, user) = signed_up(&state, "ada@example.com").await;
+        let desk = desk_for(state, fakes, user).await;
+        let state = &desk.state;
+        let id = desk.ready.agent.id;
+        let path = format!("/agents/{id}");
+        let closes = format!("{path}/close-position");
+
+        // Nothing is held: nothing is offered, and nothing is closed.
+        let (_, _, page) = get(state, &path, Some(&ada)).await;
+        assert!(page.contains(NO_POSITION), "{page}");
+        assert_eq!(count(&page, BUTTON), 0, "{page}");
+        let (status, _, page) = post(state, &closes, Some(&ada), &[]).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            page.contains("There is no position to close: the agent holds none.</p>"),
+            "{page}"
+        );
+
+        // A cycle opens a position.
+        desk.agree();
+        desk.run(close(), chrono::TimeDelta::seconds(2)).await;
+        let (_, _, page) = get(state, &path, Some(&ada)).await;
+        assert_eq!(count(&page, BUTTON), 1, "{page}");
+        let form = format!(r#"<form method="post" action="{closes}">"#);
+        assert_eq!(count(&page, &form), 1, "{page}");
+        assert!(page.contains("<h3>Orders that rest</h3>"), "{page}");
+        assert!(!page.contains("<h3>Last trades</h3>"), "{page}");
+        assert!(!page.contains("No stop-loss order rests"), "{page}");
+
+        // It is closed where it stands, and the agent runs on.
+        let (status, headers, body) = post(state, &closes, Some(&ada), &[]).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        assert_eq!(location(&headers), format!("{path}?done=closed"));
+        let (_, _, page) = get(state, location(&headers), Some(&ada)).await;
+        assert!(
+            page.contains("The position of Scalper is closed.</p>"),
+            "{page}"
+        );
+        assert!(page.contains(NO_POSITION), "{page}");
+        assert_eq!(count(&page, BUTTON), 0, "{page}");
+        assert!(!page.contains("<h3>Orders that rest</h3>"), "{page}");
+        assert_eq!(stored(&state.db, id).await.state, AgentState::Running);
+        // The trade, with what closed it, leads to the decision that opened
+        // it. The price fell by the slippage on the way in and on the way
+        // out: 0.019 at 50026.50075, and out at 49976.49925.
+        let decided = desk.decisions().await.remove(0);
+        let opened_by = format!(r#"<a href="{path}/decisions/{}"><time>"#, decided.id);
+        for told in [
+            "<h3>Last trades</h3>",
+            opened_by.as_str(),
+            "<td>Long</td>",
+            r#"<td class="number">0.019</td>"#,
+            r#"<td class="number">50026.50075</td>"#,
+            r#"<td class="number">49976.49925</td>"#,
+            r#"<td class="number">-0.9500285</td>"#,
+            "<td>None</td>",
+            "<td>Closed by you</td>",
+            "UTC</time> Position closed by you</li>",
+        ] {
+            assert!(page.contains(told), "{told}: {page}");
+        }
+        // On paper: no call took a key.
+        assert!(desk.fakes.exchange.asked_with().is_empty());
+        assert!(desk.fakes.exchange.calls().is_empty());
+
+        // Once more: there is nothing left to close.
+        let (status, _, _) = post(state, &closes, Some(&ada), &[]).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    /// EXC-003: the editor refuses a pair that Binance does not list on the
+    /// market, and says so.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_editor_refuses_a_pair_that_binance_does_not_list() {
+        let _turn = testing::TURN.lock().await;
+        let (state, fakes) = service().await;
+        let db = &state.db;
+        let (ada, account) = signed_up(&state, "ada@example.com").await;
+        let team = catalog(db).await;
+        keys(&state, &account, &PROVIDERS).await;
+        let form = Submitted {
+            pair: "NOPEUSDT".to_owned(),
+            ..filled(&state, &team)
+        };
+
+        fakes.exchange.listed(None);
+        let (status, _, page) = post(&state, "/agents", Some(&ada), &fields(&form)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            page.contains("Binance lists no pair NOPEUSDT on the Spot market.</p>"),
+            "{page}"
+        );
+        // What was typed is kept.
+        assert!(page.contains(r#"value="NOPEUSDT""#), "{page}");
+        assert_eq!(agent::Entity::find().count(db).await.unwrap(), 0);
+
+        // Binance cannot be asked: the agent is stored, and its cycle finds
+        // out.
+        fakes.exchange.listing_unreachable();
+        let id = created(&state, &ada, &form).await;
+        assert_eq!(stored(db, id).await.pair, "NOPEUSDT");
     }
 
     const SAME_PROVIDER: &str = r#"<input type="checkbox" name="same_provider" value="yes""#;

@@ -100,13 +100,33 @@ connect_timeout_seconds = 5
 [exchange.binance]
 spot_url = "https://api.binance.com"
 futures_url = "https://fapi.binance.com"
+# How often the state of the open Live orders is read from Binance, in
+# seconds. A fill is noticed within this time. A position is safe meanwhile:
+# its stop-loss and take-profit rest at Binance.
+follow_interval_seconds = 5
+# How often the records are reconciled with Binance in full, in seconds: the
+# orders, the positions, the funding. They are also reconciled at every
+# start, before any new order. It must not be shorter than the one above.
+reconcile_interval_seconds = 300
 
 # What Binance charges for an order, in percent of the order's value: 0.1 is
 # 0.1%. maker is for an order that rests in the book, taker for one that is
-# filled at once. An agent is told these before it decides.
+# filled at once. An agent is told these before it decides, and a Paper order
+# is charged them. What a Live order cost is read from Binance.
 [exchange.binance.fees]
 spot = { maker = 0.1, taker = 0.1 }
 futures = { maker = 0.02, taker = 0.05 }
+
+# Paper mode: orders are simulated inside Ecnanib against the prices of
+# Binance, and never reach its trading interface.
+[paper]
+# How much worse than its price a market order, and a stop-loss or
+# take-profit that triggers, is filled, in percent of that price: 0.05 is
+# 0.05%. Always against the agent.
+slippage_percent = 0.05
+# Whether a simulated Futures position pays and receives funding, at the
+# rates that Binance publishes.
+funding = true
 
 # AI providers. catalog_api_key is the operator's key (secret). It is used to
 # list models and for nothing else. Leave it empty to skip that provider.

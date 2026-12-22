@@ -25,7 +25,7 @@ pub struct Model {
 
 impl ActiveModelBehavior for ActiveModel {}
 
-/// NTF-001.
+/// NTF-001, and the outage of the exchange (EXC-012).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
 #[sea_orm(rs_type = "String", db_type = "Text", rename_all = "snake_case")]
 pub enum Event {
@@ -40,4 +40,5 @@ pub enum Event {
     BudgetThreshold,
     RiskLimit,
     ReconciliationDifference,
+    ExchangeOutage,
 }

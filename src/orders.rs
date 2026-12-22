@@ -1,0 +1,2033 @@
+//! Orders (EXC-002 to EXC-012): from a plan that the three gates passed to
+//! orders, fills and trades, in Paper mode and in Live mode.
+//!
+//! The rules, which `decisions` and `web::agents` call. Nothing here knows
+//! about a request, and nothing here names a path of Binance: the exchange
+//! is asked through [`crate::exchange::Exchange`].
+//!
+//! - **One ledger, two venues.** A Live order goes to the exchange with the
+//!   key of the agent's owner (EXC-002). A Paper order is filled inside the
+//!   service from public market data, with the fees of the configuration
+//!   file, `paper.slippage_percent` and the published funding rates, and
+//!   reaches nothing that takes a key (EXC-011). Everything else is the
+//!   same code.
+//! - **Recorded, then sent.** An order is stored as pending under a client
+//!   identifier of its own before it is sent (EXC-005, REL-003). If the
+//!   answer is lost, the exchange is asked for the order by that
+//!   identifier. A limit order that it does not know is sent once more
+//!   under the same identifier. A market order is not sent again: it stays
+//!   pending and is asked after, and is recorded as never arrived when the
+//!   exchange still knows none after half a minute.
+//! - **Formed to the rules.** Quantities and prices are on the steps of the
+//!   pair when the plan is made ([`forming`], EXC-003).
+//! - **Protected.** As soon as an entry has filled anything, the position
+//!   gets its stop-loss and its take-profit, resting on the exchange
+//!   (RSK-004, REL-002): one list on Spot, two orders that can only reduce
+//!   the position on Futures (EXC-004). A limit entry that is filled in
+//!   part is cancelled for the rest. A stop-loss that does not rest is
+//!   placed again at every pass, and after
+//!   `risk.stop_loss_deadline_seconds` without one the position is closed.
+//!   If it cannot be closed either, the agent enters Error.
+//! - **Followed.** [`run`] reads the open Live orders every
+//!   `exchange.binance.follow_interval_seconds`, with their fills and fees
+//!   (EXC-007, EXC-010), and checks the resting Paper orders once a minute
+//!   against every 1-minute candle since they were last checked, also the
+//!   candles that closed while the service was down.
+//! - **Reconciled.** At start-up, before any new order of an agent, and
+//!   every `exchange.binance.reconcile_interval_seconds`, the records are
+//!   compared with the account ([`reconcile`], REL-001). What the agent's
+//!   own orders do not explain is recorded as external, the records are
+//!   brought in line, the user is notified and the agent is paused
+//!   (EXC-007, EXC-008). A position on the pair that its orders do not
+//!   explain cannot be brought in line from here: while it stands, the
+//!   agent opens nothing.
+//! - **Nothing new during an outage.** [`outage`] knows whether each market
+//!   is open, and the Risk Guard opens no position on one that is not
+//!   (EXC-012).
+//!
+//! **What comes of a plan**, as the decision record tells it:
+//!
+//! | Outcome | Reason of the cycle |
+//! |---|---|
+//! | Its orders are with the venue | `approved` |
+//! | The price moved too far for a market entry (RSK-007) | `price_moved` |
+//! | The exchange could not be asked | `exchange_unavailable` |
+//! | The exchange declined the order | `order_refused` |
+//! | The records could not be reconciled first (REL-001) | `not_reconciled` |
+//! | The agent was paused or stopped while the cycle ran | `not_running` |
+//! | The position changed while the cycle ran | `does_not_apply` |
+//!
+//! One agent's orders are worked on by one task at a time: a cycle, the
+//! follow loop and a close that its user asks for wait for each other.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use chrono::{DateTime, Utc};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    prelude::Decimal,
+};
+use serde_json::json;
+use tokio::{sync::OwnedMutexGuard, task::JoinSet, time::MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    AppState, agents, audit, credentials,
+    db::entity::{Owned, agent, order, trade},
+    exchange::{Exchange, ExchangeError, Listing, MarketType},
+    risk::Plan,
+};
+
+mod desk;
+pub mod forming;
+mod ledger;
+pub mod outage;
+mod paper;
+mod reconcile;
+
+pub use desk::{Closing, Outcome};
+pub use ledger::signed;
+
+/// How long what the exchange lists of a pair is used outside a decision
+/// cycle before it is read again. A cycle reads it anew.
+const LISTED_FOR: Duration = Duration::from_secs(300);
+
+/// How many agents the follow loop attends to at a time.
+const AT_ONCE: usize = 8;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("database: {0}")]
+    Database(#[from] DbErr),
+    #[error("exchange: {0}")]
+    Exchange(ExchangeError),
+    #[error("no valid Binance key is stored")]
+    NoKey,
+    #[error("credential: {0}")]
+    Credential(#[from] credentials::Error),
+    #[error("agent: {0}")]
+    Agent(#[from] agents::Error),
+    #[error("the exchange lists no such pair")]
+    NotListed,
+    #[error("the orders kept changing while the account was read")]
+    Unsettled,
+    #[error("{0}")]
+    Internal(String),
+}
+
+/// What the orders of every agent share. One for the whole service.
+#[derive(Default)]
+pub struct Trading {
+    /// One task at a time works on the orders of an agent.
+    turns: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+    /// The Live agents whose records were reconciled with the exchange
+    /// since the service started (REL-001).
+    reconciled: Mutex<HashSet<i64>>,
+    /// What each agent's user was told that could not be brought in line,
+    /// so that it is told once.
+    told: Mutex<HashMap<i64, String>>,
+    /// What the exchange lists of a pair, and when that was read.
+    listings: Mutex<HashMap<(MarketType, String), (Instant, Listing)>>,
+    markets: outage::Markets,
+}
+
+fn held<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Trading {
+    /// Whether `market` is open, as far as the service knows: not down, and
+    /// not under maintenance (EXC-012).
+    pub fn is_open(&self, market: MarketType) -> bool {
+        self.markets.is_open(market)
+    }
+
+    pub(crate) fn markets(&self) -> &outage::Markets {
+        &self.markets
+    }
+
+    /// Waits for the turn to work on the orders of the agent `agent_id`,
+    /// which lasts until what is returned is dropped.
+    async fn turn(&self, agent_id: i64) -> OwnedMutexGuard<()> {
+        let turn = held(&self.turns).entry(agent_id).or_default().clone();
+        turn.lock_owned().await
+    }
+
+    fn is_reconciled(&self, agent_id: i64) -> bool {
+        held(&self.reconciled).contains(&agent_id)
+    }
+
+    /// Notes whether the records of the agent are in line with its venue.
+    fn reconciled(&self, agent_id: i64, in_line: bool) {
+        let mut reconciled = held(&self.reconciled);
+        if in_line {
+            reconciled.insert(agent_id);
+        } else {
+            reconciled.remove(&agent_id);
+        }
+    }
+
+    fn was_told(&self, agent_id: i64, what: &str) -> bool {
+        held(&self.told)
+            .get(&agent_id)
+            .is_some_and(|told| told == what)
+    }
+
+    fn tell(&self, agent_id: i64, what: String) {
+        held(&self.told).insert(agent_id, what);
+    }
+
+    fn forget(&self, agent_id: i64) {
+        held(&self.told).remove(&agent_id);
+    }
+
+    /// What the exchange lists of `pair` on `market`, for work outside a
+    /// decision cycle: read at most every [`LISTED_FOR`]. While the
+    /// exchange cannot be asked, what it listed last.
+    async fn listing(
+        &self,
+        exchange: &dyn Exchange,
+        market: MarketType,
+        pair: &str,
+    ) -> Result<Listing, Error> {
+        let key = (market, pair.to_owned());
+        let known = held(&self.listings).get(&key).cloned();
+        if let Some((read, listing)) = &known
+            && read.elapsed() < LISTED_FOR
+        {
+            return Ok(listing.clone());
+        }
+        match exchange.listing(market, pair).await {
+            Ok(Some(listing)) => {
+                held(&self.listings).insert(key, (Instant::now(), listing.clone()));
+                Ok(listing)
+            }
+            Ok(None) => Err(Error::NotListed),
+            Err(error) => match known {
+                Some((_, listing)) => Ok(listing),
+                None => Err(Error::Exchange(error)),
+            },
+        }
+    }
+
+    /// Takes in what a decision cycle read of the pair.
+    fn listed(&self, market: MarketType, pair: &str, listing: &Listing) {
+        let key = (market, pair.to_owned());
+        held(&self.listings).insert(key, (Instant::now(), listing.clone()));
+    }
+}
+
+/// Brings the records of `agent` in line with its venue before its cycle
+/// decides, so that the cycle sees the position as it is (DEC-002), and
+/// cancels a limit entry that still rests from an earlier candle. What it
+/// has filled stays, as a position.
+pub async fn before_cycle(
+    state: &AppState,
+    agent: &agent::Model,
+    listing: &Listing,
+    now: DateTime<Utc>,
+) -> Result<(), Error> {
+    let trading = &state.orders;
+    trading.listed(agent.market_type, &agent.pair, listing);
+    let _turn = trading.turn(agent.id).await;
+    let work = async |desk: &desk::Desk<'_>| {
+        let followed = desk.follow(now).await?;
+        reconcile::report(desk, &followed.differences, now).await?;
+        desk.cancel_entries(now).await?;
+        desk.watch(false, now).await
+    };
+    desk::at_desk(state, agent, listing, now, work).await
+}
+
+/// Carries out `plan`, which the Strategist proposed, the Risk Reviewer
+/// approved and the Risk Guard passed (DEC-009), for the decision
+/// `decision_id` of `agent`, made at the price `decided_at`.
+///
+/// REL-001: a Live agent whose records were not reconciled with the
+/// exchange since the service started is reconciled first. If that fails,
+/// or finds a difference, no position is opened.
+pub async fn carry_out(
+    state: &AppState,
+    agent: &agent::Model,
+    listing: &Listing,
+    decision_id: i64,
+    plan: &Plan,
+    decided_at: Decimal,
+    now: DateTime<Utc>,
+) -> Outcome {
+    let trading = &state.orders;
+    let _turn = trading.turn(agent.id).await;
+    let unreconciled = agent.mode == agent::Mode::Live && !trading.is_reconciled(agent.id);
+    let work = async |desk: &desk::Desk<'_>| {
+        let found = if unreconciled {
+            reconcile::reconcile(desk, now).await?
+        } else {
+            let followed = desk.follow(now).await?;
+            reconcile::report(desk, &followed.differences, now).await?;
+            !followed.differences.is_empty()
+        };
+        // A difference pauses the agent (EXC-007): it opens nothing now. A
+        // position is still closed or adjusted, as decided.
+        let opens = plan.direction.is_some() && plan.size.is_some();
+        if opens && found {
+            return Ok(Outcome::NotReconciled);
+        }
+        // An agent that was paused or stopped while its cycle ran opens
+        // nothing either (AGT-004, RSK-006).
+        let now_is = agent::Entity::find_by_id(agent.id).one(&state.db).await?;
+        if opens && now_is.is_none_or(|agent| agent.state != agent::State::Running) {
+            return Ok(Outcome::NotRunning);
+        }
+        desk.carry_out(decision_id, plan, decided_at, now).await
+    };
+    match desk::at_desk(state, agent, listing, now, work).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let (user, agent) = (agent.user_id, agent.id);
+            tracing::warn!(user, agent, %error, "a plan could not be carried out");
+            if unreconciled && !trading.is_reconciled(agent) {
+                Outcome::NotReconciled
+            } else {
+                Outcome::Unavailable
+            }
+        }
+    }
+}
+
+/// Closes the position of the agent `agent_id` of the user `user_id` at
+/// once, at the market, because its user asks for it (AGT-008). The agent
+/// stays in the state it is in.
+pub async fn close_position(
+    state: &AppState,
+    user_id: i64,
+    agent_id: i64,
+    now: DateTime<Utc>,
+) -> Result<Closing, Error> {
+    let agent = agent::Entity::owned_by(user_id)
+        .filter(agent::Column::Id.eq(agent_id))
+        .one(&state.db)
+        .await?
+        .ok_or(agents::Error::Refused(agents::Refusal::NoAgent))?;
+    let trading = &state.orders;
+    let exchange = state.exchange.as_ref();
+    let listing = trading.listing(exchange, agent.market_type, &agent.pair);
+    let listing = listing.await?;
+    let _turn = trading.turn(agent.id).await;
+    let work = async |desk: &desk::Desk<'_>| {
+        // What the venue did meanwhile comes first: the position may be
+        // closed already.
+        if let Err(error) = desk.follow(now).await {
+            tracing::warn!(user = user_id, agent = agent_id, %error, "the orders could not be followed before a close");
+        }
+        desk.close(trade::ExitReason::User, None, now).await
+    };
+    let closing = desk::at_desk(state, &agent, &listing, now, work).await?;
+    let outcome = match &closing {
+        Closing::Closed => "closed",
+        Closing::OnItsWay => "on_its_way",
+        Closing::NoPosition => "no_position",
+        Closing::Refused(_) => "refused",
+        Closing::Unavailable => "unavailable",
+    };
+    let details = json!({ "user": user_id, "agent": agent_id, "outcome": outcome });
+    let action = "position_close_requested";
+    audit::record(&state.db, Some(user_id), action, Some(details), now).await?;
+    Ok(closing)
+}
+
+/// The position of the agent `agent_id`, if it holds one.
+pub async fn position(
+    db: &impl ConnectionTrait,
+    agent_id: i64,
+) -> Result<Option<trade::Model>, DbErr> {
+    ledger::position(db, agent_id).await
+}
+
+/// What is left of `position`: its quantity, less what its exits have
+/// filled.
+pub async fn left(db: &impl ConnectionTrait, position: &trade::Model) -> Result<Decimal, DbErr> {
+    let orders = ledger::orders_of(db, position.id).await?;
+    Ok(ledger::remaining(position, &orders))
+}
+
+/// The orders of the agent `agent_id` that rest or are on their way,
+/// oldest first.
+pub async fn open_orders(
+    db: &impl ConnectionTrait,
+    agent_id: i64,
+) -> Result<Vec<order::Model>, DbErr> {
+    ledger::open_orders(db, agent_id).await
+}
+
+/// The last `limit` closed trades of the agent `agent_id`, the newest
+/// first.
+pub async fn closed_trades(
+    db: &impl ConnectionTrait,
+    agent_id: i64,
+    limit: u64,
+) -> Result<Vec<trade::Model>, DbErr> {
+    trade::Entity::find()
+        .filter(trade::Column::AgentId.eq(agent_id))
+        .filter(trade::Column::ClosedAt.is_not_null())
+        .order_by_desc(trade::Column::ClosedAt)
+        .order_by_desc(trade::Column::Id)
+        .limit(limit)
+        .all(db)
+        .await
+}
+
+/// Follows the orders and positions of every agent until `shutdown`
+/// (EXC-007), and watches whether the exchange is open (EXC-012).
+///
+/// - Every `exchange.binance.follow_interval_seconds`: the open orders of
+///   each Live agent, and what follows from them.
+/// - Once a minute: the resting orders of each Paper agent, against the
+///   1-minute candles since they were last checked (EXC-011).
+/// - At the start and every `exchange.binance.reconcile_interval_seconds`:
+///   every agent is reconciled with its venue (REL-001).
+///
+/// A pass that is being made when the service stops is finished: every
+/// order of it is recorded before it is sent (REL-003).
+pub async fn run(state: AppState, shutdown: CancellationToken) {
+    let settings = &state.settings.exchange.binance;
+    let reconcile_every = settings.reconcile_interval;
+    let mut follow = tokio::time::interval(settings.follow_interval);
+    follow.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut probe = tokio::time::interval(outage::EVERY);
+    probe.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut reconcile_due = Instant::now();
+    let mut minute = None;
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            _ = probe.tick() => outage::probe(&state, Utc::now()).await,
+            _ = follow.tick() => {
+                let now = Utc::now();
+                let thorough = Instant::now() >= reconcile_due;
+                let this_minute = paper::minute_of(now);
+                let paper = thorough || minute != Some(this_minute);
+                pass(&state, thorough, paper, now, &shutdown).await;
+                if thorough {
+                    reconcile_due = Instant::now() + reconcile_every;
+                }
+                minute = Some(this_minute);
+            }
+        }
+    }
+}
+
+/// One pass over the agents that have something to follow: a position, or
+/// an order that may still be filled, whatever state the agent is in.
+/// `thorough` reconciles each, and takes in the Live agents that run
+/// without either. `paper` takes in the Paper agents.
+pub async fn pass(
+    state: &AppState,
+    thorough: bool,
+    paper: bool,
+    now: DateTime<Utc>,
+    shutdown: &CancellationToken,
+) {
+    let agents = match due(state, thorough, paper).await {
+        Ok(agents) => agents,
+        Err(error) => {
+            tracing::error!(%error, "reading the agents whose orders are followed");
+            return;
+        }
+    };
+    for some in agents.chunks(AT_ONCE) {
+        if shutdown.is_cancelled() {
+            return;
+        }
+        let mut attended = JoinSet::new();
+        for agent in some {
+            attended.spawn(attend(state.clone(), agent.clone(), thorough, now));
+        }
+        while let Some(done) = attended.join_next().await {
+            if let Err(error) = done {
+                tracing::error!(%error, "following the orders of an agent broke off");
+            }
+        }
+    }
+}
+
+/// The agents that a pass attends to.
+async fn due(state: &AppState, thorough: bool, paper: bool) -> Result<Vec<agent::Model>, DbErr> {
+    let db = &state.db;
+    let mut ids: HashSet<i64> = trade::Entity::find()
+        .select_only()
+        .column(trade::Column::AgentId)
+        .filter(trade::Column::ClosedAt.is_null())
+        .into_tuple()
+        .all(db)
+        .await?
+        .into_iter()
+        .collect();
+    let with_orders: Vec<i64> = order::Entity::find()
+        .select_only()
+        .column(order::Column::AgentId)
+        .filter(order::Column::State.is_in(order::State::OPEN))
+        .into_tuple()
+        .all(db)
+        .await?;
+    ids.extend(with_orders);
+    if thorough {
+        // A Live agent that may trade is reconciled though it holds
+        // nothing: its account may hold what it does not explain.
+        let active = [
+            agent::State::Running,
+            agent::State::Paused,
+            agent::State::Error,
+        ];
+        let live: Vec<i64> = agent::Entity::find()
+            .select_only()
+            .column(agent::Column::Id)
+            .filter(agent::Column::Mode.eq(agent::Mode::Live))
+            .filter(agent::Column::State.is_in(active))
+            .filter(agent::Column::ArchivedAt.is_null())
+            .into_tuple()
+            .all(db)
+            .await?;
+        ids.extend(live);
+    }
+    let agents = agent::Entity::find()
+        .filter(agent::Column::Id.is_in(ids))
+        .order_by_asc(agent::Column::Id)
+        .all(db)
+        .await?;
+    let wanted = |agent: &agent::Model| paper || agent.mode == agent::Mode::Live;
+    Ok(agents.into_iter().filter(wanted).collect())
+}
+
+/// Follows the orders of one agent, or reconciles it.
+async fn attend(state: AppState, agent: agent::Model, thorough: bool, now: DateTime<Utc>) {
+    let trading = &state.orders;
+    let (user, id, market) = (agent.user_id, agent.id, agent.market_type);
+    let exchange = state.exchange.as_ref();
+    let listing = match trading.listing(exchange, market, &agent.pair).await {
+        Ok(listing) => listing,
+        Err(error) => {
+            tracing::warn!(user, agent = id, %error, "the trading rules of a pair could not be read");
+            return;
+        }
+    };
+    let _turn = trading.turn(agent.id).await;
+    let work = async |desk: &desk::Desk<'_>| {
+        if thorough {
+            return reconcile::reconcile(desk, now).await.map(|_| ());
+        }
+        let followed = desk.follow(now).await?;
+        reconcile::report(desk, &followed.differences, now).await?;
+        desk.watch(false, now).await
+    };
+    match desk::at_desk(&state, &agent, &listing, now, work).await {
+        Ok(()) => {}
+        // Its owner was told when the key became invalid or was deleted.
+        Err(Error::NoKey) => {
+            tracing::debug!(
+                user,
+                agent = id,
+                "no valid Binance key to follow the orders with"
+            );
+        }
+        // Told once, by the outage watch.
+        Err(Error::Exchange(error)) if !trading.is_open(market) => {
+            tracing::debug!(user, agent = id, %error, "the orders are not followed while the exchange is down");
+        }
+        Err(error) => {
+            tracing::warn!(user, agent = id, %error, "the orders of an agent could not be followed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeDelta;
+    use sea_orm::{ActiveModelTrait, DatabaseConnection, PaginatorTrait, Set};
+
+    use super::*;
+    use crate::{
+        agents::tests::{keys, ready, service, set_state},
+        db::{
+            entity::{
+                audit_event,
+                credential::{self, Service},
+                decision::{self, Action},
+                notification,
+                order::{Kind, Side, State},
+                trade::{Direction, ExitReason},
+                user,
+            },
+            testing,
+        },
+        decisions::{sizing::Size, snapshot},
+        exchange::{Candle, FundingEvent, Holding, Interval, fake},
+        scheduler::Timeframe,
+        testutil::Fakes,
+    };
+
+    // The tests below need the database of `config.toml`:
+    // `cargo test -- --ignored`
+
+    fn decimal(text: &str) -> Decimal {
+        text.parse().unwrap()
+    }
+
+    fn seconds(count: i64) -> TimeDelta {
+        TimeDelta::seconds(count)
+    }
+
+    /// A service with one user, whose one agent runs on BTCUSDT at a price
+    /// of 50001.5.
+    struct Floor {
+        state: AppState,
+        fakes: Fakes,
+        user: user::Model,
+        agent: agent::Model,
+        listing: Listing,
+        /// The time of the exchange, which a fill there is made at.
+        start: DateTime<Utc>,
+    }
+
+    async fn floor(market: MarketType, mode: agent::Mode) -> Floor {
+        let (state, fakes) = service().await;
+        let ready = ready(&state).await;
+        if mode == agent::Mode::Live {
+            keys(&state, &ready.user, &[Service::Binance]).await;
+        }
+        let mut row: agent::ActiveModel = ready.agent.into();
+        row.market_type = Set(market);
+        row.mode = Set(mode);
+        row.state = Set(agent::State::Running);
+        let agent = row.update(&state.db).await.unwrap();
+        let start = fakes.exchange.time;
+        fakes
+            .exchange
+            .market(Some(snapshot::tests::market(Timeframe::H1, start)));
+        Floor {
+            state,
+            fakes,
+            user: ready.user,
+            agent,
+            listing: fake::listing("BTCUSDT"),
+            start,
+        }
+    }
+
+    /// A plan to open a position of `quantity`, at the market or at the
+    /// limit `limit`, as the three gates would pass it.
+    fn open(
+        direction: Direction,
+        limit: Option<&str>,
+        levels: (&str, &str),
+        quantity: &str,
+    ) -> Plan {
+        let entry = decimal(limit.unwrap_or("50001.5"));
+        let quantity = decimal(quantity);
+        let (stop_loss, take_profit) = (decimal(levels.0), decimal(levels.1));
+        Plan {
+            action: match direction {
+                Direction::Long => Action::OpenLong,
+                Direction::Short => Action::OpenShort,
+            },
+            direction: Some(direction),
+            entry_at_limit: Some(limit.is_some()),
+            entry_price: Some(entry),
+            stop_loss: Some(stop_loss),
+            take_profit: Some(take_profit),
+            size: Some(Size {
+                quantity,
+                notional: quantity * entry,
+                margin: quantity * entry / Decimal::from(5),
+                risk_amount: quantity * (entry - stop_loss).abs(),
+                risk_percent: Decimal::TWO,
+                leverage: 5,
+                reward_to_risk: Decimal::TWO,
+                capped_by_capital: false,
+                quantity_step: fake::rules().quantity_step,
+            }),
+        }
+    }
+
+    fn plan(action: Action, stop_loss: Option<&str>, take_profit: Option<&str>) -> Plan {
+        Plan {
+            action,
+            direction: None,
+            entry_at_limit: None,
+            entry_price: None,
+            stop_loss: stop_loss.map(decimal),
+            take_profit: take_profit.map(decimal),
+            size: None,
+        }
+    }
+
+    fn minute(open_time: DateTime<Utc>, prices: [&str; 4]) -> Candle {
+        let [open, high, low, close] = prices.map(decimal);
+        Candle {
+            open_time,
+            open,
+            high,
+            low,
+            close,
+            volume: Decimal::TEN,
+        }
+    }
+
+    fn nothing() -> Holding {
+        Holding {
+            quantity: Decimal::ZERO,
+            margin: None,
+            liquidation_price: None,
+        }
+    }
+
+    impl Floor {
+        fn db(&self) -> &DatabaseConnection {
+            &self.state.db
+        }
+
+        /// Carries out `plan` as the decision of a cycle at `now`, which
+        /// decided at the price of 50001.5.
+        async fn carry_out(&self, plan: &Plan, now: DateTime<Utc>) -> Outcome {
+            let decided = decision::ActiveModel {
+                user_id: Set(self.agent.user_id),
+                agent_id: Set(self.agent.id),
+                mode: Set(self.agent.mode),
+                candle_close_at: Set(now),
+                status: Set(decision::Status::Running),
+                action: Set(None),
+                final_decision: Set(None),
+                risk_guard: Set(None),
+                ai_cost: Set(None),
+                started_at: Set(now),
+                finished_at: Set(None),
+                ..Default::default()
+            };
+            let decided = decided.insert(self.db()).await.unwrap();
+            let (state, agent, listing) = (&self.state, &self.agent, &self.listing);
+            let decided_at = decimal("50001.5");
+            carry_out(state, agent, listing, decided.id, plan, decided_at, now).await
+        }
+
+        /// One pass of the follow loop at `now`.
+        async fn follow(&self, now: DateTime<Utc>) {
+            pass(&self.state, false, true, now, &CancellationToken::new()).await;
+        }
+
+        /// One pass that reconciles, as at start-up and at the interval.
+        async fn reconcile(&self, now: DateTime<Utc>) {
+            pass(&self.state, true, true, now, &CancellationToken::new()).await;
+        }
+
+        /// The service stops and starts again: it has reconciled nothing.
+        fn restart(&mut self) {
+            self.state.orders = Arc::default();
+        }
+
+        /// The 1-minute candles that the exchange holds from now on.
+        fn minutes(&self, candles: Vec<Candle>) {
+            let mut market = snapshot::tests::market(Timeframe::H1, self.start);
+            market.candles.push((Interval::M1, candles));
+            self.fakes.exchange.market(Some(market));
+        }
+
+        /// Every order of the agent, oldest first.
+        async fn orders(&self) -> Vec<order::Model> {
+            order::Entity::find()
+                .filter(order::Column::AgentId.eq(self.agent.id))
+                .order_by_asc(order::Column::Id)
+                .all(self.db())
+                .await
+                .unwrap()
+        }
+
+        /// The kind, the state and the quantity of every order of the
+        /// agent, oldest first.
+        async fn told_of_orders(&self) -> Vec<(Kind, State, Decimal)> {
+            let orders = self.orders().await.into_iter();
+            orders
+                .map(|order| (order.kind, order.state, order.quantity))
+                .collect()
+        }
+
+        async fn position(&self) -> Option<trade::Model> {
+            position(self.db(), self.agent.id).await.unwrap()
+        }
+
+        /// The one trade of the agent.
+        async fn trade(&self) -> trade::Model {
+            let mut trades = trade::Entity::find()
+                .filter(trade::Column::AgentId.eq(self.agent.id))
+                .all(self.db())
+                .await
+                .unwrap();
+            assert_eq!(trades.len(), 1, "{trades:?}");
+            trades.remove(0)
+        }
+
+        /// The notifications so far, oldest first.
+        async fn notified(&self) -> Vec<(notification::Event, String)> {
+            notification::Entity::find()
+                .order_by_asc(notification::Column::Id)
+                .all(self.db())
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|told| (told.event, told.message))
+                .collect()
+        }
+
+        async fn events(&self) -> Vec<notification::Event> {
+            let notified = self.notified().await.into_iter();
+            notified.map(|(event, _)| event).collect()
+        }
+
+        async fn agent_state(&self) -> agent::State {
+            let agent = agent::Entity::find_by_id(self.agent.id)
+                .one(self.db())
+                .await;
+            agent.unwrap().unwrap().state
+        }
+
+        /// The audit events named `action`.
+        async fn audited(&self, action: &str) -> Vec<audit_event::Model> {
+            audit_event::Entity::find()
+                .filter(audit_event::Column::Action.eq(action))
+                .order_by_asc(audit_event::Column::Id)
+                .all(self.db())
+                .await
+                .unwrap()
+        }
+
+        /// How often the exchange was called for `call` with keys.
+        fn called(&self, call: &str) -> usize {
+            let calls = self.fakes.exchange.calls();
+            calls.iter().filter(|made| made.starts_with(call)).count()
+        }
+
+        /// The orders that rest on the exchange, as kind, trigger or limit,
+        /// and quantity.
+        fn resting(&self) -> Vec<(Kind, Option<Decimal>, Decimal)> {
+            let resting = self.fakes.exchange.resting().into_iter();
+            resting
+                .map(|held| (held.kind, held.price, held.quantity))
+                .collect()
+        }
+    }
+
+    /// EXC-011, EXC-004, RSK-004, RSK-007: a Paper position is opened at
+    /// the price less the slippage, protected at once, and closed by the
+    /// first 1-minute candle that reaches its stop-loss, also one that
+    /// closed while nobody looked. Nothing that takes a key is called.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_paper_position_is_opened_and_closed_by_the_candles() {
+        let _turn = testing::TURN.lock().await;
+        let floor = floor(MarketType::Spot, agent::Mode::Paper).await;
+        let exchange = &floor.fakes.exchange;
+        let start = floor.start;
+        let long = open(Direction::Long, None, ("49000", "52000"), "0.02");
+
+        // RSK-007: 0.5% of the decision price of 50001.5 is 250.0075.
+        exchange.price_is(decimal("50252"));
+        assert_eq!(floor.carry_out(&long, start).await, Outcome::PriceMoved);
+        assert!(floor.orders().await.is_empty());
+        exchange.price_is(decimal("50001.5"));
+
+        let opened = start + seconds(62);
+        assert_eq!(floor.carry_out(&long, opened).await, Outcome::Done);
+        let quantity = decimal("0.02");
+        assert_eq!(
+            floor.told_of_orders().await,
+            [
+                (Kind::Market, State::Filled, quantity),
+                (Kind::StopLoss, State::New, quantity),
+                (Kind::TakeProfit, State::New, quantity),
+            ]
+        );
+        let position = floor.position().await.unwrap();
+        assert_eq!(position.mode, agent::Mode::Paper);
+        assert_eq!(position.direction, Direction::Long);
+        // The price, worse by 0.05%.
+        assert_eq!(position.entry_price, decimal("50026.50075"));
+        assert_eq!(position.opened_at, opened);
+        // The taker fee of 0.1% of 0.02 × 50026.50075, in the quote asset.
+        assert_eq!(position.fees, decimal("1.000530015"));
+        let orders = floor.orders().await;
+        assert_eq!(orders[1].stop_price, Some(decimal("49000")));
+        assert_eq!(orders[2].stop_price, Some(decimal("52000")));
+        assert!(orders.iter().all(|order| order.exchange_order_id.is_none()));
+        // They are checked from the next minute.
+        let next_minute = start + seconds(120);
+        assert_eq!(orders[1].followed_until, Some(next_minute));
+
+        // The candle of the minute in which the position was opened fell
+        // through the stop-loss before it rested. Then a quiet minute, then
+        // a wick to the stop-loss, then a rise to the take-profit.
+        let at = |minutes: i64| start + TimeDelta::minutes(minutes);
+        floor.minutes(vec![
+            minute(at(1), ["50000", "50100", "48000", "50050"]),
+            minute(at(2), ["50050", "50100", "49500", "49600"]),
+            minute(at(3), ["49600", "49700", "48900", "49100"]),
+            minute(at(4), ["49100", "52500", "49100", "52400"]),
+        ]);
+        // The service looks five minutes later: it missed them all.
+        floor.follow(at(6) + seconds(30)).await;
+
+        let closed = floor.trade().await;
+        assert_eq!(closed.exit_reason, Some(ExitReason::StopLoss));
+        // The trigger of 49000, worse by 0.05%.
+        assert_eq!(closed.exit_price, Some(decimal("48975.5")));
+        // When its candle closed.
+        assert_eq!(closed.closed_at, Some(at(4)));
+        // (48975.5 - 50026.50075) × 0.02.
+        assert_eq!(closed.result, Some(decimal("-21.020015")));
+        // The fee of the entry, and 0.1% of 0.02 × 48975.5.
+        assert_eq!(closed.fees, decimal("1.980040015"));
+        assert_eq!(
+            floor.told_of_orders().await,
+            [
+                (Kind::Market, State::Filled, quantity),
+                (Kind::StopLoss, State::Filled, quantity),
+                (Kind::TakeProfit, State::Canceled, quantity),
+            ]
+        );
+        let orders = floor.orders().await;
+        assert!(orders[2].cancel_requested_at.is_some());
+        assert!(!orders[2].external);
+
+        // NTF-001.
+        let notified = floor.notified().await;
+        assert_eq!(notified.len(), 2, "{notified:?}");
+        assert_eq!(
+            notified[0],
+            (
+                notification::Event::PositionOpened,
+                "Scalper opened a long position on BTCUSDT: 0.02 at 50026.50075.".to_owned()
+            )
+        );
+        assert_eq!(
+            notified[1],
+            (
+                notification::Event::PositionClosed,
+                "Scalper closed its long position on BTCUSDT at 48975.5: -21.020015 USDT before \
+                 fees and funding. Stop-loss."
+                    .to_owned()
+            )
+        );
+        assert_eq!(floor.agent_state().await, agent::State::Running);
+
+        // EXC-011: no order reached the exchange, and no key was opened.
+        assert!(exchange.orders().is_empty());
+        assert!(exchange.calls().is_empty());
+        assert!(exchange.asked_with().is_empty());
+        // Nothing is left to follow.
+        let reads = exchange.market_reads().len();
+        floor.follow(at(9)).await;
+        assert_eq!(exchange.market_reads().len(), reads);
+    }
+
+    /// EXC-011, EXC-004: a Paper limit entry rests until a candle reaches
+    /// its price, and is then protected from the candle after. A candle
+    /// that reaches both the stop-loss and the take-profit fills the
+    /// stop-loss. A short position on Futures receives the funding of a
+    /// rate above zero.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_paper_limit_entry_is_filled_at_its_price() {
+        let _turn = testing::TURN.lock().await;
+        let floor = floor(MarketType::Futures, agent::Mode::Paper).await;
+        let exchange = &floor.fakes.exchange;
+        let start = floor.start;
+        let at = |minutes: i64| start + TimeDelta::minutes(minutes);
+        let short = open(Direction::Short, Some("50500"), ("51000", "49000"), "0.02");
+
+        assert_eq!(
+            floor.carry_out(&short, start + seconds(2)).await,
+            Outcome::Done
+        );
+        let quantity = decimal("0.02");
+        assert_eq!(
+            floor.told_of_orders().await,
+            [(Kind::Limit, State::New, quantity)]
+        );
+        assert_eq!(floor.position().await, None);
+        let entry = floor.orders().await.remove(0);
+        assert_eq!(
+            (entry.side, entry.price),
+            (Side::Sell, Some(decimal("50500")))
+        );
+        assert_eq!(entry.followed_until, Some(at(1)));
+
+        // Not reached, then reached.
+        floor.minutes(vec![
+            minute(at(1), ["50000", "50499.9", "49900", "50400"]),
+            minute(at(2), ["50400", "50600", "50300", "50550"]),
+        ]);
+        floor.follow(at(3) + seconds(5)).await;
+        let position = floor.position().await.unwrap();
+        assert_eq!(position.direction, Direction::Short);
+        assert_eq!(position.entry_price, decimal("50500"));
+        assert_eq!(position.opened_at, at(3));
+        // The maker fee of 0.02% of 0.02 × 50500.
+        assert_eq!(position.fees, decimal("0.202"));
+        assert_eq!(
+            floor.told_of_orders().await,
+            [
+                (Kind::Limit, State::Filled, quantity),
+                (Kind::StopLoss, State::New, quantity),
+                (Kind::TakeProfit, State::New, quantity),
+            ]
+        );
+        let orders = floor.orders().await;
+        assert!(orders[1..].iter().all(|order| order.side == Side::Buy));
+        assert!(orders[1..].iter().all(|order| order.reduce_only));
+        assert_eq!(orders[1].followed_until, Some(at(3)));
+
+        // One candle reaches both: the stop-loss is filled, at its trigger
+        // of 51000, worse by 0.05%.
+        exchange.fundings(vec![
+            // Before the position was opened: not its funding.
+            FundingEvent {
+                at: at(2),
+                rate: decimal("0.0005"),
+                mark_price: decimal("50000"),
+            },
+            FundingEvent {
+                at: at(3) + seconds(30),
+                rate: decimal("0.0001"),
+                mark_price: decimal("50000"),
+            },
+        ]);
+        floor.minutes(vec![minute(at(3), ["50550", "51100", "48900", "50000"])]);
+        floor.follow(at(4) + seconds(5)).await;
+        let closed = floor.trade().await;
+        assert_eq!(closed.exit_reason, Some(ExitReason::StopLoss));
+        assert_eq!(closed.exit_price, Some(decimal("51025.5")));
+        // (50500 - 51025.5) × 0.02.
+        assert_eq!(closed.result, Some(decimal("-10.51")));
+        // 0.202, and the taker fee of 0.05% of 0.02 × 51025.5.
+        assert_eq!(closed.fees, decimal("0.712255"));
+        // A short position receives 0.0001 × 50000 × 0.02.
+        assert_eq!(closed.funding, decimal("-0.1"));
+        assert_eq!(
+            floor.told_of_orders().await,
+            [
+                (Kind::Limit, State::Filled, quantity),
+                (Kind::StopLoss, State::Filled, quantity),
+                (Kind::TakeProfit, State::Canceled, quantity),
+            ]
+        );
+        assert!(exchange.calls().is_empty());
+
+        // A limit entry belongs to its candle: the next cycle cancels one
+        // that still rests.
+        let again = start + TimeDelta::hours(1);
+        assert_eq!(floor.carry_out(&short, again).await, Outcome::Done);
+        let later = again + TimeDelta::hours(1);
+        before_cycle(&floor.state, &floor.agent, &floor.listing, later)
+            .await
+            .unwrap();
+        let entry = floor.orders().await.pop().unwrap();
+        assert_eq!((entry.kind, entry.state), (Kind::Limit, State::Canceled));
+        assert!(entry.cancel_requested_at.is_some());
+        assert_eq!(floor.position().await, None);
+    }
+
+    /// EXC-002, EXC-004, EXC-006, EXC-010, RSK-004: a Live position on
+    /// Futures is opened with the key of its owner, after isolated margin
+    /// and the leverage are set, and protected by two orders that can only
+    /// reduce it. Its fills, fees and funding are those of the exchange.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_live_position_on_futures_is_opened_protected_and_followed() {
+        let _turn = testing::TURN.lock().await;
+        let floor = floor(MarketType::Futures, agent::Mode::Live).await;
+        let exchange = &floor.fakes.exchange;
+        let start = floor.start;
+        let long = open(Direction::Long, None, ("49000", "52000"), "0.02");
+
+        // Storing the key asked for the position mode.
+        let stored = exchange.calls().len();
+        assert_eq!(floor.carry_out(&long, start).await, Outcome::Done);
+        // EXC-006: the mode is read, and the margin and leverage are set,
+        // before the entry is sent.
+        assert_eq!(exchange.prepared(), [("BTCUSDT".to_owned(), 5)]);
+        let calls = exchange.calls()[stored..].to_vec();
+        let index = |call: &str| calls.iter().position(|made| made.starts_with(call));
+        assert!(
+            index("one_way_mode") < index("prepare_futures"),
+            "{calls:?}"
+        );
+        assert!(index("prepare_futures") < index("place"), "{calls:?}");
+        assert!(index("place") < index("protect"), "{calls:?}");
+        // REL-001: and the account was read before all of it.
+        assert!(index("holding") < index("one_way_mode"), "{calls:?}");
+
+        let quantity = decimal("0.02");
+        assert_eq!(
+            floor.told_of_orders().await,
+            [
+                (Kind::Market, State::Filled, quantity),
+                (Kind::StopLoss, State::New, quantity),
+                (Kind::TakeProfit, State::New, quantity),
+            ]
+        );
+        let orders = floor.orders().await;
+        // EXC-005: each under an identifier of its own, which the exchange
+        // holds it by.
+        for order in &orders {
+            assert!(order.client_order_id.starts_with("ecn-"), "{order:?}");
+            assert_eq!(order.client_order_id.len(), 36);
+            let held = exchange.held(&order.client_order_id);
+            assert_eq!(order.exchange_order_id, Some(held.state.exchange_order_id));
+            assert_eq!(order.mode, agent::Mode::Live);
+        }
+        // EXC-004: the exits can only reduce the position.
+        assert!(!exchange.held(&orders[0].client_order_id).reduce_only);
+        assert!(orders[1..].iter().all(|order| order.reduce_only));
+        assert_eq!(
+            floor.resting(),
+            [
+                (Kind::StopLoss, Some(decimal("49000")), quantity),
+                (Kind::TakeProfit, Some(decimal("52000")), quantity),
+            ]
+        );
+        let position = floor.position().await.unwrap();
+        assert_eq!(position.mode, agent::Mode::Live);
+        assert_eq!(position.entry_price, decimal("50001.5"));
+        assert_eq!(position.quantity, quantity);
+        assert_eq!(position.opened_at, start);
+        // EXC-010: the fee of the fill, 0.05% of 0.02 × 50001.5.
+        assert_eq!(position.fees, decimal("0.500015"));
+        assert_eq!(
+            exchange.held_quantity(MarketType::Futures, "BTCUSDT"),
+            quantity
+        );
+
+        // EXC-007: at the interval the exchange's own figures are read.
+        exchange.holds(
+            MarketType::Futures,
+            "BTCUSDT",
+            Holding {
+                quantity,
+                margin: Some(decimal("200.5")),
+                liquidation_price: Some(decimal("40123.4")),
+            },
+        );
+        exchange.funding_paid_is(decimal("0.03"));
+        floor.reconcile(start + seconds(30)).await;
+        let position = floor.position().await.unwrap();
+        assert_eq!(position.margin, Some(decimal("200.5")));
+        assert_eq!(position.liquidation_price, Some(decimal("40123.4")));
+        assert_eq!(position.funding, decimal("0.03"));
+        assert!(floor.notified().await.len() == 1);
+
+        // The stop-loss is filled on the exchange, and the next pass sees
+        // it: the trade is closed and the take-profit is cancelled.
+        let filled = start + seconds(60);
+        exchange.fill(&orders[1].client_order_id, decimal("48990"), filled);
+        exchange.funding_paid_is(decimal("0.07"));
+        floor.follow(start + seconds(65)).await;
+        let closed = floor.trade().await;
+        assert_eq!(closed.exit_reason, Some(ExitReason::StopLoss));
+        assert_eq!(closed.exit_price, Some(decimal("48990")));
+        assert_eq!(closed.closed_at, Some(filled));
+        // (48990 - 50001.5) × 0.02.
+        assert_eq!(closed.result, Some(decimal("-20.23")));
+        // 0.500015, and 0.05% of 0.02 × 48990.
+        assert_eq!(closed.fees, decimal("0.989915"));
+        // EXC-010: the funding to the end.
+        assert_eq!(closed.funding, decimal("0.07"));
+        assert!(floor.resting().is_empty());
+        assert_eq!(
+            floor.told_of_orders().await,
+            [
+                (Kind::Market, State::Filled, quantity),
+                (Kind::StopLoss, State::Filled, quantity),
+                (Kind::TakeProfit, State::Canceled, quantity),
+            ]
+        );
+        assert_eq!(
+            floor.events().await,
+            [
+                notification::Event::PositionOpened,
+                notification::Event::PositionClosed
+            ]
+        );
+
+        // Nothing differs, so the agent runs on.
+        floor.reconcile(start + seconds(300)).await;
+        assert_eq!(floor.agent_state().await, agent::State::Running);
+        assert!(floor.audited("reconciliation_difference").await.is_empty());
+        // EXC-002: every call was made with the key of the agent's owner.
+        let asked = exchange.asked_with();
+        assert!(asked.len() > 10);
+        assert!(asked.iter().all(|keys| *keys == asked[0]), "another key");
+    }
+
+    /// EXC-005, REL-003: an order whose answer is lost is asked for by its
+    /// identifier, and is not placed twice. A limit order that never
+    /// arrived is sent once more. A market order is not: it is recorded as
+    /// never arrived once the exchange still knows none.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_lost_answer_places_no_second_order() {
+        let _turn = testing::TURN.lock().await;
+        let floor = floor(MarketType::Spot, agent::Mode::Live).await;
+        let exchange = &floor.fakes.exchange;
+        let start = floor.start;
+        let lost = || ExchangeError::Timeout;
+        let quantity = decimal("0.02");
+        let market = open(Direction::Long, None, ("49000", "52000"), "0.02");
+
+        // The order never arrived.
+        exchange.fail("place", lost());
+        assert_eq!(floor.carry_out(&market, start).await, Outcome::Done);
+        assert_eq!(floor.called("place"), 1);
+        assert!(exchange.orders().is_empty());
+        assert_eq!(
+            floor.told_of_orders().await,
+            [(Kind::Market, State::Pending, quantity)]
+        );
+        assert_eq!(floor.position().await, None);
+        // It is asked after, and nothing else is opened meanwhile.
+        floor.follow(start + seconds(10)).await;
+        let asked = floor.called("order");
+        assert!(asked >= 2, "{asked}");
+        assert_eq!(
+            floor.told_of_orders().await,
+            [(Kind::Market, State::Pending, quantity)]
+        );
+        assert_eq!(
+            floor.carry_out(&market, start + seconds(11)).await,
+            Outcome::Unavailable
+        );
+        // After half a minute it never arrived.
+        floor.follow(start + seconds(31)).await;
+        assert_eq!(
+            floor.told_of_orders().await,
+            [(Kind::Market, State::Rejected, quantity)]
+        );
+        assert_eq!(floor.called("place"), 1);
+        assert_eq!(floor.position().await, None);
+
+        // The order arrived, and its answer was lost: it is found by its
+        // identifier, and is the one order.
+        exchange.lose_answer("place", lost());
+        let second = start + seconds(40);
+        assert_eq!(floor.carry_out(&market, second).await, Outcome::Done);
+        assert_eq!(floor.called("place"), 2);
+        let entries = || {
+            let orders = exchange.orders().into_iter();
+            orders.filter(|held| !held.kind.protects()).count()
+        };
+        assert_eq!(entries(), 1);
+        let position = floor.position().await.unwrap();
+        assert_eq!(position.quantity, quantity);
+        assert_eq!(
+            exchange.held_quantity(MarketType::Spot, "BTCUSDT"),
+            quantity
+        );
+        // EXC-004: on Spot the two protective orders are one list.
+        assert_eq!(
+            floor.resting(),
+            [
+                (Kind::StopLoss, Some(decimal("49000")), quantity),
+                (Kind::TakeProfit, Some(decimal("52000")), quantity),
+            ]
+        );
+
+        // The user closes it (AGT-008): what the position sells is locked
+        // by its protective orders, so they are cancelled first.
+        let closing = close_position(&floor.state, floor.user.id, floor.agent.id, second);
+        assert_eq!(closing.await.unwrap(), Closing::Closed);
+        assert!(floor.resting().is_empty());
+        assert_eq!(
+            exchange.held_quantity(MarketType::Spot, "BTCUSDT"),
+            Decimal::ZERO
+        );
+        assert_eq!(floor.trade().await.exit_reason, Some(ExitReason::User));
+
+        // A limit order that never arrived is sent once more, under the
+        // same identifier.
+        let limit = open(Direction::Long, Some("49900"), ("49000", "52000"), "0.02");
+        let placed = floor.called("place");
+        exchange.fail("place", lost());
+        let third = start + seconds(50);
+        assert_eq!(floor.carry_out(&limit, third).await, Outcome::Done);
+        assert_eq!(floor.called("place"), placed + 2);
+        assert_eq!(
+            floor.resting(),
+            [(Kind::Limit, Some(decimal("49900")), quantity)]
+        );
+        let entry = floor.orders().await.pop().unwrap();
+        assert_eq!((entry.kind, entry.state), (Kind::Limit, State::New));
+        assert_eq!(exchange.resting()[0].client_order_id, entry.client_order_id);
+
+        // One that arrived is not: the exchange holds it already.
+        before_cycle(&floor.state, &floor.agent, &floor.listing, third)
+            .await
+            .unwrap();
+        assert!(floor.resting().is_empty());
+        let placed = floor.called("place");
+        exchange.lose_answer("place", lost());
+        let fourth = start + seconds(60);
+        assert_eq!(floor.carry_out(&limit, fourth).await, Outcome::Done);
+        assert_eq!(floor.called("place"), placed + 1);
+        assert_eq!(floor.resting().len(), 1);
+        let entry = floor.orders().await.pop().unwrap();
+        assert_eq!((entry.kind, entry.state), (Kind::Limit, State::New));
+
+        // EXC-004: what a limit entry fills in part is the position: the
+        // rest is cancelled, and what is held is protected.
+        let part = decimal("0.008");
+        exchange.fill_part(&entry.client_order_id, part, decimal("49900"), fourth);
+        floor.follow(fourth + seconds(5)).await;
+        let position = floor.position().await.unwrap();
+        assert_eq!(
+            (position.quantity, position.entry_price),
+            (part, decimal("49900"))
+        );
+        let entry = floor
+            .orders()
+            .await
+            .into_iter()
+            .find(|order| order.id == entry.id);
+        let entry = entry.unwrap();
+        assert_eq!(
+            (entry.state, entry.filled_quantity),
+            (State::Canceled, part)
+        );
+        assert_eq!(
+            floor.resting(),
+            [
+                (Kind::StopLoss, Some(decimal("49000")), part),
+                (Kind::TakeProfit, Some(decimal("52000")), part),
+            ]
+        );
+    }
+
+    /// REL-003, EXC-005, EXC-007: an order that was recorded and not yet
+    /// answered when the service stopped is asked for by its identifier
+    /// after the restart, and what it came to is acted on. A protective
+    /// order that never arrived is placed again, and one that the exchange
+    /// no longer knows is recorded as cancelled there.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_restart_finds_what_became_of_a_pending_order() {
+        let _turn = testing::TURN.lock().await;
+        let mut floor = floor(MarketType::Futures, agent::Mode::Live).await;
+        let start = floor.start;
+        let quantity = decimal("0.02");
+        let long = open(Direction::Long, None, ("49000", "52000"), "0.02");
+        let unreachable = || ExchangeError::Unavailable("HTTP 503".to_owned());
+
+        // The entry arrives and is filled. Its answer is lost, and the
+        // exchange cannot be asked after it either. Then the service stops.
+        floor
+            .fakes
+            .exchange
+            .lose_answer("place", ExchangeError::Timeout);
+        floor.fakes.exchange.fail("order", unreachable());
+        assert_eq!(floor.carry_out(&long, start).await, Outcome::Done);
+        assert_eq!(
+            floor.told_of_orders().await,
+            [(Kind::Market, State::Pending, quantity)]
+        );
+        assert_eq!(floor.position().await, None);
+        floor.restart();
+
+        // It starts again and finds the order filled: the position is
+        // recorded. Its protective orders do not arrive, and the exchange
+        // knows neither when it is asked: they are placed again, under
+        // identifiers of their own.
+        floor.fakes.exchange.fail("protect", ExchangeError::Timeout);
+        floor.reconcile(start + seconds(5)).await;
+        let position = floor.position().await.unwrap();
+        assert_eq!(position.quantity, quantity);
+        assert_eq!(position.entry_price, decimal("50001.5"));
+        assert_eq!(
+            floor.told_of_orders().await,
+            [
+                (Kind::Market, State::Filled, quantity),
+                (Kind::StopLoss, State::Rejected, quantity),
+                (Kind::TakeProfit, State::Rejected, quantity),
+                (Kind::StopLoss, State::New, quantity),
+                (Kind::TakeProfit, State::New, quantity),
+            ]
+        );
+        // The entry was sent once.
+        assert_eq!(floor.called("place"), 1);
+        assert_eq!(floor.called("protect"), 2);
+        assert_eq!(floor.resting().len(), 2);
+        // Nothing of it is a difference.
+        assert_eq!(floor.agent_state().await, agent::State::Running);
+        assert!(floor.audited("reconciliation_difference").await.is_empty());
+        assert_eq!(floor.events().await, [notification::Event::PositionOpened]);
+
+        // An order that rested and that the exchange no longer knows was
+        // ended there (EXC-008). On Futures the take-profit is placed again
+        // at the next reconciliation.
+        let profit = floor.orders().await.pop().unwrap();
+        floor.fakes.exchange.forget(&profit.client_order_id);
+        floor.follow(start + seconds(15)).await;
+        let gone = floor.orders().await.pop().unwrap();
+        assert_eq!((gone.state, gone.external), (State::Canceled, true));
+        assert_eq!(floor.agent_state().await, agent::State::Paused);
+        let audited = floor.audited("reconciliation_difference").await;
+        assert_eq!(audited.len(), 1);
+        assert_eq!(
+            audited[0].details.as_ref().unwrap()["differences"],
+            json!(["take_profit_cancelled"])
+        );
+        assert_eq!(floor.resting().len(), 1);
+        floor.reconcile(start + seconds(300)).await;
+        assert_eq!(
+            floor.resting(),
+            [
+                (Kind::StopLoss, Some(decimal("49000")), quantity),
+                (Kind::TakeProfit, Some(decimal("52000")), quantity),
+            ]
+        );
+        assert_eq!(floor.audited("reconciliation_difference").await.len(), 1);
+    }
+
+    /// REL-001, EXC-007: after a restart no order of an agent is sent
+    /// before its records are reconciled with the exchange. If they cannot
+    /// be, or the account holds what the agent's orders do not explain,
+    /// nothing is opened.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn no_order_is_sent_before_the_records_are_reconciled() {
+        let _turn = testing::TURN.lock().await;
+        let mut floor = floor(MarketType::Futures, agent::Mode::Live).await;
+        let start = floor.start;
+        let long = open(Direction::Long, None, ("49000", "52000"), "0.02");
+        let unreachable = || ExchangeError::Unavailable("HTTP 503".to_owned());
+
+        // The account cannot be read: nothing is sent.
+        floor.fakes.exchange.fail("holding", unreachable());
+        assert_eq!(floor.carry_out(&long, start).await, Outcome::NotReconciled);
+        assert_eq!(floor.called("holding"), 1);
+        assert_eq!(floor.called("place"), 0);
+        assert!(floor.orders().await.is_empty());
+
+        // It can: the records are reconciled, and then the order is sent.
+        let second = start + seconds(10);
+        assert_eq!(floor.carry_out(&long, second).await, Outcome::Done);
+        assert_eq!(floor.called("holding"), 2);
+        assert_eq!(floor.called("place"), 1);
+        // Reconciled once: the next plan reads the account no more.
+        let close = plan(Action::Close, None, None);
+        let third = start + seconds(20);
+        assert_eq!(floor.carry_out(&close, third).await, Outcome::Done);
+        assert_eq!(floor.called("holding"), 2);
+        assert_eq!(floor.trade().await.exit_reason, Some(ExitReason::Decision));
+        assert!(floor.resting().is_empty());
+        // No position is left to close.
+        assert_eq!(
+            floor.carry_out(&close, third + seconds(1)).await,
+            Outcome::NoPosition
+        );
+
+        // The service starts again. Meanwhile its user opened a position on
+        // the pair on Binance itself.
+        floor.restart();
+        let exchange = &floor.fakes.exchange;
+        let foreign = Holding {
+            quantity: decimal("0.05"),
+            ..nothing()
+        };
+        exchange.holds(MarketType::Futures, "BTCUSDT", foreign);
+        let placed = floor.called("place");
+        let fourth = start + seconds(3600);
+        assert_eq!(floor.carry_out(&long, fourth).await, Outcome::NotReconciled);
+        assert_eq!(floor.called("place"), placed);
+        // EXC-007: its user is told, and the agent is paused.
+        assert_eq!(floor.agent_state().await, agent::State::Paused);
+        let notified = floor.notified().await;
+        let (event, message) = notified.last().unwrap();
+        assert_eq!(*event, notification::Event::ReconciliationDifference);
+        assert_eq!(
+            message,
+            "The records of Scalper differed from Binance, by something that Ecnanib did not do. \
+             The account holds a position of 0.05 on its pair, and the orders of the agent \
+             explain 0. Nothing was changed: bring the position on Binance in line yourself. The \
+             agent is paused until you resume it."
+        );
+        let audited = floor.audited("reconciliation_difference").await;
+        assert_eq!(audited.len(), 1);
+        assert_eq!(
+            audited[0].details.as_ref().unwrap()["differences"],
+            json!(["foreign_position"])
+        );
+        // What cannot be brought in line is found at every reconciliation,
+        // and told once.
+        let told = notified.len();
+        floor.reconcile(fourth + seconds(300)).await;
+        floor.reconcile(fourth + seconds(600)).await;
+        assert_eq!(floor.notified().await.len(), told);
+        // Its user resumes the agent, and the position is still there: the
+        // agent opens nothing, and nothing is told again.
+        set_state(floor.db(), &floor.agent, agent::State::Running).await;
+        assert_eq!(
+            floor.carry_out(&long, fourth + seconds(700)).await,
+            Outcome::NotReconciled
+        );
+        assert_eq!(floor.called("place"), placed);
+        assert_eq!(floor.notified().await.len(), told);
+        assert_eq!(floor.agent_state().await, agent::State::Running);
+        set_state(floor.db(), &floor.agent, agent::State::Paused).await;
+        // Once it is gone, a paused agent is still not one that opens.
+        exchange.holds(MarketType::Futures, "BTCUSDT", nothing());
+        floor.reconcile(fourth + seconds(900)).await;
+        assert_eq!(
+            floor.carry_out(&long, fourth + seconds(901)).await,
+            Outcome::NotRunning
+        );
+        set_state(floor.db(), &floor.agent, agent::State::Running).await;
+        assert_eq!(
+            floor.carry_out(&long, fourth + seconds(902)).await,
+            Outcome::Done
+        );
+    }
+
+    /// RSK-004: a position whose stop-loss cannot be placed is closed once
+    /// `risk.stop_loss_deadline_seconds` have passed since its entry. If it
+    /// cannot be closed either, the agent enters Error and its user is
+    /// told.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_position_without_a_stop_loss_is_closed() {
+        let _turn = testing::TURN.lock().await;
+        let floor = floor(MarketType::Futures, agent::Mode::Live).await;
+        let exchange = &floor.fakes.exchange;
+        let start = floor.start;
+        let long = open(Direction::Long, None, ("49000", "52000"), "0.02");
+        let declined = || ExchangeError::Refused("the order would trigger at once".to_owned());
+        let quantity = decimal("0.02");
+
+        exchange.fail("protect", declined());
+        assert_eq!(floor.carry_out(&long, start).await, Outcome::Done);
+        assert!(floor.position().await.is_some());
+        assert!(floor.resting().is_empty());
+        // Placed again at every pass, until the deadline of ten seconds.
+        exchange.fail("protect", declined());
+        floor.follow(start + seconds(5)).await;
+        assert_eq!(floor.called("protect"), 2);
+        assert!(floor.position().await.is_some());
+        assert_eq!(floor.called("place"), 1);
+
+        // Past the deadline, and the close is declined as well. Then the
+        // stop-loss is tried once more.
+        exchange.fail("protect", declined());
+        exchange.fail("protect", declined());
+        exchange.fail("place", declined());
+        floor.follow(start + seconds(11)).await;
+        assert_eq!(floor.called("protect"), 4);
+        assert_eq!(floor.called("place"), 2);
+        assert!(floor.position().await.is_some());
+        assert_eq!(floor.agent_state().await, agent::State::Error);
+        let notified = floor.notified().await;
+        let (event, message) = notified.last().unwrap();
+        assert_eq!(*event, notification::Event::AgentError);
+        assert_eq!(
+            message,
+            "Scalper is in error: its position has no stop-loss on the exchange, and could not \
+             be closed either. Close it on Binance yourself, then start the agent again."
+        );
+        let audited = floor.audited("agent_error").await;
+        assert_eq!(audited.len(), 1);
+        let details = audited[0].details.as_ref().unwrap();
+        assert_eq!(details["cause"], "unprotected_position");
+        assert_eq!(details["from"], "running");
+        assert_eq!(audited[0].actor_user_id, None);
+
+        // The next pass tries again, and closes the position.
+        exchange.fail("protect", declined());
+        floor.follow(start + seconds(16)).await;
+        assert_eq!(floor.position().await, None);
+        let closed = floor.trade().await;
+        assert_eq!(closed.exit_reason, Some(ExitReason::Safeguard));
+        assert_eq!(
+            exchange.held_quantity(MarketType::Futures, "BTCUSDT"),
+            Decimal::ZERO
+        );
+        let orders = floor.told_of_orders().await;
+        assert_eq!(
+            orders.first(),
+            Some(&(Kind::Market, State::Filled, quantity))
+        );
+        assert_eq!(
+            orders.last(),
+            Some(&(Kind::Market, State::Filled, quantity))
+        );
+        let last = floor.orders().await.pop().unwrap();
+        assert!(last.reduce_only);
+        let notified = floor.notified().await;
+        assert!(
+            notified
+                .last()
+                .unwrap()
+                .1
+                .ends_with("Closed for lack of a stop-loss."),
+            "{notified:?}"
+        );
+        // It runs again only when its user starts it.
+        assert_eq!(floor.agent_state().await, agent::State::Error);
+    }
+
+    /// EXC-007, EXC-008: what its user changes on the exchange itself is
+    /// recorded as external, the records are brought in line, a missing
+    /// stop-loss is placed again, and the agent is paused and its user
+    /// told.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_change_on_the_exchange_is_recorded_as_external() {
+        let _turn = testing::TURN.lock().await;
+        let floor = floor(MarketType::Futures, agent::Mode::Live).await;
+        let exchange = &floor.fakes.exchange;
+        let start = floor.start;
+        let long = open(Direction::Long, None, ("49000", "52000"), "0.02");
+        let quantity = decimal("0.02");
+        assert_eq!(floor.carry_out(&long, start).await, Outcome::Done);
+        let stop = floor.orders().await.remove(1);
+
+        // The stop-loss is cancelled on Binance.
+        exchange.cancel_outside(&stop.client_order_id);
+        floor.follow(start + seconds(5)).await;
+        let orders = floor.orders().await;
+        assert_eq!(
+            (orders[1].state, orders[1].external),
+            (State::Canceled, true)
+        );
+        assert_eq!(orders[1].cancel_requested_at, None);
+        // REL-002: and rests again.
+        assert_eq!(
+            floor.told_of_orders().await[2..],
+            [
+                (Kind::TakeProfit, State::New, quantity),
+                (Kind::StopLoss, State::New, quantity),
+            ]
+        );
+        assert_eq!(floor.resting().len(), 2);
+        assert_eq!(floor.agent_state().await, agent::State::Paused);
+        let notified = floor.notified().await;
+        assert_eq!(
+            notified.last().unwrap(),
+            &(
+                notification::Event::ReconciliationDifference,
+                "The records of Scalper differed from Binance, by something that Ecnanib did \
+                 not do. Its stop-loss order was cancelled on Binance. It is recorded as \
+                 cancelled outside Ecnanib, and is placed again. The agent is paused until you \
+                 resume it."
+                    .to_owned()
+            )
+        );
+        let paused = floor.audited("agent_paused").await;
+        assert_eq!(paused.len(), 1);
+        assert_eq!(
+            paused[0].details.as_ref().unwrap()["cause"],
+            "reconciliation"
+        );
+        // Once.
+        floor.follow(start + seconds(10)).await;
+        assert_eq!(floor.notified().await.len(), notified.len());
+        assert_eq!(floor.audited("reconciliation_difference").await.len(), 1);
+
+        // A part of the position is closed on Binance.
+        set_state(floor.db(), &floor.agent, agent::State::Running).await;
+        let less = Holding {
+            quantity: decimal("0.005"),
+            ..nothing()
+        };
+        exchange.holds(MarketType::Futures, "BTCUSDT", less);
+        floor.reconcile(start + seconds(300)).await;
+        let orders = floor.orders().await;
+        let exit = orders.last().unwrap();
+        assert!(exit.external);
+        assert_eq!(
+            (exit.kind, exit.side, exit.state),
+            (Kind::Market, Side::Sell, State::Filled)
+        );
+        assert_eq!(exit.filled_quantity, decimal("0.015"));
+        assert_eq!(exit.average_price, Some(decimal("50001.5")));
+        assert!(floor.position().await.is_some());
+        assert_eq!(floor.agent_state().await, agent::State::Paused);
+        let (_, message) = floor.notified().await.pop().unwrap();
+        assert!(
+            message.contains("Binance holds 0.015 less of its position than the records said."),
+            "{message}"
+        );
+
+        // The rest of it is closed there as well: the trade is closed, as
+        // external, and what rests of it is cancelled.
+        exchange.holds(MarketType::Futures, "BTCUSDT", nothing());
+        floor.reconcile(start + seconds(600)).await;
+        assert_eq!(floor.position().await, None);
+        let closed = floor.trade().await;
+        assert_eq!(closed.exit_reason, Some(ExitReason::External));
+        assert_eq!(closed.exit_price, Some(decimal("50001.5")));
+        assert!(floor.resting().is_empty());
+        let (_, message) = floor.notified().await.pop().unwrap();
+        assert!(
+            message.contains("Its position is no longer on Binance"),
+            "{message}"
+        );
+        let differences: Vec<_> = floor
+            .audited("reconciliation_difference")
+            .await
+            .into_iter()
+            .map(|event| event.details.unwrap()["differences"].clone())
+            .collect();
+        assert_eq!(
+            differences,
+            [
+                json!(["stop_loss_cancelled"]),
+                json!(["position_reduced"]),
+                json!(["position_closed"]),
+            ]
+        );
+    }
+
+    /// EXC-006: an account in hedge mode gets no Futures entry. The mode is
+    /// read and never changed: the agents on Futures are paused, and their
+    /// user is told what to do.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn an_account_in_hedge_mode_gets_no_entry() {
+        let _turn = testing::TURN.lock().await;
+        let floor = floor(MarketType::Futures, agent::Mode::Live).await;
+        let exchange = &floor.fakes.exchange;
+        let long = open(Direction::Long, None, ("49000", "52000"), "0.02");
+        let stored = async || {
+            let stored = credential::Entity::find()
+                .filter(credential::Column::Service.eq(Service::Binance))
+                .one(floor.db())
+                .await;
+            stored.unwrap().unwrap()
+        };
+        assert_eq!(stored().await.one_way, Some(true));
+
+        exchange.one_way(false);
+        let outcome = floor.carry_out(&long, floor.start).await;
+        let why = "the Futures account is in hedge mode, not in one-way mode";
+        assert_eq!(outcome, Outcome::Refused(why.to_owned()));
+        assert_eq!(floor.called("place"), 0);
+        assert_eq!(floor.called("prepare_futures"), 0);
+        assert!(floor.orders().await.is_empty());
+        assert_eq!(stored().await.one_way, Some(false));
+        assert_eq!(floor.agent_state().await, agent::State::Paused);
+        assert_eq!(
+            floor.notified().await,
+            [(
+                notification::Event::AgentPaused,
+                "Scalper is paused: your Binance Futures account is in hedge mode. Set it to \
+                 one-way mode on Binance, then check the key again."
+                    .to_owned()
+            )]
+        );
+    }
+
+    /// DEC-007, EXC-004: to adjust moves the protective orders. On Futures
+    /// the new one rests before the old one is cancelled, and an order that
+    /// the exchange declines leaves the level as it was.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_protective_orders_are_moved() {
+        let _turn = testing::TURN.lock().await;
+        let floor = floor(MarketType::Futures, agent::Mode::Live).await;
+        let exchange = &floor.fakes.exchange;
+        let start = floor.start;
+        let quantity = decimal("0.02");
+        let long = open(Direction::Long, None, ("49000", "52000"), "0.02");
+        assert_eq!(floor.carry_out(&long, start).await, Outcome::Done);
+
+        // Only the stop-loss moves.
+        let trail = plan(Action::Adjust, Some("49500"), None);
+        let before = exchange.calls().len();
+        assert_eq!(
+            floor.carry_out(&trail, start + seconds(60)).await,
+            Outcome::Done
+        );
+        let position = floor.position().await.unwrap();
+        assert_eq!(
+            (position.stop_loss, position.take_profit),
+            (Some(decimal("49500")), Some(decimal("52000")))
+        );
+        assert_eq!(
+            floor.resting(),
+            [
+                (Kind::TakeProfit, Some(decimal("52000")), quantity),
+                (Kind::StopLoss, Some(decimal("49500")), quantity),
+            ]
+        );
+        let calls = exchange.calls()[before..].to_vec();
+        let index = |call: &str| calls.iter().position(|made| made.starts_with(call));
+        assert!(index("protect") < index("cancel"), "{calls:?}");
+        let orders = floor.orders().await;
+        assert_eq!(
+            (orders[1].kind, orders[1].state),
+            (Kind::StopLoss, State::Canceled)
+        );
+        assert!(orders[1].cancel_requested_at.is_some());
+
+        // Declined: the levels and the orders stay.
+        exchange.fail(
+            "protect",
+            ExchangeError::Refused("the order would trigger at once".to_owned()),
+        );
+        let wider = plan(Action::Adjust, Some("49800"), Some("53000"));
+        let outcome = floor.carry_out(&wider, start + seconds(120)).await;
+        let why = "the exchange did not take the new protective orders";
+        assert_eq!(outcome, Outcome::Refused(why.to_owned()));
+        let position = floor.position().await.unwrap();
+        assert_eq!(
+            (position.stop_loss, position.take_profit),
+            (Some(decimal("49500")), Some(decimal("52000")))
+        );
+        assert_eq!(
+            floor.resting(),
+            [
+                (Kind::TakeProfit, Some(decimal("52000")), quantity),
+                (Kind::StopLoss, Some(decimal("49500")), quantity),
+            ]
+        );
+        // Nothing of it reads as a change that somebody else made.
+        floor.reconcile(start + seconds(300)).await;
+        assert_eq!(floor.agent_state().await, agent::State::Running);
+        assert_eq!(floor.events().await, [notification::Event::PositionOpened]);
+    }
+
+    /// EXC-010: a fee is recorded in the asset that it was charged in, and
+    /// the fees of a trade are their worth in the quote asset. On Spot a
+    /// fee in the asset that was bought is taken from the position, which
+    /// holds what can be sold in whole steps.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_fee_is_recorded_as_it_was_charged() {
+        use crate::db::entity::order_fill;
+
+        let _turn = testing::TURN.lock().await;
+        let floor = floor(MarketType::Spot, agent::Mode::Live).await;
+        let exchange = &floor.fakes.exchange;
+        let start = floor.start;
+        let long = open(Direction::Long, None, ("49000", "52000"), "0.02");
+
+        // 0.1% of what is bought, charged in BTC: 0.00002 of the 0.02.
+        exchange.fees(decimal("0.001"), Some("BTC"));
+        assert_eq!(floor.carry_out(&long, start).await, Outcome::Done);
+        let position = floor.position().await.unwrap();
+        // 0.01998 are held, and 0.019 can be sold in steps of 0.001.
+        assert_eq!(position.quantity, decimal("0.019"));
+        // At the price of the fill: 0.00002 × 50001.5.
+        assert_eq!(position.fees, decimal("1.00003"));
+        let fills = order_fill::Entity::find().all(floor.db()).await.unwrap();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(
+            (fills[0].fee, fills[0].fee_asset.as_str()),
+            (decimal("0.00002"), "BTC")
+        );
+        assert_eq!(fills[0].fee_in_quote, Some(decimal("1.00003")));
+        assert!(fills[0].exchange_trade_id.is_some());
+        assert_eq!(
+            floor.resting(),
+            [
+                (Kind::StopLoss, Some(decimal("49000")), decimal("0.019")),
+                (Kind::TakeProfit, Some(decimal("52000")), decimal("0.019")),
+            ]
+        );
+        // What is left over is the account's, and no difference.
+        floor.reconcile(start + seconds(30)).await;
+        assert_eq!(floor.agent_state().await, agent::State::Running);
+
+        // The close is charged in a third asset, which is valued at its
+        // price now: every pair of the fake costs 50001.5.
+        exchange.fees(decimal("0.001"), Some("BNB"));
+        let close = plan(Action::Close, None, None);
+        assert_eq!(
+            floor.carry_out(&close, start + seconds(60)).await,
+            Outcome::Done
+        );
+        let closed = floor.trade().await;
+        assert_eq!(closed.exit_reason, Some(ExitReason::Decision));
+        assert_eq!(closed.result, Some(Decimal::ZERO));
+        let fills = order_fill::Entity::find()
+            .order_by_asc(order_fill::Column::Id)
+            .all(floor.db())
+            .await
+            .unwrap();
+        // 0.1% of 0.019 × 50001.5, in BNB.
+        assert_eq!(
+            (fills[1].fee, fills[1].fee_asset.as_str()),
+            (decimal("0.9500285"), "BNB")
+        );
+        let worth = decimal("0.9500285") * decimal("50001.5");
+        assert_eq!(fills[1].fee_in_quote, Some(worth));
+        assert_eq!(closed.fees, decimal("1.00003") + worth);
+        // A fill is stored once, however often its order is read.
+        floor.follow(start + seconds(65)).await;
+        floor.reconcile(start + seconds(300)).await;
+        assert_eq!(
+            order_fill::Entity::find().count(floor.db()).await.unwrap(),
+            2
+        );
+    }
+
+    /// EXC-012, NTF-001: while the exchange is down or under maintenance no
+    /// position is opened, and every user with a running agent there is
+    /// told, once when it goes down and once when it is back.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn an_outage_opens_nothing_and_is_told_once() {
+        use crate::decisions::tests::{close, desk};
+
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        let (state, db) = (&desk.state, &desk.state.db);
+        let exchange = &desk.fakes.exchange;
+        desk.agree();
+        let told = async || {
+            let told = notification::Entity::find()
+                .filter(notification::Column::Event.eq(notification::Event::ExchangeOutage))
+                .order_by_asc(notification::Column::Id)
+                .all(db)
+                .await;
+            let told = told.unwrap().into_iter();
+            told.map(|told| told.message).collect::<Vec<_>>()
+        };
+
+        // Two answers are lost: no outage yet.
+        exchange.reachable(false);
+        outage::probe(state, close()).await;
+        outage::probe(state, close()).await;
+        assert!(state.orders.is_open(MarketType::Spot));
+        assert!(told().await.is_empty());
+        outage::probe(state, close()).await;
+        assert!(!state.orders.is_open(MarketType::Spot));
+        assert!(!state.orders.is_open(MarketType::Futures));
+        // The agent runs on Spot: its user is told of Spot, once.
+        outage::probe(state, close()).await;
+        assert_eq!(
+            told().await,
+            [outage::message(MarketType::Spot, outage::Turn::WentDown)]
+        );
+
+        // All four roles agree, and the Risk Guard opens nothing.
+        desk.run(close(), TimeDelta::seconds(2)).await;
+        let decided = desk.decisions().await.remove(0);
+        let reason = &decided.final_decision.as_ref().unwrap()["reason"];
+        assert_eq!(reason, "risk_guard");
+        let guard = decided.risk_guard.as_ref().unwrap();
+        assert_eq!(guard["refusals"].as_array().unwrap().len(), 1, "{guard}");
+        assert_eq!(guard["refusals"][0]["rule"], "exchange");
+        assert_eq!(order::Entity::find().count(db).await.unwrap(), 0);
+
+        // It is back with the first answer.
+        exchange.reachable(true);
+        outage::probe(state, close()).await;
+        assert!(state.orders.is_open(MarketType::Spot));
+        assert_eq!(told().await.len(), 2);
+        assert_eq!(
+            told().await[1],
+            outage::message(MarketType::Spot, outage::Turn::CameBack)
+        );
+        // A maintenance that Binance announces closes the market at once.
+        exchange.open_is(MarketType::Spot, false);
+        outage::probe(state, close()).await;
+        assert!(!state.orders.is_open(MarketType::Spot));
+        assert!(state.orders.is_open(MarketType::Futures));
+        assert_eq!(told().await.len(), 3);
+        exchange.open_is(MarketType::Spot, true);
+        outage::probe(state, close()).await;
+
+        // And the next cycle opens.
+        let next = close() + TimeDelta::hours(1);
+        desk.candle(next);
+        desk.run(next, TimeDelta::seconds(2)).await;
+        let decided = desk.decisions().await.remove(1);
+        assert_eq!(
+            decided.final_decision.as_ref().unwrap()["reason"],
+            "approved"
+        );
+        assert_eq!(trade::Entity::find().count(db).await.unwrap(), 1);
+    }
+
+    /// AGT-008, ACC-004: a user closes the position of their own agent at
+    /// once, in whatever state the agent is, and it stays in that state.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_user_closes_the_position_of_their_agent() {
+        let _turn = testing::TURN.lock().await;
+        let floor = floor(MarketType::Spot, agent::Mode::Paper).await;
+        let start = floor.start;
+        let (user, agent) = (floor.user.id, floor.agent.id);
+        let close = async |user: i64, now: DateTime<Utc>| {
+            close_position(&floor.state, user, agent, now).await
+        };
+
+        assert_eq!(close(user, start).await.unwrap(), Closing::NoPosition);
+        let long = open(Direction::Long, None, ("49000", "52000"), "0.02");
+        assert_eq!(floor.carry_out(&long, start).await, Outcome::Done);
+        set_state(floor.db(), &floor.agent, agent::State::Stopped).await;
+
+        // Another user's agent is no agent.
+        let other = testing::account(floor.db(), "bob", start).await;
+        let refused = close(other.id, start + seconds(30)).await;
+        assert!(
+            matches!(
+                refused,
+                Err(Error::Agent(agents::Error::Refused(
+                    agents::Refusal::NoAgent
+                )))
+            ),
+            "{refused:?}"
+        );
+        assert!(floor.position().await.is_some());
+
+        assert_eq!(
+            close(user, start + seconds(60)).await.unwrap(),
+            Closing::Closed
+        );
+        let closed = floor.trade().await;
+        assert_eq!(closed.exit_reason, Some(ExitReason::User));
+        // The price, worse by 0.05%.
+        assert_eq!(closed.exit_price, Some(decimal("49976.49925")));
+        assert_eq!(closed.closed_at, Some(start + seconds(60)));
+        let quantity = decimal("0.02");
+        assert_eq!(
+            floor.told_of_orders().await,
+            [
+                (Kind::Market, State::Filled, quantity),
+                (Kind::StopLoss, State::Canceled, quantity),
+                (Kind::TakeProfit, State::Canceled, quantity),
+                (Kind::Market, State::Filled, quantity),
+            ]
+        );
+        assert_eq!(floor.agent_state().await, agent::State::Stopped);
+        let audited = floor.audited("position_close_requested").await;
+        let outcomes: Vec<_> = audited
+            .iter()
+            .map(|event| {
+                (
+                    event.actor_user_id,
+                    event.details.as_ref().unwrap()["outcome"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                (Some(user), json!("no_position")),
+                (Some(user), json!("closed"))
+            ]
+        );
+        let (_, message) = floor.notified().await.pop().unwrap();
+        assert!(message.ends_with("Closed by you."), "{message}");
+    }
+}

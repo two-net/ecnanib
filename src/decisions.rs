@@ -40,17 +40,24 @@
 //! | completed | hold | `rejected`: the Risk Reviewer rejected the proposal |
 //! | completed | hold | `levels`: a stop-loss or take-profit on the wrong side |
 //! | completed | hold | `risk_guard`: the Risk Guard did not pass the plan |
-//! | completed | as proposed | `approved`: all three gates passed |
+//! | completed | as proposed | `approved`: all three gates passed, and the orders are with the exchange |
+//! | completed | hold | `price_moved`: the price left the decision price too far for a market entry (RSK-007) |
+//! | completed | hold | `exchange_unavailable`: the exchange could not be asked to take the order |
+//! | completed | hold | `order_refused`: the exchange declined the order |
+//! | completed | hold | `not_reconciled`: the records were not reconciled with the exchange (REL-001) |
+//! | completed | hold | `not_running`: the agent was paused or stopped while the cycle ran |
 //! | failed | hold | `call_failed`: a role gave no usable answer |
 //! | failed | hold | `cannot_decide`: a role without a usable model, prompt or key |
 //! | failed | hold | `no_snapshot`: the exchange could not be read |
 //! | failed | hold | `deadline`, `shutdown`, `restart`, `internal` |
 //! | skipped | none | `previous_running` |
 //!
-//! No order is sent here. The Risk Guard of `risk` passes no plan to open
-//! or adjust without the exchange's trading rules, and issue #14 reads
-//! those and turns an approved plan into orders. Until then a cycle ends
-//! as `approved` only to close a position.
+//! A plan is formed to the trading rules of the pair, which are read with
+//! the market data (EXC-003). No order is sent here: a plan that passed the
+//! three gates is handed to `orders`, which carries it out in Paper or in
+//! Live mode and says what came of it. Before a cycle decides, `orders`
+//! brings the position in line with the exchange, so that the snapshot
+//! shows it as it is.
 //!
 //! A cycle is given the time it starts at, so that a test decides it. What
 //! passes after that is measured.
@@ -83,8 +90,9 @@ use crate::{
         snapshot as snapshot_row,
         trade::{self, Direction},
     },
-    exchange::MarketType,
+    exchange::{MarketType, TradingRules},
     logging,
+    orders::{self, forming},
     prompts::{
         self,
         output::{self, Answer, name},
@@ -121,6 +129,13 @@ pub enum Reason {
     Levels,
     RiskGuard,
     Approved,
+    /// RSK-007.
+    PriceMoved,
+    ExchangeUnavailable,
+    OrderRefused,
+    /// REL-001.
+    NotReconciled,
+    NotRunning,
     CallFailed,
     CannotDecide,
     NoSnapshot,
@@ -132,13 +147,18 @@ pub enum Reason {
 }
 
 impl Reason {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 19] = [
         Self::ProposedHold,
         Self::DoesNotApply,
         Self::Rejected,
         Self::Levels,
         Self::RiskGuard,
         Self::Approved,
+        Self::PriceMoved,
+        Self::ExchangeUnavailable,
+        Self::OrderRefused,
+        Self::NotReconciled,
+        Self::NotRunning,
         Self::CallFailed,
         Self::CannotDecide,
         Self::NoSnapshot,
@@ -158,6 +178,11 @@ impl Reason {
             Self::Levels => "levels",
             Self::RiskGuard => "risk_guard",
             Self::Approved => "approved",
+            Self::PriceMoved => "price_moved",
+            Self::ExchangeUnavailable => "exchange_unavailable",
+            Self::OrderRefused => "order_refused",
+            Self::NotReconciled => "not_reconciled",
+            Self::NotRunning => "not_running",
             Self::CallFailed => "call_failed",
             Self::CannotDecide => "cannot_decide",
             Self::NoSnapshot => "no_snapshot",
@@ -352,6 +377,36 @@ impl Ending {
         self
     }
 
+    /// The same ending, of a plan that passed the three gates and was not
+    /// carried out, for `reason`: the cycle holds. What was planned, and
+    /// what the Risk Guard said of it, stays on record.
+    fn not_carried_out(mut self, reason: Reason) -> Self {
+        self.action = Some(Action::Hold);
+        self.reason = reason;
+        self
+    }
+
+    /// What became of the plan of this ending at the exchange (DEC-009).
+    fn after(self, outcome: orders::Outcome) -> Self {
+        use orders::Outcome;
+        match outcome {
+            Outcome::Done => self,
+            Outcome::PriceMoved => self.not_carried_out(Reason::PriceMoved),
+            Outcome::Unavailable => self.not_carried_out(Reason::ExchangeUnavailable),
+            Outcome::Refused(why) => self
+                .not_carried_out(Reason::OrderRefused)
+                .with("refusal", why),
+            Outcome::NotReconciled => self.not_carried_out(Reason::NotReconciled),
+            Outcome::NotRunning => self.not_carried_out(Reason::NotRunning),
+            Outcome::PositionOpen => self
+                .not_carried_out(Reason::DoesNotApply)
+                .with("problem", Unfit::PositionOpen.slug()),
+            Outcome::NoPosition => self
+                .not_carried_out(Reason::DoesNotApply)
+                .with("problem", Unfit::NoPosition.slug()),
+        }
+    }
+
     /// The final decision in full, as the record holds it.
     pub fn to_json(&self) -> Value {
         let mut decision = self.detail.clone();
@@ -398,6 +453,30 @@ pub fn why(final_decision: &Value) -> String {
         Reason::Approved => format!(
             "The Strategist proposed to {proposed}, the Risk Reviewer approved it and the Risk \
              Guard passed it."
+        ),
+        Reason::PriceMoved => format!(
+            "The Strategist proposed to {proposed} and all three gates passed it, but the price \
+             had moved too far from the price at the decision by the time the order was to be \
+             sent. Nothing was opened."
+        ),
+        Reason::ExchangeUnavailable => format!(
+            "The Strategist proposed to {proposed} and all three gates passed it, but the \
+             exchange could not be asked to take the order."
+        ),
+        Reason::OrderRefused => {
+            let refusal = word("refusal").unwrap_or("it gave no reason");
+            format!(
+                "The Strategist proposed to {proposed} and all three gates passed it, but the \
+                 exchange declined the order: {refusal}."
+            )
+        }
+        Reason::NotReconciled => format!(
+            "The Strategist proposed to {proposed} and all three gates passed it, but the \
+             records of the agent were not in line with the exchange, so nothing was opened."
+        ),
+        Reason::NotRunning => format!(
+            "The Strategist proposed to {proposed} and all three gates passed it, but the agent \
+             was paused or stopped while the cycle ran, so nothing was opened."
         ),
         Reason::CallFailed => {
             let failure = word("failure")
@@ -878,6 +957,15 @@ impl Cycle {
             Err(ending) => return Ok(ending.clone()),
         };
 
+        // The position as the exchange holds it now. If it cannot be asked,
+        // the cycle decides on what the records say, and no position is
+        // opened unless the exchange answers then.
+        let now = self.limits.clock.now();
+        let followed = orders::before_cycle(&self.state, &self.agent, &market.listing, now);
+        if let Err(error) = followed.await {
+            tracing::warn!(%error, "the orders could not be followed before the cycle");
+        }
+
         // DEC-002: the snapshot is assembled and stored before anyone is
         // asked.
         let holdings = Holdings::read(db, &self.agent).await?;
@@ -921,7 +1009,8 @@ impl Cycle {
         };
         // DEC-003: what the proposal comes to is computed here.
         let position = holdings.position.as_ref();
-        let planned = plan_of(&self.agent, &proposal, position, market.price);
+        let rules = &market.listing.rules;
+        let planned = plan_of(&self.agent, &proposal, position, market.price, rules);
         data[Role::Strategist.slug()] = proposal.to_json();
         data["computed"] = computed(&planned);
 
@@ -951,12 +1040,37 @@ impl Cycle {
             price: market.price,
             standing: Standing::read(db, &self.agent, now).await?,
             halted: risk::halt::current(db).await?.is_some(),
-            // Issue #14 reads the exchange's trading rules (EXC-003). Until
-            // then there are none, and the guard passes no order.
-            rules: None,
+            // EXC-012: the market is up and the exchange trades the pair.
+            exchange_open: market.listing.trading
+                && self.state.orders.is_open(self.agent.market_type),
+            // EXC-003: the rules that the plan was formed to.
+            rules: Some(rules),
         };
         let guard = |plan: &Plan| risk::guard(&facts, plan);
-        Ok(settle(&self.agent, &proposal, &review, planned, guard))
+        let ending = settle(&self.agent, &proposal, &review, planned, guard);
+        // DEC-009: what passed the three gates is carried out, and nothing
+        // else is. An order that is being sent is not broken off by the
+        // deadline: it is recorded before it is sent, and followed
+        // (REL-003).
+        let Some(plan) = ending
+            .plan
+            .as_ref()
+            .filter(|_| ending.reason == Reason::Approved)
+        else {
+            return Ok(ending);
+        };
+        let (listing, decision, now) = (&market.listing, self.decision.id, self.limits.clock.now());
+        let carried_out = orders::carry_out(
+            &self.state,
+            &self.agent,
+            listing,
+            decision,
+            plan,
+            market.price,
+            now,
+        );
+        let outcome = carried_out.await;
+        Ok(ending.after(outcome))
     }
 
     /// The four roles of the agent, in the order they are consulted, each
@@ -1283,16 +1397,36 @@ fn cost_of(prices: &catalog::Prices, tokens: &[(&'static str, i64)]) -> Option<D
 /// its levels and, for a position that is opened, its size.
 ///
 /// `position` is the agent's open position and `price` the current price,
-/// which a market entry is sized at.
+/// which a market entry is sized at. `rules` are the exchange's for the
+/// pair: every price and the quantity of the plan are formed to them
+/// (EXC-003), each to the side that risks no more than was proposed, as
+/// [`forming`] tells.
 pub fn plan_of(
     agent: &agent::Model,
     proposal: &Answer,
     position: Option<&trade::Model>,
     price: Decimal,
+    rules: &TradingRules,
 ) -> Result<Option<Plan>, Unfit> {
     let action = proposal.action().unwrap_or(Action::Hold);
-    let stop_loss = proposal.price(name::STOP_LOSS);
-    let take_profit = proposal.price(name::TAKE_PROFIT);
+    let of_position = match action {
+        Action::OpenLong => Some(Direction::Long),
+        Action::OpenShort => Some(Direction::Short),
+        _ => position.map(|position| position.direction),
+    };
+    let step = rules.price_step;
+    let stop_loss = proposal
+        .price(name::STOP_LOSS)
+        .map(|price| match of_position {
+            Some(direction) => forming::stop_loss(direction, price, step),
+            None => price,
+        });
+    let take_profit = proposal
+        .price(name::TAKE_PROFIT)
+        .map(|price| match of_position {
+            Some(direction) => forming::take_profit(direction, price, step),
+            None => price,
+        });
     let direction = match action {
         Action::Hold => return Ok(None),
         Action::OpenLong => Direction::Long,
@@ -1326,7 +1460,10 @@ pub fn plan_of(
         return Err(Unfit::PositionOpen);
     }
     let at_limit = proposal.enters_at_limit().unwrap_or(false);
-    let limit = proposal.price(name::ENTRY_PRICE).filter(|_| at_limit);
+    let limit = proposal
+        .price(name::ENTRY_PRICE)
+        .filter(|_| at_limit)
+        .map(|price| forming::limit_entry(direction, price, step));
     let levels = Levels {
         direction,
         entry: limit.unwrap_or(price),
@@ -1341,7 +1478,8 @@ pub fn plan_of(
             .unwrap_or(1),
     };
     let risk = agent.risk_per_trade_percent;
-    let size = sizing::size(agent.allocated_capital, risk, leverage, &levels);
+    let allocated = agent.allocated_capital;
+    let size = sizing::size(allocated, risk, leverage, &levels, rules.quantity_step);
     Ok(Some(Plan {
         action,
         direction: Some(direction),
@@ -1430,7 +1568,8 @@ pub fn settle(
                 stop_loss,
                 take_profit,
             };
-            sizing::size(agent.allocated_capital, reduced, size.leverage, &levels).ok()
+            let (allocated, step) = (agent.allocated_capital, size.quantity_step);
+            sizing::size(allocated, reduced, size.leverage, &levels, step).ok()
         });
         if let Some(resized) = resized {
             plan.size = Some(resized);
@@ -1616,6 +1755,12 @@ pub mod tests {
         text.parse().unwrap()
     }
 
+    /// The trading rules of every pair of the fake exchange: prices in
+    /// steps of 0.1, quantities in steps of 0.001.
+    fn steps() -> TradingRules {
+        crate::exchange::fake::rules()
+    }
+
     fn answer(role: Role, market: MarketType, said: &Value) -> Answer {
         output::checked(role, market, &said.to_string()).unwrap()
     }
@@ -1677,6 +1822,7 @@ pub mod tests {
             price,
             standing: Standing::default(),
             halted: false,
+            exchange_open: true,
             rules: None,
         }
     }
@@ -1700,7 +1846,9 @@ pub mod tests {
         let agent = futures();
         let price = decimal("50100");
         // 2% of 1000 is 20, and the stop is 500 from the entry.
-        let plan = plan_of(&agent, &long(), None, price).unwrap().unwrap();
+        let plan = plan_of(&agent, &long(), None, price, &steps())
+            .unwrap()
+            .unwrap();
         assert_eq!(plan.action, Action::OpenLong);
         assert_eq!(
             plan.to_json(),
@@ -1731,16 +1879,19 @@ pub mod tests {
                 "take_profit": "49100", "leverage": 2
             }),
         );
-        let plan = plan_of(&agent, &short, None, price).unwrap().unwrap();
+        let plan = plan_of(&agent, &short, None, price, &steps())
+            .unwrap()
+            .unwrap();
         assert_eq!(plan.action, Action::OpenShort);
         assert_eq!(plan.direction, Some(Direction::Short));
         assert_eq!(plan.entry_at_limit, Some(false));
         assert_eq!(plan.entry_price, Some(price));
         let size = plan.size.unwrap();
         // AGT-010: that is 0.04, which at 2x would tie up 1002 of the 1000.
-        // So it is the largest that the capital carries.
+        // So it is the largest that the capital carries, in whole quantity
+        // steps of 0.001 (EXC-003).
         assert!(size.capped_by_capital);
-        assert_eq!(size.quantity, decimal("0.03992015"));
+        assert_eq!(size.quantity, decimal("0.039"));
         assert!(size.margin <= agent.allocated_capital, "{}", size.margin);
         assert_eq!(size.reward_to_risk, decimal("2"));
 
@@ -1753,26 +1904,33 @@ pub mod tests {
                 "take_profit": "51100"
             }),
         );
-        let size = plan_of(&spot, &buy, None, price).unwrap().unwrap().size;
+        let size = plan_of(&spot, &buy, None, price, &steps())
+            .unwrap()
+            .unwrap()
+            .size;
         let size = size.unwrap();
-        // The risk asks for 0.04, and the capital buys 1000 / 50100.
+        // The risk asks for 0.04, and the capital buys 1000 / 50100, in
+        // whole quantity steps.
         assert!(size.capped_by_capital);
-        assert_eq!((size.leverage, size.quantity), (1, decimal("0.01996007")));
+        assert_eq!((size.leverage, size.quantity), (1, decimal("0.019")));
         assert_eq!(size.margin, size.notional);
 
         // To hold takes nothing.
         let hold = proposal(MarketType::Futures, json!({ "action": "hold" }));
-        assert_eq!(plan_of(&agent, &hold, None, price), Ok(None));
+        assert_eq!(plan_of(&agent, &hold, None, price, &steps()), Ok(None));
 
         // What cannot be carried out as it stands.
         let held = position(&agent, Direction::Long);
         assert_eq!(
-            plan_of(&agent, &long(), Some(&held), price),
+            plan_of(&agent, &long(), Some(&held), price, &steps()),
             Err(Unfit::PositionOpen)
         );
         let close = proposal(MarketType::Futures, json!({ "action": "close" }));
-        assert_eq!(plan_of(&agent, &close, None, price), Err(Unfit::NoPosition));
-        let closing = plan_of(&agent, &close, Some(&held), price)
+        assert_eq!(
+            plan_of(&agent, &close, None, price, &steps()),
+            Err(Unfit::NoPosition)
+        );
+        let closing = plan_of(&agent, &close, Some(&held), price, &steps())
             .unwrap()
             .unwrap();
         assert_eq!(closing.action, Action::Close);
@@ -1786,7 +1944,7 @@ pub mod tests {
             }),
         );
         let unfit = Unfit::Entry(WrongLevels::StopLoss);
-        assert_eq!(plan_of(&agent, &wrong, None, price), Err(unfit));
+        assert_eq!(plan_of(&agent, &wrong, None, price, &steps()), Err(unfit));
 
         // Protective orders are placed against the current price.
         let adjust = |stop_loss: &str, take_profit: &str| {
@@ -1795,29 +1953,60 @@ pub mod tests {
                 json!({ "action": "adjust", "stop_loss": stop_loss, "take_profit": take_profit }),
             )
         };
-        let trailed = plan_of(&agent, &adjust("49800", "52000"), Some(&held), price);
+        let trailed = plan_of(
+            &agent,
+            &adjust("49800", "52000"),
+            Some(&held),
+            price,
+            &steps(),
+        );
         let trailed = trailed.unwrap().unwrap();
         assert_eq!(trailed.action, Action::Adjust);
         assert_eq!(trailed.stop_loss, Some(decimal("49800")));
         assert_eq!(trailed.take_profit, Some(decimal("52000")));
         assert_eq!((trailed.direction, trailed.size), (None, None));
         assert_eq!(
-            plan_of(&agent, &adjust("50200", "52000"), Some(&held), price),
+            plan_of(
+                &agent,
+                &adjust("50200", "52000"),
+                Some(&held),
+                price,
+                &steps()
+            ),
             Err(Unfit::Protection(WrongLevels::StopLoss))
         );
         assert_eq!(
-            plan_of(&agent, &adjust("49800", "50000"), Some(&held), price),
+            plan_of(
+                &agent,
+                &adjust("49800", "50000"),
+                Some(&held),
+                price,
+                &steps()
+            ),
             Err(Unfit::Protection(WrongLevels::TakeProfit))
         );
         // A short is protected the other way round.
         let sold = position(&agent, Direction::Short);
-        plan_of(&agent, &adjust("50200", "49000"), Some(&sold), price).unwrap();
+        plan_of(
+            &agent,
+            &adjust("50200", "49000"),
+            Some(&sold),
+            price,
+            &steps(),
+        )
+        .unwrap();
         assert_eq!(
-            plan_of(&agent, &adjust("49800", "49000"), Some(&sold), price),
+            plan_of(
+                &agent,
+                &adjust("49800", "49000"),
+                Some(&sold),
+                price,
+                &steps()
+            ),
             Err(Unfit::Protection(WrongLevels::StopLoss))
         );
         assert_eq!(
-            plan_of(&agent, &adjust("49800", "52000"), None, price),
+            plan_of(&agent, &adjust("49800", "52000"), None, price, &steps()),
             Err(Unfit::NoPosition)
         );
     }
@@ -1829,7 +2018,7 @@ pub mod tests {
     fn an_order_is_planned_only_through_three_gates() {
         let agent = futures();
         let price = decimal("50100");
-        let planned = plan_of(&agent, &long(), None, price);
+        let planned = plan_of(&agent, &long(), None, price, &steps());
         let approve = review(output::APPROVE, None);
 
         // All three.
@@ -1893,7 +2082,7 @@ pub mod tests {
                 "stop_loss": "49500", "take_profit": "51500", "leverage": 20
             }),
         );
-        let overdone = plan_of(&agent, &greedy, None, price);
+        let overdone = plan_of(&agent, &greedy, None, price, &steps());
         let guard = |plan: &Plan| risk::guard(&known, plan);
         let refused = settle(&agent, &greedy, &approve, overdone, guard);
         assert_eq!(
@@ -1965,7 +2154,7 @@ pub mod tests {
         // To close and to adjust pass the same gates.
         let held = position(&agent, Direction::Long);
         let close = proposal(MarketType::Futures, json!({ "action": "close" }));
-        let planned = plan_of(&agent, &close, Some(&held), price);
+        let planned = plan_of(&agent, &close, Some(&held), price, &steps());
         let ending = settle(&agent, &close, &approve, planned.clone(), passes);
         assert_eq!(
             told(&ending),
@@ -1980,7 +2169,7 @@ pub mod tests {
     #[test]
     fn a_reduced_risk_sizes_the_position_again() {
         let agent = futures();
-        let planned = plan_of(&agent, &long(), None, decimal("50100"));
+        let planned = plan_of(&agent, &long(), None, decimal("50100"), &steps());
         let size_with = |reduced: &str| {
             let reduced = review(output::APPROVE_REDUCED, Some(reduced));
             let ending = settle(&agent, &long(), &reduced, planned.clone(), passes);
@@ -2029,7 +2218,7 @@ pub mod tests {
 
         let agent = futures();
         let approve = review(output::APPROVE, None);
-        let planned = plan_of(&agent, &long(), None, decimal("50100"));
+        let planned = plan_of(&agent, &long(), None, decimal("50100"), &steps());
         let limits = testutil::settings().risk;
         let known = facts(&agent, &limits, decimal("50100"));
         let guard = |plan: &Plan| risk::guard(&known, plan);
@@ -2170,6 +2359,9 @@ pub mod tests {
         pub state: AppState,
         pub fakes: Fakes,
         pub ready: Ready,
+        /// How many reads of the market setting this up took: storing an
+        /// agent asks whether its pair is listed (EXC-003).
+        set_up: usize,
     }
 
     pub async fn desk() -> Desk {
@@ -2192,6 +2384,7 @@ pub mod tests {
             .await
             .unwrap();
         let desk = Desk {
+            set_up: fakes.exchange.market_reads().len(),
             state,
             fakes,
             ready: Ready { user, team, agent },
@@ -2202,6 +2395,12 @@ pub mod tests {
     }
 
     impl Desk {
+        /// Every read of market data since the desk was set up, oldest
+        /// first.
+        fn reads(&self) -> Vec<String> {
+            self.fakes.exchange.market_reads().split_off(self.set_up)
+        }
+
         /// The exchange holds the candle that closed at `close`.
         pub fn candle(&self, close: DateTime<Utc>) {
             let market = snapshot::tests::market(Timeframe::H1, close);
@@ -2361,32 +2560,91 @@ pub mod tests {
             finished >= started && finished < close() + seconds(60),
             "{finished}"
         );
-        // DEC-009: proposed and approved, and held by the Risk Guard.
+        // DEC-009: proposed, approved and passed by the Risk Guard.
         assert_eq!(
             ended(&decision),
-            (Status::Completed, Some(Action::Hold), "risk_guard")
+            (Status::Completed, Some(Action::OpenLong), "approved")
         );
         let decided = decision.final_decision.as_ref().unwrap();
         assert_eq!(decided["proposed"], "open_long");
         assert_eq!(decided["verdict"], "approve");
-        // DEC-003: 2% of 1000 over the distance from 50001.5 to 49000.
+        // DEC-003, EXC-003: 2% of 1000 over the distance from 50001.5 to
+        // 49000, in whole quantity steps of 0.001. That loses 0.019 × 1001.5
+        // at the stop-loss.
         let plan = &decided["plan"];
         assert_eq!(plan["entry_type"], "market");
         assert_eq!(plan["entry_price"], "50001.5");
-        assert_eq!(plan["size"]["risk_amount"], "20");
-        assert_eq!(plan["size"]["quantity"], "0.01997004");
+        assert_eq!(plan["size"]["quantity"], "0.019");
+        assert_eq!(plan["size"]["risk_amount"], "19.0285");
         assert_eq!(plan["size"]["leverage"], 1);
         assert_eq!(plan["size"]["margin"], plan["size"]["notional"]);
-        // RSK-002: the exchange's trading rules are not read yet (#14),
-        // and nothing else is wrong with the plan.
+        // RSK-002: nothing is wrong with the plan.
         let guard = decision.risk_guard.as_ref().unwrap();
-        assert_eq!(guard["passed"], false);
-        assert_eq!(guard["refusals"].as_array().unwrap().len(), 1, "{guard}");
-        assert_eq!(guard["refusals"][0]["rule"], "trading_rules");
+        assert_eq!(guard["passed"], true);
+        assert_eq!(guard["refusals"], json!([]), "{guard}");
         // Four calls of 1000 tokens at 2 and 200 at 10, for a million each.
         assert_eq!(decision.ai_cost, Some(decimal("0.016")));
-        assert_eq!(order::Entity::find().count(db).await.unwrap(), 0);
-        assert_eq!(trade::Entity::find().count(db).await.unwrap(), 0);
+
+        // EXC-004, EXC-011: the plan is carried out, in Paper mode. The
+        // entry is filled at the price, worse by the slippage of 0.05%, and
+        // the position is protected at once (RSK-004).
+        let orders = record(db, &decision).await.unwrap().orders;
+        let told: Vec<_> = orders
+            .iter()
+            .map(|order| (order.kind, order.side, order.state, order.quantity))
+            .collect();
+        let quantity = decimal("0.019");
+        assert_eq!(
+            told,
+            [
+                (
+                    order::Kind::Market,
+                    order::Side::Buy,
+                    order::State::Filled,
+                    quantity
+                ),
+                (
+                    order::Kind::StopLoss,
+                    order::Side::Sell,
+                    order::State::New,
+                    quantity
+                ),
+                (
+                    order::Kind::TakeProfit,
+                    order::Side::Sell,
+                    order::State::New,
+                    quantity
+                ),
+            ]
+        );
+        assert!(orders.iter().all(|order| order.mode == agent::Mode::Paper));
+        assert!(orders.iter().all(|order| order.exchange_order_id.is_none()));
+        assert_eq!(orders[0].average_price, Some(decimal("50026.50075")));
+        assert_eq!(orders[1].stop_price, Some(decimal("49000")));
+        assert_eq!(orders[2].stop_price, Some(decimal("52000")));
+        let position = orders::position(db, agent.id).await.unwrap().unwrap();
+        assert_eq!(position.direction, Direction::Long);
+        assert_eq!(position.quantity, quantity);
+        assert_eq!(position.entry_price, decimal("50026.50075"));
+        assert_eq!(position.entry_decision_id, Some(decision.id));
+        // TXP-001: attributed to the models that proposed and approved it.
+        assert_eq!(position.strategist_model_id, Some(desk.ready.team[2].id));
+        assert_eq!(position.risk_reviewer_model_id, Some(desk.ready.team[3].id));
+        assert_eq!(
+            (position.stop_loss, position.take_profit),
+            (Some(decimal("49000")), Some(decimal("52000")))
+        );
+        // The taker fee of 0.1% on 0.019 × 50026.50075.
+        assert_eq!(position.fees, decimal("0.95050351425"));
+        assert!(
+            orders
+                .iter()
+                .all(|order| order.trade_id == Some(position.id))
+        );
+        // EXC-011: nothing that takes a key was called.
+        assert!(desk.fakes.exchange.calls().is_empty());
+        assert!(desk.fakes.exchange.orders().is_empty());
+        assert!(desk.fakes.exchange.asked_with().is_empty());
 
         // DEC-002: the snapshot, as every role was given it.
         let record = record(db, &decision).await.unwrap();
@@ -2402,12 +2660,17 @@ pub mod tests {
             120
         );
         assert_eq!(snapshot.content["capital"]["available"], "1000");
+        // The market data and the trading rules once, and then the price
+        // when the order is sent: for RSK-007, and to fill it at.
         assert_eq!(
-            desk.fakes.exchange.market_reads(),
+            desk.reads(),
             [
                 "candles 1H spot BTCUSDT",
                 "candles 4H spot BTCUSDT",
-                "price spot BTCUSDT"
+                "price spot BTCUSDT",
+                "listing spot BTCUSDT",
+                "price spot BTCUSDT",
+                "price spot BTCUSDT",
             ]
         );
 
@@ -2537,7 +2800,8 @@ pub mod tests {
                 ]
             );
         }
-        assert!(record.orders.is_empty());
+        // DEC-013: and the orders that the decision led to.
+        assert_eq!(record.orders, orders);
 
         // The agent keeps running, and decides again at the next close. By
         // then the catalog says that the model has no live search.
@@ -2550,7 +2814,13 @@ pub mod tests {
         assert_eq!(decided.len(), 2);
         assert!(!sentiment.questions()[1].live_search);
         assert_eq!(decided[1].candle_close_at, close() + hours(1));
-        assert_eq!(ended(&decided[1]), ended(&decided[0]));
+        // It holds a position by now, and an agent holds one at most.
+        assert_eq!(
+            ended(&decided[1]),
+            (Status::Completed, Some(Action::Hold), "does_not_apply")
+        );
+        assert_eq!(order::Entity::find().count(db).await.unwrap(), 3);
+        assert_eq!(trade::Entity::find().count(db).await.unwrap(), 1);
         assert_eq!(desk.asked(), [2; 4]);
         // DEC-001: one cycle for a candle. The same close starts no other.
         desk.run(close() + hours(1), seconds(5)).await;
@@ -2589,7 +2859,7 @@ pub mod tests {
         let decision = desk.decision().await;
         assert_eq!(
             ended(&decision),
-            (Status::Completed, Some(Action::Hold), "risk_guard")
+            (Status::Completed, Some(Action::OpenLong), "approved")
         );
         assert_eq!(desk.asked(), [2, 1, 2, 1]);
         let asked = market_analyst.questions();
@@ -2702,7 +2972,7 @@ pub mod tests {
         let decision = desk.decision().await;
         assert_eq!(
             ended(&decision),
-            (Status::Completed, Some(Action::Hold), "risk_guard")
+            (Status::Completed, Some(Action::OpenLong), "approved")
         );
         assert_eq!(desk.asked(), [3, 1, 2, 1]);
         let kept = record(db, &decision).await.unwrap();
@@ -2797,7 +3067,7 @@ pub mod tests {
             .iter()
             .map(|refusal| refusal["rule"].as_str().unwrap())
             .collect();
-        assert_eq!(broken, ["halted", "daily_loss", "trading_rules"]);
+        assert_eq!(broken, ["halted", "daily_loss"]);
         assert_eq!(
             guard["refusals"][1]["detail"],
             "The agent has lost 6% of its allocated capital in this UTC day, and its daily loss \
@@ -2815,8 +3085,12 @@ pub mod tests {
         desk.run(close() + hours(24), seconds(2)).await;
         let decided = desk.decisions().await;
         let guard = decided[1].risk_guard.as_ref().unwrap();
-        assert_eq!(guard["refusals"].as_array().unwrap().len(), 1, "{guard}");
-        assert_eq!(guard["refusals"][0]["rule"], "trading_rules");
+        assert_eq!(guard["passed"], true, "{guard}");
+        assert_eq!(
+            ended(&decided[1]),
+            (Status::Completed, Some(Action::OpenLong), "approved")
+        );
+        assert_eq!(order::Entity::find().count(db).await.unwrap(), 3);
     }
 
     /// DEC-010: a cycle that misses its deadline ends as hold. No call
@@ -2994,7 +3268,7 @@ pub mod tests {
         assert_eq!(skipped.finished_at, Some(skipped.started_at));
         assert_eq!(skipped.ai_cost, Some(Decimal::ZERO));
         // Nothing was read and nobody was asked.
-        assert!(desk.fakes.exchange.market_reads().is_empty());
+        assert!(desk.reads().is_empty());
         assert_eq!(desk.asked(), [0; 4]);
         let kept = record(&desk.state.db, skipped).await.unwrap();
         assert_eq!(kept.snapshot, None);
@@ -3027,7 +3301,7 @@ pub mod tests {
         let decided = desk.decisions().await;
         assert_eq!(
             ended(&decided[3]),
-            (Status::Completed, Some(Action::Hold), "risk_guard")
+            (Status::Completed, Some(Action::OpenLong), "approved")
         );
         assert_eq!(desk.asked(), [1; 4]);
     }
@@ -3077,13 +3351,18 @@ pub mod tests {
         assert_eq!(abandon_running(db, restarted).await.unwrap(), 0);
         assert_eq!(desk.asked(), [1; 4]);
 
-        // The agent decides again at the next close.
+        // The agent decides again at the next close. It holds the position
+        // that its first cycle opened, so it opens no other.
         desk.candle(close() + hours(2));
         desk.run(close() + hours(2), seconds(1)).await;
         let decided = desk.decisions().await;
         assert_eq!(
             ended(&decided[2]),
-            (Status::Completed, Some(Action::Hold), "risk_guard")
+            (Status::Completed, Some(Action::Hold), "does_not_apply")
+        );
+        assert_eq!(
+            decided[2].final_decision.as_ref().unwrap()["problem"],
+            "position_open"
         );
     }
 
@@ -3119,6 +3398,8 @@ pub mod tests {
         let four_hours = another("Slow", "4H", "BTCUSDT", true).await;
         let paused = another("Paused", "1H", "BTCUSDT", false).await;
         set_state(db, &paused, agent::State::Paused).await;
+        // Each was asked for when it was stored.
+        let stored = desk.fakes.exchange.market_reads().len();
 
         desk.run(close(), seconds(1)).await;
 
@@ -3129,14 +3410,16 @@ pub mod tests {
             assert_eq!(decided[0].candle_close_at, close());
             assert_eq!(
                 ended(&decided[0]),
-                (Status::Completed, Some(Action::Hold), "risk_guard")
+                (Status::Completed, Some(Action::OpenLong), "approved")
             );
         }
         for rests in [&at_rest, &four_hours, &paused] {
             assert!(of(rests).await.is_empty(), "{}", rests.name);
         }
         // One read for the two agents on BTCUSDT, and one for the third.
-        let mut reads = desk.fakes.exchange.market_reads();
+        // The price is read again for each order that is sent.
+        let mut reads = desk.fakes.exchange.market_reads().split_off(stored);
+        reads.retain(|read| !read.starts_with("price"));
         reads.sort();
         assert_eq!(
             reads,
@@ -3145,8 +3428,8 @@ pub mod tests {
                 "candles 1H spot ETHUSDT",
                 "candles 4H spot BTCUSDT",
                 "candles 4H spot ETHUSDT",
-                "price spot BTCUSDT",
-                "price spot ETHUSDT",
+                "listing spot BTCUSDT",
+                "listing spot ETHUSDT",
             ]
         );
         assert_eq!(desk.asked(), [3; 4]);

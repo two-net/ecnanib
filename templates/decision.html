@@ -101,10 +101,40 @@
         <p>Not asked: no plan reached it.</p>
 {% endif %}
         <h3>Orders</h3>
-{% if orders == 0 %}
+{% if orders.is_empty() %}
         <p>No order came of this decision.</p>
 {% else %}
-        <p>{{ orders }} came of this decision.</p>
+        <div class="scroll" role="region" aria-label="Orders of this decision" tabindex="0">
+          <table class="orders">
+            <thead>
+              <tr>
+                <th scope="col">Placed</th>
+                <th scope="col">Order</th>
+                <th scope="col">Side</th>
+                <th scope="col" class="number">Quantity</th>
+                <th scope="col">Price</th>
+                <th scope="col">Filled</th>
+                <th scope="col">State</th>
+              </tr>
+            </thead>
+            <tbody>
+{% for order in orders %}
+              <tr>
+                <th scope="row"><time>{{ order.placed }}</time></th>
+                <td>{{ order.kind }}</td>
+                <td>{{ order.side }}</td>
+                <td class="number">{{ order.quantity }}</td>
+                <td>{{ order.price }}</td>
+                <td>{{ order.filled }}</td>
+                <td>{{ order.state }}</td>
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+{% if mode == Mode::Paper %}
+        <p class="hint">In Paper mode an order is simulated, and none reaches the exchange.</p>
+{% endif %}
 {% endif %}
       </section>
 

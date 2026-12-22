@@ -17,6 +17,10 @@ pub struct Model {
     pub fee: Decimal,
     /// The asset the fee was charged in.
     pub fee_asset: String,
+    /// What the fee was worth in the pair's quote asset when the fill was
+    /// recorded: the fees of a trade are their sum (EXC-010). Null where a
+    /// fee in a third asset could not be valued.
+    pub fee_in_quote: Option<Decimal>,
     pub filled_at: DateTimeUtc,
     #[sea_orm(belongs_to, from = "user_id", to = "id", on_delete = "Cascade")]
     pub user: BelongsTo<super::user::Entity>,

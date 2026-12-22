@@ -79,6 +79,7 @@ struct Shown {
     spot_trading: Option<bool>,
     futures_trading: Option<bool>,
     ip_restricted: Option<bool>,
+    one_way: Option<bool>,
 }
 
 /// One service on the page, with what is shown of its stored key.
@@ -103,6 +104,10 @@ struct ExchangeView {
     spot_trading: bool,
     futures_trading: bool,
     ip_restricted: bool,
+    /// Whether the Futures account is in one-way mode, which an agent needs
+    /// there (EXC-006). None for a key that does not trade Futures, and
+    /// while the mode could not be read.
+    one_way: Option<bool>,
 }
 
 impl StoredView {
@@ -117,6 +122,7 @@ impl StoredView {
                     spot_trading,
                     futures_trading,
                     ip_restricted,
+                    one_way: stored.one_way.filter(|_| futures_trading),
                 })
             }
             _ => None,
@@ -669,6 +675,12 @@ mod tests {
         assert!(page.contains("Binance accepts your key.</p>"), "{page}");
         assert!(page.contains("<dd>Restricted</dd>"), "{page}");
         assert_eq!(count(&page, UNRESTRICTED), 0, "{page}");
+        // EXC-006: and the position mode of its Futures account.
+        assert!(
+            page.contains("<dt>Futures position mode</dt>\n          <dd>One-way</dd>"),
+            "{page}"
+        );
+        assert!(!page.contains("hedge mode"), "{page}");
         assert_eq!(
             fakes.exchange.asked_with().last().unwrap(),
             &(KEY.to_owned(), SECRET.to_owned())
@@ -747,8 +759,12 @@ mod tests {
             assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
             assert!(page.contains("No Binance key is stored."), "{page}");
         }
-        // Nor did anybody ask Binance with ada's key for bob.
-        assert_eq!(fakes.exchange.asked_with().len(), asked + 4);
+        // Nor did anybody ask Binance with ada's key for bob. A key that
+        // trades Futures is asked for its position mode as well (EXC-006):
+        // twice for the check, once each while Binance could not be asked
+        // and when it refused the key, and twice for the key that replaced
+        // it.
+        assert_eq!(fakes.exchange.asked_with().len(), asked + 6);
 
         // A provider's key is checked with its provider.
         fakes.providers[&ProviderId::Claude].answer(ProviderAnswer::Rejected);
@@ -876,7 +892,7 @@ mod tests {
 
         // The services were asked with the keys, so the keys were there to
         // be logged.
-        assert_eq!(fakes.exchange.asked_with().len(), 5);
+        assert_eq!(fakes.exchange.asked_with().len(), 6);
         assert_eq!(gpt.asked_with().len(), 4);
         let written = lines.all();
         for line in &written {

@@ -22,6 +22,7 @@
 //! | Rule | Asked of | Refuses |
 //! |---|---|---|
 //! | `halted` | open | while new positions are halted for the service (RSK-008) |
+//! | `exchange` | open | while the exchange is down or under maintenance, or does not trade the pair (EXC-012) |
 //! | `daily_loss`, `max_drawdown` | open | once the agent has reached the limit (RSK-006) |
 //! | `settings` | open, adjust | a setting of the agent outside the limits in force (RSK-003) |
 //! | `confidence` | open, adjust | a Strategist less confident than the agent's minimum |
@@ -42,8 +43,9 @@
 //! and `liquidation`: tightening a stop-loss is always allowed.
 //!
 //! What is unknown fails closed. Without the exchange's trading rules no
-//! plan to open or adjust passes. Issue #14 reads them (EXC-003): until
-//! then the cycle has none to give, and no cycle ends in an order.
+//! plan to open or adjust passes. A cycle reads them with its market data
+//! (EXC-003), and `decisions` forms the plan to them before the guard sees
+//! it.
 //!
 //! Beside the guard:
 //!
@@ -51,14 +53,12 @@
 //!   maximum drawdown (RSK-006). `agents` pauses and stops by it.
 //! - [`halt`]: the halt of new positions for the whole service (RSK-008).
 //! - [`execution`]: the stop-loss deadline and the bound of a market order
-//!   (RSK-004, RSK-007), for where an order is sent.
+//!   (RSK-004, RSK-007), which `orders` applies where an order is sent.
 //!
 //! No function of this service withdraws or transfers funds (RSK-009): the
 //! exchange contract has none, and a test of the Binance adapter holds it to
 //! the endpoints it may call.
 
-// Its two rules are applied where an order is sent (issue #14).
-#[allow(dead_code)]
 pub mod execution;
 pub mod halt;
 pub mod limits;
@@ -151,6 +151,9 @@ impl Verdict {
 pub mod rule {
     /// New positions are halted for the whole service (RSK-008).
     pub const HALTED: &str = "halted";
+    /// The exchange is down or under maintenance, or does not trade the
+    /// pair now (EXC-012).
+    pub const EXCHANGE: &str = "exchange";
     /// The agent has reached its daily loss limit (RSK-006).
     pub const DAILY_LOSS: &str = "daily_loss";
     /// The agent has reached its maximum drawdown (RSK-006).
@@ -205,6 +208,9 @@ pub struct Facts<'a> {
     pub standing: Standing,
     /// Whether new positions are halted for the whole service (RSK-008).
     pub halted: bool,
+    /// Whether the exchange trades the pair now: its market is up, not
+    /// under maintenance, and lists the pair as trading (EXC-012).
+    pub exchange_open: bool,
     /// The exchange's trading rules for the pair. None while they are not
     /// known: then nothing is opened or adjusted.
     pub rules: Option<&'a TradingRules>,
@@ -416,6 +422,12 @@ fn opening(facts: &Facts, plan: &Plan, direction: Direction, found: &mut Found) 
         let detail = "New positions are halted for the whole service. Open positions are managed \
                       as before.";
         found.refuse(rule::HALTED, detail);
+    }
+    if !facts.exchange_open {
+        let detail = "The exchange is down or under maintenance, or does not trade the pair \
+                      now. No position is opened until it does. Open positions are managed as \
+                      far as the exchange allows.";
+        found.refuse(rule::EXCHANGE, detail);
     }
     if standing.daily_loss_reached(agent, limits) {
         let detail = format!(
@@ -681,6 +693,7 @@ mod tests {
         price: Decimal,
         standing: Standing,
         halted: bool,
+        exchange_open: bool,
         rules: Option<TradingRules>,
     }
 
@@ -696,6 +709,7 @@ mod tests {
                 price: decimal("50000"),
                 standing: Standing::default(),
                 halted: false,
+                exchange_open: true,
                 rules: Some(TradingRules {
                     price_step: decimal("0.1"),
                     quantity_step: decimal("0.00000001"),
@@ -737,6 +751,7 @@ mod tests {
                 price: self.price,
                 standing: self.standing,
                 halted: self.halted,
+                exchange_open: self.exchange_open,
                 rules: self.rules.as_ref(),
             }
         }
@@ -763,7 +778,11 @@ mod tests {
                 take_profit: decimal(take_profit),
             };
             let risk = self.agent.risk_per_trade_percent;
-            let size = sizing::size(self.agent.allocated_capital, risk, leverage, &levels);
+            let step = self
+                .rules
+                .as_ref()
+                .map_or(decimal("0.00000001"), |rules| rules.quantity_step);
+            let size = sizing::size(self.agent.allocated_capital, risk, leverage, &levels, step);
             Plan {
                 action: match direction {
                     Direction::Long => Action::OpenLong,
@@ -894,6 +913,7 @@ mod tests {
                 drawdown: decimal("900"),
             },
             halted: true,
+            exchange_open: false,
             rules: None,
             price: Decimal::ZERO,
             ..Case::holding(Direction::Long)
@@ -936,6 +956,32 @@ mod tests {
         }
         let holding = Case {
             halted: true,
+            ..Case::holding(Direction::Long)
+        };
+        assert_eq!(holding.broken(&adjust("48700", "51000")), NONE);
+        assert_eq!(holding.broken(&close()), NONE);
+    }
+
+    /// EXC-012: during an outage or a maintenance of the exchange, and while
+    /// it does not trade the pair, no position is opened. A position that
+    /// is open is managed as far as the exchange allows.
+    #[test]
+    fn no_position_is_opened_while_the_exchange_is_not_open() {
+        let down = Case {
+            exchange_open: false,
+            ..Case::futures()
+        };
+        for direction in [Direction::Long, Direction::Short] {
+            let (stop_loss, take_profit) = match direction {
+                Direction::Long => ("49500", "51500"),
+                Direction::Short => ("50500", "48500"),
+            };
+            let plan = down.open(direction, stop_loss, take_profit);
+            assert_eq!(down.broken(&plan), [rule::EXCHANGE]);
+            assert!(down.detail(&plan).contains("down or under maintenance"));
+        }
+        let holding = Case {
+            exchange_open: false,
             ..Case::holding(Direction::Long)
         };
         assert_eq!(holding.broken(&adjust("48700", "51000")), NONE);
@@ -1447,9 +1493,12 @@ mod tests {
                 .starts_with("The entry price of 49800.123")
         );
 
-        // A quantity off the step of 0.001: 20 / 300.
-        let odd = case.open(Direction::Long, "49700", "51500");
-        assert_eq!(odd.size.as_ref().unwrap().quantity, decimal("0.06666666"));
+        // A position is sized in whole quantity steps: 20 / 300 in steps of
+        // 0.001. A quantity off the step is not passed.
+        let mut odd = case.open(Direction::Long, "49700", "51500");
+        assert_eq!(odd.size.as_ref().unwrap().quantity, decimal("0.066"));
+        assert_eq!(case.broken(&odd), NONE);
+        odd.size.as_mut().unwrap().quantity = decimal("0.06666666");
         assert_eq!(case.broken(&odd), [rule::TRADING_RULES]);
         assert_eq!(
             case.detail(&odd),
@@ -1688,6 +1737,7 @@ mod tests {
                 drawdown: decimal("260"),
             },
             halted: true,
+            exchange_open: false,
             rules: None,
             ..Case::of(MarketType::Spot)
         };
@@ -1705,6 +1755,7 @@ mod tests {
             rules,
             [
                 rule::HALTED,
+                rule::EXCHANGE,
                 rule::DAILY_LOSS,
                 rule::MAX_DRAWDOWN,
                 rule::CONFIDENCE,
@@ -1718,10 +1769,11 @@ mod tests {
         );
         let stored = verdict.to_json();
         assert_eq!(stored["passed"], false);
-        assert_eq!(stored["refusals"].as_array().unwrap().len(), 10);
+        assert_eq!(stored["refusals"].as_array().unwrap().len(), 11);
         assert_eq!(stored["refusals"][0]["rule"], "halted");
+        assert_eq!(stored["refusals"][1]["rule"], "exchange");
         assert_eq!(
-            stored["refusals"][4]["detail"],
+            stored["refusals"][5]["detail"],
             "A position on Spot is long. Short positions are for Futures."
         );
         // The same facts and the same plan give the same verdict.

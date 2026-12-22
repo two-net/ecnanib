@@ -631,6 +631,17 @@ ul.plain small {
   white-space: normal;
 }
 
+/* Orders and trades: figures, none of which breaks. */
+.orders th,
+.orders td {
+  white-space: nowrap;
+}
+
+.orders tbody th {
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
 .pages {
   display: flex;
   gap: 1.5rem;

@@ -1,6 +1,7 @@
 //! Order: exchange and client identifiers, state, fills and fees.
 //!
-//! The fills, with their fees, are in [`order_fill`](super::order_fill).
+//! The fills, with their fees, are in [`order_fill`](super::order_fill). The
+//! rules are in [`crate::orders`].
 
 use sea_orm::entity::prelude::*;
 
@@ -40,6 +41,19 @@ pub struct Model {
     pub state: State,
     pub filled_quantity: Decimal,
     pub average_price: Option<Decimal>,
+    /// Whether something other than the service ended the order, such as
+    /// its user on the exchange itself (EXC-008).
+    pub external: bool,
+    /// When the service asked for the order to be cancelled. A cancellation
+    /// that it did not ask for is external.
+    pub cancel_requested_at: Option<DateTimeUtc>,
+    /// Up to when a resting Paper order was checked against the candles of
+    /// the pair (EXC-011). Null in Live mode.
+    pub followed_until: Option<DateTimeUtc>,
+    /// Of an entry: the stop-loss and the take-profit of the position that
+    /// it opens, which are placed as soon as it is filled (RSK-004).
+    pub stop_loss: Option<Decimal>,
+    pub take_profit: Option<Decimal>,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
     #[sea_orm(belongs_to, from = "user_id", to = "id", on_delete = "Cascade")]
@@ -61,6 +75,24 @@ pub enum Side {
     Sell,
 }
 
+impl Side {
+    /// The side that undoes this one.
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Buy => Self::Sell,
+            Self::Sell => Self::Buy,
+        }
+    }
+
+    /// The side as a person reads it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Buy => "Buy",
+            Self::Sell => "Sell",
+        }
+    }
+}
+
 /// EXC-004.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
 #[sea_orm(rs_type = "String", db_type = "Text", rename_all = "snake_case")]
@@ -71,13 +103,58 @@ pub enum Kind {
     TakeProfit,
 }
 
+impl Kind {
+    /// Whether the order protects a position: its stop-loss or its
+    /// take-profit.
+    pub fn protects(self) -> bool {
+        matches!(self, Self::StopLoss | Self::TakeProfit)
+    }
+
+    /// The kind as a person reads it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Market => "Market",
+            Self::Limit => "Limit",
+            Self::StopLoss => "Stop-loss",
+            Self::TakeProfit => "Take-profit",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
 #[sea_orm(rs_type = "String", db_type = "Text", rename_all = "snake_case")]
 pub enum State {
+    /// Recorded, and not yet known to be accepted: the order is being sent,
+    /// or the answer to it was lost. It is asked after by its client
+    /// identifier (EXC-005, REL-003).
+    Pending,
     New,
     PartiallyFilled,
     Filled,
     Canceled,
     Rejected,
     Expired,
+}
+
+impl State {
+    /// The states of an order that may still be filled.
+    pub const OPEN: [Self; 3] = [Self::Pending, Self::New, Self::PartiallyFilled];
+
+    /// Whether the order may still be filled.
+    pub fn is_open(self) -> bool {
+        Self::OPEN.contains(&self)
+    }
+
+    /// The state as a person reads it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::New => "Resting",
+            Self::PartiallyFilled => "Partially filled",
+            Self::Filled => "Filled",
+            Self::Canceled => "Cancelled",
+            Self::Rejected => "Rejected",
+            Self::Expired => "Expired",
+        }
+    }
 }

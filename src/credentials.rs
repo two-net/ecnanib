@@ -223,11 +223,22 @@ impl Plain {
     }
 }
 
+/// What Binance says of a key that it accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Access {
+    /// What the key may do (KEY-007).
+    key: KeyPermissions,
+    /// Whether its Futures account is in one-way position mode (EXC-006).
+    /// None for a key that may not trade on Futures, and where the mode
+    /// could not be read.
+    one_way: Option<bool>,
+}
+
 /// What a check of a key found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Verdict {
     /// The service accepts the key. For Binance, with what the key may do.
-    Valid(Option<KeyPermissions>),
+    Valid(Option<Access>),
     Invalid(Refusal),
     /// The service could not be asked. This says nothing about the key.
     Unknown,
@@ -256,6 +267,8 @@ enum Cause<'a> {
     Invalid,
     /// The key may not trade on these markets.
     CannotTrade(&'a [MarketType]),
+    /// The Futures account of the key is in hedge mode (EXC-006).
+    HedgeMode,
 }
 
 impl Cause<'_> {
@@ -265,6 +278,7 @@ impl Cause<'_> {
             Self::Deleted => "credential_deleted",
             Self::Invalid => "credential_invalid",
             Self::CannotTrade(_) => "market_not_permitted",
+            Self::HedgeMode => "hedge_mode",
         }
     }
 }
@@ -283,8 +297,8 @@ pub async fn save(
     now: DateTime<Utc>,
 ) -> Result<Saved, Error> {
     let plain = submitted(service, key, secret)?;
-    let permissions = match validate(state, user.id, service, &plain, now).await? {
-        Verdict::Valid(permissions) => permissions,
+    let access = match validate(state, user.id, service, &plain, now).await? {
+        Verdict::Valid(access) => access,
         Verdict::Invalid(reason) => return Err(reason.into()),
         Verdict::Unknown => return Err(Refusal::Unreachable(service).into()),
     };
@@ -309,9 +323,10 @@ pub async fn save(
         masked: Set(masked),
         validation_state: Set(ValidationState::Valid),
         validated_at: Set(Some(now)),
-        spot_trading: Set(permissions.map(|key| key.spot_trading)),
-        futures_trading: Set(permissions.map(|key| key.futures_trading)),
-        ip_restricted: Set(permissions.map(|key| key.ip_restricted)),
+        spot_trading: Set(access.map(|access| access.key.spot_trading)),
+        futures_trading: Set(access.map(|access| access.key.futures_trading)),
+        ip_restricted: Set(access.map(|access| access.key.ip_restricted)),
+        one_way: Set(access.and_then(|access| access.one_way)),
         created_at: Set(now),
         updated_at: Set(now),
         ..Default::default()
@@ -328,6 +343,7 @@ pub async fn save(
             credential::Column::SpotTrading,
             credential::Column::FuturesTrading,
             credential::Column::IpRestricted,
+            credential::Column::OneWay,
             credential::Column::UpdatedAt,
         ])
         .to_owned();
@@ -336,8 +352,7 @@ pub async fn save(
         .exec(&transaction)
         .await?;
     let actor = Some(user.id);
-    let agents_paused =
-        pause_unserved(&transaction, user.id, service, permissions, actor, now).await?;
+    let agents_paused = pause_unserved(&transaction, user.id, service, access, actor, now).await?;
     let details = json!({ "user": user.id, "service": service.slug(), "replaced": replaced });
     audit::record(&transaction, actor, "credential_saved", Some(details), now).await?;
     transaction.commit().await?;
@@ -368,7 +383,7 @@ pub async fn check(
     });
     let actor = Some(user.id);
     match asked.await?? {
-        Verdict::Valid(permissions) => {
+        Verdict::Valid(access) => {
             let transaction = state.db.begin().await?;
             hold_account(&transaction, user.id).await?;
             let found = this_value(&stored)
@@ -379,15 +394,19 @@ pub async fn check(
                 .col_expr(credential::Column::ValidatedAt, Expr::value(Some(now)))
                 .col_expr(
                     credential::Column::SpotTrading,
-                    Expr::value(permissions.map(|key| key.spot_trading)),
+                    Expr::value(access.map(|access| access.key.spot_trading)),
                 )
                 .col_expr(
                     credential::Column::FuturesTrading,
-                    Expr::value(permissions.map(|key| key.futures_trading)),
+                    Expr::value(access.map(|access| access.key.futures_trading)),
                 )
                 .col_expr(
                     credential::Column::IpRestricted,
-                    Expr::value(permissions.map(|key| key.ip_restricted)),
+                    Expr::value(access.map(|access| access.key.ip_restricted)),
+                )
+                .col_expr(
+                    credential::Column::OneWay,
+                    Expr::value(access.and_then(|access| access.one_way)),
                 )
                 .col_expr(credential::Column::UpdatedAt, Expr::value(now))
                 .exec(&transaction)
@@ -397,7 +416,7 @@ pub async fn check(
                 return Err(Refusal::Changed(service).into());
             }
             let agents_paused =
-                pause_unserved(&transaction, user.id, service, permissions, actor, now).await?;
+                pause_unserved(&transaction, user.id, service, access, actor, now).await?;
             if stored.validation_state != ValidationState::Valid {
                 let details = json!({ "user": user.id, "service": service.slug() });
                 audit::record(&transaction, actor, "credential_valid", Some(details), now).await?;
@@ -676,7 +695,8 @@ fn shaped(given: &Secret, missing: Refusal) -> Result<Secret, Refusal> {
 
 /// Asks the service of a credential whether it accepts it, with a request
 /// that changes nothing there (KEY-006). For Binance the answer also tells
-/// what the key may do (KEY-007).
+/// what the key may do (KEY-007), and a key that trades on Futures is asked
+/// for the position mode of its account (EXC-006).
 async fn validate(
     state: &AppState,
     user_id: i64,
@@ -690,7 +710,20 @@ async fn validate(
             Ok(key) if !key.spot_trading && !key.futures_trading => {
                 Verdict::Invalid(Refusal::CannotTrade)
             }
-            Ok(key) => Verdict::Valid(Some(key)),
+            Ok(key) => {
+                // The mode is read and never changed. Where it cannot be
+                // read it is unknown, and is read again before an entry.
+                let one_way = if key.futures_trading {
+                    let read = state.exchange.one_way_mode(keys).await;
+                    if let Err(error) = &read {
+                        tracing::warn!(user = user_id, %error, "the position mode of a key could not be read");
+                    }
+                    read.ok()
+                } else {
+                    None
+                };
+                Verdict::Valid(Some(Access { key, one_way }))
+            }
             Err(ExchangeError::Auth) => Verdict::Invalid(Refusal::Rejected(service)),
             Err(error) => {
                 tracing::warn!(user = user_id, %error, "the exchange could not be asked about a key");
@@ -813,27 +846,60 @@ async fn find(
 }
 
 /// Pauses the running Live agents on a market that the user's Binance key
-/// may not trade on (KEY-007). A provider's key has no such limit.
+/// may not trade on (KEY-007), and those on Futures if the account of the
+/// key is in hedge mode (EXC-006). A provider's key has no such limit.
 async fn pause_unserved(
     db: &impl ConnectionTrait,
     user_id: i64,
     service: Service,
-    permissions: Option<KeyPermissions>,
+    access: Option<Access>,
     actor: Option<i64>,
     now: DateTime<Utc>,
 ) -> Result<u64, DbErr> {
-    let Some(key) = permissions else {
+    let Some(access) = access else {
         return Ok(0);
     };
     let unserved: Vec<MarketType> = [MarketType::Spot, MarketType::Futures]
         .into_iter()
-        .filter(|market| !key.trades(*market))
+        .filter(|market| !access.key.trades(*market))
         .collect();
-    if unserved.is_empty() {
-        return Ok(0);
+    let mut paused = 0;
+    if !unserved.is_empty() {
+        let cause = Cause::CannotTrade(&unserved);
+        paused += pause_dependents(db, user_id, service, cause, actor, now).await?;
     }
-    let cause = Cause::CannotTrade(&unserved);
-    pause_dependents(db, user_id, service, cause, actor, now).await
+    if access.one_way == Some(false) {
+        paused += pause_dependents(db, user_id, service, Cause::HedgeMode, actor, now).await?;
+    }
+    Ok(paused)
+}
+
+/// Records that the Futures account of the Binance key of the user
+/// `user_id` is in hedge mode, as an entry found it (EXC-006): the running
+/// Live agents on Futures are paused, and the user is notified of each.
+/// Returns how many were paused.
+///
+/// The service reads the mode and never changes it: its user sets one-way
+/// mode on Binance, and checks the key again.
+pub async fn found_hedge_mode(
+    state: &AppState,
+    user_id: i64,
+    now: DateTime<Utc>,
+) -> Result<u64, Error> {
+    let service = Service::Binance;
+    let transaction = state.db.begin().await?;
+    hold_account(&transaction, user_id).await?;
+    credential::Entity::update_many()
+        .col_expr(credential::Column::OneWay, Expr::value(Some(false)))
+        .col_expr(credential::Column::UpdatedAt, Expr::value(now))
+        .filter(credential::Entity::OWNER.eq(user_id))
+        .filter(credential::Column::Service.eq(service))
+        .exec(&transaction)
+        .await?;
+    let paused =
+        pause_dependents(&transaction, user_id, service, Cause::HedgeMode, None, now).await?;
+    transaction.commit().await?;
+    Ok(paused)
 }
 
 /// Pauses every running agent of the user that depends on the credential
@@ -863,6 +929,7 @@ async fn pause_dependents(
                 Cause::CannotTrade(markets) => {
                     live.add(agent::Column::MarketType.is_in(markets.iter().copied()))
                 }
+                Cause::HedgeMode => live.add(agent::Column::MarketType.eq(MarketType::Futures)),
                 Cause::Deleted | Cause::Invalid => live,
             }
         }
@@ -889,6 +956,10 @@ async fn pause_dependents(
             let market = agent.market_type;
             format!("your {service} key may not trade on the {market} market")
         }
+        Cause::HedgeMode => format!(
+            "your {service} Futures account is in hedge mode. Set it to one-way mode on \
+             {service}, then check the key again"
+        ),
     };
     let paused = agents::pause_running(db, dependent, &pause, why, now).await?;
     Ok(paused.len() as u64)
@@ -1095,11 +1166,19 @@ mod tests {
         for (answer, verdict) in [
             (
                 ExchangeAnswer::Permissions(TRADING),
-                Verdict::Valid(Some(TRADING)),
+                // EXC-006: a key that trades on Futures is asked for the
+                // position mode of its account.
+                Verdict::Valid(Some(Access {
+                    key: TRADING,
+                    one_way: Some(true),
+                })),
             ),
             (
                 ExchangeAnswer::Permissions(spot_only),
-                Verdict::Valid(Some(spot_only)),
+                Verdict::Valid(Some(Access {
+                    key: spot_only,
+                    one_way: None,
+                })),
             ),
             (
                 ExchangeAnswer::Permissions(can_withdraw),
@@ -1120,7 +1199,9 @@ mod tests {
             let found = validate(&state, 7, Binance, &plain, now()).await;
             assert_eq!(found.unwrap(), verdict, "{answer:?}");
         }
-        assert_eq!(fakes.exchange.asked_with().len(), 6);
+        // Each answer was asked for once with the keys, and the key that
+        // trades on Futures once more, for its position mode.
+        assert_eq!(fakes.exchange.asked_with().len(), 7);
         assert_eq!(
             fakes.exchange.asked_with()[0],
             (KEY.to_owned(), SECRET.to_owned())
@@ -1132,7 +1213,9 @@ mod tests {
             matches!(misplaced, Err(Error::Internal(_))),
             "{misplaced:?}"
         );
-        assert_eq!(fakes.exchange.asked_with().len(), 6);
+        // Each answer was asked for once with the keys, and the key that
+        // trades on Futures once more, for its position mode.
+        assert_eq!(fakes.exchange.asked_with().len(), 7);
         assert!(
             fakes
                 .providers
@@ -1889,8 +1972,8 @@ mod tests {
         check(&state, &ada.user, Binance, again).await.unwrap();
         assert_eq!(audited(db, Some(user)).await.len(), 6);
 
-        // A call that Binance refuses finds a key out as well (issues #12
-        // and #14). Then nobody is the actor.
+        // A call that Binance refuses finds a key out as well, in a cycle
+        // or with an order. Then nobody is the actor.
         let bobs_key = stored(db, bob.user.id, Binance).await;
         let found = found_invalid(&state, &bobs_key, rejected, None, again).await;
         assert_eq!(found.unwrap(), 1);

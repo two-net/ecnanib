@@ -19,16 +19,13 @@
 //! quantity is the largest that the capital carries, and the position risks
 //! less than the risk amount. The Risk Guard checks it again (RSK-002).
 //!
-//! The quantity is rounded down to eight decimal places. The exchange's own
-//! steps are applied where an order is formed (issue #14).
+//! The quantity is rounded down to the quantity step of the pair, so that
+//! the exchange takes it (EXC-003): a smaller position, never a larger one.
 
 use sea_orm::prelude::Decimal;
 use serde_json::{Value, json};
 
-use crate::db::entity::trade::Direction;
-
-/// The decimal places of a quantity.
-const QUANTITY_PLACES: u32 = 8;
+use crate::{db::entity::trade::Direction, orders::forming};
 
 /// The decimal places of an amount in the quote asset, and of a ratio.
 const AMOUNT_PLACES: u32 = 8;
@@ -114,12 +111,16 @@ pub struct Size {
     /// asked for (AGT-010): the quantity is then the largest that it
     /// carries, and the position loses less at its stop-loss.
     pub capped_by_capital: bool,
+    /// The quantity step of the pair, which the quantity is a multiple of
+    /// (EXC-003).
+    pub quantity_step: Decimal,
 }
 
 /// The size of a position with `levels`, for an agent with `allocated`
 /// capital that risks `risk_percent` of it on one trade, at `leverage`.
 ///
 /// `risk_percent` is a percentage: 2 is 2%. `leverage` is 1 on Spot.
+/// `quantity_step` is the exchange's for the pair.
 ///
 /// The margin of the position is never more than `allocated` (AGT-010): an
 /// agent opens a position only while it holds none, so all of its capital
@@ -129,6 +130,7 @@ pub fn size(
     risk_percent: Decimal,
     leverage: u32,
     levels: &Levels,
+    quantity_step: Decimal,
 ) -> Result<Size, WrongLevels> {
     let reward_to_risk = levels.reward_to_risk()?;
     let amount = |value: Decimal| value.round_dp(AMOUNT_PLACES).normalize();
@@ -137,17 +139,15 @@ pub fn size(
     let leverage = leverage.max(1);
     // Down, never up: a rounded quantity risks no more than was asked, and
     // ties up no more than there is.
-    let by_risk = (risk_amount / distance).trunc_with_scale(QUANTITY_PLACES);
+    let by_risk = forming::down(risk_amount / distance, quantity_step);
     let carried = allocated * Decimal::from(leverage) / levels.entry;
-    let by_capital = carried.trunc_with_scale(QUANTITY_PLACES);
+    let by_capital = forming::down(carried, quantity_step);
     let capped_by_capital = by_capital < by_risk;
     let quantity = by_risk.min(by_capital).max(Decimal::ZERO);
     let notional = quantity * levels.entry;
-    let lost_at_stop = if capped_by_capital {
-        quantity * distance
-    } else {
-        risk_amount
-    };
+    // What the quantity loses, which the step may have made a little less
+    // than was asked.
+    let lost_at_stop = quantity * distance;
     Ok(Size {
         quantity: quantity.normalize(),
         notional: amount(notional),
@@ -157,6 +157,7 @@ pub fn size(
         leverage,
         reward_to_risk,
         capped_by_capital,
+        quantity_step,
     })
 }
 
@@ -205,6 +206,11 @@ mod tests {
         text.parse().unwrap()
     }
 
+    /// A quantity step so fine that it rounds nothing in these tests.
+    fn fine() -> Decimal {
+        decimal("0.00000001")
+    }
+
     fn levels(direction: Direction, entry: &str, stop_loss: &str, take_profit: &str) -> Levels {
         Levels {
             direction,
@@ -220,7 +226,7 @@ mod tests {
     fn a_long_is_sized_by_its_risk() {
         // 2% of 1000 is 20. The stop is 500 below the entry: 20 / 500.
         let long = levels(Direction::Long, "50000", "49500", "51500");
-        let size = size(decimal("1000"), decimal("2"), 5, &long).unwrap();
+        let size = size(decimal("1000"), decimal("2"), 5, &long, fine()).unwrap();
         assert_eq!(size.risk_amount, decimal("20"));
         assert_eq!(size.quantity, decimal("0.04"));
         assert_eq!(size.notional, decimal("2000"));
@@ -246,12 +252,39 @@ mod tests {
         assert!(!size.capped_by_capital);
     }
 
+    /// EXC-003: the quantity is a multiple of the pair's quantity step, and
+    /// goes down to it: the position loses no more than was to be risked.
+    #[test]
+    fn the_quantity_is_on_the_step_of_the_pair() {
+        // 2% of 1000 is 20. The stop is 333 below the entry: 0.06006...
+        let long = levels(Direction::Long, "50000", "49667", "51500");
+        let fine = size(decimal("1000"), decimal("2"), 5, &long, fine()).unwrap();
+        assert_eq!(fine.quantity, decimal("0.06006006"));
+        let coarse = size(decimal("1000"), decimal("2"), 5, &long, decimal("0.001")).unwrap();
+        assert_eq!(coarse.quantity, decimal("0.06"));
+        assert_eq!(coarse.quantity_step, decimal("0.001"));
+        assert_eq!(coarse.notional, decimal("3000"));
+        assert_eq!(coarse.margin, decimal("600"));
+        // What it loses at its stop-loss, which is a little less than 20.
+        assert_eq!(coarse.risk_amount, decimal("19.98"));
+        assert!(!coarse.capped_by_capital);
+
+        // The capital carries 0.1 at 5x: on a step of 0.03 that is 0.09.
+        let tight = levels(Direction::Long, "50000", "49900", "50400");
+        let capped = size(decimal("1000"), decimal("2"), 5, &tight, decimal("0.03")).unwrap();
+        assert_eq!(capped.quantity, decimal("0.09"));
+        assert!(capped.capped_by_capital);
+        // A step larger than the whole position leaves none.
+        let none = size(decimal("1000"), decimal("2"), 5, &long, decimal("1")).unwrap();
+        assert_eq!(none.quantity, Decimal::ZERO);
+    }
+
     /// A short loses above its entry and wins below it.
     #[test]
     fn a_short_is_sized_the_other_way_round() {
         // 1.5% of 2000 is 30. The stop is 60 above the entry: 30 / 60.
         let short = levels(Direction::Short, "3000", "3060", "2910");
-        let size = size(decimal("2000"), decimal("1.5"), 3, &short).unwrap();
+        let size = size(decimal("2000"), decimal("1.5"), 3, &short, fine()).unwrap();
         assert_eq!(size.risk_amount, decimal("30"));
         assert_eq!(size.quantity, decimal("0.5"));
         assert_eq!(size.notional, decimal("1500"));
@@ -263,8 +296,8 @@ mod tests {
     #[test]
     fn a_reduced_risk_makes_a_smaller_position() {
         let long = levels(Direction::Long, "50000", "49500", "51500");
-        let whole = size(decimal("1000"), decimal("2"), 2, &long).unwrap();
-        let reduced = size(decimal("1000"), decimal("0.5"), 1, &long).unwrap();
+        let whole = size(decimal("1000"), decimal("2"), 2, &long, fine()).unwrap();
+        let reduced = size(decimal("1000"), decimal("0.5"), 1, &long, fine()).unwrap();
         assert_eq!(reduced.risk_amount, decimal("5"));
         assert_eq!(reduced.quantity, decimal("0.01"));
         assert_eq!(reduced.quantity * decimal("4"), whole.quantity);
@@ -272,7 +305,7 @@ mod tests {
         assert_eq!(reduced.margin, reduced.notional);
         assert_eq!(reduced.notional, decimal("500"));
         // A leverage of nothing is none.
-        let unleveraged = size(decimal("1000"), decimal("0.5"), 0, &long).unwrap();
+        let unleveraged = size(decimal("1000"), decimal("0.5"), 0, &long, fine()).unwrap();
         assert_eq!(unleveraged, reduced);
     }
 
@@ -281,7 +314,7 @@ mod tests {
     fn a_quantity_is_rounded_down() {
         // 20 / 300 = 0.0666…
         let long = levels(Direction::Long, "50000", "49700", "50900");
-        let size = size(decimal("1000"), decimal("2"), 5, &long).unwrap();
+        let size = size(decimal("1000"), decimal("2"), 5, &long, fine()).unwrap();
         assert_eq!(size.quantity, decimal("0.06666666"));
         assert!(size.quantity * decimal("300") <= size.risk_amount);
         assert_eq!(size.notional, decimal("3333.333"));
@@ -300,7 +333,7 @@ mod tests {
         // 2% of 1000 is 20, and the stop is 100 below the entry: 0.2, worth
         // 10000. On Spot the capital buys 0.02.
         let tight = levels(Direction::Long, "50000", "49900", "50400");
-        let spot = size(decimal("1000"), decimal("2"), 1, &tight).unwrap();
+        let spot = size(decimal("1000"), decimal("2"), 1, &tight, fine()).unwrap();
         assert!(spot.capped_by_capital);
         assert_eq!(spot.quantity, decimal("0.02"));
         assert_eq!(spot.notional, decimal("1000"));
@@ -311,14 +344,14 @@ mod tests {
         assert_eq!(spot.to_json()["capped_by_capital"], true);
 
         // At 5x the capital carries 0.1, worth 5000.
-        let leveraged = size(decimal("1000"), decimal("2"), 5, &tight).unwrap();
+        let leveraged = size(decimal("1000"), decimal("2"), 5, &tight, fine()).unwrap();
         assert!(leveraged.capped_by_capital);
         assert_eq!(leveraged.quantity, decimal("0.1"));
         assert_eq!(leveraged.margin, decimal("1000"));
         assert_eq!(leveraged.risk_amount, decimal("10"));
 
         // At 10x it carries all that the risk asks for, exactly.
-        let enough = size(decimal("1000"), decimal("2"), 10, &tight).unwrap();
+        let enough = size(decimal("1000"), decimal("2"), 10, &tight, fine()).unwrap();
         assert!(!enough.capped_by_capital);
         assert_eq!(enough.quantity, decimal("0.2"));
         assert_eq!(enough.margin, decimal("1000"));
@@ -326,14 +359,14 @@ mod tests {
 
         // What the capital carries is rounded down too: 1000 / 30000.
         let odd = levels(Direction::Short, "30000", "30030", "29900");
-        let short = size(decimal("1000"), decimal("5"), 1, &odd).unwrap();
+        let short = size(decimal("1000"), decimal("5"), 1, &odd, fine()).unwrap();
         assert!(short.capped_by_capital);
         assert_eq!(short.quantity, decimal("0.03333333"));
         assert!(short.margin <= decimal("1000"), "{}", short.margin);
         assert_eq!(short.margin, decimal("999.9999"));
 
         // An agent without capital opens nothing.
-        let none = size(Decimal::ZERO, decimal("2"), 5, &tight).unwrap();
+        let none = size(Decimal::ZERO, decimal("2"), 5, &tight, fine()).unwrap();
         assert_eq!(none.quantity, Decimal::ZERO);
         assert_eq!(none.margin, Decimal::ZERO);
     }
@@ -362,7 +395,7 @@ mod tests {
             let levels = levels(direction, entry, stop_loss, take_profit);
             assert_eq!(levels.check(), Err(wrong), "{levels:?}");
             assert_eq!(levels.reward_to_risk(), Err(wrong));
-            let sized = size(decimal("1000"), decimal("2"), 5, &levels);
+            let sized = size(decimal("1000"), decimal("2"), 5, &levels, fine());
             assert_eq!(sized, Err(wrong), "{levels:?}");
         }
         levels(Direction::Long, "100", "99.99", "100.01")

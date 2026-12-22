@@ -383,8 +383,8 @@ fn name(typed: &str) -> Option<String> {
 }
 
 /// A pair as the exchange writes it, such as `BTCUSDT`: letters and digits,
-/// in upper case. Whether the exchange lists it is for #14 to find out
-/// (EXC-003).
+/// in upper case. Whether the exchange lists it is asked when the agent is
+/// stored (EXC-003).
 fn pair(typed: &str) -> Option<String> {
     let pair = typed.trim().to_ascii_uppercase();
     let shaped = (SHORTEST_PAIR..=LONGEST_PAIR).contains(&pair.len())

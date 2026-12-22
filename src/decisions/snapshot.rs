@@ -31,7 +31,7 @@ use crate::{
         agent, order,
         trade::{self, Direction},
     },
-    exchange::{Candle, Exchange, ExchangeError, Funding, Interval, MarketType},
+    exchange::{Candle, Exchange, ExchangeError, Funding, Interval, Listing, MarketType},
     prompts::{self, Context},
     scheduler::Timeframe,
 };
@@ -56,6 +56,9 @@ pub const WARM_UP: u32 = 60;
 const LIQUIDATION_NOTE: &str = "An estimate from the entry price and the leverage, before the \
                                 exchange's maintenance margin and fees. The real price is closer \
                                 to the entry.";
+
+/// What a snapshot says of a liquidation price that the exchange told.
+const LIQUIDATION_TOLD: &str = "As the exchange holds it for the open position.";
 
 /// The candles of an agent's timeframe.
 pub const fn interval(timeframe: Timeframe) -> Interval {
@@ -88,6 +91,9 @@ pub struct MarketData {
     pub price: Decimal,
     /// On Futures.
     pub funding: Option<Funding>,
+    /// What the exchange lists of the pair: whether it trades now, and the
+    /// rules that every order is formed to (EXC-003).
+    pub listing: Listing,
 }
 
 impl MarketData {
@@ -135,13 +141,23 @@ impl MarketData {
                 MarketType::Futures => exchange.funding(pair).await.map(Some),
             }
         };
-        let (context_candles, price, funding) =
-            tokio::try_join!(context_candles, exchange.price(market, pair), funding)?;
+        let (context_candles, price, funding, listing) = tokio::try_join!(
+            context_candles,
+            exchange.price(market, pair),
+            funding,
+            exchange.listing(market, pair)
+        )?;
+        let listing = listing.ok_or_else(|| {
+            ExchangeError::InvalidResponse(
+                "the exchange lists no such pair on this market".to_owned(),
+            )
+        })?;
         Ok(Self {
             candles,
             context_candles,
             price,
             funding,
+            listing,
         })
     }
 }
@@ -168,7 +184,7 @@ impl Holdings {
             .await?;
         let orders = order::Entity::find()
             .filter(order::Column::AgentId.eq(agent.id))
-            .filter(order::Column::State.is_in([order::State::New, order::State::PartiallyFilled]))
+            .filter(order::Column::State.is_in(order::State::OPEN))
             .order_by_asc(order::Column::Id)
             .all(db)
             .await?;
@@ -192,12 +208,16 @@ impl Holdings {
     }
 
     /// What the open position ties up of the agent's capital: its value at
-    /// entry on Spot, and its margin at the agent's leverage on Futures.
-    /// Issue #14 replaces the estimate with what the exchange holds.
+    /// entry on Spot, and its margin on Futures. The margin is what the
+    /// exchange holds for the position, where the service has read it
+    /// (EXC-007), and otherwise the value at the agent's leverage.
     pub fn committed(&self, agent: &agent::Model) -> Decimal {
         let Some(position) = &self.position else {
             return Decimal::ZERO;
         };
+        if let Some(margin) = position.margin {
+            return margin;
+        }
         let value = position.quantity * position.entry_price;
         value / Decimal::from(leverage_of(agent))
     }
@@ -295,7 +315,11 @@ fn order_of(order: &order::Model) -> Value {
 
 fn futures_of(agent: &agent::Model, funding: &Funding, position: Option<&trade::Model>) -> Value {
     let leverage = leverage_of(agent);
-    let liquidation = position.and_then(|position| {
+    // Where the exchange would liquidate the position, as it tells it
+    // (EXC-007). Until the service has read that, an estimate.
+    let told = position.and_then(|position| position.liquidation_price);
+    let liquidation = told.or_else(|| {
+        let position = position?;
         sizing::liquidation_estimate(position.direction, position.entry_price, leverage)
     });
     // Where a new position at this leverage would be liquidated, as a
@@ -309,7 +333,7 @@ fn futures_of(agent: &agent::Model, funding: &Funding, position: Option<&trade::
         "margin": "isolated",
         "liquidation_price": liquidation.map(written),
         "liquidation_distance_percent": distance.map(percent),
-        "liquidation_note": LIQUIDATION_NOTE,
+        "liquidation_note": if told.is_some() { LIQUIDATION_TOLD } else { LIQUIDATION_NOTE },
     })
 }
 
@@ -356,6 +380,11 @@ pub fn assemble(
         "fees": {
             "maker_percent": written(fees.maker),
             "taker_percent": written(fees.taker),
+        },
+        "trading_rules": {
+            "price_step": written(market.listing.rules.price_step),
+            "quantity_step": written(market.listing.rules.quantity_step),
+            "min_order_value": written(market.listing.rules.min_order_value),
         },
         "candles": candles_of(own, &market.candles, horizon.candles),
         "context_candles": candles_of(context, &market.context_candles, horizon.context_candles),
@@ -486,6 +515,11 @@ pub mod tests {
             result: None,
             fees: decimal("0.98"),
             funding: decimal("0.12"),
+            stop_loss: Some(decimal("48500")),
+            take_profit: Some(decimal("51000")),
+            margin: None,
+            liquidation_price: None,
+            exit_reason: None,
             opened_at: close() - TimeDelta::hours(3),
             closed_at: None,
         }
@@ -512,6 +546,11 @@ pub mod tests {
             state: order::State::New,
             filled_quantity: decimal("0"),
             average_price: None,
+            external: false,
+            cancel_requested_at: None,
+            followed_until: None,
+            stop_loss: None,
+            take_profit: None,
             created_at: close() - TimeDelta::hours(3),
             updated_at: close() - TimeDelta::hours(3),
         }
@@ -582,6 +621,8 @@ pub mod tests {
             let last = spot.context_candles.last().unwrap();
             let length = context_interval(prompts::horizon(timeframe).context).length();
             assert!(last.open_time + length <= close(), "{timeframe}");
+            // EXC-003: with the trading rules of the pair.
+            assert_eq!(spot.listing, crate::exchange::fake::listing("BTCUSDT"));
             // EXC-002: public market data, and nothing of Futures on Spot.
             assert_eq!(
                 exchange.market_reads(),
@@ -589,6 +630,7 @@ pub mod tests {
                     format!("candles {own} spot BTCUSDT"),
                     format!("candles {context} spot BTCUSDT"),
                     "price spot BTCUSDT".to_owned(),
+                    "listing spot BTCUSDT".to_owned(),
                 ]
             );
 
@@ -596,12 +638,13 @@ pub mod tests {
             let funding = futures.funding.unwrap();
             assert_eq!(funding.mark_price, decimal("50002.25"));
             assert_eq!(
-                exchange.market_reads()[3..],
+                exchange.market_reads()[4..],
                 [
                     format!("candles {own} futures BTCUSDT"),
                     format!("candles {context} futures BTCUSDT"),
                     "price futures BTCUSDT".to_owned(),
                     "funding futures BTCUSDT".to_owned(),
+                    "listing futures BTCUSDT".to_owned(),
                 ]
             );
         }
@@ -697,11 +740,17 @@ pub mod tests {
             "orders",
             "capital",
             "fees",
+            "trading_rules",
             "candles",
             "context_candles",
         ];
         expected.sort_unstable();
         assert_eq!(names, expected);
+        // EXC-003: what every order is formed to.
+        assert_eq!(
+            snapshot["trading_rules"],
+            json!({ "price_step": "0.1", "quantity_step": "0.001", "min_order_value": "5" })
+        );
         assert_eq!(snapshot["taken_at"], "2026-12-22T12:00:02Z");
         assert_eq!(snapshot["candle_close_at"], "2026-12-22T12:00:00Z");
         assert_eq!(snapshot["market"], "spot");

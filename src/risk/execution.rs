@@ -3,8 +3,8 @@
 //! The Risk Guard checks a plan when a cycle has decided. Between then and
 //! the order, the price moves, and after an entry the stop-loss has to be
 //! placed. These are the rules for both, as fixed program logic with the
-//! bounds of the configuration file. Issue #14 sends orders, and asks here
-//! before a market order and after an entry.
+//! bounds of the configuration file. `orders` sends the orders, and asks
+//! here before a market order and after an entry.
 
 use chrono::{DateTime, TimeDelta, Utc};
 use sea_orm::prelude::Decimal;

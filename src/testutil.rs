@@ -257,6 +257,7 @@ pub fn state_with_fakes() -> (AppState, Fakes) {
         db: DatabaseConnection::default(),
         exchange: exchange.clone(),
         providers: Arc::new(providers),
+        orders: Arc::default(),
     };
     let fakes = Fakes {
         exchange,

@@ -5,8 +5,8 @@
 //! - **A decision**, for the owner of its agent: the decision record
 //!   (DEC-013). What each role said, with its model and its prompt version;
 //!   what the system computed of the proposal; the Risk Guard's result; the
-//!   calls with their tokens and their cost; and the snapshot that it was
-//!   all decided on.
+//!   orders that came of it; the calls with their tokens and their cost;
+//!   and the snapshot that it was all decided on.
 //!
 //! Another user's agent does not exist here (ACC-004), for an Administrator
 //! either (ADM-002).
@@ -30,7 +30,7 @@ use sea_orm::{ColumnTrait, DbErr, QueryFilter, prelude::Decimal};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{agents::owned, minute, page, session::CurrentUser};
+use super::{agents::owned, minute, orders::OrderRow, page, session::CurrentUser};
 use crate::{
     AppState,
     agents::settings::written,
@@ -192,7 +192,8 @@ struct DecisionPage<'a> {
     /// What the system computed of the proposal (DEC-003).
     plan: Vec<(&'static str, String)>,
     guard: Option<Guard>,
-    orders: usize,
+    /// The orders that came of the decision, oldest first.
+    orders: Vec<OrderRow>,
     calls: Vec<CallRow>,
     snapshot: Option<Snapshot>,
     /// How long a record keeps its snapshot and its answers, in days.
@@ -696,7 +697,7 @@ async fn decision_page(
                     .map(plan)
                     .unwrap_or_default(),
                 guard: decided.risk_guard.as_ref().map(guard),
-                orders: record.orders.len(),
+                orders: record.orders.iter().map(OrderRow::of).collect(),
                 calls: calls.collect(),
                 snapshot: record.snapshot.as_ref().map(|kept| snapshot(&kept.content)),
                 snapshot_days: retention.snapshots_days.get(),
@@ -1034,8 +1035,8 @@ mod tests {
             "{page}"
         );
         // What the agent did and why, in a sentence.
-        let why = "<strong>Hold.</strong> The Strategist proposed to open a long position and the \
-                   Risk Reviewer approved it, but the Risk Guard did not pass it.";
+        let why = "<strong>Open long.</strong> The Strategist proposed to open a long position, \
+                   the Risk Reviewer approved it and the Risk Guard passed it.";
         assert_eq!(count(&page, why), 2, "{page}");
         assert!(page.contains("<dd>12:00:02 UTC</dd>"), "{page}");
         assert!(
@@ -1124,16 +1125,31 @@ mod tests {
         for told in [
             "<dt>Direction</dt>\n          <dd>Long</dd>",
             "<dt>Entry price</dt>\n          <dd>50001.5</dd>",
-            "<dt>Quantity</dt>\n          <dd>0.01997004</dd>",
+            // EXC-003: in whole steps of the quantity that Binance trades.
+            "<dt>Quantity</dt>\n          <dd>0.019</dd>",
             "<dt>Risk per trade</dt>\n          <dd>2%</dd>",
-            "<dt>Loss at the stop-loss</dt>\n          <dd>20</dd>",
+            "<dt>Loss at the stop-loss</dt>\n          <dd>19.0285</dd>",
             "<dt>Leverage</dt>\n          <dd>1x</dd>",
-            r#"<span class="state invalid">Not passed</span>"#,
-            "<p>No order came of this decision.</p>",
+            r#"<span class="state valid">Passed</span>"#,
+            // The orders that came of it: the entry, filled on paper, and
+            // the two that protect the position (RSK-004).
+            "<td>Market</td>\n                <td>Buy</td>",
+            "<td>0.019 at 50026.50075</td>\n                <td>Filled</td>",
+            "<td>Stop-loss</td>\n                <td>Sell</td>",
+            "<td>Triggers at 49000</td>\n                <td>Nothing</td>\n                \
+             <td>Resting</td>",
+            "<td>Take-profit</td>\n                <td>Sell</td>",
+            "<td>Triggers at 52000</td>",
+            "In Paper mode an order is simulated, and none reaches the exchange.",
         ] {
             assert!(decided.contains(told), "{told}: {decided}");
         }
-        assert_eq!(count(decided, "<li>"), 1, "{decided}");
+        assert_eq!(count(decided, "<li>"), 0, "{decided}");
+        assert_eq!(count(decided, "<tr>"), 4, "{decided}");
+        assert!(
+            !decided.contains("No order came of this decision."),
+            "{decided}"
+        );
 
         // COST-001: every call, with its tokens and its cost.
         let calls = section(&page, "calls");
@@ -1185,11 +1201,34 @@ mod tests {
         let listed = section(&of_agent, "decisions");
         let link = format!(r#"<a href="{address}"><time>2026-12-22 12:00 UTC</time></a>"#);
         assert_eq!(count(listed, &link), 1, "{listed}");
-        assert!(listed.contains("<td>Hold</td>"), "{listed}");
+        assert!(listed.contains("<td>Open long</td>"), "{listed}");
         assert!(
-            listed.contains("but the Risk Guard did not pass it.</td>"),
+            listed.contains("and the Risk Guard passed it.</td>"),
             "{listed}"
         );
+        // And the position that came of it, with its levels and the orders
+        // that rest for them (RSK-004, EXC-010).
+        let held = section(&of_agent, "position");
+        for told in [
+            "<dt>Direction</dt>\n          <dd>Long</dd>",
+            "<dt>Quantity</dt>\n          <dd>0.019</dd>",
+            "<dt>Entry price</dt>\n          <dd>50026.50075</dd>",
+            "<dt>Stop-loss</dt>\n          <dd>49000, and its order rests</dd>",
+            "<dt>Take-profit</dt>\n          <dd>52000, and its order rests</dd>",
+            "<dt>Fees</dt>\n          <dd>0.95050351425</dd>",
+            "<h3>Orders that rest</h3>",
+            "<td>Triggers at 49000</td>",
+            "<td>Triggers at 52000</td>",
+            r#"<button type="submit" class="destructive">Close position</button>"#,
+            "Closes it at once, at the market price. The agent stays in the state it is in.",
+        ] {
+            assert!(held.contains(told), "{told}: {held}");
+        }
+        assert_eq!(count(held, "<tr>"), 3, "{held}");
+        // Spot has no funding, and Paper has no margin at the exchange.
+        for untold in ["Funding", "Liquidation price", "Last trades", "real funds"] {
+            assert!(!held.contains(untold), "{untold}: {held}");
+        }
         let all = format!(
             r#"<a href="/agents/{}/decisions">All decisions</a>"#,
             agent.id

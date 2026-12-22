@@ -156,6 +156,7 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         spot_trading: Set(Some(true)),
         futures_trading: Set(Some(true)),
         ip_restricted: Set(Some(false)),
+        one_way: Set(Some(true)),
         created_at: Set(at),
         updated_at: Set(at),
         ..Default::default()
@@ -353,6 +354,11 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         result: Set(None),
         fees: Set(decimal("0.40273874")),
         funding: Set(decimal("-0.0001")),
+        stop_loss: Set(Some(decimal("66000.5"))),
+        take_profit: Set(Some(decimal("69000"))),
+        margin: Set(None),
+        liquidation_price: Set(None),
+        exit_reason: Set(None),
         opened_at: Set(at),
         closed_at: Set(None),
         ..Default::default()
@@ -380,6 +386,11 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         state: Set(order::State::Filled),
         filled_quantity: Set(decimal("0.015")),
         average_price: Set(Some(decimal("67123.123456789012345"))),
+        external: Set(false),
+        cancel_requested_at: Set(None),
+        followed_until: Set(Some(at)),
+        stop_loss: Set(Some(decimal("66000.5"))),
+        take_profit: Set(Some(decimal("69000"))),
         created_at: Set(at),
         updated_at: Set(at),
         ..Default::default()
@@ -396,6 +407,7 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         quantity: Set(decimal("0.015")),
         fee: Set(decimal("0.40273874")),
         fee_asset: Set("USDT".to_owned()),
+        fee_in_quote: Set(Some(decimal("0.40273874"))),
         filled_at: Set(at),
         ..Default::default()
     }

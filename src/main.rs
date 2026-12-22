@@ -26,6 +26,7 @@ mod decisions;
 mod exchange;
 mod logging;
 mod notifications;
+mod orders;
 mod prompts;
 mod provider;
 mod risk;
@@ -43,6 +44,8 @@ pub struct AppState {
     pub db: DatabaseConnection,
     pub exchange: Arc<dyn Exchange>,
     pub providers: Arc<HashMap<ProviderId, Arc<dyn Provider>>>,
+    /// What the orders of every agent share (EXC-007, EXC-012).
+    pub orders: Arc<orders::Trading>,
 }
 
 fn main() -> ExitCode {
@@ -123,6 +126,7 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
         )),
         settings: Arc::new(settings),
         db,
+        orders: Arc::default(),
     };
 
     // Before anything is served: an account whose address is no longer
@@ -176,6 +180,9 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
         shutdown.clone(),
         tasks.clone(),
     ));
+    // Reconciles every agent with its venue at once (REL-001), then follows
+    // the orders (EXC-007).
+    tasks.spawn(orders::run(state.clone(), shutdown.clone()));
     tasks.spawn(db::retention::run(state.clone(), shutdown.clone()));
     tasks.spawn(catalog::run(state.clone(), shutdown.clone()));
     tokio::spawn(cancel_on_signal(shutdown.clone()));

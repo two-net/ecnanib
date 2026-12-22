@@ -35,6 +35,9 @@ pub struct Model {
     pub futures_trading: Option<bool>,
     /// Whether the key works from listed addresses only.
     pub ip_restricted: Option<bool>,
+    /// Whether the Futures account of the key is in one-way position mode
+    /// (EXC-006). Null for a key that may not trade on Futures.
+    pub one_way: Option<bool>,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
     #[sea_orm(belongs_to, from = "user_id", to = "id", on_delete = "Cascade")]

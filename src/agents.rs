@@ -31,8 +31,16 @@
 //!   from that moment.
 //!
 //! [`on_candle_close`] holds the agents of the timeframe to both before they
-//! decide, and the Risk Guard opens no position for an agent that has
-//! reached one, whatever state it is in.
+//! decide, `orders` does when a trade closes, and the Risk Guard opens no
+//! position for an agent that has reached one, whatever state it is in.
+//!
+//! Only the service puts an agent in **Error**, with [`enter_error`]: when
+//! its position has no stop-loss on the exchange and cannot be closed either
+//! (RSK-004). Its user is told, and stops the agent or starts it again.
+//!
+//! The pair of an agent is one that the exchange lists and trades on its
+//! market (EXC-003), and a Live agent on Futures needs an account in one-way
+//! mode (EXC-006).
 //!
 //! The four roles of an agent each hold one model of the catalog (TEAM-003).
 //! A role takes a model only of a provider that the user holds a valid key
@@ -229,6 +237,9 @@ pub enum Blocker {
     InvalidKey(Service),
     /// The Binance key may not trade on the agent's market (KEY-007).
     CannotTrade(MarketType),
+    /// The Futures account of the Binance key is in hedge mode, and an
+    /// agent trades Futures in one-way mode only (EXC-006).
+    HedgeMode,
     /// A setting is outside the limits as they are now.
     Setting(Invalid),
     /// As many agents of the user run as an account may have. Holds the
@@ -267,6 +278,11 @@ impl fmt::Display for Blocker {
                 f,
                 "Your Binance key may not trade on the {market} market. Turn that on for the key \
                  at Binance, then check the key on the Credentials page."
+            ),
+            Self::HedgeMode => write!(
+                f,
+                "Your Binance Futures account is in hedge mode. Set it to one-way mode at \
+                 Binance, then check the key on the Credentials page."
             ),
             Self::Setting(invalid) => write!(f, "{invalid}"),
             Self::TooManyRunning(limit) => write!(
@@ -322,6 +338,14 @@ pub enum Refusal {
     /// AGT-010: what a position committed is not taken from under it.
     #[error("The allocated capital changes only while the agent holds no position.")]
     CapitalFixed,
+    /// EXC-003: an agent trades a pair that the exchange lists.
+    #[error("Binance lists no pair {pair} on the {market} market.")]
+    NotListed { market: MarketType, pair: String },
+    #[error(
+        "Binance does not trade {pair} on the {market} market now. An agent takes a pair that \
+         trades there{}.", perpetual(*.market)
+    )]
+    NotTrading { market: MarketType, pair: String },
     #[error("The mode changes only while the agent is stopped and holds no position.")]
     ModeFixed,
     #[error("An agent is archived only while it is stopped and holds no position.")]
@@ -340,6 +364,14 @@ pub enum Refusal {
          before you apply it."
     )]
     RecommendationChanged,
+}
+
+/// What more than trading a pair has to be on `market`.
+fn perpetual(market: MarketType) -> &'static str {
+    match market {
+        MarketType::Spot => "",
+        MarketType::Futures => ", as a perpetual contract",
+    }
 }
 
 fn not_from(action: Action, state: State) -> String {
@@ -414,7 +446,8 @@ pub struct Consent {
 }
 
 /// Creates an agent of `user` with the settings that were submitted
-/// (AGT-001, AGT-002). It is a draft, and it trades on paper (AGT-006).
+/// (AGT-001, AGT-002). It is a draft, and it trades on paper (AGT-006). Its
+/// pair is one that Binance lists and trades on its market (EXC-003).
 ///
 /// A role takes a model only of a provider that the user holds a valid key
 /// for (TEAM-005), and one provider holds more than one role only if the
@@ -426,6 +459,7 @@ pub async fn create(
     now: DateTime<Utc>,
 ) -> Result<agent::Model, Error> {
     let settings = settings::validate(submitted, &state.settings.risk)?;
+    check_listed(state, settings.market_type, &settings.pair).await?;
     let transaction = state.db.begin().await?;
     let models = hold_models(&transaction, &settings).await?;
     check_shared(&settings, &models)?;
@@ -451,8 +485,31 @@ pub async fn create(
     Ok(created)
 }
 
+/// Refuses a pair that the exchange does not list on `market`, or lists
+/// and does not trade there (EXC-003).
+///
+/// While the exchange cannot be asked, the pair is taken as it is typed.
+/// A cycle reads the listing with the market: it fails on a pair that is
+/// not listed, and the Risk Guard opens no position on one that does not
+/// trade.
+async fn check_listed(state: &AppState, market: MarketType, pair: &str) -> Result<(), Refusal> {
+    let pair = pair.to_owned();
+    match state.exchange.listing(market, &pair).await {
+        Ok(Some(listing)) if listing.trading => Ok(()),
+        Ok(Some(_)) => Err(Refusal::NotTrading { market, pair }),
+        Ok(None) => Err(Refusal::NotListed { market, pair }),
+        Err(error) => {
+            tracing::warn!(market = market.slug(), pair, %error, "whether the exchange lists a pair could not be asked");
+            Ok(())
+        }
+    }
+}
+
 /// Stores the settings that were submitted for the agent `agent_id` of
 /// `user` (AGT-001).
+///
+/// A market or a pair that changes is one that Binance lists and trades
+/// (EXC-003).
 ///
 /// The market, the pair and the timeframe change only while the agent is
 /// stopped and holds no position (AGT-007), and the allocated capital only
@@ -475,6 +532,18 @@ pub async fn save(
     now: DateTime<Utc>,
 ) -> Result<agent::Model, Error> {
     let settings = settings::validate(submitted, &state.settings.risk)?;
+    // The exchange is asked before anything is held, and only about a pair
+    // that the agent does not trade already.
+    let before = agent::Entity::owned_by(user.id)
+        .filter(agent::Column::Id.eq(agent_id))
+        .one(&state.db)
+        .await?;
+    let moves = before.is_some_and(|stored| {
+        (stored.market_type, stored.pair.as_str()) != (settings.market_type, settings.pair.as_str())
+    });
+    if moves {
+        check_listed(state, settings.market_type, &settings.pair).await?;
+    }
     let transaction = state.db.begin().await?;
     let models = hold_models(&transaction, &settings).await?;
     check_shared(&settings, &models)?;
@@ -1029,6 +1098,11 @@ pub async fn blockers(
                 if permitted != Some(true) {
                     blockers.push(Blocker::CannotTrade(agent.market_type));
                 }
+                // EXC-006: read when the key was last checked. A mode that
+                // could not be read then is read before the entry.
+                if agent.market_type == MarketType::Futures && key.one_way == Some(false) {
+                    blockers.push(Blocker::HedgeMode);
+                }
             }
             Some(_) => {}
         }
@@ -1172,6 +1246,67 @@ pub async fn pause_running(
     Ok(paused)
 }
 
+/// Takes `agent` to the state Error, from wherever it may hold a position:
+/// something is wrong with it that the service cannot put right, and its
+/// user has to (AGT-004). Says whether it entered the state now.
+///
+/// It is written to the audit trail with its `cause`, and the owner is
+/// notified (NTF-001). `why` tells the owner what is wrong and what to do:
+/// it ends the sentence "*agent* is in error: …". The agent runs again when
+/// its user starts it.
+pub async fn enter_error(
+    state: &AppState,
+    agent: &agent::Model,
+    cause: &'static str,
+    why: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, Error> {
+    let transaction = state.db.begin().await?;
+    hold_account(&transaction, agent.user_id).await?;
+    let from = [State::Running, State::Paused, State::Stopped];
+    let held = agent::Entity::find_by_id(agent.id)
+        .filter(agent::Column::State.is_in(from))
+        .lock(LockType::NoKeyUpdate)
+        .one(&transaction)
+        .await?;
+    let Some(held) = held else {
+        return Ok(false);
+    };
+    let was = held.state;
+    let mut row: agent::ActiveModel = held.into();
+    row.state = Set(State::Error);
+    row.updated_at = Set(now);
+    row.update(&transaction).await?;
+    let details = json!({
+        "user": agent.user_id,
+        "agent": agent.id,
+        "cause": cause,
+        "from": was.slug(),
+    });
+    audit::record(&transaction, None, "agent_error", Some(details), now).await?;
+    let message = format!("{} is in error: {why}.", agent.name);
+    let event = notification::Event::AgentError;
+    notifications::notify(
+        &transaction,
+        agent.user_id,
+        Some(agent.id),
+        event,
+        message,
+        now,
+    )
+    .await?;
+    transaction.commit().await?;
+    tracing::error!(
+        user = agent.user_id,
+        agent = agent.id,
+        cause,
+        from = was.slug(),
+        to = State::Error.slug(),
+        "agent changed state"
+    );
+    Ok(true)
+}
+
 /// What a loss limit did to an agent (RSK-006).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LimitReached {
@@ -1251,7 +1386,7 @@ pub async fn hold_to_loss_limits(
 ///
 /// Each is written to the audit trail with its cause (AGT-004), and the
 /// owner is notified (NTF-001). A position stays as it is, under its
-/// protective orders. Issue #14 also calls this when a trade closes.
+/// protective orders. `orders` also calls this when a trade closes.
 pub async fn apply_loss_limits(
     state: &AppState,
     user_id: i64,
@@ -1783,8 +1918,8 @@ pub mod tests {
         credentials,
         db::testing,
         exchange::{
-            KeyPermissions,
-            fake::{Answer as ExchangeAnswer, TRADING},
+            KeyPermissions, Listing,
+            fake::{self, Answer as ExchangeAnswer, TRADING},
         },
         provider::ProviderId,
         testutil::{self, Fakes},
@@ -2473,8 +2608,9 @@ pub mod tests {
         );
     }
 
-    /// AGT-005, KEY-007: an agent that trades with real funds needs a valid
-    /// Binance key that may trade on its market. One on paper needs none.
+    /// AGT-005, KEY-007, EXC-006: an agent that trades with real funds
+    /// needs a valid Binance key that may trade on its market, and on
+    /// Futures an account in one-way mode. One on paper needs none.
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
     async fn a_live_agent_needs_a_binance_key_that_trades_on_its_market() {
@@ -2515,7 +2651,26 @@ pub mod tests {
         let refused = act(&state, &user, agent.id, Action::Start, now()).await;
         assert_eq!(refusal(refused), Refusal::Blocked(cannot.to_vec()));
 
+        // A key that trades there, of an account in hedge mode (EXC-006).
         fakes.exchange.answer(ExchangeAnswer::Permissions(TRADING));
+        fakes.exchange.one_way(false);
+        keys(&state, &user, &[Service::Binance]).await;
+        let hedge = [Blocker::HedgeMode];
+        assert_eq!(in_the_way().await, hedge);
+        assert_eq!(
+            hedge[0].to_string(),
+            "Your Binance Futures account is in hedge mode. Set it to one-way mode at Binance, \
+             then check the key on the Credentials page."
+        );
+        let refused = act(&state, &user, agent.id, Action::Start, now()).await;
+        assert_eq!(refusal(refused), Refusal::Blocked(hedge.to_vec()));
+        // Its user sets one-way mode at Binance, and has the key checked.
+        fakes.exchange.one_way(true);
+        credentials::check(&state, &user, Service::Binance, now())
+            .await
+            .unwrap();
+        assert_eq!(in_the_way().await, []);
+
         keys(&state, &user, &[Service::Binance]).await;
         assert_eq!(in_the_way().await, []);
         set_validity(db, &user, Service::Binance, ValidationState::Invalid).await;
@@ -2536,6 +2691,96 @@ pub mod tests {
         keys(&state, &user, &[Service::Binance]).await;
         let resumed = act(&state, &user, agent.id, Action::Resume, later()).await;
         assert_eq!(resumed.unwrap().state, State::Running);
+    }
+
+    /// EXC-003: an agent takes a pair that Binance lists and trades on its
+    /// market. While Binance cannot be asked, the pair is taken as it was
+    /// typed, and a pair that stays is not asked for again.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_pair_that_binance_does_not_trade_is_refused() {
+        let _turn = testing::TURN.lock().await;
+        let (state, fakes) = service().await;
+        let db = &state.db;
+        let user = testing::account(db, "ada", now()).await;
+        let team = catalog(db).await;
+        keys(&state, &user, &PROVIDERS).await;
+        let exchange = &fakes.exchange;
+        let pair = "NOPEUSDT".to_owned();
+        let submitted = Submitted {
+            pair: "nopeusdt".to_owned(),
+            ..form(&state, &team)
+        };
+
+        exchange.listed(None);
+        let refused = create(&state, &user, &submitted, now()).await;
+        let not_listed = Refusal::NotListed {
+            market: MarketType::Spot,
+            pair: pair.clone(),
+        };
+        assert_eq!(
+            not_listed.to_string(),
+            "Binance lists no pair NOPEUSDT on the Spot market."
+        );
+        assert_eq!(refusal(refused), not_listed);
+
+        // Listed, and not traded: halted, or not a perpetual contract.
+        let halted = Listing {
+            trading: false,
+            ..fake::listing(&pair)
+        };
+        exchange.listed(Some(halted));
+        let on_futures = Submitted {
+            market_type: "futures".to_owned(),
+            ..submitted.clone()
+        };
+        let refused = create(&state, &user, &on_futures, now()).await;
+        let not_trading = Refusal::NotTrading {
+            market: MarketType::Futures,
+            pair: pair.clone(),
+        };
+        assert_eq!(
+            not_trading.to_string(),
+            "Binance does not trade NOPEUSDT on the Futures market now. An agent takes a pair \
+             that trades there, as a perpetual contract."
+        );
+        assert_eq!(refusal(refused), not_trading);
+        assert_eq!(agent::Entity::find().count(db).await.unwrap(), 0);
+        assert_eq!(
+            exchange.market_reads(),
+            ["listing spot NOPEUSDT", "listing futures NOPEUSDT"]
+        );
+
+        // Binance cannot be asked: the pair is taken, and a cycle finds out.
+        exchange.listing_unreachable();
+        let agent = create(&state, &user, &submitted, now()).await.unwrap();
+        assert_eq!(agent.pair, pair);
+
+        // A pair that stays is not asked for again, whatever Binance lists.
+        exchange.listed(None);
+        let asked = exchange.market_reads().len();
+        let renamed = Submitted {
+            name: "Renamed".to_owned(),
+            ..submitted.clone()
+        };
+        let saved = save(&state, &user, agent.id, &renamed, now()).await;
+        assert_eq!(saved.unwrap().name, "Renamed");
+        assert_eq!(exchange.market_reads().len(), asked);
+        // One that changes is.
+        let moved = Submitted {
+            pair: "ETHUSDT".to_owned(),
+            ..renamed
+        };
+        let refused = save(&state, &user, agent.id, &moved, now()).await;
+        let not_listed = Refusal::NotListed {
+            market: MarketType::Spot,
+            pair: "ETHUSDT".to_owned(),
+        };
+        assert_eq!(refusal(refused), not_listed);
+        assert_eq!(reload(db, &agent).await.pair, pair);
+        exchange.listed(Some(fake::listing("ETHUSDT")));
+        let saved = save(&state, &user, agent.id, &moved, now()).await;
+        assert_eq!(saved.unwrap().pair, "ETHUSDT");
     }
 
     /// AGT-001, AGT-004: an agent is started, paused, resumed and stopped,

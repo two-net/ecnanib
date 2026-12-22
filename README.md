@@ -140,6 +140,12 @@ trade or to decide with, and nothing stands in for a key that is missing.
   or on both, and must not be allowed to withdraw. The service never
   withdraws, and accepts no key that could. A running Live agent on a market
   that the key may not trade on is paused.
+- **One-way mode on Futures.** For a key that may trade futures, the position
+  mode of its Futures account is read with every check, and the page shows
+  it. An agent trades Futures in one-way mode only, and the service never
+  changes the mode of an account. In hedge mode a Live agent on Futures does
+  not start and a running one is paused: the user sets one-way mode at
+  Binance and has the key checked again.
 - **Addresses.** The page shows `server.outbound_ips`, for the user to
   restrict their Binance key to, and warns while a key works from any
   address. Keep the setting true: Binance refuses a restricted key that is
@@ -247,7 +253,10 @@ resumes, stops and archives their agents on the Agents page.
   daily and monthly AI budget, and a model of the catalog for each of the four
   roles: its [team](#team). A new agent is proposed the defaults of `[risk]`,
   and a value is taken anywhere within its limits. The pair is written as
-  Binance writes it, such as `BTCUSDT`, and is checked for its shape only.
+  Binance writes it, such as `BTCUSDT`, and is one that Binance lists and
+  trades on the market, on Futures as a perpetual contract. While Binance
+  cannot be asked, a pair is taken as it is typed: an agent opens no position
+  on a pair that Binance does not trade.
 - **Five states.** Draft, Running, Paused, Stopped or Error. Start leads from
   Draft, Stopped and Error to Running, pause from Running to Paused, resume
   from Paused to Running, and stop from Running, Paused and Error to Stopped.
@@ -258,9 +267,9 @@ resumes, stops and archives their agents on the Agents page.
   role has a model that its provider still lists, a valid key is stored for
   the provider of every role, and its settings are within the limits as they
   are now. A Live agent also needs a valid Binance key that may trade on its
-  market. An agent that has reached its daily loss limit does not run before
-  the next UTC day. The page of an agent lists everything that stands in its
-  way.
+  market, and on Futures an account in one-way mode. An agent that has
+  reached its daily loss limit does not run before the next UTC day. The page
+  of an agent lists everything that stands in its way.
 - **Paused and stopped by its loss limits.** An agent that reaches its daily
   loss limit is paused until the next UTC day, and one that reaches its
   maximum drawdown is stopped: see [Risk](#risk).
@@ -277,9 +286,22 @@ resumes, stops and archives their agents on the Agents page.
 - **One pair, one Live agent.** A user has one Binance key. Two of their Live
   agents do not trade the same pair on the same market: the second does not
   start while the first runs, is paused, is in error or holds a position.
+- **Position.** The page of an agent shows the position it holds: its
+  direction, quantity and entry price, its stop-loss and take-profit with
+  whether an order rests for each, its fees and funding, and for a Live
+  position on Futures the margin and the liquidation price as Binance holds
+  them. Below it are the orders that rest and the last trades, each with its
+  result and with what closed it.
+- **Close position.** One action on the page closes the position at once, at
+  the market, in whatever state the agent is. The agent stays in that state.
+  If Binance declines the order or cannot be asked, the page says so and the
+  position stays as it was, with its protective orders.
 - **Stop all.** One action stops every agent that runs, is paused or is in
   error. A position stays open, under the protective orders it has at the
   exchange.
+- **Error.** Only the service puts an agent in Error: when its position has
+  no stop-loss at the exchange and cannot be closed either. Its user is told,
+  and stops the agent or starts it again.
 - **Archived.** An agent is archived while it is a draft or stopped and holds
   no position. It keeps its records, takes no further action and cannot be
   brought back, but it can be duplicated.
@@ -287,13 +309,12 @@ resumes, stops and archives their agents on the Agents page.
   have, archived ones not counted, and `limits.running_agents_per_user` the
   number that may run at the same time.
 
-An agent holds a position while a trade of it is open. Closing a position
-from the interface comes with order placement.
+An agent holds a position while a trade of it is open.
 
 In code, `agents::blockers` tells what stands in the way of an agent running,
 `agents::act` takes it from one state to another, `agents::apply_loss_limits`
-holds it to its loss limits, and every change of state goes through one
-function that records it.
+holds it to its loss limits, `orders::close_position` closes its position,
+and every change of state goes through one function that records it.
 
 ## Team
 
@@ -447,11 +468,14 @@ the four roles of the agent, and records what they said and what came of it.
 
 - **Snapshot.** The closed candles of the agent's timeframe and of a wider
   one, the price, the indicators, the agent's position, its resting orders,
-  its capital and the fees of `[exchange.binance.fees]`. On Futures also the
-  mark price, the funding rate and the agent's leverage. The service computes
-  the indicators, over the candles of the snapshot and sixty before them.
-  Agents on the same market and pair share one read of the market. Every role
-  is given the whole snapshot.
+  its capital, the fees of `[exchange.binance.fees]` and the trading rules
+  of the pair. On Futures also the mark price, the funding rate and the
+  agent's leverage. The service computes the indicators, over the candles of
+  the snapshot and sixty before them. Agents on the same market and pair
+  share one read of the market. Every role is given the whole snapshot.
+  Before it is taken, the agent's orders are read once more, so that a cycle
+  sees the position as it is, and a limit entry that still rests from the
+  candle before is cancelled.
 - **Four roles, in order.** The Market Analyst and the Sentiment & News
   Analyst are asked together. Then the Strategist is asked with both
   analyses, and then the Risk Reviewer with everything before it and with
@@ -462,16 +486,22 @@ the four roles of the agent, and records what they said and what came of it.
   action and its prices. The size of the position is the service's: the
   quantity at which the stop-loss loses the agent's risk per trade, and never
   more than the allocated capital carries. The Risk Reviewer can approve with
-  a lower risk, and the position is then sized again by the same rule.
+  a lower risk, and the position is then sized again by the same rule. The
+  service puts every price and the quantity on the steps that Binance trades
+  the pair in.
 - **Answers are checked.** An answer must be the JSON object that its prompt
   demands. One that is not is asked for once more, with what was wrong. A
   second one fails the call.
-- **Three gates.** An order is planned only when the Strategist proposes it,
+- **Three gates.** An order is sent only when the Strategist proposes it,
   the Risk Reviewer approves it and the [Risk Guard](#risk) passes it. In
   every other case the agent holds, and the decision record names every rule
-  that the plan broke. Order placement is not built yet, and the Risk Guard
-  passes no plan to open or adjust without the exchange's trading rules, which
-  come with it. Until then no order is sent or simulated.
+  that the plan broke.
+- **Carried out at once.** A plan that passed the three gates goes to the
+  [exchange](#exchange), or is simulated in Paper mode, before the cycle
+  ends. The record tells what came of it: its orders, or why there are none.
+  The price had moved too far for a market entry, Binance declined the order
+  or could not be asked, the records were not reconciled with Binance yet,
+  or the agent was paused or stopped while its cycle ran.
 - **Bounded.** `decision.call_timeout_seconds` limits one call, and a call
   that failed is made again `decision.call_retries` times. A cycle ends
   within `decision.deadline_seconds` of the candle close. A call that fails
@@ -483,9 +513,9 @@ the four roles of the agent, and records what they said and what came of it.
   run again.
 - **Recorded.** The decision record holds the snapshot, the prompt and the
   answer of each role with its model and its prompt version, every AI call
-  with its tokens and its estimated cost, and the final decision with its
-  reason. The page of an agent lists its latest decisions, and the page of a
-  decision shows the record. A cost is unknown where a price is missing, and
+  with its tokens and its estimated cost, the final decision with its
+  reason, and the orders that came of it. The page of an agent lists its
+  latest decisions, and the page of a decision shows the record. A cost is unknown where a price is missing, and
   is never shown as nothing. What a provider bills for a search is not in it.
 
 A provider's refusal of a user's key marks the key as invalid, pauses the
@@ -494,7 +524,8 @@ agents that depend on it and tells the user.
 In code, `decisions::run_due` runs the cycles of a candle close,
 `decisions::snapshot` takes the snapshot, `decisions::sizing` sizes a
 position, `prompts::output::checked` checks an answer, `decisions::settle`
-tells what a cycle ends as, and `risk::guard` is the Risk Guard.
+tells what a cycle ends as, `risk::guard` is the Risk Guard, and
+`orders::carry_out` carries out a plan that passed.
 
 ## Risk
 
@@ -515,6 +546,7 @@ states the posture, the profile and the safeguards to every user.
   It refuses a plan to open a position:
   - while new positions are halted, or once the agent has reached its daily
     loss limit or its maximum drawdown,
+  - while Binance is down or under maintenance, or does not trade the pair,
   - with a setting of the agent outside the limits in force, or a Strategist
     less confident than the agent's minimum,
   - while the agent holds a position, and a short on Spot,
@@ -539,29 +571,104 @@ states the posture, the profile and the safeguards to every user.
   its user, a stop and a start, or a higher limit. An agent whose results
   have fallen by its maximum drawdown from their highest point is stopped. It
   runs again only when its user starts it, and its drawdown is measured anew
-  from then. Each is checked at the candle close of the agent's timeframe,
-  written to the audit trail, and told to the user. A position stays open
-  under its protective orders.
+  from then. Each is checked when a trade of the agent closes and at the
+  candle close of its timeframe, written to the audit trail, and told to the
+  user. A position stays open under its protective orders.
 - **Halt.** An Administrator halts the opening of new positions for the whole
   service on the Risk page, with a reason for every user, and resumes it
   there. A halt closes no position and stops no agent: agents go on managing
   the positions they hold. Both are written to the audit trail.
 - **Safeguards.** The same for every agent, in `[risk]`:
-  `stop_loss_deadline_seconds`, `liquidation_safety_percent` and
-  `market_entry_max_move_percent`.
+  - `stop_loss_deadline_seconds`. Every position has a stop-loss order
+    resting at the exchange. One that does not rest is placed again every
+    few seconds. A position that has had none for this long after its entry
+    is closed at the market. If it cannot be closed either, the agent enters
+    Error and its user is told to close it at Binance.
+  - `market_entry_max_move_percent`. A market entry is abandoned when the
+    price has moved further than this from the price at the decision.
+  - `liquidation_safety_percent`. On Futures a position is on isolated
+    margin, and its stop-loss stays this far from the liquidation price.
 - **No withdrawal.** The service never withdraws or transfers funds, and has
   no function that does. A test holds the Binance adapter to the list of the
   endpoints it calls.
 
-Not built yet, with order placement: reading the exchange's trading rules,
-isolated margin on Futures, closing a position whose stop-loss could not be
-placed in time, and abandoning a market order after the price has moved. The
-rules for the last two are in `risk::execution`.
-
 In code, `risk::guard` checks a plan, `risk::limits` measures the two loss
-limits, `risk::halt` halts and resumes new positions, and
+limits, `risk::halt` halts and resumes new positions, `risk::execution` holds
+the two safeguards that act where an order is sent, and
 `agents::on_candle_close` holds the agents of a timeframe to their limits
 before they decide.
+
+## Exchange
+
+The exchange is Binance: Spot, and USDⓈ-margined perpetual Futures. Market
+data is read without a key. Whatever trades is done with the Binance key of
+the agent's owner, and with no other.
+
+- **Trading rules.** For every pair the service reads the price step, the
+  quantity step and the least order value from Binance, and forms every order
+  to them: a quantity down to its step, a stop-loss and a take-profit toward
+  the entry, a limit entry away from the market.
+- **Orders.** An entry is a market order or a limit order. As soon as an
+  entry has filled anything, the position gets its stop-loss and its
+  take-profit, resting at Binance. On Spot the two are one list, of which one
+  cancels the other. On Futures they are two orders that can only reduce the
+  position. A limit entry that is filled in part is cancelled for the rest,
+  and one that still rests at the next candle close is cancelled.
+- **Futures.** Before an entry the service sets isolated margin and the
+  agent's leverage for the pair. It needs the account in one-way mode, reads
+  the mode, and never changes it.
+- **Never twice.** Every order has an identifier of the service's own, and is
+  recorded before it is sent. When an answer is lost, Binance is asked for
+  the order by that identifier. A limit order that Binance does not know is
+  sent once more under the same identifier. A market order is not sent
+  again: it is asked after, and recorded as never arrived when Binance still
+  knows none after half a minute.
+- **Followed.** Every `exchange.binance.follow_interval_seconds` the service
+  reads the state of each open Live order, and stores its fills, each with
+  its fee in the asset it was charged in. The fees of a trade are their worth
+  in the quote asset of the pair. On Futures the funding of a position, its
+  margin and its liquidation price are read from Binance.
+- **Reconciled.** At every start, before any new order of an agent, and every
+  `exchange.binance.reconcile_interval_seconds`, the records of each Live
+  agent are compared with its orders and with what the account holds. What
+  the agent's own orders do not explain was done outside the service: an
+  order cancelled at Binance, a position reduced or closed there. It is
+  recorded as external, the records are brought in line, a missing stop-loss
+  is placed again, the user is notified, and the agent is paused until its
+  user resumes it. A position on the pair that the agent's orders do not
+  explain is left alone: while it stands, the agent opens nothing.
+- **Paper mode.** A Paper order is filled inside the service and never
+  reaches Binance's trading interface, and no key is opened for it. A market
+  order is filled at the price, worse by `paper.slippage_percent`. A resting
+  order is checked against every 1-minute candle since it was last checked,
+  also those that closed while the service was down: a limit entry is filled
+  at its price, and a stop-loss or a take-profit at its trigger, worse by the
+  slippage. A candle that reaches both fills the stop-loss. Fees are those of
+  `[exchange.binance.fees]`, and with `paper.funding` a Futures position pays
+  and receives funding at the rates that Binance published.
+- **Request limits.** Every request passes one gate for its host. The gate
+  learns the limit that Binance publishes and how much of it is used. It
+  holds routine reads back before the limit is reached, so that what is left
+  serves the orders, waits as long as Binance says after a refusal, and sends
+  nothing during a ban. At a candle close it spreads the requests of many
+  agents.
+- **Outage and maintenance.** Each market is asked every 15 seconds whether
+  it is open. It is down when Binance reports a maintenance, or after three
+  failures in a row. While it is down no position is opened there, and
+  positions stay under the protective orders that rest at Binance. Every
+  user with a running agent or an open position on the market is told when
+  it goes down and when it is back.
+- **No withdrawal.** See [Risk](#risk).
+
+The first Live run is the operator's to make, with a key that holds little.
+No test sends an order to Binance: the tests use a scripted exchange and
+local servers that answer as Binance does.
+
+In code, `exchange::Exchange` is the contract and `exchange::binance` the
+adapter, with its limits in `exchange::binance::limits`. `orders::carry_out`
+carries out a plan, `orders::run` follows and reconciles, `orders::forming`
+puts prices and quantities on their steps, and `orders::close_position`
+closes a position for its user.
 
 ## Logging
 
@@ -658,7 +765,8 @@ service's own schema alone, but no instance may be running on the database.
 | `src/web/account.rs` | Sign-up, sign-in, password reset and account settings pages |
 | `src/web/credentials.rs` | The Credentials page |
 | `src/web/models.rs` | The Models page, with the Administrator's synchronization and prices |
-| `src/web/agents.rs` | The agent pages: the dashboard, the editor, the page of an agent and the switch to Live |
+| `src/web/agents.rs` | The agent pages: the dashboard, the editor, the page of an agent with its position, and the switch to Live |
+| `src/web/orders.rs` | What the pages show of a position, an order and a closed trade |
 | `src/web/prompts.rs` | The Prompts page, the page of a prompt with the Administrator's form, and the prompts of an agent |
 | `src/web/decisions.rs` | The decisions of an agent, and the page of a decision record |
 | `src/web/risk.rs` | The Risk page, with the Administrator's halt of new positions |
@@ -672,8 +780,9 @@ service's own schema alone, but no instance may be running on the database.
 | `src/agents/team.rs` | Team rules: the strength of a model in a role, the recommended team, and the team that a new agent is proposed |
 | `src/prompts.rs`, `src/prompts/` | Prompt rules: the thirty-two definitions and their versions, the built-in texts, what every prompt states, and the format of an answer with its check |
 | `src/decisions.rs`, `src/decisions/` | Decision cycles: the snapshot and its indicators, the order of the four roles, position sizing, the three gates before an order, and the decision record |
+| `src/orders.rs`, `src/orders/` | Orders: carrying out a plan in Paper and Live mode, protective orders, fills and trades, the loop that follows and reconciles them, and outages |
 | `src/risk.rs`, `src/risk/` | The Aggressive profile's safeguards: the Risk Guard, which checks a plan before an order, the two loss limits, the halt of new positions, and the rules for where an order is sent |
-| `src/exchange.rs`, `src/exchange/` | Exchange contract and the Binance adapter |
+| `src/exchange.rs`, `src/exchange/` | Exchange contract and the Binance adapter: market data, trading rules, orders, and Binance's request limits |
 | `src/provider.rs`, `src/provider/` | AI provider contract and the Claude, Gemini, GPT and Grok adapters |
 | `templates/`, `static/` | Pages and assets, compiled into the binary |
 

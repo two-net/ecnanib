@@ -44,6 +44,100 @@
       </section>
 {% endif %}
 
+      <section aria-labelledby="position">
+        <h2 id="position">Position</h2>
+{% if let Some(position) = position %}
+        <dl>
+{% for fact in position.facts %}
+          <dt>{{ fact.0 }}</dt>
+          <dd>{{ fact.1 }}</dd>
+{% endfor %}
+        </dl>
+{% if position.unprotected && !position.closing %}
+        <p class="warning" role="note"><strong>No stop-loss order rests for this position.</strong> It is placed again every few seconds. A position that has none in time is closed.</p>
+{% endif %}
+{% if position.closing %}
+        <p>An order that closes this position is on its way.</p>
+{% else %}
+        <form method="post" action="/agents/{{ id }}/close-position">
+          <button type="submit" class="destructive">Close position</button>
+        </form>
+        <p class="hint">Closes it at once, at the market price{% if mode == Mode::Live %}, with real funds on your Binance account{% endif %}. The agent stays in the state it is in.</p>
+{% endif %}
+{% else %}
+        <p>The agent holds no position.</p>
+{% endif %}
+{% if !resting.is_empty() %}
+        <h3>Orders that rest</h3>
+        <div class="scroll" role="region" aria-label="Orders that rest" tabindex="0">
+          <table class="orders">
+            <thead>
+              <tr>
+                <th scope="col">Placed</th>
+                <th scope="col">Order</th>
+                <th scope="col">Side</th>
+                <th scope="col" class="number">Quantity</th>
+                <th scope="col">Price</th>
+                <th scope="col">Filled</th>
+                <th scope="col">State</th>
+              </tr>
+            </thead>
+            <tbody>
+{% for order in resting %}
+              <tr>
+                <th scope="row"><time>{{ order.placed }}</time></th>
+                <td>{{ order.kind }}</td>
+                <td>{{ order.side }}</td>
+                <td class="number">{{ order.quantity }}</td>
+                <td>{{ order.price }}</td>
+                <td>{{ order.filled }}</td>
+                <td>{{ order.state }}</td>
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+{% endif %}
+{% if !trades.is_empty() %}
+        <h3>Last trades</h3>
+        <div class="scroll" role="region" aria-label="Last trades" tabindex="0">
+          <table class="orders">
+            <thead>
+              <tr>
+                <th scope="col">Closed</th>
+                <th scope="col">Direction</th>
+                <th scope="col" class="number">Quantity</th>
+                <th scope="col" class="number">Entry</th>
+                <th scope="col" class="number">Exit</th>
+                <th scope="col" class="number">Result</th>
+                <th scope="col" class="number">Fees</th>
+                <th scope="col">Funding</th>
+                <th scope="col" class="number">After both</th>
+                <th scope="col">What closed it</th>
+              </tr>
+            </thead>
+            <tbody>
+{% for trade in trades %}
+              <tr>
+                <th scope="row">{% if let Some(decision) = trade.decision %}<a href="/agents/{{ id }}/decisions/{{ decision }}"><time>{{ trade.closed }}</time></a>{% else %}<time>{{ trade.closed }}</time>{% endif %}</th>
+                <td>{{ trade.direction }}</td>
+                <td class="number">{{ trade.quantity }}</td>
+                <td class="number">{{ trade.entry }}</td>
+                <td class="number">{{ trade.exit }}</td>
+                <td class="number">{{ trade.result }}</td>
+                <td class="number">{{ trade.fees }}</td>
+                <td>{{ trade.funding }}</td>
+                <td class="number">{{ trade.net }}</td>
+                <td>{{ trade.why }}</td>
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <p class="hint">A result is in the quote asset of the pair, before fees and funding. A trade leads to the decision that opened it.</p>
+{% endif %}
+      </section>
+
       <section aria-labelledby="settings">
         <h2 id="settings">Settings</h2>
         <dl>

@@ -302,27 +302,43 @@ mod tests {
         assert_eq!(applied(&db).await, names);
     }
 
-    /// The migration of issue #13 is taken back whole, and applied again.
+    /// The migration of issue #14 is taken back whole, and applied again.
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
-    async fn the_risk_migration_is_reverted_and_applied_again() {
+    async fn the_exchange_migration_is_reverted_and_applied_again() {
         let _turn = testing::TURN.lock().await;
         let db = testing::migrated_schema(testing::SCHEMA).await;
-        let columns = "SELECT column_name::text FROM information_schema.columns \
-                       WHERE table_schema = current_schema() AND table_name = 'agents' \
-                       AND column_name IN ('paused_until', 'drawdown_from') ORDER BY 1";
-        let added = ["drawdown_from", "paused_until"];
+        let columns = "SELECT format('%s.%s', table_name, column_name) \
+                       FROM information_schema.columns \
+                       WHERE table_schema = current_schema() AND column_name IN ( \
+                           'external', 'cancel_requested_at', 'followed_until', 'stop_loss', \
+                           'take_profit', 'margin', 'liquidation_price', 'exit_reason', \
+                           'one_way', 'fee_in_quote') \
+                       ORDER BY 1";
+        let added = [
+            "credentials.one_way",
+            "order_fills.fee_in_quote",
+            "orders.cancel_requested_at",
+            "orders.external",
+            "orders.followed_until",
+            "orders.stop_loss",
+            "orders.take_profit",
+            "trades.exit_reason",
+            "trades.liquidation_price",
+            "trades.margin",
+            "trades.stop_loss",
+            "trades.take_profit",
+        ];
         assert_eq!(testing::lines(&db, columns).await, added);
-        assert!(testing::tables(&db).await.contains(&"halts".to_owned()));
         let last = applied(&db).await.pop().unwrap();
-        assert_eq!(last, "m20261222_000007_risk");
+        assert_eq!(last, "m20261222_000008_exchange");
 
         migration::Migrator::down(&db, Some(1)).await.unwrap();
         assert!(testing::lines(&db, columns).await.is_empty());
-        assert!(!testing::tables(&db).await.contains(&"halts".to_owned()));
         assert!(!applied(&db).await.contains(&last));
         // The tables of the issues before are as they were.
-        assert!(testing::tables(&db).await.contains(&"agents".to_owned()));
+        assert!(testing::tables(&db).await.contains(&"halts".to_owned()));
+        assert!(testing::tables(&db).await.contains(&"orders".to_owned()));
 
         migrate(&db).await.unwrap();
         assert_eq!(testing::lines(&db, columns).await, added);

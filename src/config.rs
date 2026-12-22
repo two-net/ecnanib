@@ -7,10 +7,6 @@
 //!
 //! No setting comes from an environment variable, and no variable names an
 //! environment (CFG-002).
-//!
-//! The file holds some settings ahead of the code that uses them (CFG-004):
-//! of the risk profile, the time a stop-loss may be missing and the bound of
-//! a market order are applied where an order is sent (issue #14).
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -138,6 +134,7 @@ pub struct Settings {
     pub logging: LoggingSettings,
     pub http: HttpSettings,
     pub exchange: ExchangeSettings,
+    pub paper: PaperSettings,
     pub providers: ProvidersSettings,
     pub catalog: CatalogSettings,
     pub decision: DecisionSettings,
@@ -307,12 +304,21 @@ pub struct BinanceSettings {
     pub spot_url: String,
     #[serde(deserialize_with = "base_url")]
     pub futures_url: String,
+    /// How often the state of the open Live orders is read from the exchange
+    /// (EXC-007).
+    #[serde(rename = "follow_interval_seconds", deserialize_with = "seconds")]
+    pub follow_interval: Duration,
+    /// How often the records are reconciled with the exchange in full. They
+    /// are also reconciled at every start (EXC-007).
+    #[serde(rename = "reconcile_interval_seconds", deserialize_with = "seconds")]
+    pub reconcile_interval: Duration,
     pub fees: FeeSettings,
 }
 
 /// What the exchange charges for an order, by market (DEC-002). An agent is
-/// told these before it decides. What an account really pays is read from
-/// the exchange with the orders (issue #14).
+/// told these before it decides, and a Paper order is charged them
+/// (EXC-011). What a Live order really cost is read from the exchange with
+/// its fills (EXC-010).
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FeeSettings {
@@ -338,6 +344,18 @@ pub struct FeeRates {
     pub maker: Decimal,
     /// For an order that is filled at once.
     pub taker: Decimal,
+}
+
+/// What a simulated order assumes beside the fees (EXC-011).
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaperSettings {
+    /// How much worse than its price a market order, and a stop that
+    /// triggers, is filled, as a percentage of that price: 0.05 is 0.05%.
+    pub slippage_percent: Decimal,
+    /// Whether a simulated Futures position pays and receives funding, at
+    /// the rates that the exchange publishes.
+    pub funding: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -676,6 +694,21 @@ impl Settings {
                     ));
                 }
             }
+        }
+
+        let binance = &self.exchange.binance;
+        if binance.reconcile_interval < binance.follow_interval {
+            return Err(invalid(
+                "exchange.binance.reconcile_interval_seconds",
+                "must not be shorter than `exchange.binance.follow_interval_seconds`",
+            ));
+        }
+        let slippage = self.paper.slippage_percent;
+        if slippage < Decimal::ZERO || slippage >= Decimal::ONE_HUNDRED {
+            return Err(invalid(
+                "paper.slippage_percent",
+                "must be 0 or more and below 100",
+            ));
         }
 
         let roles = &self.initial_roles;
@@ -1093,6 +1126,75 @@ mod tests {
             error.contains("fees") && error.contains("futures"),
             "{error}"
         );
+    }
+
+    /// EXC-007: how often orders are followed and the records reconciled is
+    /// in the file.
+    #[test]
+    fn template_holds_the_intervals_of_following_and_reconciling() {
+        let binance = testutil::settings().exchange.binance;
+        assert_eq!(binance.follow_interval, Duration::from_secs(5));
+        assert_eq!(binance.reconcile_interval, Duration::from_secs(300));
+
+        let text = testutil::config_text().replace(
+            "reconcile_interval_seconds = 300",
+            "reconcile_interval_seconds = 5",
+        );
+        let binance = Settings::parse(&text).unwrap().exchange.binance;
+        assert_eq!(binance.reconcile_interval, binance.follow_interval);
+
+        let error = error_after(
+            "reconcile_interval_seconds = 300",
+            "reconcile_interval_seconds = 4",
+        );
+        assert_names(&error, "exchange.binance.reconcile_interval_seconds", "4");
+        for (from, setting) in [
+            (
+                "follow_interval_seconds = 5",
+                "exchange.binance.follow_interval_seconds",
+            ),
+            (
+                "reconcile_interval_seconds = 300",
+                "exchange.binance.reconcile_interval_seconds",
+            ),
+        ] {
+            let name = from.split(' ').next().unwrap();
+            for wrong in ["0", "-7", "2.5", "\"soon\""] {
+                let error = error_after(from, &format!("{name} = {wrong}"));
+                assert_names(&error, setting, wrong.trim_matches('"'));
+            }
+            let error = error_after(from, "");
+            assert!(error.contains(name), "{error}");
+        }
+    }
+
+    /// EXC-011: what a simulated order assumes is in the file.
+    #[test]
+    fn template_holds_the_assumptions_of_paper_mode() {
+        let paper = testutil::settings().paper;
+        assert_eq!(paper.slippage_percent.to_string(), "0.05");
+        assert!(paper.funding);
+
+        let text = testutil::config_text()
+            .replace("slippage_percent = 0.05", "slippage_percent = 0")
+            .replace("funding = true", "funding = false");
+        let paper = Settings::parse(&text).unwrap().paper;
+        assert_eq!(paper.slippage_percent, Decimal::ZERO);
+        assert!(!paper.funding);
+
+        for (wrong, value) in [("-0.25", "0.25"), ("142.5", "142.5"), ("\"4242\"", "4242")] {
+            let error = error_after(
+                "slippage_percent = 0.05",
+                &format!("slippage_percent = {wrong}"),
+            );
+            assert_names(&error, "paper.slippage_percent", value);
+        }
+        let error = error_after("funding = true", "funding = \"4242\"");
+        assert_names(&error, "paper.funding", "4242");
+        let error = error_after("funding = true", "");
+        assert!(error.contains("funding"), "{error}");
+        let error = error_after("[paper]", "[paper_mode]");
+        assert!(error.contains("paper"), "{error}");
     }
 
     /// Table 2 of the SRS.
