@@ -73,7 +73,10 @@
 
         <fieldset>
           <legend>Team</legend>
-          <p class="hint">Four roles decide together. Choose the model of each. The agent starts once you have stored your own key for the provider of every model, on the Credentials page.</p>
+          <p class="hint">Four roles decide together, each with one model. A role takes a model only of a provider that you hold a valid key for.</p>
+{% if let Some(providers) = no_key %}
+          <p class="warning" role="note">You hold no valid key for {{ providers }}. Store your own key on the <a href="/credentials">Credentials page</a> before you give a role one of their models.</p>
+{% endif %}
 {% if catalog_empty %}
           <p class="warning" role="note">The catalog holds no model yet, so there is none to choose. Models appear here once the catalog is synchronized with the providers.</p>
 {% endif %}
@@ -82,7 +85,7 @@
           <select id="{{ field.role.slug() }}" name="{{ field.role.slug() }}" aria-describedby="{{ field.role.slug() }}_hint" required>
             <option value="">Choose a model</option>
 {% for choices in field.providers %}
-            <optgroup label="{{ choices.provider }}">
+            <optgroup label="{{ choices.provider }}{% if !choices.has_key %} · No valid key{% endif %}">
 {% for model in choices.models %}
               <option value="{{ model.value }}"{% if model.selected %} selected{% endif %}>{{ model.label }}</option>
 {% endfor %}
@@ -95,6 +98,8 @@
 {% endif %}
 {% endfor %}
           <p class="hint">Unpriced: no price is known for the model, so what its calls cost cannot be told. Deprecated: its provider is going to remove it.</p>
+          <label class="check"><input type="checkbox" name="same_provider" value="yes"{% if !form.same_provider.is_empty() %} checked{% endif %}> <span>Let one provider hold more than one role. This reduces independent review: a provider then checks its own work.</span></label>
+          <label class="check"><input type="checkbox" name="automatic_roles" value="yes"{% if !form.automatic_roles.is_empty() %} checked{% endif %}> <span>Reassign the roles automatically. Once enough decisions are scored, the page of the agent shows how strong each model has proved in its role and recommends a team. With this box ticked, a recommended team is applied at the next candle close while the agent runs. Without it, a recommended team waits for your confirmation.</span></label>
         </fieldset>
 
         <button type="submit">{% if editing.is_some() %}Save{% else %}Create agent{% endif %}</button>

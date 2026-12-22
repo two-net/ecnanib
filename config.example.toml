@@ -103,22 +103,29 @@ futures_url = "https://fapi.binance.com"
 
 # AI providers. catalog_api_key is the operator's key (secret). It is used to
 # list models and for nothing else. Leave it empty to skip that provider.
+# default_model is the provider's model that a new agent is proposed, by the
+# identifier the provider gives it. Leave it empty to propose none: the user
+# then chooses one. A model that the catalog does not hold is not proposed.
 
 [providers.claude]
 base_url = "https://api.anthropic.com"
 catalog_api_key = ""
+default_model = ""
 
 [providers.gemini]
 base_url = "https://generativelanguage.googleapis.com"
 catalog_api_key = ""
+default_model = ""
 
 [providers.gpt]
 base_url = "https://api.openai.com"
 catalog_api_key = ""
+default_model = ""
 
 [providers.grok]
 base_url = "https://api.grok.com"
 catalog_api_key = ""
+default_model = ""
 
 [catalog]
 # How often the model catalog is synchronized with the providers. It is also
@@ -135,13 +142,19 @@ sync_interval_hours = 24
 1D = 300
 
 # The provider that holds each role until experience data exists: claude,
-# gemini, gpt or grok, each exactly once. The editor of an agent names it as
-# the suggestion for the role.
+# gemini, gpt or grok, each exactly once. A new agent is proposed this team,
+# with the default_model of each provider.
 [initial_roles]
 market_analyst = "gemini"
 sentiment_news_analyst = "grok"
 strategist = "gpt"
 risk_reviewer = "claude"
+
+# The team of an agent: which provider and model holds each role.
+[team]
+# How many scored decisions a model needs in a role before it gets a strength
+# score there. A reassignment is recommended only between models that have one.
+min_scored_decisions = 30
 
 # The Aggressive profile. A new agent gets `default`. A user may set an
 # agent's value anywhere up to `max`, or down to `min`. The numbers are taken

@@ -60,12 +60,30 @@
 {% for member in team %}
           <dt>{{ member.role }}</dt>
 {% if let Some(model) = member.model %}
-          <dd>{{ model.name }} <small>{{ model.provider }}</small>{% if model.removed %} <span class="state removed">Removed</span>{% endif %}{% if model.deprecated %} <span class="state deprecated">Deprecated</span>{% endif %}{% if model.unpriced %} <span class="state unpriced">Unpriced</span>{% endif %}</dd>
+          <dd>{{ model.name }} <small>{{ model.provider }}</small>{% if model.removed %} <span class="state removed">Removed</span>{% endif %}{% if model.deprecated %} <span class="state deprecated">Deprecated</span>{% endif %}{% if model.unpriced %} <span class="state unpriced">Unpriced</span>{% endif %}
+            <span class="measured">{{ member.measured }}</span>
+{% if let Some(recommended) = member.recommended %}
+            <span class="recommended">Recommended: {{ recommended }}.</span>
+{% endif %}
+          </dd>
 {% else %}
           <dd><span class="state invalid">No model</span></dd>
 {% endif %}
 {% endfor %}
         </dl>
+{% if let Some(provider) = shared %}
+        <p class="warning" role="note">{{ provider }} holds more than one role. This reduces independent review: a provider then checks its own work.</p>
+{% endif %}
+{% if !moves.is_empty() %}
+        <p>What is measured recommends another team: it scores higher in the roles that move. {% if automatic %}It is applied at the next candle close while the agent runs, or now.{% else %}Nothing changes until you apply it.{% endif %}</p>
+        <form method="post" action="/agents/{{ id }}/team">
+{% for moved in moves %}
+          <input type="hidden" name="{{ moved.0 }}" value="{{ moved.1 }}">
+{% endfor %}
+          <button type="submit">Apply the recommended team</button>
+        </form>
+{% endif %}
+        <p class="hint">Strength is the share of a model's scored stances and closed trades in the role that turned out well, in your own {{ mode }} experience. A model is measured once {{ min_scored }} of its decisions in the role are scored. Automatic role assignment is {% if automatic %}on: a recommended team is applied without your confirmation{% else %}off: a recommended team is applied only when you confirm it{% endif %}.</p>
         <p><a href="/agents/{{ id }}/prompts">Read what each role is told</a></p>
       </section>
 {% if archived.is_none() %}

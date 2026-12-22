@@ -115,6 +115,7 @@ pub fn provider_settings(base_url: &str) -> ProviderSettings {
     ProviderSettings {
         base_url: base_url.to_owned(),
         catalog_api_key: key(),
+        default_model: String::new(),
     }
 }
 

@@ -19,6 +19,14 @@
 //! cause and its actor (AGT-004). The event is named after the action. It
 //! holds the state the agent came from where the action has more than one.
 //!
+//! The four roles of an agent each hold one model of the catalog (TEAM-003).
+//! A role takes a model only of a provider that the user holds a valid key
+//! for (TEAM-005), and one provider holds more than one role only by the
+//! user's explicit choice (TEAM-008). How strong a model has proved in a
+//! role, and the team that those measurements recommend, is in [`team`]
+//! (TEAM-006). A recommended team is applied when the user confirms it, or at
+//! a candle close for an agent with automatic role assignment (TEAM-007).
+//!
 //! Nothing here knows about a request, and every function takes the time it
 //! happens at, so that a test decides it.
 //!
@@ -33,6 +41,7 @@
 //! under an agent that runs.
 
 pub mod settings;
+pub mod team;
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -64,15 +73,25 @@ use crate::{
     scheduler::Timeframe,
 };
 
-/// The cause of a change of state that the owner of the agent asked for.
+/// The cause of a change that the owner of the agent asked for.
 const BY_THE_USER: &str = "user";
+
+/// The cause of a reassignment of roles that the service made by itself, for
+/// an agent with automatic role assignment (TEAM-007).
+const AUTOMATIC: &str = "automatic";
 
 /// Called by the scheduler when a candle of `timeframe` closes.
 ///
 /// Issue #12 starts one decision cycle here for every running agent of that
-/// timeframe. Until then a candle close is only recorded.
-pub async fn on_candle_close(_state: AppState, timeframe: Timeframe, close_time: DateTime<Utc>) {
+/// timeframe. Before that, an agent with automatic role assignment gets the
+/// team that its measurements recommend (TEAM-007), so that the cycle decides
+/// with it.
+pub async fn on_candle_close(state: AppState, timeframe: Timeframe, close_time: DateTime<Utc>) {
     tracing::info!(%timeframe, %close_time, "candle close");
+    let reassigned = reassign_automatically(&state, timeframe, close_time).await;
+    if reassigned > 0 {
+        tracing::info!(%timeframe, reassigned, "teams reassigned automatically");
+    }
 }
 
 /// What changes the state of an agent (AGT-001, AGT-004).
@@ -251,6 +270,12 @@ pub enum Refusal {
     /// LEG-002.
     #[error("Acknowledge the risk disclosure. It is asked once, before your first Live agent.")]
     Unacknowledged,
+    /// TEAM-007: what is applied is what the user was shown.
+    #[error(
+        "The recommended team is no longer the one that this page showed. Look at it again \
+         before you apply it."
+    )]
+    RecommendationChanged,
 }
 
 fn not_from(action: Action, state: State) -> String {
@@ -326,6 +351,10 @@ pub struct Consent {
 
 /// Creates an agent of `user` with the settings that were submitted
 /// (AGT-001, AGT-002). It is a draft, and it trades on paper (AGT-006).
+///
+/// A role takes a model only of a provider that the user holds a valid key
+/// for (TEAM-005), and one provider holds more than one role only if the
+/// user chose that (TEAM-008).
 pub async fn create(
     state: &AppState,
     user: &user::Model,
@@ -334,9 +363,12 @@ pub async fn create(
 ) -> Result<agent::Model, Error> {
     let settings = settings::validate(submitted, &state.settings.risk)?;
     let transaction = state.db.begin().await?;
-    hold_models(&transaction, &settings).await?;
+    let models = hold_models(&transaction, &settings).await?;
+    check_shared(&settings, &models)?;
     hold_account(&transaction, user.id).await?;
     room_for_one_more(&transaction, &state.settings.limits, user.id).await?;
+    // Every role is given its model here.
+    check_keys(&transaction, user.id, &settings.models, &models).await?;
 
     let mut row = new_agent(user.id, now);
     settings.apply(&mut row);
@@ -362,6 +394,12 @@ pub async fn create(
 /// stopped and holds no position (AGT-007), and the allocated capital only
 /// while it holds no position (AGT-010).
 ///
+/// A role that takes another model needs a valid key of the user for the
+/// provider of that model (TEAM-005). A role that keeps its model is not
+/// asked for one again: what a missing key stops is the agent, not the
+/// saving of its other settings. One provider holds more than one role only
+/// if the user chose that (TEAM-008).
+///
 /// An agent that runs keeps running, so a change must put nothing in its
 /// way (AGT-005): it is refused with what it would put there. What is in its
 /// way already, and not of this change, is not held against it.
@@ -374,7 +412,8 @@ pub async fn save(
 ) -> Result<agent::Model, Error> {
     let settings = settings::validate(submitted, &state.settings.risk)?;
     let transaction = state.db.begin().await?;
-    hold_models(&transaction, &settings).await?;
+    let models = hold_models(&transaction, &settings).await?;
+    check_shared(&settings, &models)?;
     hold_account(&transaction, user.id).await?;
     let stored = hold_agent(&transaction, user.id, agent_id).await?;
 
@@ -389,6 +428,17 @@ pub async fn save(
     if !changeable.capital && settings.allocated_capital != stored.allocated_capital {
         return Err(Refusal::CapitalFixed.into());
     }
+    let held: HashMap<Role, i64> = team(&transaction, stored.id)
+        .await?
+        .into_iter()
+        .filter_map(|(role, model)| Some((role, model?.id)))
+        .collect();
+    let moved: Vec<(Role, i64)> = settings
+        .models
+        .into_iter()
+        .filter(|(role, model)| held.get(role) != Some(model))
+        .collect();
+    check_keys(&transaction, user.id, &moved, &models).await?;
 
     let runs = stored.state == State::Running;
     let in_the_way_before = match runs {
@@ -402,12 +452,9 @@ pub async fn save(
     let saved = row.update(&transaction).await?;
     assign(&transaction, &saved, &settings.models).await?;
     if runs {
-        let mut put_there = blockers(&transaction, &state.settings, &saved).await?;
-        put_there.retain(|blocker| !in_the_way_before.contains(blocker));
-        if !put_there.is_empty() {
-            // Nothing of this is stored: the transaction ends here.
-            return Err(Refusal::Blocked(put_there).into());
-        }
+        // Nothing of this is stored if it is refused: the transaction ends
+        // here.
+        nothing_put_in_the_way(&transaction, &state.settings, &saved, &in_the_way_before).await?;
     }
     let details = json!({ "user": user.id, "agent": saved.id });
     audit::record(
@@ -424,7 +471,9 @@ pub async fn save(
 
 /// Makes a copy of the agent `agent_id` of `user`, with its settings and its
 /// team (AGT-001). The copy is a new agent: a draft that trades on paper
-/// (AGT-006), whatever the agent it is made from is.
+/// (AGT-006), whatever the agent it is made from is. Its roles are not
+/// reassigned automatically until the user switches that on for it
+/// (TEAM-007).
 pub async fn duplicate(
     state: &AppState,
     user: &user::Model,
@@ -661,6 +710,167 @@ pub async fn go_paper(
     .await?;
     transaction.commit().await?;
     Ok(paper)
+}
+
+/// Gives the agent `agent_id` of `user` the team that its measurements
+/// recommend (TEAM-006), which the user has confirmed (TEAM-007).
+///
+/// `confirmed` holds the roles that the page showed as moving, in the order
+/// of the roles, each with the model that the page showed for it. If the
+/// recommendation is another one by now, nothing is applied: the user is
+/// shown it first.
+pub async fn apply_recommended(
+    state: &AppState,
+    user: &user::Model,
+    agent_id: i64,
+    confirmed: &[(Role, i64)],
+    now: DateTime<Utc>,
+) -> Result<agent::Model, Error> {
+    let actor = Some(user.id);
+    reassign(state, user.id, agent_id, confirmed, BY_THE_USER, actor, now).await
+}
+
+/// Gives every running agent of `timeframe` that has automatic role
+/// assignment the team that its measurements recommend, without its user's
+/// confirmation (TEAM-007). Returns how many it reassigned.
+///
+/// One agent's failure holds up no other: it is logged, and the agent decides
+/// with the team it has.
+pub async fn reassign_automatically(
+    state: &AppState,
+    timeframe: Timeframe,
+    now: DateTime<Utc>,
+) -> u64 {
+    let automatic = agent::Entity::find()
+        .filter(agent::Column::State.eq(State::Running))
+        .filter(agent::Column::Timeframe.eq(timeframe))
+        .filter(agent::Column::AutomaticRoles.eq(true))
+        .filter(agent::Column::ArchivedAt.is_null())
+        .order_by_asc(agent::Column::Id)
+        .all(&state.db)
+        .await;
+    let agents = match automatic {
+        Ok(agents) => agents,
+        Err(error) => {
+            tracing::error!(%error, %timeframe, "reading the agents with automatic role assignment");
+            return 0;
+        }
+    };
+    let mut reassigned = 0;
+    for agent in agents {
+        match reassign_as_measured(state, &agent, now).await {
+            Ok(true) => reassigned += 1,
+            Ok(false) => {}
+            Err(error) => {
+                let (user, agent) = (agent.user_id, agent.id);
+                tracing::warn!(user, agent, %error, "automatic role assignment failed");
+            }
+        }
+    }
+    reassigned
+}
+
+/// Applies what the measurements recommend for `agent`, if they recommend
+/// anything, and says whether they did.
+async fn reassign_as_measured(
+    state: &AppState,
+    agent: &agent::Model,
+    now: DateTime<Utc>,
+) -> Result<bool, Error> {
+    let review = team::review(&state.db, &state.settings, agent).await?;
+    let moves = review.moves();
+    if moves.is_empty() {
+        return Ok(false);
+    }
+    let (user, id) = (agent.user_id, agent.id);
+    match reassign(state, user, id, &moves, AUTOMATIC, None, now).await {
+        Ok(_) => Ok(true),
+        // The agent, or what is measured, changed meanwhile. The next candle
+        // close looks again.
+        Err(Error::Refused(refusal)) => {
+            tracing::debug!(user, agent = id, %refusal, "automatic role assignment not applied");
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Moves the roles `expected` of the agent `agent_id` of the user `user_id`
+/// to the models that the recommendation gives them (TEAM-006), and writes
+/// the reassignment to the audit trail with its cause and its actor.
+///
+/// `expected` is what the recommendation was when it was read. It is read
+/// again here, with the agent held, and applied only if it is the same.
+async fn reassign(
+    state: &AppState,
+    user_id: i64,
+    agent_id: i64,
+    expected: &[(Role, i64)],
+    cause: &'static str,
+    actor: Option<i64>,
+    now: DateTime<Utc>,
+) -> Result<agent::Model, Error> {
+    let transaction = state.db.begin().await?;
+    hold_these(&transaction, expected.iter().map(|(_, model)| *model)).await?;
+    hold_account(&transaction, user_id).await?;
+    let agent = hold_agent(&transaction, user_id, agent_id).await?;
+    let review = team::review(&transaction, &state.settings, &agent).await?;
+    let moves = review.moves();
+    if moves.is_empty() || moves != expected {
+        return Err(Refusal::RecommendationChanged.into());
+    }
+
+    // What is recommended can take its role, so nothing of this is in the
+    // way of an agent that runs. It is checked all the same (AGT-005).
+    let runs = agent.state == State::Running;
+    let in_the_way_before = match runs {
+        true => blockers(&transaction, &state.settings, &agent).await?,
+        false => Vec::new(),
+    };
+    assign(&transaction, &agent, &moves).await?;
+    if runs {
+        nothing_put_in_the_way(&transaction, &state.settings, &agent, &in_the_way_before).await?;
+    }
+    let mut row: agent::ActiveModel = agent.into();
+    row.updated_at = Set(now);
+    let reassigned = row.update(&transaction).await?;
+
+    let roles: serde_json::Map<String, Value> = review
+        .members
+        .iter()
+        .filter_map(|member| {
+            let to = member.recommended.as_ref()?.model.id;
+            let from = member.model.as_ref().map(|model| model.id);
+            Some((
+                member.role.slug().to_owned(),
+                json!({ "from": from, "to": to }),
+            ))
+        })
+        .collect();
+    let details = json!({
+        "user": user_id,
+        "agent": reassigned.id,
+        "cause": cause,
+        "rule": team::RULE_VERSION,
+        "roles": roles,
+    });
+    audit::record(
+        &transaction,
+        actor,
+        "agent_team_reassigned",
+        Some(details),
+        now,
+    )
+    .await?;
+    transaction.commit().await?;
+    tracing::info!(
+        user = user_id,
+        agent = reassigned.id,
+        cause,
+        roles = moves.len(),
+        "agent team reassigned"
+    );
+    Ok(reassigned)
 }
 
 /// Everything that stands in the way of `agent` running, as things are now
@@ -992,19 +1202,14 @@ async fn find(
 }
 
 /// Holds the catalog models that `settings` names as they are until the
-/// transaction ends. A model that the catalog does not hold, or that its
-/// provider no longer lists, is refused for its role (TEAM-003, CAT-007).
-async fn hold_models(db: &impl ConnectionTrait, settings: &Settings) -> Result<(), Error> {
-    let named: BTreeSet<i64> = settings.models.iter().map(|(_, model)| *model).collect();
-    let held: HashMap<i64, provider_model::Model> = provider_model::Entity::find()
-        .filter(provider_model::Column::Id.is_in(named))
-        .order_by_asc(provider_model::Column::Id)
-        .lock_shared()
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|model| (model.id, model))
-        .collect();
+/// transaction ends, and returns them by identifier. A model that the
+/// catalog does not hold, or that its provider no longer lists, is refused
+/// for its role (TEAM-003, CAT-007).
+async fn hold_models(
+    db: &impl ConnectionTrait,
+    settings: &Settings,
+) -> Result<HashMap<i64, provider_model::Model>, Error> {
+    let held = hold_these(db, settings.models.iter().map(|(_, model)| *model)).await?;
     for (role, model) in &settings.models {
         let usable = held
             .get(model)
@@ -1013,7 +1218,88 @@ async fn hold_models(db: &impl ConnectionTrait, settings: &Settings) -> Result<(
             return Err(Invalid::Model(*role).into());
         }
     }
+    Ok(held)
+}
+
+/// Holds the catalog models `named` as they are until the transaction ends,
+/// and returns those that the catalog holds, by identifier.
+async fn hold_these(
+    db: &impl ConnectionTrait,
+    named: impl IntoIterator<Item = i64>,
+) -> Result<HashMap<i64, provider_model::Model>, DbErr> {
+    let named: BTreeSet<i64> = named.into_iter().collect();
+    let held = provider_model::Entity::find()
+        .filter(provider_model::Column::Id.is_in(named))
+        .order_by_asc(provider_model::Column::Id)
+        .lock_shared()
+        .all(db)
+        .await?;
+    Ok(held.into_iter().map(|model| (model.id, model)).collect())
+}
+
+/// Refuses a team in which one provider holds more than one role, unless the
+/// user chose that (TEAM-008). `models` holds the models that the settings
+/// name.
+fn check_shared(
+    settings: &Settings,
+    models: &HashMap<i64, provider_model::Model>,
+) -> Result<(), Error> {
+    if settings.same_provider {
+        return Ok(());
+    }
+    let providers = settings
+        .models
+        .iter()
+        .filter_map(|(_, model)| Some(models.get(model)?.provider));
+    match team::shared_provider(providers) {
+        Some(provider) => Err(Invalid::SameProvider(provider.into()).into()),
+        None => Ok(()),
+    }
+}
+
+/// Refuses to give one of `roles` its model while the user `user_id` holds
+/// no valid key for the provider of that model (TEAM-005). `models` holds
+/// the models that the roles name.
+///
+/// The caller holds the account, so no key of the user changes meanwhile.
+async fn check_keys(
+    db: &impl ConnectionTrait,
+    user_id: i64,
+    roles: &[(Role, i64)],
+    models: &HashMap<i64, provider_model::Model>,
+) -> Result<(), Error> {
+    if roles.is_empty() {
+        return Ok(());
+    }
+    let keys = team::valid_keys(db, user_id).await?;
+    for (role, model) in roles {
+        let Some(model) = models.get(model) else {
+            continue;
+        };
+        if !keys.contains(&model.provider) {
+            let (role, service) = (*role, model.provider.into());
+            return Err(Invalid::NoValidKey { role, service }.into());
+        }
+    }
     Ok(())
+}
+
+/// Refuses a change to an agent that runs if it put something in the way of
+/// it running (AGT-005), with what it put there. `before` holds what was in
+/// its way already, which is not held against the change.
+async fn nothing_put_in_the_way(
+    db: &impl ConnectionTrait,
+    configuration: &config::Settings,
+    agent: &agent::Model,
+    before: &[Blocker],
+) -> Result<(), Error> {
+    let mut put_there = blockers(db, configuration, agent).await?;
+    put_there.retain(|blocker| !before.contains(blocker));
+    if put_there.is_empty() {
+        Ok(())
+    } else {
+        Err(Refusal::Blocked(put_there).into())
+    }
 }
 
 /// The agents of the user `user_id` that are not archived.
@@ -1041,6 +1327,7 @@ fn new_agent(user_id: i64, now: DateTime<Utc>) -> agent::ActiveModel {
     agent::ActiveModel {
         user_id: Set(user_id),
         mode: Set(Mode::Paper),
+        automatic_roles: Set(false),
         state: Set(State::Draft),
         archived_at: Set(None),
         created_at: Set(now),
@@ -1202,7 +1489,7 @@ pub mod tests {
     }
 
     /// The same service after a restart with the configuration file `text`.
-    fn restarted(state: &AppState, text: &str) -> AppState {
+    pub fn restarted(state: &AppState, text: &str) -> AppState {
         AppState {
             settings: Arc::new(Configuration::parse(text).unwrap()),
             ..state.clone()
@@ -1360,7 +1647,7 @@ pub mod tests {
         closed.update(db).await.unwrap();
     }
 
-    async fn set_validity(
+    pub async fn set_validity(
         db: &DatabaseConnection,
         user: &user::Model,
         service: Service,
@@ -1375,7 +1662,7 @@ pub mod tests {
             .unwrap();
     }
 
-    async fn set_status(
+    pub async fn set_status(
         db: &DatabaseConnection,
         model: &provider_model::Model,
         status: provider_model::Status,
@@ -1555,6 +1842,7 @@ pub mod tests {
         let db = &state.db;
         let user = testing::account(db, "ada", now()).await;
         let team = catalog(db).await;
+        keys(&state, &user, &PROVIDERS).await;
 
         let submitted = Submitted {
             market_type: "futures".to_owned(),
@@ -1566,6 +1854,8 @@ pub mod tests {
         let agent = create(&state, &user, &submitted, now()).await.unwrap();
         assert_eq!(agent.user_id, user.id);
         assert_eq!((agent.state, agent.mode), (State::Draft, Mode::Paper));
+        // TEAM-007: its roles are not reassigned automatically.
+        assert!(!agent.automatic_roles);
         assert_eq!(agent.archived_at, None);
         assert_eq!((agent.created_at, agent.updated_at), (now(), now()));
         assert_eq!(agent.name, "Scalper");
@@ -1594,7 +1884,7 @@ pub mod tests {
             .into_iter()
             .zip(team.iter().map(|model| model.id))
             .collect();
-        let shown = Submitted::of(&agent, &models);
+        let shown = Submitted::of(&agent, &models, false);
         let typed = Submitted {
             pair: "ETHUSDT".to_owned(),
             daily_ai_budget: "3.5".to_owned(),
@@ -1657,6 +1947,8 @@ pub mod tests {
         let ada = testing::account(db, "ada", now()).await;
         let grace = testing::account(db, "grace", now()).await;
         let team = catalog(db).await;
+        keys(&state, &ada, &PROVIDERS).await;
+        keys(&state, &grace, &PROVIDERS).await;
         let submitted = form(&state, &team);
 
         let first = create(&state, &ada, &submitted, now()).await.unwrap();
@@ -1693,7 +1985,15 @@ pub mod tests {
         let user = testing::account(db, "ada", now()).await;
         let team = catalog(db).await;
         let submitted = form(&state, &team);
+        // An agent is created with a key for the provider of every role
+        // (TEAM-005). Then the keys go.
+        keys(&state, &user, &PROVIDERS).await;
         let agent = create(&state, &user, &submitted, now()).await.unwrap();
+        credential::Entity::delete_many()
+            .filter(credential::Entity::OWNER.eq(user.id))
+            .exec(db)
+            .await
+            .unwrap();
         let in_the_way = async |state: &AppState| {
             let found = blockers(db, &state.settings, &agent).await.unwrap();
             // A start is refused with exactly what is found, and changes
@@ -2010,6 +2310,7 @@ pub mod tests {
         let ready = ready(&state).await;
         let user = &ready.user;
         let grace = testing::account(db, "grace", now()).await;
+        keys(&state, &grace, &PROVIDERS).await;
         let hers = another(&state, &ready, &grace, "Hers").await;
         set_state(db, &hers, State::Running).await;
 
@@ -2150,7 +2451,10 @@ pub mod tests {
             pair: "ETHUSDT".to_owned(),
             timeframe: "1D".to_owned(),
             allocated_capital: "2500".to_owned(),
+            // Claude holds two roles then, which is the user's to choose
+            // (TEAM-008).
             strategist: team[3].id.to_string(),
+            same_provider: "yes".to_owned(),
             ..stored.clone()
         };
         let saved = save(&state, &user, agent.id, &changed, at(2))
@@ -2198,17 +2502,19 @@ pub mod tests {
             .await
             .unwrap();
         assert_eq!(state_of(db, &agent).await, State::Paused);
-        // While it is paused, anything valid is saved: it is checked again
-        // when it resumes.
+        // A role that keeps its model is not asked for its key again: the
+        // rest is saved, and the agent is checked when it resumes.
         save(&state, &user, agent.id, &stored, now()).await.unwrap();
         let refused = act(&state, &user, agent.id, Action::Resume, now()).await;
         let no_key = vec![Blocker::NoKey(Service::Claude)];
-        assert_eq!(refusal(refused), Refusal::Blocked(no_key.clone()));
+        assert_eq!(refusal(refused), Refusal::Blocked(no_key));
 
         // The Risk Reviewer moves to a model that the user has a key for,
-        // and the agent resumes.
+        // and the agent resumes. GPT holds two roles then, which is the
+        // user's to choose (TEAM-008).
         let moved = Submitted {
             risk_reviewer: other_gpt.id.to_string(),
+            same_provider: "yes".to_owned(),
             ..stored.clone()
         };
         save(&state, &user, agent.id, &moved, now()).await.unwrap();
@@ -2216,14 +2522,19 @@ pub mod tests {
             .await
             .unwrap();
 
-        // Back to Claude while it runs: refused, and nothing of it is
+        // Back to Claude while it runs: a role takes no model of a provider
+        // without a valid key (TEAM-005), and nothing of the change is
         // stored.
         let renamed = Submitted {
             name: "Renamed".to_owned(),
             ..stored.clone()
         };
         let refused = save(&state, &user, agent.id, &renamed, later()).await;
-        assert_eq!(refusal(refused), Refusal::Blocked(no_key));
+        let no_valid_key = Invalid::NoValidKey {
+            role: Role::RiskReviewer,
+            service: Service::Claude,
+        };
+        assert_eq!(refusal(refused), Refusal::Invalid(no_valid_key));
         let after = reload(db, &agent).await;
         assert_eq!(
             (after.name.as_str(), after.state),
@@ -2688,5 +2999,401 @@ pub mod tests {
         assert_eq!(told(2).await, all[..2]);
         assert_eq!(history(db, other.id, 50).await.unwrap().len(), 3);
         assert_eq!(history(db, other.id + 100, 50).await.unwrap().len(), 0);
+    }
+
+    /// TEAM-005: a role takes a model only of a provider that the user holds
+    /// a valid key for. A role that keeps its model is not asked again.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_role_takes_a_model_only_with_a_valid_key() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let user = testing::account(db, "ada", now()).await;
+        let team = catalog(db).await;
+        let submitted = form(&state, &team);
+        let no_key = |role, service| Refusal::Invalid(Invalid::NoValidKey { role, service });
+
+        // Another user's keys are no keys of this one (ACC-004).
+        let grace = testing::account(db, "grace", now()).await;
+        keys(&state, &grace, &PROVIDERS).await;
+        let refused = create(&state, &user, &submitted, now()).await;
+        assert_eq!(
+            refusal(refused),
+            no_key(Role::MarketAnalyst, Service::Gemini)
+        );
+        keys(&state, &user, &PROVIDERS[..3]).await;
+        let refused = create(&state, &user, &submitted, now()).await;
+        assert_eq!(
+            refusal(refused),
+            no_key(Role::RiskReviewer, Service::Claude)
+        );
+        assert_eq!(agent::Entity::owned_by(user.id).count(db).await.unwrap(), 0);
+        assert_eq!(
+            role_assignment::Entity::owned_by(user.id)
+                .count(db)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // A team on the providers that the user has a key for is created.
+        let other_gpt = model(db, ProviderId::Gpt, "gpt-test-2").await;
+        let three = Submitted {
+            risk_reviewer: other_gpt.id.to_string(),
+            same_provider: "yes".to_owned(),
+            ..submitted.clone()
+        };
+        let agent = create(&state, &user, &three, now()).await.unwrap();
+        // With a key for Claude, the Risk Reviewer moves to its model.
+        let refused = save(&state, &user, agent.id, &submitted, now()).await;
+        assert_eq!(
+            refusal(refused),
+            no_key(Role::RiskReviewer, Service::Claude)
+        );
+        keys(&state, &user, &PROVIDERS[3..]).await;
+        save(&state, &user, agent.id, &submitted, now())
+            .await
+            .unwrap();
+        let expected: Vec<Option<i64>> = team.iter().map(|model| Some(model.id)).collect();
+        assert_eq!(models_of(db, &agent).await, expected);
+
+        // A key that does not pass its check, or has not passed one, is no
+        // valid key.
+        let other_grok = model(db, ProviderId::Grok, "grok-test-2").await;
+        let to_grok = Submitted {
+            sentiment_news_analyst: other_grok.id.to_string(),
+            ..submitted.clone()
+        };
+        for validity in [ValidationState::Invalid, ValidationState::Unchecked] {
+            set_validity(db, &user, Service::Grok, validity).await;
+            let refused = save(&state, &user, agent.id, &to_grok, now()).await;
+            let role = Role::SentimentNewsAnalyst;
+            assert_eq!(
+                refusal(refused),
+                no_key(role, Service::Grok),
+                "{validity:?}"
+            );
+            let refused = create(&state, &user, &submitted, now()).await;
+            assert_eq!(
+                refusal(refused),
+                no_key(role, Service::Grok),
+                "{validity:?}"
+            );
+        }
+        // The role keeps its model: the rest of the agent is saved, and the
+        // missing key is in the way of its start (AGT-005).
+        let renamed = Submitted {
+            name: "Renamed".to_owned(),
+            strategist: other_gpt.id.to_string(),
+            ..submitted.clone()
+        };
+        let saved = save(&state, &user, agent.id, &renamed, later()).await;
+        assert_eq!(saved.unwrap().name, "Renamed");
+        assert_eq!(models_of(db, &agent).await[2], Some(other_gpt.id));
+        assert_eq!(models_of(db, &agent).await[1], Some(team[1].id));
+        let found = blockers(db, &state.settings, &agent).await.unwrap();
+        assert_eq!(found, [Blocker::InvalidKey(Service::Grok)]);
+
+        // With the key valid again the role moves.
+        set_validity(db, &user, Service::Grok, ValidationState::Valid).await;
+        save(&state, &user, agent.id, &to_grok, later())
+            .await
+            .unwrap();
+        assert_eq!(models_of(db, &agent).await[1], Some(other_grok.id));
+
+        // A copy takes the team as it is, whatever keys there are.
+        credentials::delete(&state, &user, Service::Gemini, later())
+            .await
+            .unwrap();
+        let copy = duplicate(&state, &user, agent.id, later()).await.unwrap();
+        assert_eq!(models_of(db, &copy).await, models_of(db, &agent).await);
+    }
+
+    /// TEAM-008: one provider holds more than one role of an agent only by
+    /// the user's explicit choice.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn one_provider_holds_more_than_one_role_only_by_choice() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let Ready { user, team, agent } = ready(&state).await;
+        let stored = form(&state, &team);
+        let same = |service| Refusal::Invalid(Invalid::SameProvider(service));
+
+        // The same model in two roles, and two models of one provider.
+        let other_gpt = model(db, ProviderId::Gpt, "gpt-test-2").await;
+        for reviewer in [&team[2], &other_gpt] {
+            let shared = Submitted {
+                risk_reviewer: reviewer.id.to_string(),
+                ..stored.clone()
+            };
+            let refused = create(&state, &user, &shared, now()).await;
+            assert_eq!(refusal(refused), same(Service::Gpt));
+            let refused = save(&state, &user, agent.id, &shared, now()).await;
+            assert_eq!(refusal(refused), same(Service::Gpt));
+        }
+        let expected: Vec<Option<i64>> = team.iter().map(|model| Some(model.id)).collect();
+        assert_eq!(models_of(db, &agent).await, expected);
+        assert_eq!(agent::Entity::owned_by(user.id).count(db).await.unwrap(), 1);
+
+        // By the user's choice it does.
+        let chosen = Submitted {
+            risk_reviewer: other_gpt.id.to_string(),
+            same_provider: "yes".to_owned(),
+            ..stored.clone()
+        };
+        save(&state, &user, agent.id, &chosen, now()).await.unwrap();
+        assert_eq!(models_of(db, &agent).await[3], Some(other_gpt.id));
+        let created = create(&state, &user, &chosen, now()).await.unwrap();
+        assert_eq!(models_of(db, &created).await[3], Some(other_gpt.id));
+
+        // The form of the agent keeps the choice, so that it is saved again
+        // as it is. Without it, the team is refused as before.
+        let saved = reload(db, &agent).await;
+        let models: Vec<(Role, i64)> = Role::ALL
+            .into_iter()
+            .zip(models_of(db, &agent).await.into_iter().flatten())
+            .collect();
+        let shown = Submitted::of(&saved, &models, true);
+        assert_eq!(shown, chosen);
+        save(&state, &user, agent.id, &shown, now()).await.unwrap();
+        let unchosen = Submitted::of(&saved, &models, false);
+        let refused = save(&state, &user, agent.id, &unchosen, now()).await;
+        assert_eq!(refusal(refused), same(Service::Gpt));
+
+        // A team of four providers needs no choice, and takes none amiss.
+        let four = Submitted {
+            same_provider: "yes".to_owned(),
+            ..stored.clone()
+        };
+        save(&state, &user, agent.id, &four, now()).await.unwrap();
+        save(&state, &user, agent.id, &stored, now()).await.unwrap();
+        assert_eq!(models_of(db, &agent).await, expected);
+
+        // A copy takes the team as it was chosen.
+        let copy = duplicate(&state, &user, created.id, later()).await.unwrap();
+        assert_eq!(models_of(db, &copy).await[3], Some(other_gpt.id));
+    }
+
+    /// TEAM-006, TEAM-007: a recommended reassignment is applied when the
+    /// user confirms it, and as the user was shown it.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_recommended_team_is_applied_when_the_user_confirms_it() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service_with(&team::tests::config_with_minimum(4)).await;
+        let db = &state.db;
+        let ready = ready(&state).await;
+        let (user, team, agent) = (&ready.user, &ready.team, &ready.agent);
+        let [gemini, grok, gpt, claude] = team;
+        let as_created: Vec<Option<i64>> = team.iter().map(|model| Some(model.id)).collect();
+        let changed = |result| assert_eq!(refusal(result), Refusal::RecommendationChanged);
+
+        // Nothing is measured, so nothing is recommended, and nothing is
+        // there to apply.
+        changed(apply_recommended(&state, user, agent.id, &[], now()).await);
+        let exchange = [(Role::Strategist, claude.id), (Role::RiskReviewer, gpt.id)];
+        changed(apply_recommended(&state, user, agent.id, &exchange, now()).await);
+
+        team::tests::measured_exchange(db, agent, team).await;
+        let review = team::review(db, &state.settings, agent).await.unwrap();
+        assert_eq!(review.moves(), exchange);
+        // TEAM-007: nothing is applied by itself.
+        assert_eq!(
+            reassign_automatically(&state, agent.timeframe, now()).await,
+            0
+        );
+        assert_eq!(models_of(db, agent).await, as_created);
+
+        // What the user confirms is what is recommended now: a part of it,
+        // or another model, is no confirmation of it.
+        changed(apply_recommended(&state, user, agent.id, &exchange[..1], now()).await);
+        let other = [(Role::Strategist, claude.id), (Role::RiskReviewer, grok.id)];
+        changed(apply_recommended(&state, user, agent.id, &other, now()).await);
+        changed(apply_recommended(&state, user, agent.id, &[], now()).await);
+        assert_eq!(models_of(db, agent).await, as_created);
+        // Another user's agent is no agent (ACC-004).
+        let grace = testing::account(db, "grace", now()).await;
+        let refused = apply_recommended(&state, &grace, agent.id, &exchange, now()).await;
+        assert_eq!(refusal(refused), Refusal::NoAgent);
+        assert_eq!(audited(db).await.len(), 1);
+
+        // The agent runs, and keeps running with its new team.
+        act(&state, user, agent.id, Action::Start, now())
+            .await
+            .unwrap();
+        let applied = apply_recommended(&state, user, agent.id, &exchange, later()).await;
+        let applied = applied.unwrap();
+        assert_eq!(
+            (applied.state, applied.updated_at),
+            (State::Running, later())
+        );
+        assert_eq!(
+            models_of(db, agent).await,
+            [
+                Some(gemini.id),
+                Some(grok.id),
+                Some(claude.id),
+                Some(gpt.id)
+            ]
+        );
+        assert_eq!(blockers(db, &state.settings, &applied).await.unwrap(), []);
+        let reassigned = json!({
+            "user": user.id,
+            "agent": agent.id,
+            "cause": "user",
+            "rule": 1,
+            "roles": {
+                "strategist": { "from": gpt.id, "to": claude.id },
+                "risk_reviewer": { "from": claude.id, "to": gpt.id },
+            },
+        });
+        let events = audited(db).await;
+        assert_eq!(
+            events.last(),
+            Some(&event("agent_team_reassigned", user, later(), reassigned))
+        );
+        assert_eq!(history(db, agent.id, 50).await.unwrap().len(), 3);
+
+        // The team is as strong as anything that is measured: nothing more
+        // is recommended, and the same confirmation applies nothing twice.
+        let review = team::review(db, &state.settings, &applied).await.unwrap();
+        assert_eq!(review.moves(), []);
+        changed(apply_recommended(&state, user, agent.id, &exchange, later()).await);
+        assert_eq!(audited(db).await.len(), events.len());
+
+        // An archived agent takes no further action.
+        let draft = another(&state, &ready, user, "Swing").await;
+        let review = team::review(db, &state.settings, &draft).await.unwrap();
+        assert_eq!(review.moves(), exchange);
+        archive(&state, user, draft.id, later()).await.unwrap();
+        let refused = apply_recommended(&state, user, draft.id, &exchange, later()).await;
+        assert_eq!(refusal(refused), Refusal::Archived);
+    }
+
+    /// TEAM-007: with automatic role assignment, which is off unless the
+    /// user switches it on, a recommended reassignment is applied at the
+    /// candle close of an agent that runs.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn roles_are_reassigned_automatically_only_where_it_is_switched_on() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service_with(&team::tests::config_with_minimum(4)).await;
+        let db = &state.db;
+        let Ready { user, team, agent } = ready(&state).await;
+        let [gemini, grok, gpt, claude] = &team;
+        let as_created: Vec<Option<i64>> = team.iter().map(|model| Some(model.id)).collect();
+        let exchanged = vec![
+            Some(gemini.id),
+            Some(grok.id),
+            Some(claude.id),
+            Some(gpt.id),
+        ];
+
+        // The agent of `ready` has it off. Three have it on: one that runs
+        // on the same timeframe, one that runs on another, and a draft.
+        let with = async |name: &str, timeframe: &str| {
+            let submitted = Submitted {
+                name: name.to_owned(),
+                timeframe: timeframe.to_owned(),
+                automatic_roles: "yes".to_owned(),
+                ..form(&state, &team)
+            };
+            let created = create(&state, &user, &submitted, now()).await.unwrap();
+            assert!(created.automatic_roles);
+            created
+        };
+        let automatic = with("Automatic", "1H").await;
+        let daily = with("Daily", "1D").await;
+        let draft = with("Draft", "1H").await;
+        assert!(!agent.automatic_roles);
+        for agent in [&agent, &automatic, &daily] {
+            act(&state, &user, agent.id, Action::Start, now())
+                .await
+                .unwrap();
+        }
+
+        // Nothing is measured: a candle close reassigns nothing.
+        assert_eq!(
+            reassign_automatically(&state, Timeframe::H1, at(1)).await,
+            0
+        );
+        // The experience is the user's, whichever agent made it.
+        team::tests::measured_exchange(db, &agent, &team).await;
+        for agent in [&agent, &automatic, &daily, &draft] {
+            let review = team::review(db, &state.settings, agent).await.unwrap();
+            assert_eq!(review.moves().len(), 2, "{}", agent.name);
+        }
+
+        // The candle of one hour closes.
+        assert_eq!(
+            reassign_automatically(&state, Timeframe::H1, at(2)).await,
+            1
+        );
+        assert_eq!(models_of(db, &automatic).await, exchanged);
+        // Not the agent that has it off, not the one whose candle did not
+        // close, and not the one that does not run.
+        for agent in [&agent, &daily, &draft] {
+            assert_eq!(models_of(db, agent).await, as_created, "{}", agent.name);
+        }
+        let running = reload(db, &automatic).await;
+        assert_eq!((running.state, running.updated_at), (State::Running, at(2)));
+        // The service did it, and the trail says so (AGT-004).
+        let reassigned = json!({
+            "user": user.id,
+            "agent": automatic.id,
+            "cause": "automatic",
+            "rule": 1,
+            "roles": {
+                "strategist": { "from": gpt.id, "to": claude.id },
+                "risk_reviewer": { "from": claude.id, "to": gpt.id },
+            },
+        });
+        let by_the_service = ("agent_team_reassigned".to_owned(), None, at(2), reassigned);
+        assert_eq!(audited(db).await.last(), Some(&by_the_service));
+
+        // The next candle finds nothing more to do.
+        let events = audited(db).await.len();
+        assert_eq!(
+            reassign_automatically(&state, Timeframe::H1, at(3)).await,
+            0
+        );
+        assert_eq!(audited(db).await.len(), events);
+
+        // The scheduler calls this at the close of a candle of one day.
+        on_candle_close(state.clone(), Timeframe::D1, at(24)).await;
+        assert_eq!(models_of(db, &daily).await, exchanged);
+        assert_eq!(reload(db, &daily).await.updated_at, at(24));
+
+        // Switched off again, nothing is applied without the user. The
+        // recommendation waits for a confirmation, which the user gives.
+        let off = Submitted {
+            name: "Draft".to_owned(),
+            ..form(&state, &team)
+        };
+        let saved = save(&state, &user, draft.id, &off, at(25)).await.unwrap();
+        assert!(!saved.automatic_roles);
+        act(&state, &user, draft.id, Action::Start, at(25))
+            .await
+            .unwrap();
+        assert_eq!(
+            reassign_automatically(&state, Timeframe::H1, at(26)).await,
+            0
+        );
+        assert_eq!(models_of(db, &draft).await, as_created);
+        let moves = [(Role::Strategist, claude.id), (Role::RiskReviewer, gpt.id)];
+        apply_recommended(&state, &user, draft.id, &moves, at(27))
+            .await
+            .unwrap();
+        assert_eq!(models_of(db, &draft).await, exchanged);
+
+        // A copy of an agent that has it on is a new agent: it has it off.
+        let copy = duplicate(&state, &user, automatic.id, at(28))
+            .await
+            .unwrap();
+        assert!(!copy.automatic_roles);
+        assert!(reload(db, &automatic).await.automatic_roles);
     }
 }

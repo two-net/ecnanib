@@ -498,6 +498,23 @@ label.check input {
   margin-top: 0.3rem;
 }
 
+/* What is measured of a model in its role, and the model that the
+   measurements recommend in its place. Each on a line of its own. */
+.measured,
+.recommended {
+  display: block;
+  margin-top: 0.2rem;
+  font-size: 0.875rem;
+}
+
+.measured {
+  opacity: 0.75;
+}
+
+.recommended {
+  font-weight: 600;
+}
+
 /* What stands in the way of an agent running. */
 .blockers {
   margin: 0;

@@ -324,6 +324,33 @@ mod tests {
     use sea_orm::{ActiveEnum, Iterable};
 
     use super::*;
+    use crate::{db::entity::credential::Service, testutil};
+
+    /// TEAM-001: the service works with exactly four AI providers: Claude,
+    /// Gemini, GPT and Grok. Each has one adapter and a key of its own, and
+    /// there is one of them for each role of a decision (TEAM-002).
+    #[test]
+    fn there_are_exactly_four_providers() {
+        use ProviderId::{Claude, Gemini, Gpt, Grok};
+        assert_eq!(ProviderId::ALL, [Claude, Gemini, Gpt, Grok]);
+        assert_eq!(ProviderId::iter().collect::<Vec<_>>(), ProviderId::ALL);
+        let names = ProviderId::ALL.map(|provider| Service::from(provider).to_string());
+        assert_eq!(names, ["Claude", "Gemini", "GPT", "Grok"]);
+
+        let settings = testutil::settings();
+        let http = testutil::http_client();
+        let adapters = all(&settings.providers, settings.http.timeout, &http);
+        assert_eq!(adapters.len(), 4);
+        for provider in ProviderId::ALL {
+            assert_eq!(adapters[&provider].id(), provider);
+        }
+
+        // A credential opens the exchange or one of the four (KEY-001).
+        let with_a_key: Vec<ProviderId> = Service::iter().filter_map(Service::provider).collect();
+        assert_eq!(with_a_key, ProviderId::ALL);
+        assert_eq!(Service::iter().count(), 5);
+        assert_eq!(Role::ALL.len(), ProviderId::ALL.len());
+    }
 
     /// A role has one name in the database, in the configuration file and in
     /// the address of a page.

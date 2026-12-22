@@ -11,8 +11,14 @@
 //!
 //! Paper and Live are told apart by a word and by a color wherever an agent
 //! is shown (UI-004).
+//!
+//! The editor proposes a new agent its team (TEAM-004), and says which
+//! providers the user holds no key for (TEAM-005). The page of an agent shows
+//! how strong each model has proved in its role and the team that this
+//! recommends (TEAM-006), which the user applies there (TEAM-007). Both warn
+//! where one provider holds more than one role (TEAM-008).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use askama::Template;
 use axum::{
@@ -32,8 +38,9 @@ use crate::{
     agents::{
         self, Action, Blocker, Changeable, Consent, Refusal, Submitted,
         settings::{LONGEST_NAME, LONGEST_PAIR, written},
+        team::{self, Strength},
     },
-    catalog::{self, Prices},
+    catalog::{self, Prices, in_words},
     db::entity::{
         agent::{self, Mode, State as AgentState},
         audit_event,
@@ -57,6 +64,7 @@ pub fn routes() -> Router<AppState> {
         .route("/agents/{id}/edit", get(edit_page))
         .route("/agents/{id}/duplicate", post(duplicate))
         .route("/agents/{id}/archive", post(archive))
+        .route("/agents/{id}/team", post(apply_team))
         .route("/agents/{id}/live", get(live_page).post(go_live))
         .route("/agents/{id}/paper", post(go_paper));
     for action in Action::ALL {
@@ -163,6 +171,16 @@ struct AgentPage<'a> {
     blockers: Vec<String>,
     settings: Vec<(&'static str, String)>,
     team: Vec<Member>,
+    /// The roles that the measurements would give to another model, as a
+    /// form names them, each with that model (TEAM-006). The form that
+    /// applies the recommendation sends them back (TEAM-007).
+    moves: Vec<(&'static str, i64)>,
+    /// The provider that holds more than one role (TEAM-008).
+    shared: Option<Service>,
+    /// Whether a recommendation is applied without the user (TEAM-007).
+    automatic: bool,
+    /// How many scored decisions a model needs in a role to be measured.
+    min_scored: u32,
     holds_position: bool,
     /// Whether its mode can change as it is now.
     mode_changeable: bool,
@@ -174,6 +192,10 @@ struct AgentPage<'a> {
 struct Member {
     role: Role,
     model: Option<MemberModel>,
+    /// What is measured of the model in the role (TEAM-006).
+    measured: String,
+    /// The model that the measurements recommend in its place.
+    recommended: Option<String>,
 }
 
 struct MemberModel {
@@ -206,6 +228,9 @@ struct EditorPage<'a> {
     risk: Vec<Field>,
     budgets: Vec<Field>,
     roles: Vec<RoleField>,
+    /// The providers that the user holds no valid key for, in words
+    /// (TEAM-005). None if there is a key for each.
+    no_key: Option<String>,
     /// The catalog holds no model that can be chosen.
     catalog_empty: bool,
     longest_name: usize,
@@ -232,7 +257,7 @@ struct Field {
 /// The model of a role, to choose from the catalog (AGT-003, TEAM-003).
 struct RoleField {
     role: Role,
-    /// The provider that the operator suggests for the role.
+    /// The provider that the default team gives the role (TEAM-004).
     suggested: Service,
     /// Why the model that held the role is not among the choices.
     gone: Option<String>,
@@ -241,6 +266,8 @@ struct RoleField {
 
 struct ProviderChoices {
     provider: Service,
+    /// Whether the user holds a valid key for the provider (TEAM-005).
+    has_key: bool,
     models: Vec<Choice>,
 }
 
@@ -291,6 +318,7 @@ impl Done {
             ),
             "copied" => format!("{name} is a copy: a draft that trades on paper."),
             "saved" => format!("The settings of {name} are saved."),
+            "reassigned" => format!("The team of {name} is reassigned as recommended."),
             "started" => format!("{name} is running."),
             "paused" => format!("{name} is paused."),
             "resumed" => format!("{name} is running again."),
@@ -354,7 +382,8 @@ fn refused(error: agents::Error) -> Result<(StatusCode, Refusal), Response> {
                 | Refusal::CapitalFixed
                 | Refusal::ModeFixed
                 | Refusal::NotAtRest
-                | Refusal::AlreadyIn(_) => StatusCode::CONFLICT,
+                | Refusal::AlreadyIn(_)
+                | Refusal::RecommendationChanged => StatusCode::CONFLICT,
                 _ => StatusCode::UNPROCESSABLE_ENTITY,
             };
             Ok((status, refusal))
@@ -445,12 +474,33 @@ async fn agent_view(
         agents::blockers(db, &state.settings, agent).await?
     };
     let prices = catalog::prices_in_force(db, Utc::now()).await?;
-    let team = agents::team(db, agent.id)
-        .await?
+    let min_scored = state.settings.team.min_scored_decisions.get();
+    let review = team::review(db, &state.settings, agent).await?;
+    // An archived agent takes no further action: nothing is recommended.
+    let moves = match archived {
+        true => Vec::new(),
+        false => review.moves(),
+    };
+    let providers = review
+        .members
+        .iter()
+        .filter_map(|member| Some(member.model.as_ref()?.provider));
+    let shared = team::shared_provider(providers).map(Service::from);
+    let team = review
+        .members
         .into_iter()
-        .map(|(role, model)| Member {
-            role,
-            model: model.map(|model| MemberModel {
+        .map(|member| Member {
+            role: member.role,
+            measured: measured(&member.strength, member.score, min_scored),
+            recommended: member.recommended.filter(|_| !archived).map(|to| {
+                let provider = Service::from(to.model.provider);
+                let strength = percent(to.score);
+                format!(
+                    "{} of {provider}, strength {strength}",
+                    to.model.display_name
+                )
+            }),
+            model: member.model.map(|model| MemberModel {
                 unpriced: !is_priced(&prices, model.id),
                 deprecated: model.status == provider_model::Status::Deprecated,
                 removed: !model.status.is_usable(),
@@ -481,12 +531,46 @@ async fn agent_view(
         blockers: blockers.iter().map(Blocker::to_string).collect(),
         settings: shown_settings(agent),
         team,
+        moves: moves
+            .into_iter()
+            .map(|(role, model)| (role.slug(), model))
+            .collect(),
+        shared,
+        automatic: agent.automatic_roles,
+        min_scored,
         holds_position,
         mode_changeable: !archived && changeable.market,
         can_archive: !archived && agent.state.is_at_rest() && !holds_position,
         history,
     };
     Ok(page(status, &view))
+}
+
+/// What is measured of a model in its role, in words (TEAM-006). A strength
+/// is told with the size of its sample, and a model below the minimum of
+/// scored decisions as not measured yet (DXP-006).
+fn measured(strength: &Strength, score: Option<Decimal>, min_scored: u32) -> String {
+    let counted = |count: u64, what: &str| match count {
+        1 => format!("1 {what}"),
+        count => format!("{count} {what}s"),
+    };
+    match score {
+        Some(score) => format!(
+            "Strength {}, from {} and {}.",
+            percent(score),
+            counted(strength.scored, "scored decision"),
+            counted(strength.trades, "closed trade"),
+        ),
+        None => format!(
+            "Not measured yet: {} of {min_scored} scored decisions.",
+            strength.scored
+        ),
+    }
+}
+
+/// A strength score, which is from 0 to 1, as a whole percentage.
+fn percent(score: Decimal) -> String {
+    format!("{}%", (score * Decimal::ONE_HUNDRED).round_dp(0))
 }
 
 /// Whether what a call to the model costs can be told (CAT-005).
@@ -546,10 +630,27 @@ fn told(event: &audit_event::Model) -> Option<Told> {
         }
         _ => String::new(),
     };
+    // The roles that a reassignment moved, in the order of the roles.
+    let moved = || {
+        let roles = detail("roles").and_then(|roles| roles.as_object());
+        let moved: Vec<String> = Role::ALL
+            .into_iter()
+            .filter(|role| roles.is_some_and(|roles| roles.contains_key(role.slug())))
+            .map(|role| role.to_string())
+            .collect();
+        match moved.is_empty() {
+            true => String::new(),
+            false => format!(": {}", in_words(&moved)),
+        }
+    };
     let what = match event.action.as_str() {
         "agent_created" if detail("copy_of").is_some() => "Created as a copy".to_owned(),
         "agent_created" => "Created".to_owned(),
         "agent_edited" => "Settings saved".to_owned(),
+        "agent_team_reassigned" if cause == Some("automatic") => {
+            format!("Team reassigned automatically{}", moved())
+        }
+        "agent_team_reassigned" => format!("Team reassigned by you, as recommended{}", moved()),
         "agent_started" => format!("Started{why}"),
         "agent_paused" => format!("Paused{why}"),
         "agent_resumed" => format!("Resumed{why}"),
@@ -566,16 +667,35 @@ fn told(event: &audit_event::Model) -> Option<Told> {
 }
 
 /// The editor: of a new agent, or of `editing`. `form` is what it holds:
-/// what is stored, or what was typed and refused with `error`.
+/// what is stored, or what was typed and refused with `error`. Without one
+/// it holds what a new agent is proposed: the defaults of the risk profile
+/// and the default team (TEAM-004).
 async fn editor(
     state: &AppState,
     current: &CurrentUser,
     editing: Option<&agent::Model>,
-    form: &Submitted,
+    form: Option<&Submitted>,
     status: StatusCode,
     error: Option<String>,
 ) -> Result<Response, DbErr> {
     let db = &state.db;
+    let user = current.user.id;
+    // A new agent trades on paper, and is measured by that experience.
+    let mode = editing.map_or(Mode::Paper, |agent| agent.mode);
+    let proposed = team::default_team(db, &state.settings, user, mode).await?;
+    let mut new = Submitted::new(&state.settings.risk);
+    for role in &proposed {
+        if let Some(model) = role.model {
+            *new.model_mut(role.role) = model.to_string();
+        }
+    }
+    let form = form.unwrap_or(&new);
+    let keys = team::valid_keys(db, user).await?;
+    let without_key: Vec<String> = ProviderId::ALL
+        .into_iter()
+        .filter(|provider| !keys.contains(provider))
+        .map(|provider| Service::from(provider).to_string())
+        .collect();
     let changeable = match editing {
         Some(agent) => {
             let holds_position = agents::holds_position(db, agent.id).await?;
@@ -589,9 +709,12 @@ async fn editor(
         .all(db)
         .await?;
     let prices = catalog::prices_in_force(db, Utc::now()).await?;
-    let roles = Role::ALL
-        .into_iter()
-        .map(|role| role_field(role, form.model(role), &models, &prices, state))
+    let roles = proposed
+        .iter()
+        .map(|proposed| {
+            let chosen = form.model(proposed.role);
+            role_field(proposed, chosen, &models, &prices, &keys)
+        })
         .collect();
     let catalog_empty = !models.iter().any(|model| model.status.is_usable());
 
@@ -712,6 +835,7 @@ async fn editor(
         risk,
         budgets,
         roles,
+        no_key: (!without_key.is_empty()).then(|| in_words(&without_key)),
         catalog_empty,
         longest_name: LONGEST_NAME,
         longest_pair: LONGEST_PAIR,
@@ -719,22 +843,26 @@ async fn editor(
     Ok(page(status, &view))
 }
 
-/// The choice of the model of `role`, with `chosen` selected: the models of
+/// The choice of the model of a role, with `chosen` selected: the models of
 /// the catalog by provider, without those that their provider no longer
 /// lists (CAT-007). A model without a price is flagged as unpriced, and a
-/// deprecated one as deprecated (CAT-005).
+/// deprecated one as deprecated (CAT-005). A provider that is not among
+/// `keys` is flagged: the user holds no valid key for it (TEAM-005).
+/// `proposed` is what the default team gives the role (TEAM-004).
 fn role_field(
-    role: Role,
+    proposed: &team::Proposed,
     chosen: &str,
     models: &[provider_model::Model],
     prices: &HashMap<i64, Prices>,
-    state: &AppState,
+    keys: &HashSet<ProviderId>,
 ) -> RoleField {
+    let role = proposed.role;
     let chosen = chosen.trim();
     let providers = ProviderId::ALL
         .into_iter()
         .map(|provider| ProviderChoices {
             provider: Service::from(provider),
+            has_key: keys.contains(&provider),
             models: models
                 .iter()
                 .filter(|model| model.provider == provider && model.status.is_usable())
@@ -769,7 +897,7 @@ fn role_field(
         });
     RoleField {
         role,
-        suggested: Service::from(state.settings.initial_roles.get(role)),
+        suggested: Service::from(proposed.provider),
         gone,
         providers,
     }
@@ -867,8 +995,7 @@ async fn dashboard_page(
 }
 
 async fn new_page(State(state): State<AppState>, current: CurrentUser) -> Response {
-    let form = Submitted::new(&state.settings.risk);
-    or_failed(editor(&state, &current, None, &form, StatusCode::OK, None).await)
+    or_failed(editor(&state, &current, None, None, StatusCode::OK, None).await)
 }
 
 async fn create(
@@ -881,7 +1008,7 @@ async fn create(
         Ok(agent) => done(agent.id, "created"),
         Err(Ok((status, refusal))) => {
             let error = Some(refusal.to_string());
-            or_failed(editor(&state, &current, None, &form, status, error).await)
+            or_failed(editor(&state, &current, None, Some(&form), status, error).await)
         }
         Err(Err(response)) => response,
     }
@@ -916,13 +1043,18 @@ async fn edit_page(
             // There is nothing to edit: its page says that it is archived.
             return Ok(Redirect::to(&format!("/agents/{id}")).into_response());
         }
-        let models: Vec<(Role, i64)> = agents::team(&state.db, agent.id)
+        let team: Vec<(Role, provider_model::Model)> = agents::team(&state.db, agent.id)
             .await?
             .into_iter()
-            .filter_map(|(role, model)| Some((role, model?.id)))
+            .filter_map(|(role, model)| Some((role, model?)))
             .collect();
-        let form = Submitted::of(&agent, &models);
-        editor(&state, &current, Some(&agent), &form, StatusCode::OK, None).await
+        let models: Vec<(Role, i64)> = team.iter().map(|(role, model)| (*role, model.id)).collect();
+        // A provider that holds more than one role does so by the user's
+        // choice, which the form keeps (TEAM-008).
+        let shared = team::shared_provider(team.iter().map(|(_, model)| model.provider));
+        let form = Submitted::of(&agent, &models, shared.is_some());
+        let form = Some(&form);
+        editor(&state, &current, Some(&agent), form, StatusCode::OK, None).await
     };
     or_failed(found.await)
 }
@@ -944,7 +1076,8 @@ async fn save(
                     or_failed(agent_view(&state, &current, &agent, status, None, error).await)
                 }
                 Ok(Some(agent)) => {
-                    or_failed(editor(&state, &current, Some(&agent), &form, status, error).await)
+                    let form = Some(&form);
+                    or_failed(editor(&state, &current, Some(&agent), form, status, error).await)
                 }
                 Ok(None) => StatusCode::NOT_FOUND.into_response(),
                 Err(error) => or_failed(Err(error)),
@@ -958,6 +1091,37 @@ async fn act(state: AppState, current: CurrentUser, id: i64, action: Action) -> 
     let acted = agents::act(&state, &current.user, id, action, Utc::now()).await;
     let acted = acted.map(|agent| (agent.id, done_word(action)));
     outcome(&state, &current, id, acted).await
+}
+
+/// Applies the team that the page of the agent showed as recommended
+/// (TEAM-007). The form names each role that moves, with the model that the
+/// page showed for it.
+async fn apply_team(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Named(id): Named,
+    Form(shown): Form<HashMap<String, String>>,
+) -> Response {
+    // An identifier is a number that the page was given. What is not one
+    // names no model: then nothing is applied.
+    let identifier = |text: &String| {
+        let is_number = text.len() <= 18 && text.bytes().all(|byte| byte.is_ascii_digit());
+        text.parse::<i64>().ok().filter(|_| is_number)
+    };
+    let confirmed: Option<Vec<(Role, i64)>> = Role::ALL
+        .into_iter()
+        .filter_map(|role| Some((role, shown.get(role.slug())?)))
+        .map(|(role, model)| Some((role, identifier(model)?)))
+        .collect();
+    let applied = match confirmed {
+        Some(confirmed) => {
+            let (user, now) = (&current.user, Utc::now());
+            agents::apply_recommended(&state, user, id, &confirmed, now).await
+        }
+        None => Err(Refusal::RecommendationChanged.into()),
+    };
+    let applied = applied.map(|agent| (agent.id, "reassigned"));
+    outcome(&state, &current, id, applied).await
 }
 
 async fn duplicate(
@@ -1062,9 +1226,15 @@ mod tests {
 
     use super::*;
     use crate::{
-        agents::tests::{PROVIDERS, catalog, form as filled, keys, model, now, service, set_state},
+        agents::{
+            team::tests::{config_with_minimum, measured_exchange, with_default_models},
+            tests::{
+                PROVIDERS, catalog, form as filled, keys, model, now, restarted, service,
+                service_with, set_state,
+            },
+        },
         db::{
-            entity::{model_price, user},
+            entity::{credential, model_price, user},
             testing,
         },
         testutil,
@@ -1105,6 +1275,10 @@ mod tests {
         for word in ["copied", "saved", "paper"] {
             assert!(with_agent(word).is_some(), "{word}");
         }
+        assert_eq!(
+            with_agent("reassigned").unwrap(),
+            "The team of Scalper is reassigned as recommended."
+        );
         for word in ["", "Started", "archived", "stopped-all", "<b>started</b>"] {
             assert_eq!(with_agent(word), None, "{word}");
         }
@@ -1163,6 +1337,35 @@ mod tests {
         assert_eq!(
             said("agent_edited", json!({ "agent": 3 })),
             "Settings saved"
+        );
+        // TEAM-007: a reassignment tells who applied it, and the roles that
+        // moved.
+        let reassigned = |cause: &str, roles: Value| {
+            let details = json!({ "agent": 3, "cause": cause, "rule": 1, "roles": roles });
+            said("agent_team_reassigned", details)
+        };
+        let two = json!({
+            "risk_reviewer": { "from": 4, "to": 3 },
+            "strategist": { "from": 3, "to": 4 },
+        });
+        assert_eq!(
+            reassigned("user", two.clone()),
+            "Team reassigned by you, as recommended: Strategist and Risk Reviewer"
+        );
+        assert_eq!(
+            reassigned("automatic", two),
+            "Team reassigned automatically: Strategist and Risk Reviewer"
+        );
+        let one = json!({ "market_analyst": { "from": null, "to": 1 } });
+        assert_eq!(
+            reassigned("automatic", one),
+            "Team reassigned automatically: Market Analyst"
+        );
+        // What names no role is not told.
+        let unknown = json!({ "<b>": { "from": 1, "to": 2 } });
+        assert_eq!(
+            reassigned("user", unknown),
+            "Team reassigned by you, as recommended"
         );
         assert_eq!(said("agent_started", by("user")), "Started by you");
         assert_eq!(said("agent_paused", by("user")), "Paused by you");
@@ -1267,9 +1470,17 @@ mod tests {
         page.matches(part).count()
     }
 
-    /// A form as a browser sends it.
+    /// A form as a browser sends it: a box that is not ticked sends nothing.
     fn fields(form: &Submitted) -> Vec<(&'static str, &str)> {
-        vec![
+        let boxes = [
+            ("same_provider", &form.same_provider),
+            ("automatic_roles", &form.automatic_roles),
+        ];
+        let ticked = boxes
+            .into_iter()
+            .filter(|(_, sent)| !sent.is_empty())
+            .map(|(name, sent)| (name, sent.as_str()));
+        let mut fields: Vec<(&'static str, &str)> = vec![
             ("name", &form.name),
             ("market_type", &form.market_type),
             ("pair", &form.pair),
@@ -1287,7 +1498,9 @@ mod tests {
             ("sentiment_news_analyst", &form.sentiment_news_analyst),
             ("strategist", &form.strategist),
             ("risk_reviewer", &form.risk_reviewer),
-        ]
+        ];
+        fields.extend(ticked);
+        fields
     }
 
     /// Creates an agent at the page, and returns its identifier.
@@ -1347,6 +1560,7 @@ mod tests {
         let (ada, ada_account) = signed_up(&state, "ada@example.com").await;
         let (grace, _) = signed_up(&state, "grace@example.com").await;
         let team = catalog(db).await;
+        keys(&state, &ada_account, &PROVIDERS).await;
 
         let (status, headers, page) = get(&state, "/agents", Some(&ada)).await;
         assert_eq!(status, StatusCode::OK);
@@ -1439,7 +1653,6 @@ mod tests {
         assert_eq!(count(&page, &action(first, "start")), 0, "{page}");
         assert_eq!(count(&page, &format!(r#"href="/agents/{first}""#)), 1);
         assert_eq!(agent::Entity::find().count(db).await.unwrap(), 2);
-        let _ = ada_account;
     }
 
     /// AGT-002, AGT-003, CAT-005, CAT-007: the editor offers the settings of
@@ -1450,7 +1663,8 @@ mod tests {
         let _turn = testing::TURN.lock().await;
         let (state, _) = service().await;
         let db = &state.db;
-        let (ada, _) = signed_up(&state, "ada@example.com").await;
+        let (ada, account) = signed_up(&state, "ada@example.com").await;
+        keys(&state, &account, &PROVIDERS).await;
 
         // Without a catalog there is nothing to choose.
         let (status, _, page) = get(&state, "/agents/new", Some(&ada)).await;
@@ -1485,8 +1699,9 @@ mod tests {
             let group = format!(r#"<optgroup label="{provider}">"#);
             assert_eq!(count(&page, &group), 4, "{provider}");
         }
-        // Nothing is chosen for the user: only the market and the timeframe
-        // have a value to start from.
+        // The template names no default model, so no model is chosen for
+        // the user: only the market and the timeframe have a value to start
+        // from.
         assert_eq!(count(&page, " selected>"), 2, "{page}");
         assert!(page.contains(r#"<option value="spot" selected>Spot</option>"#));
         assert!(page.contains(r#"<option value="1H" selected>1H</option>"#));
@@ -1494,7 +1709,8 @@ mod tests {
             count(&page, r#"<option value="">Choose a model</option>"#),
             4
         );
-        // The provider that the operator suggests for a role is named.
+        // The provider that the default team gives a role is named
+        // (TEAM-004).
         for suggested in ["Gemini", "Grok", "GPT", "Claude"] {
             let hint = format!("Suggested provider: {suggested}.");
             assert_eq!(count(&page, &hint), 1, "{suggested}");
@@ -1626,13 +1842,17 @@ mod tests {
         let (ada, account) = signed_up(&state, "ada@example.com").await;
         let team = catalog(db).await;
         let form = filled(&state, &team);
+        // An agent is created with a key for the provider of every role
+        // (TEAM-005). Then the keys go.
+        keys(&state, &account, &PROVIDERS).await;
         let id = created(&state, &ada, &form).await;
         let path = format!("/agents/{id}");
         let act =
             async |action: &str| post(&state, &format!("{path}/{action}"), Some(&ada), &[]).await;
+        credential::Entity::delete_many().exec(db).await.unwrap();
 
-        // No key is stored yet: the page says what is missing, and a start
-        // is refused.
+        // No key is stored: the page says what is missing, and a start is
+        // refused.
         let (status, headers, page) = get(&state, &path, Some(&ada)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
@@ -1953,6 +2173,7 @@ mod tests {
             "",
             "/duplicate",
             "/archive",
+            "/team",
             "/live",
             "/paper",
             "/start",
@@ -2002,5 +2223,355 @@ mod tests {
             let (status, _, _) = get(&state, &path, Some(&ada)).await;
             assert_eq!(status, StatusCode::OK, "{path}");
         }
+    }
+
+    const SAME_PROVIDER: &str = r#"<input type="checkbox" name="same_provider" value="yes""#;
+    const AUTOMATIC_ROLES: &str = r#"<input type="checkbox" name="automatic_roles" value="yes""#;
+
+    /// Whether the page holds the box that `input` begins, and has it
+    /// ticked. None if the page holds no such box, or more than one.
+    fn ticked(page: &str, input: &str) -> Option<bool> {
+        let (unticked, ticked) = (format!("{input}>"), format!("{input} checked>"));
+        match (count(page, &unticked), count(page, &ticked)) {
+            (1, 0) => Some(false),
+            (0, 1) => Some(true),
+            _ => None,
+        }
+    }
+
+    /// TEAM-004, TEAM-005, TEAM-007, TEAM-008: the editor proposes a new
+    /// agent its team, says which providers the user holds no key for, and
+    /// leaves two choices to the user: one provider in more than one role,
+    /// and automatic role assignment.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_editor_proposes_a_team_and_takes_what_the_user_has_keys_for() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let (ada, account) = signed_up(&state, "ada@example.com").await;
+        let team = catalog(db).await;
+        let [gemini, _, _, claude] = &team;
+        let other_gpt = model(db, ProviderId::Gpt, "gpt-test-2").await;
+        // The operator names a default model for each provider.
+        let state = restarted(&state, &with_default_models(testutil::config_text(), &team));
+        let selected = |model: &provider_model::Model| {
+            format!(
+                r#"<option value="{}" selected>{} · Unpriced</option>"#,
+                model.id, model.display_name
+            )
+        };
+        let group = |provider: &str, flag: &str| format!(r#"<optgroup label="{provider}{flag}">"#);
+        const NO_KEY: &str = " · No valid key";
+
+        // TEAM-004: a new agent is proposed the role map with those models.
+        let (status, _, page) = get(&state, "/agents/new", Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK);
+        for model in &team {
+            assert_eq!(count(&page, &selected(model)), 1, "{page}");
+        }
+        assert_eq!(count(&page, " selected>"), 6, "{page}");
+        // TEAM-005: the user holds no key, and the page says so.
+        assert!(
+            page.contains("You hold no valid key for Claude, Gemini, GPT and Grok."),
+            "{page}"
+        );
+        assert!(
+            page.contains(r#"<a href="/credentials">Credentials page</a>"#),
+            "{page}"
+        );
+        for provider in ["Claude", "Gemini", "GPT", "Grok"] {
+            assert_eq!(count(&page, &group(provider, NO_KEY)), 4, "{provider}");
+            assert_eq!(count(&page, &group(provider, "")), 0, "{provider}");
+        }
+        // TEAM-007, TEAM-008: neither choice is made for the user.
+        assert_eq!(ticked(&page, SAME_PROVIDER), Some(false), "{page}");
+        assert_eq!(ticked(&page, AUTOMATIC_ROLES), Some(false), "{page}");
+        assert!(page.contains("This reduces independent review"), "{page}");
+
+        // Without a key no role takes a model: nothing is created, and the
+        // form comes back with the reason.
+        let proposed = filled(&state, &team);
+        let sent = fields(&proposed);
+        let (status, _, page) = post(&state, "/agents", Some(&ada), &sent).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            page.contains(
+                "You hold no valid Gemini key, so the Market Analyst cannot take a Gemini model. \
+                 Store your key on the Credentials page, or choose a model of another provider."
+            ),
+            "{page}"
+        );
+        assert_eq!(count(&page, &selected(gemini)), 1, "{page}");
+        assert_eq!(agent::Entity::find().count(db).await.unwrap(), 0);
+
+        // With a key for three providers, the fourth is still marked.
+        keys(&state, &account, &PROVIDERS[..3]).await;
+        let (_, _, page) = get(&state, "/agents/new", Some(&ada)).await;
+        assert!(page.contains("You hold no valid key for Claude."), "{page}");
+        assert_eq!(count(&page, &group("Claude", NO_KEY)), 4, "{page}");
+        for provider in ["Gemini", "GPT", "Grok"] {
+            assert_eq!(count(&page, &group(provider, "")), 4, "{provider}");
+        }
+        let (status, _, page) = post(&state, "/agents", Some(&ada), &sent).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            page.contains("You hold no valid Claude key, so the Risk Reviewer cannot take"),
+            "{page}"
+        );
+
+        // TEAM-008: GPT in two roles is refused until the user chooses it.
+        let shared = Submitted {
+            risk_reviewer: other_gpt.id.to_string(),
+            ..proposed.clone()
+        };
+        let (status, _, page) = post(&state, "/agents", Some(&ada), &fields(&shared)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            page.contains(
+                "GPT would hold more than one role, which reduces independent review. Tick the \
+                 box under Team to choose that, or give each role to another provider."
+            ),
+            "{page}"
+        );
+        assert_eq!(ticked(&page, SAME_PROVIDER), Some(false), "{page}");
+        assert_eq!(agent::Entity::find().count(db).await.unwrap(), 0);
+        let chosen = Submitted {
+            same_provider: "yes".to_owned(),
+            automatic_roles: "yes".to_owned(),
+            ..shared
+        };
+        let id = created(&state, &ada, &chosen).await;
+        assert!(stored(db, id).await.automatic_roles);
+
+        // The page of the agent warns of it, and says what is switched on.
+        let path = format!("/agents/{id}");
+        let (_, _, page) = get(&state, &path, Some(&ada)).await;
+        assert!(
+            page.contains(
+                r#"<p class="warning" role="note">GPT holds more than one role. This reduces independent review"#
+            ),
+            "{page}"
+        );
+        assert!(
+            page.contains("Automatic role assignment is on: a recommended team is applied without your confirmation."),
+            "{page}"
+        );
+        // Its editor holds both choices, so that it is saved again as it is.
+        let (_, _, page) = get(&state, &format!("{path}/edit"), Some(&ada)).await;
+        assert_eq!(ticked(&page, SAME_PROVIDER), Some(true), "{page}");
+        assert_eq!(ticked(&page, AUTOMATIC_ROLES), Some(true), "{page}");
+        assert_eq!(count(&page, &selected(&other_gpt)), 1, "{page}");
+        let (status, _, _) = post(&state, &path, Some(&ada), &fields(&chosen)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+
+        // With a key for Claude the Risk Reviewer moves to it. Both boxes
+        // are sent unticked: four providers hold the roles, and nothing is
+        // reassigned automatically.
+        keys(&state, &account, &PROVIDERS[3..]).await;
+        let (status, _, _) = post(&state, &path, Some(&ada), &sent).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(!stored(db, id).await.automatic_roles);
+        let (_, _, page) = get(&state, &path, Some(&ada)).await;
+        assert!(!page.contains("holds more than one role"), "{page}");
+        assert!(
+            page.contains("Automatic role assignment is off: a recommended team is applied only when you confirm it."),
+            "{page}"
+        );
+        let (_, _, page) = get(&state, &format!("{path}/edit"), Some(&ada)).await;
+        assert_eq!(ticked(&page, SAME_PROVIDER), Some(false), "{page}");
+        assert_eq!(ticked(&page, AUTOMATIC_ROLES), Some(false), "{page}");
+        assert_eq!(count(&page, &selected(claude)), 1, "{page}");
+        assert!(!page.contains("No valid key"), "{page}");
+        assert!(!page.contains("You hold no valid key"), "{page}");
+    }
+
+    /// TEAM-006, TEAM-007: the page of an agent shows how strong each model
+    /// has proved in its role and the team that this recommends, which is
+    /// applied when the user confirms it there.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_page_of_an_agent_shows_strengths_and_applies_the_recommended_team() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service_with(&config_with_minimum(4)).await;
+        let db = &state.db;
+        let (ada, account) = signed_up(&state, "ada@example.com").await;
+        let team = catalog(db).await;
+        let [gemini, grok, gpt, claude] = &team;
+        keys(&state, &account, &PROVIDERS).await;
+        let id = created(&state, &ada, &filled(&state, &team)).await;
+        let path = format!("/agents/{id}");
+        let apply = format!(r#"<form method="post" action="{path}/team">"#);
+        let hidden = |role: &str, model: &provider_model::Model| {
+            format!(
+                r#"<input type="hidden" name="{role}" value="{}">"#,
+                model.id
+            )
+        };
+        const UNMEASURED: &str =
+            r#"<span class="measured">Not measured yet: 0 of 4 scored decisions.</span>"#;
+
+        // Nothing is measured: the page says how far each role is, and
+        // recommends nothing.
+        let (status, _, page) = get(&state, &path, Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(count(&page, UNMEASURED), 4, "{page}");
+        assert_eq!(count(&page, &apply), 0, "{page}");
+        assert!(!page.contains("Recommended:"), "{page}");
+        assert!(
+            page.contains("A model is measured once 4 of its decisions in the role are scored."),
+            "{page}"
+        );
+        assert!(page.contains("in your own Paper experience"), "{page}");
+        // There is nothing to apply.
+        let (status, _, page) = post(&state, &format!("{path}/team"), Some(&ada), &[]).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            page.contains(
+                "The recommended team is no longer the one that this page showed. Look at it \
+                 again before you apply it."
+            ),
+            "{page}"
+        );
+
+        // GPT and Claude are measured as Strategist and as Risk Reviewer,
+        // and each is stronger in the other's role.
+        measured_exchange(db, &stored(db, id).await, &team).await;
+        let (_, _, page) = get(&state, &path, Some(&ada)).await;
+        assert_eq!(count(&page, UNMEASURED), 2, "{page}");
+        assert_eq!(
+            count(
+                &page,
+                "Strength 50%, from 4 scored decisions and 0 closed trades."
+            ),
+            2,
+            "{page}"
+        );
+        assert_eq!(
+            count(
+                &page,
+                r#"<span class="recommended">Recommended: claude-test-1 (test) of Claude, strength 100%.</span>"#
+            ),
+            1,
+            "{page}"
+        );
+        assert_eq!(
+            count(
+                &page,
+                r#"<span class="recommended">Recommended: gpt-test-1 (test) of GPT, strength 75%.</span>"#
+            ),
+            1,
+            "{page}"
+        );
+        // TEAM-007: it waits for the user, with what it would move.
+        assert_eq!(count(&page, &apply), 1, "{page}");
+        assert_eq!(count(&page, r#"<input type="hidden""#), 2, "{page}");
+        assert_eq!(count(&page, &hidden("strategist", claude)), 1, "{page}");
+        assert_eq!(count(&page, &hidden("risk_reviewer", gpt)), 1, "{page}");
+        assert!(
+            page.contains("Nothing changes until you apply it."),
+            "{page}"
+        );
+        assert!(
+            page.contains(r#"<button type="submit">Apply the recommended team</button>"#),
+            "{page}"
+        );
+
+        // What is no confirmation of the team that is shown applies nothing:
+        // a part of it, another model, and what names no model.
+        let (claude_id, gpt_id, grok_id) = (
+            claude.id.to_string(),
+            gpt.id.to_string(),
+            grok.id.to_string(),
+        );
+        let shown = [
+            ("strategist", claude_id.as_str()),
+            ("risk_reviewer", gpt_id.as_str()),
+        ];
+        for sent in [
+            &shown[..1],
+            &[shown[0], ("risk_reviewer", grok_id.as_str())],
+            &[shown[0], ("risk_reviewer", "")],
+            &[shown[0], ("risk_reviewer", "+4")],
+            &[shown[0], shown[1], ("market_analyst", grok_id.as_str())],
+        ] {
+            let (status, _, page) = post(&state, &format!("{path}/team"), Some(&ada), sent).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{sent:?}");
+            assert!(
+                page.contains("The recommended team is no longer the one"),
+                "{page}"
+            );
+            // The page shows the recommendation as it is now.
+            assert_eq!(count(&page, &apply), 1, "{page}");
+        }
+        let models = async || {
+            let team = agents::team(db, id).await.unwrap();
+            let models = team
+                .into_iter()
+                .map(|(_, model)| model.map(|model| model.id));
+            models.collect::<Vec<_>>()
+        };
+        let as_created: Vec<Option<i64>> = team.iter().map(|model| Some(model.id)).collect();
+        assert_eq!(models().await, as_created);
+
+        // What the page showed is applied. A field that names no role is
+        // none of it.
+        let sent = [shown[0], shown[1], ("csrf", "x")];
+        let (status, headers, _) = post(&state, &format!("{path}/team"), Some(&ada), &sent).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(location(&headers), format!("{path}?done=reassigned"));
+        assert_eq!(
+            models().await,
+            [
+                Some(gemini.id),
+                Some(grok.id),
+                Some(claude.id),
+                Some(gpt.id)
+            ]
+        );
+        let (_, _, page) = get(&state, location(&headers), Some(&ada)).await;
+        assert!(
+            page.contains(
+                r#"<p class="notice" role="status">The team of Scalper is reassigned as recommended.</p>"#
+            ),
+            "{page}"
+        );
+        assert!(
+            page.contains(
+                "UTC</time> Team reassigned by you, as recommended: Strategist and Risk Reviewer</li>"
+            ),
+            "{page}"
+        );
+        // Each role shows the strength of the model that holds it now, and
+        // nothing more is recommended.
+        for strength in ["Strength 100%, from 4", "Strength 75%, from 4"] {
+            assert_eq!(count(&page, strength), 1, "{page}");
+        }
+        assert_eq!(count(&page, &apply), 0, "{page}");
+        assert!(!page.contains("Recommended:"), "{page}");
+        // The same confirmation applies nothing twice.
+        let (status, _, _) = post(&state, &format!("{path}/team"), Some(&ada), &shown).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // An archived agent is recommended nothing: it takes no action.
+        let second = Submitted {
+            name: "Swing".to_owned(),
+            ..filled(&state, &team)
+        };
+        let second = created(&state, &ada, &second).await;
+        let second_path = format!("/agents/{second}");
+        let (_, _, page) = get(&state, &second_path, Some(&ada)).await;
+        assert_eq!(count(&page, "Recommended:"), 2, "{page}");
+        let archive = format!("{second_path}/archive");
+        let (status, _, _) = post(&state, &archive, Some(&ada), &[]).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (_, _, page) = get(&state, &second_path, Some(&ada)).await;
+        assert!(!page.contains("Recommended:"), "{page}");
+        assert!(!page.contains(r#"/team""#), "{page}");
+        assert_eq!(count(&page, "Strength 50%, from 4"), 2, "{page}");
+        let team_path = format!("{second_path}/team");
+        let (status, _, page) = post(&state, &team_path, Some(&ada), &shown).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(page.contains("This agent is archived."), "{page}");
     }
 }

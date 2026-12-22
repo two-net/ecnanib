@@ -9,9 +9,9 @@
 //! environment (CFG-002).
 //!
 //! The file holds some settings ahead of the code that uses them (CFG-004):
-//! the initial role map as a default (#11) and cycle deadlines (#12). Of the
-//! risk profile, an agent's settings are held to the limits (issue #9); the
-//! Risk Guard that checks orders against them is #13's.
+//! the cycle deadlines are #12's. Of the risk profile, an agent's settings are
+//! held to the limits (issue #9); the Risk Guard that checks orders against
+//! them is #13's.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -142,6 +142,7 @@ pub struct Settings {
     pub catalog: CatalogSettings,
     pub decision: DecisionSettings,
     pub initial_roles: InitialRoles,
+    pub team: TeamSettings,
     pub risk: RiskSettings,
     pub limits: LimitSettings,
     pub retention: RetentionSettings,
@@ -334,6 +335,10 @@ pub struct ProviderSettings {
     pub base_url: String,
     /// The operator's key. It lists models and makes no decision (CAT-008).
     pub catalog_api_key: Secret,
+    /// The model of the provider that a new agent is proposed (TEAM-004), by
+    /// the identifier its provider gives it. Empty in the file for none.
+    #[serde(deserialize_with = "trimmed")]
+    pub default_model: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -394,6 +399,15 @@ impl InitialRoles {
             Role::RiskReviewer => self.risk_reviewer,
         }
     }
+}
+
+/// The team of an agent (TEAM-006).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeamSettings {
+    /// How many scored decisions a model needs in a role before it has a
+    /// strength score there.
+    pub min_scored_decisions: NonZeroU32,
 }
 
 /// The Aggressive profile (RSK-003). Percentages are written as percentages:
@@ -808,6 +822,11 @@ fn lower_case<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>,
         .collect())
 }
 
+/// Text without the white space around it.
+fn trimmed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    String::deserialize(deserializer).map(|text| text.trim().to_owned())
+}
+
 /// An `http` or `https` address, returned without a trailing slash so that
 /// adapters can append a path. It carries no credential: those have their own
 /// settings.
@@ -891,6 +910,7 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(settings.catalog.sync_interval_hours.get(), 24);
+        assert_eq!(settings.team.min_scored_decisions.get(), 30);
         assert_eq!(settings.limits.agents_per_user.get(), 10);
         assert_eq!(settings.limits.running_agents_per_user.get(), 5);
         assert_eq!(settings.retention.snapshots_days.get(), 30);
@@ -916,6 +936,28 @@ mod tests {
         assert_eq!(roles.sentiment_news_analyst, ProviderId::Grok);
         assert_eq!(roles.strategist, ProviderId::Gpt);
         assert_eq!(roles.risk_reviewer, ProviderId::Claude);
+    }
+
+    /// TEAM-004: the template names no model, so that none is proposed that
+    /// a provider has since removed. An operator names one for each provider.
+    #[test]
+    fn a_provider_has_a_default_model_or_none() {
+        let providers = testutil::settings().providers;
+        for provider in ProviderId::ALL {
+            assert_eq!(providers.get(provider).default_model, "", "{provider}");
+        }
+
+        let text = testutil::config_text().replacen(
+            "default_model = \"\"",
+            "default_model = \" claude-test-1 \"",
+            1,
+        );
+        let providers = Settings::parse(&text).unwrap().providers;
+        assert_eq!(providers.claude.default_model, "claude-test-1");
+        assert_eq!(providers.gemini.default_model, "");
+
+        let error = error_after("default_model = \"\"", "default_model = 424242");
+        assert_names(&error, "providers.claude.default_model", "424242");
     }
 
     /// Table 3 of the SRS.
@@ -1346,6 +1388,11 @@ mod tests {
                 "catalog.sync_interval_hours",
             ),
             ("15m = 90", "15m", "decision.deadline_seconds.15m"),
+            (
+                "min_scored_decisions = 30",
+                "min_scored_decisions",
+                "team.min_scored_decisions",
+            ),
             (
                 "agents_per_user = 10",
                 "agents_per_user",

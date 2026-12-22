@@ -245,9 +245,9 @@ resumes, stops and archives their agents on the Agents page.
 - **Settings.** A name, the market (Spot or Futures), one pair, a timeframe
   (15m, 1H, 4H or 1D), the allocated capital, the risk settings, an optional
   daily and monthly AI budget, and a model of the catalog for each of the four
-  roles. A new agent is proposed the defaults of `[risk]`, and a value is
-  taken anywhere within its limits. The pair is written as Binance writes it,
-  such as `BTCUSDT`, and is checked for its shape only.
+  roles: its [team](#team). A new agent is proposed the defaults of `[risk]`,
+  and a value is taken anywhere within its limits. The pair is written as
+  Binance writes it, such as `BTCUSDT`, and is checked for its shape only.
 - **Five states.** Draft, Running, Paused, Stopped or Error. Start leads from
   Draft, Stopped and Error to Running, pause from Running to Paused, resume
   from Paused to Running, and stop from Running, Paused and Error to Stopped.
@@ -289,6 +289,85 @@ keeps every order within the allocated capital.
 In code, `agents::blockers` tells what stands in the way of an agent running,
 `agents::act` takes it from one state to another, and every change of state
 goes through one function that records it.
+
+## Team
+
+Four roles make every decision of an agent together, and one model of the
+catalog holds each role. These four models are the agent's team. The providers
+are Claude, Gemini, GPT and Grok, and no other.
+
+| Role | Does | Provider in the template |
+|---|---|---|
+| Market Analyst | Reads trend, structure and volatility from the snapshot. | Gemini |
+| Sentiment & News Analyst | Summarizes current news and social sentiment for the pair, using the model's live search where it has one. | Grok |
+| Strategist | Proposes the action: entry, stop-loss, take-profit and leverage. | GPT |
+| Risk Reviewer | Challenges the proposal and approves, reduces or rejects it. | Claude |
+
+- **Proposed.** A new agent is proposed a team of all four providers, one in
+  each role. `[initial_roles]` gives each role its provider, and
+  `default_model` under `[providers.*]` names the model of each provider. A
+  provider without a default model, or with one that the catalog does not
+  hold or that is removed, is proposed without a model: the user chooses one.
+  The template names no model, because identifiers change. Once the user's own
+  Paper experience measures models, the proposal follows it: each provider
+  comes with its strongest measured model, and in the roles that the
+  measurements recommend.
+- **A key for each provider.** A role takes a model only of a provider that
+  the user holds a valid key for. A new agent needs one for every role. An
+  agent that is edited needs one for each role that moves to another model. A
+  role that keeps its model is not asked again: if its key goes, the agent
+  does not start until the key is back or the role has moved. The editor
+  marks the providers without a valid key.
+- **One provider, one role.** One provider holds more than one role only if
+  the user ticks the box for it in the editor. The editor and the page of the
+  agent warn that this reduces independent review: a provider then checks its
+  own work.
+- **Strength.** The strength of a model in a role is the share of what it did
+  there that turned out well, from 0 to 1:
+
+  `(correct + neutral ÷ 2 + wins) ÷ (scored + trades)`
+
+  `scored` counts its stances in the role that were scored, `correct` and
+  `neutral` those scored so. `trades` counts the closed trades whose entry
+  decision had the model in the role, and `wins` those with a result above
+  zero after fees and funding. A model has a strength in a role once
+  `team.min_scored_decisions` of its stances there are scored. Below that,
+  the page of an agent says how many there are. This is rule 1, and the audit
+  trail names the rule with each reassignment.
+- **Own experience, by mode.** Strength counts the user's own decisions and
+  trades only, of all their agents. Paper and Live are counted apart, and an
+  agent is measured by the experience of its own mode.
+- **Recommended.** The page of an agent shows the strength of each model of
+  its team and, where the measurements find a stronger team, the model that
+  they recommend for a role. A model is recommended only if its provider
+  still lists it, the user holds a valid key for its provider, and it has a
+  strength in the role. A role moves only if the model that holds it has a
+  strength there too. The teams that are compared give each of the four
+  providers one role, in every way there is, with its strongest model for
+  that role. The team's own providers, each in the role it holds with its
+  strongest model there, are compared as well. The team that gains the most
+  strength is recommended, and of two that gain the same the one that moves
+  fewer roles. So nothing unmeasured is recommended, and no recommendation
+  gives a provider a second role.
+- **Applied when confirmed.** A recommended team changes nothing until the
+  user applies it on the page of the agent. What is applied is what the page
+  showed: if the recommendation has changed since, nothing is applied and the
+  page shows the new one. An agent that runs keeps running.
+- **Or automatically.** A user switches automatic role assignment on for an
+  agent in the editor. It is off otherwise, and off in a copy. With it, the
+  service applies a recommended team at the close of a candle while the agent
+  runs. Each reassignment is written to the audit trail with its cause, the
+  roles that moved and the models before and after, and the history of the
+  agent shows it.
+
+Stances are scored and trades are closed by decision cycles and trading,
+which are not built yet. Until then no model has a strength and nothing is
+recommended.
+
+In code, `agents::team::strengths` counts what is measured, `team::review`
+gives the team of an agent with its strengths and its recommendation,
+`team::default_team` the team that a new agent is proposed, and
+`agents::apply_recommended` applies a recommendation.
 
 ## Prompts
 
@@ -458,6 +537,7 @@ service's own schema alone, but no instance may be running on the database.
 | `src/notifications.rs` | What the service tells a user in the interface |
 | `src/scheduler.rs` | The candle clock that starts decision cycles |
 | `src/agents.rs`, `src/agents/` | Agent rules: settings and their limits, the five states and what changes them, what an agent needs to run, Live activation, and where agents run at each candle close |
+| `src/agents/team.rs` | Team rules: the strength of a model in a role, the recommended team, and the team that a new agent is proposed |
 | `src/prompts.rs`, `src/prompts/` | Prompt rules: the thirty-two definitions and their versions, the built-in texts, what every prompt states, and the format of an answer |
 | `src/exchange.rs`, `src/exchange/` | Exchange contract and the Binance adapter |
 | `src/provider.rs`, `src/provider/` | AI provider contract and the Claude, Gemini, GPT and Grok adapters |

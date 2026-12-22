@@ -783,6 +783,7 @@ mod tests {
             min_confidence: "0.6".parse().unwrap(),
             daily_ai_budget: None,
             monthly_ai_budget: None,
+            automatic_roles: false,
             state: agent::State::Draft,
             archived_at: None,
             created_at: testutil::exchange_time(),

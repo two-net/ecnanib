@@ -5,8 +5,9 @@
 //! of it, or says what is wrong with it. The risk settings are held to the
 //! limits of the configuration file (RSK-003).
 //!
-//! Nothing here reads the database. Whether a chosen model is in the catalog
-//! is for the caller to find out.
+//! Nothing here reads the database. Whether a chosen model is in the catalog,
+//! whether its provider holds another role too and whether the user holds a
+//! key for it is for the caller to find out.
 
 use std::num::NonZeroU32;
 
@@ -16,7 +17,7 @@ use serde::Deserialize;
 use crate::{
     catalog::plain_decimal,
     config::{AtLeast, AtMost, RiskSettings},
-    db::entity::agent,
+    db::entity::{agent, credential::Service},
     exchange::MarketType,
     provider::Role,
     scheduler::Timeframe,
@@ -91,6 +92,18 @@ pub enum Invalid {
          it. Choose another."
     )]
     Model(Role),
+    /// TEAM-005.
+    #[error(
+        "You hold no valid {service} key, so the {role} cannot take a {service} model. Store \
+         your key on the Credentials page, or choose a model of another provider."
+    )]
+    NoValidKey { role: Role, service: Service },
+    /// TEAM-008.
+    #[error(
+        "{0} would hold more than one role, which reduces independent review. Tick the box \
+         under Team to choose that, or give each role to another provider."
+    )]
+    SameProvider(Service),
 }
 
 /// The settings of an agent as they were typed into its form. Every field is
@@ -117,12 +130,23 @@ pub struct Submitted {
     pub sentiment_news_analyst: String,
     pub strategist: String,
     pub risk_reviewer: String,
+    // Two boxes. One that is not ticked sends nothing.
+    /// The explicit choice to let one provider hold more than one role
+    /// (TEAM-008).
+    pub same_provider: String,
+    /// Automatic role assignment (TEAM-007).
+    pub automatic_roles: String,
 }
+
+/// What a ticked box sends.
+const TICKED: &str = "yes";
 
 impl Submitted {
     /// What the form of a new agent holds before anything is typed: the
     /// defaults of the Aggressive profile (RSK-003). The name, the pair, the
-    /// capital and the models are the user's to give.
+    /// capital and the models are the user's to give. No box is ticked:
+    /// automatic role assignment is off unless the user switches it on
+    /// (TEAM-007).
     pub fn new(risk: &RiskSettings) -> Self {
         Self {
             market_type: MarketType::Spot.slug().to_owned(),
@@ -138,9 +162,12 @@ impl Submitted {
     }
 
     /// The form of an agent that exists: what is stored, as it would be
-    /// typed. `models` holds the model of each role that has one.
-    pub fn of(agent: &agent::Model, models: &[(Role, i64)]) -> Self {
+    /// typed. `models` holds the model of each role that has one, and
+    /// `same_provider` says whether one provider holds more than one of the
+    /// roles: then the user has chosen that (TEAM-008).
+    pub fn of(agent: &agent::Model, models: &[(Role, i64)], same_provider: bool) -> Self {
         let amount = |amount: Option<Decimal>| amount.map(written).unwrap_or_default();
+        let ticked = |ticked: bool| if ticked { TICKED } else { "" }.to_owned();
         let mut submitted = Self {
             name: agent.name.clone(),
             market_type: agent.market_type.slug().to_owned(),
@@ -155,6 +182,8 @@ impl Submitted {
             min_confidence: written(agent.min_confidence),
             daily_ai_budget: amount(agent.daily_ai_budget),
             monthly_ai_budget: amount(agent.monthly_ai_budget),
+            same_provider: ticked(same_provider),
+            automatic_roles: ticked(agent.automatic_roles),
             ..Default::default()
         };
         for (role, model) in models {
@@ -209,6 +238,12 @@ pub struct Settings {
     pub monthly_ai_budget: Option<Decimal>,
     /// The model of each role, by its identifier in the catalog (TEAM-003).
     pub models: [(Role, i64); 4],
+    /// The user chose to let one provider hold more than one role
+    /// (TEAM-008). It is not stored: the team says it.
+    pub same_provider: bool,
+    /// Whether a recommended reassignment is applied without the user's
+    /// confirmation (TEAM-007).
+    pub automatic_roles: bool,
 }
 
 impl Settings {
@@ -228,6 +263,7 @@ impl Settings {
         row.min_confidence = Set(self.min_confidence);
         row.daily_ai_budget = Set(self.daily_ai_budget);
         row.monthly_ai_budget = Set(self.monthly_ai_budget);
+        row.automatic_roles = Set(self.automatic_roles);
     }
 }
 
@@ -299,7 +335,14 @@ pub fn validate(submitted: &Submitted, risk: &RiskSettings) -> Result<Settings, 
         daily_ai_budget,
         monthly_ai_budget,
         models,
+        same_provider: is_ticked(&submitted.same_provider),
+        automatic_roles: is_ticked(&submitted.automatic_roles),
     })
+}
+
+/// Whether a box was ticked: it sent something.
+fn is_ticked(sent: &str) -> bool {
+    !sent.trim().is_empty()
 }
 
 /// Which risk settings of `agent` are outside the limits as they are now
@@ -430,6 +473,8 @@ pub mod tests {
             &proposed.daily_ai_budget,
             &proposed.monthly_ai_budget,
             &proposed.strategist,
+            &proposed.same_provider,
+            &proposed.automatic_roles,
         ] {
             assert_eq!(empty, "");
         }
@@ -465,6 +510,8 @@ pub mod tests {
             sentiment_news_analyst: "12".to_owned(),
             strategist: " 13 ".to_owned(),
             risk_reviewer: "11".to_owned(),
+            same_provider: "yes".to_owned(),
+            automatic_roles: String::new(),
         };
         let settings = validate(&submitted, &risk).unwrap();
         assert_eq!(settings.name, "Swing trader");
@@ -481,7 +528,9 @@ pub mod tests {
         assert_eq!(settings.min_confidence, decimal("0.5"));
         assert_eq!(settings.daily_ai_budget, Some(decimal("3.5")));
         assert_eq!(settings.monthly_ai_budget, None);
-        // One provider's model may hold more than one role.
+        // One provider's model may hold more than one role, by the user's
+        // explicit choice (TEAM-008). Whether it does is for the caller to
+        // find out.
         assert_eq!(
             settings.models,
             [
@@ -491,6 +540,18 @@ pub mod tests {
                 (Role::RiskReviewer, 11),
             ]
         );
+        assert!(settings.same_provider);
+        // TEAM-007: automatic role assignment is off unless it is ticked.
+        assert!(!settings.automatic_roles);
+        let automatic = Submitted {
+            same_provider: " ".to_owned(),
+            automatic_roles: "yes".to_owned(),
+            ..submitted.clone()
+        };
+        let settings = validate(&automatic, &risk).unwrap();
+        assert!(settings.automatic_roles && !settings.same_provider);
+        let proposed = validate(&filled(&risk), &risk).unwrap();
+        assert!(!proposed.automatic_roles && !proposed.same_provider);
 
         // Every timeframe is selectable (AGT-003).
         for timeframe in Timeframe::ALL {
@@ -680,6 +741,20 @@ pub mod tests {
         assert_eq!(
             Invalid::NoModel(Role::SentimentNewsAnalyst).to_string(),
             "Choose a model for the Sentiment & News Analyst."
+        );
+        assert_eq!(
+            Invalid::NoValidKey {
+                role: Role::Strategist,
+                service: Service::Gpt,
+            }
+            .to_string(),
+            "You hold no valid GPT key, so the Strategist cannot take a GPT model. Store your \
+             key on the Credentials page, or choose a model of another provider."
+        );
+        assert_eq!(
+            Invalid::SameProvider(Service::Claude).to_string(),
+            "Claude would hold more than one role, which reduces independent review. Tick the \
+             box under Team to choose that, or give each role to another provider."
         );
         assert!(Invalid::Pair.to_string().contains("BTCUSDT"));
         assert!(Invalid::Name.to_string().contains("at most 60 characters"));

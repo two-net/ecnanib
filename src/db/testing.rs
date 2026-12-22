@@ -224,6 +224,7 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         min_confidence: Set(decimal("0.55")),
         daily_ai_budget: Set(Some(decimal("3.50"))),
         monthly_ai_budget: Set(None),
+        automatic_roles: Set(false),
         state: Set(agent::State::Draft),
         archived_at: Set(None),
         created_at: Set(at),

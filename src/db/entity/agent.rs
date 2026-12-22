@@ -35,6 +35,10 @@ pub struct Model {
     /// The optional AI budget, in US dollars (COST-006).
     pub daily_ai_budget: Option<Decimal>,
     pub monthly_ai_budget: Option<Decimal>,
+    /// Whether a recommended reassignment of its roles is applied without
+    /// the user's confirmation (TEAM-007). Off unless the user switches it
+    /// on.
+    pub automatic_roles: bool,
     pub state: State,
     /// When the user archived the agent (AGT-001). An archived agent keeps
     /// its records, is shown apart and takes no further action. Archiving is
