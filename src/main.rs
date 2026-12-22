@@ -24,6 +24,7 @@ mod credentials;
 mod db;
 mod decisions;
 mod exchange;
+mod experience;
 mod logging;
 mod notifications;
 mod orders;
@@ -184,6 +185,8 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
     // the orders (EXC-007).
     tasks.spawn(orders::run(state.clone(), shutdown.clone()));
     tasks.spawn(db::retention::run(state.clone(), shutdown.clone()));
+    // Scores the stances whose evaluation horizon has passed (DXP-002).
+    tasks.spawn(experience::run(state.clone(), shutdown.clone()));
     tasks.spawn(catalog::run(state.clone(), shutdown.clone()));
     tokio::spawn(cancel_on_signal(shutdown.clone()));
     tracing::info!(%address, "listening");

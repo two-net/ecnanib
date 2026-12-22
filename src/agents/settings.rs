@@ -130,12 +130,14 @@ pub struct Submitted {
     pub sentiment_news_analyst: String,
     pub strategist: String,
     pub risk_reviewer: String,
-    // Two boxes. One that is not ticked sends nothing.
+    // Three boxes. One that is not ticked sends nothing.
     /// The explicit choice to let one provider hold more than one role
     /// (TEAM-008).
     pub same_provider: String,
     /// Automatic role assignment (TEAM-007).
     pub automatic_roles: String,
+    /// Each role is told its model's own record (DXP-007).
+    pub experience_in_prompts: String,
 }
 
 /// What a ticked box sends.
@@ -144,9 +146,10 @@ const TICKED: &str = "yes";
 impl Submitted {
     /// What the form of a new agent holds before anything is typed: the
     /// defaults of the Aggressive profile (RSK-003). The name, the pair, the
-    /// capital and the models are the user's to give. No box is ticked:
-    /// automatic role assignment is off unless the user switches it on
-    /// (TEAM-007).
+    /// capital and the models are the user's to give. One box is ticked:
+    /// the roles are told their record unless the user switches that off
+    /// (DXP-007). Automatic role assignment is off unless the user switches
+    /// it on (TEAM-007).
     pub fn new(risk: &RiskSettings) -> Self {
         Self {
             market_type: MarketType::Spot.slug().to_owned(),
@@ -157,6 +160,7 @@ impl Submitted {
             max_drawdown_percent: risk.max_drawdown_percent.default.to_string(),
             min_reward_to_risk: risk.min_reward_to_risk.default.to_string(),
             min_confidence: risk.min_confidence.default.to_string(),
+            experience_in_prompts: TICKED.to_owned(),
             ..Default::default()
         }
     }
@@ -184,6 +188,7 @@ impl Submitted {
             monthly_ai_budget: amount(agent.monthly_ai_budget),
             same_provider: ticked(same_provider),
             automatic_roles: ticked(agent.automatic_roles),
+            experience_in_prompts: ticked(agent.experience_in_prompts),
             ..Default::default()
         };
         for (role, model) in models {
@@ -244,6 +249,9 @@ pub struct Settings {
     /// Whether a recommended reassignment is applied without the user's
     /// confirmation (TEAM-007).
     pub automatic_roles: bool,
+    /// Whether the prompt of each role tells its model's own record
+    /// (DXP-007).
+    pub experience_in_prompts: bool,
 }
 
 impl Settings {
@@ -264,6 +272,7 @@ impl Settings {
         row.daily_ai_budget = Set(self.daily_ai_budget);
         row.monthly_ai_budget = Set(self.monthly_ai_budget);
         row.automatic_roles = Set(self.automatic_roles);
+        row.experience_in_prompts = Set(self.experience_in_prompts);
     }
 }
 
@@ -337,6 +346,7 @@ pub fn validate(submitted: &Submitted, risk: &RiskSettings) -> Result<Settings, 
         models,
         same_provider: is_ticked(&submitted.same_provider),
         automatic_roles: is_ticked(&submitted.automatic_roles),
+        experience_in_prompts: is_ticked(&submitted.experience_in_prompts),
     })
 }
 
@@ -478,6 +488,9 @@ pub mod tests {
         ] {
             assert_eq!(empty, "");
         }
+        // DXP-007: the roles are told their record unless the user switches
+        // that off.
+        assert_eq!(proposed.experience_in_prompts, "yes");
 
         // Other defaults in the file, other proposals: none is fixed here.
         let text = testutil::config_text().replace(
@@ -512,6 +525,7 @@ pub mod tests {
             risk_reviewer: "11".to_owned(),
             same_provider: "yes".to_owned(),
             automatic_roles: String::new(),
+            experience_in_prompts: String::new(),
         };
         let settings = validate(&submitted, &risk).unwrap();
         assert_eq!(settings.name, "Swing trader");
@@ -552,6 +566,11 @@ pub mod tests {
         assert!(settings.automatic_roles && !settings.same_provider);
         let proposed = validate(&filled(&risk), &risk).unwrap();
         assert!(!proposed.automatic_roles && !proposed.same_provider);
+        // DXP-007: the roles are told their record while the box is ticked,
+        // as it is in the form of a new agent. A box that is not ticked
+        // sends nothing.
+        assert!(proposed.experience_in_prompts);
+        assert!(!settings.experience_in_prompts);
 
         // Every timeframe is selectable (AGT-003).
         for timeframe in Timeframe::ALL {

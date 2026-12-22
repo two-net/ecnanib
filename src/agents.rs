@@ -613,7 +613,8 @@ pub async fn save(
 /// team (AGT-001). The copy is a new agent: a draft that trades on paper
 /// (AGT-006), whatever the agent it is made from is. Its roles are not
 /// reassigned automatically until the user switches that on for it
-/// (TEAM-007).
+/// (TEAM-007). Whether its roles are told their record is a setting, and
+/// copied (DXP-007).
 pub async fn duplicate(
     state: &AppState,
     user: &user::Model,
@@ -639,6 +640,7 @@ pub async fn duplicate(
     row.min_confidence = Set(source.min_confidence);
     row.daily_ai_budget = Set(source.daily_ai_budget);
     row.monthly_ai_budget = Set(source.monthly_ai_budget);
+    row.experience_in_prompts = Set(source.experience_in_prompts);
     let copy = row.insert(&transaction).await?;
 
     // The team as it is. A model that was removed since is found when the
@@ -1826,6 +1828,7 @@ fn new_agent(user_id: i64, now: DateTime<Utc>) -> agent::ActiveModel {
         user_id: Set(user_id),
         mode: Set(Mode::Paper),
         automatic_roles: Set(false),
+        experience_in_prompts: Set(true),
         state: Set(State::Draft),
         archived_at: Set(None),
         paused_until: Set(None),
@@ -4054,6 +4057,47 @@ pub mod tests {
             .unwrap();
         assert!(!copy.automatic_roles);
         assert!(reload(db, &automatic).await.automatic_roles);
+    }
+
+    /// DXP-007: the roles of a new agent are told their record. The user
+    /// switches that off and on for an agent, whatever its state, and a copy
+    /// has it as the agent it is made from.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_record_in_prompts_is_on_until_the_user_switches_it_off() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let Ready { user, team, agent } = ready(&state).await;
+        assert!(agent.experience_in_prompts);
+        act(&state, &user, agent.id, Action::Start, now())
+            .await
+            .unwrap();
+
+        // The box is not ticked: a running agent is saved without it.
+        let off = Submitted {
+            experience_in_prompts: String::new(),
+            ..form(&state, &team)
+        };
+        let saved = save(&state, &user, agent.id, &off, at(1)).await.unwrap();
+        assert!(!saved.experience_in_prompts);
+        assert_eq!(state_of(db, &agent).await, State::Running);
+        // Its form holds what is stored.
+        let models: Vec<(Role, i64)> = Role::ALL
+            .into_iter()
+            .zip(&team)
+            .map(|(role, model)| (role, model.id))
+            .collect();
+        assert_eq!(Submitted::of(&saved, &models, false), off);
+        let copy = duplicate(&state, &user, agent.id, at(2)).await.unwrap();
+        assert!(!copy.experience_in_prompts);
+
+        let on = form(&state, &team);
+        let saved = save(&state, &user, agent.id, &on, at(3)).await.unwrap();
+        assert!(saved.experience_in_prompts);
+        assert_eq!(Submitted::of(&saved, &models, false), on);
+        let copy = duplicate(&state, &user, agent.id, at(4)).await.unwrap();
+        assert!(copy.experience_in_prompts);
     }
 
     /// When the UTC day after [`now`] begins: twelve hours after it.

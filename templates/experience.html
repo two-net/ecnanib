@@ -1,0 +1,99 @@
+{% extends "base.html" %}
+
+{% block title %}{% if let Some(agent) = agent %}Provider experience of {{ agent.1 }}{% else %}Provider experience{% endif %} · Ecnanib{% endblock %}
+
+{% block content %}
+    <div class="sheet wide">
+{% if let Some(agent) = agent %}
+      <p class="back"><a href="/agents/{{ agent.0 }}">{{ agent.1 }}</a></p>
+      <h1>Provider experience of {{ agent.1 }}</h1>
+      <p>How the models that decide for this agent have done in their roles. Every stance that a role gave is recorded and scored against the price move that followed, whether the agent traded on it or not. <a href="/experience">The experience of all your agents</a></p>
+{% else %}
+      <h1>Provider experience</h1>
+      <p>How the models that decide for your agents have done in their roles, across all your agents. Every stance that a role gave is recorded and scored against the price move that followed, whether an agent traded on it or not. The page of an agent leads to a report of that agent alone.</p>
+{% endif %}
+      <nav class="tabs" aria-label="Mode">
+{% for tab in tabs %}
+        <a href="{{ tab.address }}"{% if tab.current %} aria-current="page"{% endif %}>{{ tab.mode }}</a>
+{% endfor %}
+      </nav>
+      <p class="badges"><span class="mode {{ mode.slug() }}">{{ mode }}</span> {% if mode == Mode::Paper %}What the models decided on paper. Live experience is kept and counted apart.{% else %}What the models decided with real funds. Paper experience is kept and counted apart.{% endif %}</p>
+      <form method="get" action="{{ address }}" class="filters">
+        <input type="hidden" name="mode" value="{{ mode.slug() }}">
+{% for select in selects %}
+        <label>{{ select.label }}
+          <select name="{{ select.name }}">
+{% for choice in select.options %}
+            <option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>
+{% endfor %}
+          </select>
+        </label>
+{% endfor %}
+        <button type="submit">Show</button>
+      </form>
+{% if tables.is_empty() %}
+{% if narrowed %}
+      <p>Nothing is recorded in {{ mode }} mode for this choice. <a href="{{ address }}?mode={{ mode.slug() }}">Show everything</a></p>
+{% else %}
+      <p>Nothing is recorded in {{ mode }} mode yet. A decision cycle records the stance of each role that it asks, and a stance is scored once its evaluation horizon has passed.</p>
+{% endif %}
+{% endif %}
+{% for table in tables %}
+
+      <section aria-labelledby="{{ table.role.slug() }}">
+        <h2 id="{{ table.role.slug() }}">{{ table.role }}</h2>
+        <p class="hint">{{ table.role.responsibility() }}</p>
+        <div class="scroll" role="region" aria-label="{{ table.role }}" tabindex="0">
+          <table class="experience">
+            <thead>
+              <tr>
+                <th scope="col">Model</th>
+                <th scope="col" class="number">Decisions</th>
+{% for column in table.columns %}
+                <th scope="col" class="number">{{ column }}</th>
+{% endfor %}
+              </tr>
+            </thead>
+            <tbody>
+{% for row in table.rows %}
+              <tr>
+                <th scope="row">{{ row.model }} <small>{{ row.provider }}</small></th>
+                <td class="number">{{ row.decisions }}</td>
+{% for cell in row.cells %}
+                <td class="number">{{ cell.figure }}{% if let Some(sample) = cell.sample %}<span class="measured">{{ sample }}</span>{% endif %}{% if let Some(note) = cell.note %}<span class="measured">{{ note }}</span>{% endif %}{% if cell.unreliable %}<span class="unreliable">Not yet reliable</span>{% endif %}</td>
+{% endfor %}
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+{% endfor %}
+
+      <section aria-labelledby="measured">
+        <h2 id="measured">How this is measured</h2>
+        <p>{{ rule }} This is version {{ rule_version }} of the rule, and a score names the version that gave it.</p>
+        <dl>
+          <dt>Decisions</dt>
+          <dd>The decision cycles in which the model was asked in the role.</dd>
+          <dt>Correct</dt>
+          <dd>The stances that were scored as correct, of those that are scored.</dd>
+          <dt>Confidence</dt>
+          <dd>The confidence that the model stated on average, against the share that was correct. Of the stances that were scored as correct or as incorrect.</dd>
+          <dt>Agreement</dt>
+          <dd>The stances that the final decision went with: bullish and a long position opened, bearish and a short one, neutral and a hold. Of the cycles that ran to their end and opened a position or held.</dd>
+          <dt>Failures</dt>
+          <dd>The calls that failed, or whose answer was not in the format, of all its calls.</dd>
+          <dt>Timeouts</dt>
+          <dd>The calls that the provider did not answer in time, of all its calls.</dd>
+          <dt>Median response</dt>
+          <dd>The response time that half of its calls stayed within.</dd>
+          <dt>Cost per decision</dt>
+          <dd>What its calls cost, for each cycle that they were made in. An estimate, from the tokens that the provider reported and the prices in the model catalog at the time.</dd>
+          <dt>Rejected</dt>
+          <dd>The proposals to open a position that the Risk Reviewer rejected, by where the price went then: a long position would have won if it went up and lost if it went down, a short one the other way. Of the rejected proposals that are judged.</dd>
+        </dl>
+        <p class="hint">Under a rate is the sample that it is taken from. A rate from fewer than {{ min_sample }} is marked as not yet reliable. What is said of calls covers the calls that are still kept: {{ calls_days }} days.</p>
+      </section>
+    </div>
+{% endblock %}

@@ -111,7 +111,7 @@ pub async fn run(state: AppState, shutdown: CancellationToken, tasks: TaskTracke
 
 /// Waits for the wall clock to reach `deadline`. Returns `false` if shutdown
 /// was requested first.
-async fn sleep_until(deadline: DateTime<Utc>, shutdown: &CancellationToken) -> bool {
+pub async fn sleep_until(deadline: DateTime<Utc>, shutdown: &CancellationToken) -> bool {
     loop {
         let Ok(remaining) = (deadline - Utc::now()).to_std() else {
             return true;

@@ -30,6 +30,10 @@
 //!   answer, each call with its tokens and its cost at the prices of that
 //!   moment, the final decision and the Risk Guard's result make the
 //!   decision record (DEC-013, COST-001, COST-002).
+//! - **Told its record.** The prompt of a role says how the latest stances
+//!   of its model were scored for the agent, unless the user switched that
+//!   off (DXP-007). `experience` scores a stance once its evaluation horizon
+//!   has passed (DXP-002).
 //!
 //! **How a cycle ends**, as `final_decision.reason` says it:
 //!
@@ -91,7 +95,7 @@ use crate::{
         trade::{self, Direction},
     },
     exchange::{MarketType, TradingRules},
-    logging,
+    experience, logging,
     orders::{self, forming},
     prompts::{
         self,
@@ -325,6 +329,19 @@ fn in_words(action: Action) -> &'static str {
 
 fn action_named(slug: &str) -> Option<Action> {
     Action::try_from_value(&slug.to_owned()).ok()
+}
+
+/// The action that the Strategist proposed and the Risk Reviewer rejected,
+/// if the cycle ended on that rejection (DXP-004). `final_decision` is what
+/// [`Ending::to_json`] stored.
+///
+/// A proposal to hold, and one that does not apply, are not the Risk
+/// Reviewer's to approve: [`settle`] ends the cycle before its verdict
+/// counts, and this says none.
+pub fn rejected_proposal(final_decision: &Value) -> Option<Action> {
+    let word = |name: &str| final_decision.get(name).and_then(Value::as_str);
+    let rejected = word("reason").and_then(Reason::named) == Some(Reason::Rejected);
+    word("proposed").filter(|_| rejected).and_then(action_named)
 }
 
 /// How a cycle ended: what the decision record says of it (DEC-013).
@@ -1083,6 +1100,10 @@ impl Cycle {
         let db = &self.state.db;
         let agent = &self.agent;
         let team = agents::team(db, agent.id).await?;
+        // DXP-007: what each role is told of its model's own record, unless
+        // the user switched that off for the agent.
+        let told = &self.state.settings.experience;
+        let records = experience::summary::of_team(db, agent, &team, told).await?;
         let versions = prompts::in_force(db, agent.market_type, agent.timeframe).await?;
         let keys = credential::Entity::owned_by(agent.user_id).all(db).await?;
         let values = prompts::Values::of(agent);
@@ -1106,9 +1127,10 @@ impl Cycle {
             let Some(credential) = keys.iter().find(valid) else {
                 return lacks("key");
             };
+            let record = records.get(&role).map(String::as_str);
             seats.push(Seat {
                 role,
-                prompt: prompts::rendered(version, &values, &self.state.settings.risk),
+                prompt: prompts::rendered(version, &values, &self.state.settings.risk, record),
                 // The provider's own search, unless the catalog knows that
                 // the model has none.
                 live_search: role == Role::SentimentNewsAnalyst && model.live_search != Some(false),
@@ -1166,6 +1188,10 @@ impl Cycle {
             outcome: Set(None),
             rule_version: Set(None),
             scored_at: Set(None),
+            reference_price: Set(None),
+            horizon_price: Set(None),
+            min_move: Set(None),
+            rejected_would_have: Set(None),
             ..Default::default()
         }
         .insert(&transaction)

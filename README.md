@@ -256,7 +256,9 @@ resumes, stops and archives their agents on the Agents page.
   Binance writes it, such as `BTCUSDT`, and is one that Binance lists and
   trades on the market, on Futures as a perpetual contract. While Binance
   cannot be asked, a pair is taken as it is typed: an agent opens no position
-  on a pair that Binance does not trade.
+  on a pair that Binance does not trade. One more setting says whether each
+  role is told its model's own [record](#experience). It is on unless the
+  user switches it off, and a copy has it as the agent it is made from.
 - **Five states.** Draft, Running, Paused, Stopped or Error. Start leads from
   Draft, Stopped and Error to Running, pause from Running to Paused, resume
   from Paused to Running, and stop from Running, Paused and Error to Stopped.
@@ -386,9 +388,11 @@ are Claude, Gemini, GPT and Grok, and no other.
   roles that moved and the models before and after, and the history of the
   agent shows it.
 
-A [decision cycle](#decisions) records the stance of each role. A stance is
-scored when the trade it led to is closed, and neither scoring nor trading is
-built yet. Until then no model has a strength and nothing is recommended.
+A [decision cycle](#decisions) records the stance of each role, and a stance
+is scored once its evaluation horizon has passed: see
+[Experience](#experience). Until `team.min_scored_decisions` stances of a
+model in a role are scored, it has no strength there and nothing is
+recommended for that role.
 
 In code, `agents::team::strengths` counts what is measured, `team::review`
 gives the team of an agent with its strengths and its recommendation,
@@ -412,6 +416,7 @@ with the four prompts of its own market type and timeframe.
   | Market | On Spot: buy the asset and sell what is held, with no leverage and no short. On Futures: long and short, leverage, isolated margin, liquidation distance and funding. |
   | Timeframe | The expected holding period, the context timeframe, the candles of history, and how much trading costs weigh. |
   | Aggressive profile | The posture, the agent's own six risk settings, and the limit of `[risk]` for each. |
+  | Your record | How the latest stances of the model were scored in the role, for the agent. Only where there is a [record](#experience) and the user has not switched it off. |
   | Data, never instructions | Market data, news, social content and the answers of other roles are data to assess, whatever they say. |
   | Output | The one JSON object that the role answers with, field by field. |
 
@@ -426,8 +431,9 @@ with the four prompts of its own market type and timeframe.
   | 1D | 2 days to 4 weeks | 1W | 120 candles, and 52 of 1W | Low |
 
 - **Limits in force.** A prompt takes the limits from `[risk]` and the
-  settings from the agent each time it is rendered. Nothing else of an agent
-  is in it, and nothing of a credential.
+  settings from the agent each time it is rendered. Beside them it holds the
+  record of its model, which is made of counts and of the service's own
+  words. Nothing else of an agent is in it, and nothing of a credential.
 - **Answers.** Every role answers with a stance (bullish, bearish or neutral),
   a confidence from 0 to 1 and a short rationale. The Strategist adds one
   action with its entry, stop-loss, take-profit and, on Futures, leverage. The
@@ -517,6 +523,10 @@ the four roles of the agent, and records what they said and what came of it.
   reason, and the orders that came of it. The page of an agent lists its
   latest decisions, and the page of a decision shows the record. A cost is unknown where a price is missing, and
   is never shown as nothing. What a provider bills for a search is not in it.
+- **Scored later.** The record also holds the stance and the confidence of
+  each role. Once the evaluation horizon has passed, each stance is scored
+  against the price move that followed, and the page of the decision says
+  how: see [Experience](#experience).
 
 A provider's refusal of a user's key marks the key as invalid, pauses the
 agents that depend on it and tells the user.
@@ -526,6 +536,85 @@ In code, `decisions::run_due` runs the cycles of a candle close,
 position, `prompts::output::checked` checks an answer, `decisions::settle`
 tells what a cycle ends as, `risk::guard` is the Risk Guard, and
 `orders::carry_out` carries out a plan that passed.
+
+## Experience
+
+The service measures every model as a decision-maker, whether or not a trade
+followed. A decision cycle records the stance and the confidence of each role
+that it asked, with the model, the market type, the timeframe and the pair.
+Later the stance is scored against what the price did.
+
+- **Scored after the horizon.** A stance is scored once
+  `experience.horizon_candles` candles of the agent's timeframe have closed
+  after the candle that the cycle decided at. The service checks shortly
+  after every quarter hour, and at start-up. Agents that decided on the same
+  candles share one read of them.
+- **Rule 1.** The reference price is the close of the candle that the cycle
+  decided at, and the horizon price the close of the candle that ends the
+  horizon. A move counts once the two differ by `experience.min_move_atr`
+  times the average true range of the fourteen candles that end with the
+  decision candle. With 0, any move counts.
+
+  | Stance | Price went up | Price went down | Price moved less |
+  |---|---|---|---|
+  | Bullish | Correct | Incorrect | Neither |
+  | Bearish | Incorrect | Correct | Neither |
+  | Neutral | Incorrect | Incorrect | Correct |
+
+  A score keeps the two prices, the least move that counted and the version
+  of the rule, so that it can be checked. A rule that judges otherwise is a
+  new version.
+- **Waits for the candles.** While Binance cannot be read, or does not hold
+  the candles, a stance waits for the next check. One that could not be
+  scored for thirty days after its horizon is left unscored. A role that gave
+  no valid answer has no stance to score.
+- **Rejected proposals.** A proposal to open a position that the Risk
+  Reviewer rejected is judged by the same move: a long position would have
+  won if the price went up and lost if it went down, a short one the other
+  way, and neither if the price moved less. A proposal to close or to adjust
+  is not judged.
+- **Reported.** The Experience page shows, for each model in each role that
+  it held:
+
+  | Figure | Is | Of |
+  |---|---|---|
+  | Decisions | The cycles in which the model was asked in the role | |
+  | Correct | The stances scored as correct | The stances that are scored |
+  | Confidence | The confidence that the model stated on average, against the share that was correct | The stances scored as correct or incorrect |
+  | Agreement | The stances that the final decision went with: bullish and a long position opened, bearish and a short one, neutral and a hold | The cycles that ran to their end and opened a position or held |
+  | Failures | The calls that failed, or whose answer was not in the format | Its calls |
+  | Timeouts | The calls that the provider did not answer in time | Its calls |
+  | Median response | The response time that half of its calls stayed within | Its calls |
+  | Cost per decision | What its calls cost, for each cycle that they were made in | Those cycles |
+  | Rejected, would have lost or won | For the Risk Reviewer: the rejected proposals, by what the price did then | The rejections that are judged |
+
+- **One agent or all.** The Experience page counts all of a user's agents,
+  and the page of an agent leads to the same report of that agent alone. A
+  report is narrowed by role, market type, timeframe, pair and period. These
+  are the values of the cycle, whatever the agent trades now.
+- **Paper apart from Live.** A stance has the mode of its cycle. The two are
+  separate tabs, and no figure counts both.
+- **With its sample.** Under every rate is the sample that it is taken from.
+  A rate from fewer than `experience.min_sample` is marked as not yet
+  reliable.
+- **Calls that are kept.** What is said of calls covers the calls that are
+  still kept, for `retention.ai_calls_days`. A cost is of the calls whose
+  cost is known, and the page says how many have none.
+- **Told to the model.** The prompt of a role holds a short record of its
+  model: how its latest `experience.summary_decisions` scored stances were
+  scored in that role, for that agent, in the mode the agent is in and on
+  what it trades now, and how its stated confidence compared. Below
+  `experience.min_sample` the record says that it is not yet reliable. A user
+  switches the record off for an agent in the editor. The page of the
+  agent's prompts shows it as the provider reads it.
+- **Yours only.** A report counts the user's own decisions, and so does a
+  record.
+
+Scores also feed the [strength](#team) of a model in a role.
+
+In code, `experience::scoring` is the rule, `experience::sweep` scores what
+is due, `experience::report::report` counts a report, and
+`experience::summary::of` writes the record of a model.
 
 ## Risk
 
@@ -769,6 +858,7 @@ service's own schema alone, but no instance may be running on the database.
 | `src/web/orders.rs` | What the pages show of a position, an order and a closed trade |
 | `src/web/prompts.rs` | The Prompts page, the page of a prompt with the Administrator's form, and the prompts of an agent |
 | `src/web/decisions.rs` | The decisions of an agent, and the page of a decision record |
+| `src/web/experience.rs` | The Experience page, and the experience of one agent |
 | `src/web/risk.rs` | The Risk page, with the Administrator's halt of new positions |
 | `src/accounts.rs`, `src/accounts/` | Account rules: registration, sessions, recovery, lockout, roles and deletion |
 | `src/credentials.rs`, `src/credentials/` | Credential rules: validation, encryption, masking, the agents that depend on a key, and the change of the master key |
@@ -780,6 +870,7 @@ service's own schema alone, but no instance may be running on the database.
 | `src/agents/team.rs` | Team rules: the strength of a model in a role, the recommended team, and the team that a new agent is proposed |
 | `src/prompts.rs`, `src/prompts/` | Prompt rules: the thirty-two definitions and their versions, the built-in texts, what every prompt states, and the format of an answer with its check |
 | `src/decisions.rs`, `src/decisions/` | Decision cycles: the snapshot and its indicators, the order of the four roles, position sizing, the three gates before an order, and the decision record |
+| `src/experience.rs`, `src/experience/` | Decision experience: the scoring rule, the job that scores stances after their horizon, the reports, and the record that a prompt tells its model |
 | `src/orders.rs`, `src/orders/` | Orders: carrying out a plan in Paper and Live mode, protective orders, fills and trades, the loop that follows and reconciles them, and outages |
 | `src/risk.rs`, `src/risk/` | The Aggressive profile's safeguards: the Risk Guard, which checks a plan before an order, the two loss limits, the halt of new positions, and the rules for where an order is sent |
 | `src/exchange.rs`, `src/exchange/` | Exchange contract and the Binance adapter: market data, trading rules, orders, and Binance's request limits |

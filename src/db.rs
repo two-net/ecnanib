@@ -177,12 +177,14 @@ impl InstanceLock {
 
 #[cfg(test)]
 mod tests {
+    use chrono::{TimeZone, Utc};
+    use sea_orm::{ActiveModelTrait, Set};
     use sea_orm_migration::{
         MigrationName, MigrationTrait, SchemaManager, schema::big_pk_auto, sea_orm::DbErr,
         sea_query::Table,
     };
 
-    use super::*;
+    use super::{entity::agent, *};
     use crate::config::Settings;
 
     // These tests need the database of `config.toml`, with no
@@ -330,19 +332,89 @@ mod tests {
             "trades.take_profit",
         ];
         assert_eq!(testing::lines(&db, columns).await, added);
-        let last = applied(&db).await.pop().unwrap();
-        assert_eq!(last, "m20261222_000008_exchange");
+        // It is taken back with the migrations that came after it.
+        let all = applied(&db).await;
+        let exchange = "m20261222_000008_exchange".to_owned();
+        let at = all.iter().position(|name| *name == exchange).unwrap();
+        let from_it_on = u32::try_from(all.len() - at).unwrap();
 
-        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        migration::Migrator::down(&db, Some(from_it_on))
+            .await
+            .unwrap();
         assert!(testing::lines(&db, columns).await.is_empty());
-        assert!(!applied(&db).await.contains(&last));
+        assert_eq!(applied(&db).await, all[..at]);
         // The tables of the issues before are as they were.
         assert!(testing::tables(&db).await.contains(&"halts".to_owned()));
         assert!(testing::tables(&db).await.contains(&"orders".to_owned()));
 
         migrate(&db).await.unwrap();
         assert_eq!(testing::lines(&db, columns).await, added);
+        assert_eq!(applied(&db).await, all);
+    }
+
+    /// The migration of issue #15 is taken back whole, and applied again.
+    /// An agent that was there before it is told its record (DXP-007).
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_experience_migration_is_reverted_and_applied_again() {
+        let _turn = testing::TURN.lock().await;
+        let db = testing::migrated_schema(testing::SCHEMA).await;
+        let columns = "SELECT format('%s.%s', table_name, column_name) \
+                       FROM information_schema.columns \
+                       WHERE table_schema = current_schema() AND column_name IN ( \
+                           'experience_in_prompts', 'reference_price', 'horizon_price', \
+                           'min_move', 'rejected_would_have') \
+                       ORDER BY 1";
+        let added = [
+            "agents.experience_in_prompts",
+            "experience_scores.horizon_price",
+            "experience_scores.min_move",
+            "experience_scores.reference_price",
+            "experience_scores.rejected_would_have",
+        ];
+        let index = "SELECT indexdef FROM pg_indexes \
+                     WHERE schemaname = current_schema() \
+                       AND indexname = 'idx_experience_scores_unscored'";
+        let told = "SELECT experience_in_prompts::text FROM agents";
+        assert_eq!(testing::lines(&db, columns).await, added);
+        // The scorer finds what is due by an index of what is not scored.
+        let indexed = testing::lines(&db, index).await;
+        assert_eq!(indexed.len(), 1, "{indexed:?}");
+        assert!(
+            indexed[0].ends_with("WHERE ((outcome IS NULL) AND (stance IS NOT NULL))"),
+            "{indexed:?}"
+        );
+        let last = applied(&db).await.pop().unwrap();
+        assert_eq!(last, "m20261223_000009_experience");
+
+        // An agent whose roles are not told their record.
+        let at = Utc.with_ymd_and_hms(2026, 12, 23, 9, 0, 0).unwrap();
+        let seed = testing::seed(&db, "ada", at).await;
+        let mut agent: agent::ActiveModel = seed.agent.into();
+        agent.experience_in_prompts = Set(false);
+        agent.update(&db).await.unwrap();
+        assert_eq!(testing::lines(&db, told).await, ["false"]);
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(testing::lines(&db, columns).await.is_empty());
+        assert!(testing::lines(&db, index).await.is_empty());
+        assert!(!applied(&db).await.contains(&last));
+        // The stances that were recorded are as they were.
+        let stances = "SELECT stance FROM experience_scores";
+        assert_eq!(testing::lines(&db, stances).await, ["bullish"]);
+
+        migrate(&db).await.unwrap();
+        assert_eq!(testing::lines(&db, columns).await, added);
+        assert_eq!(testing::lines(&db, index).await.len(), 1);
         assert_eq!(applied(&db).await.pop(), Some(last));
+        // What an agent had before the migration: its roles are told.
+        assert_eq!(testing::lines(&db, told).await, ["true"]);
+        // The application gives every value: the column has no default.
+        let default = "SELECT coalesce(column_default, 'none') \
+                       FROM information_schema.columns \
+                       WHERE table_schema = current_schema() \
+                         AND column_name = 'experience_in_prompts'";
+        assert_eq!(testing::lines(&db, default).await, ["none"]);
     }
 
     /// DB-003: a migration that fails is reported and leaves nothing behind,

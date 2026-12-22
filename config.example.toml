@@ -191,6 +191,24 @@ risk_reviewer = "claude"
 # score there. A reassignment is recommended only between models that have one.
 min_scored_decisions = 30
 
+# Decision experience: how the stance of each role in a decision cycle is
+# scored against the price move that followed, and how the record is told.
+[experience]
+# How many candles of the agent's timeframe after a decision its stances are
+# scored: against the close of that candle. 1 to 100.
+horizon_candles = 4
+# How far the price must have moved by then to count as a move, as a share of
+# the average true range of the 14 candles before the decision: 0.5 is half of
+# it. A smaller move counts as none. 0 for any move.
+min_move_atr = 0.5
+# How many decisions, calls or rejections a rate is taken from before a report
+# shows it as reliable. Below that it is marked as not yet reliable.
+min_sample = 30
+# How many of its latest scored stances the summary covers that a model is
+# told of its own record in its prompt. A user switches the summary off for an
+# agent in its editor.
+summary_decisions = 50
+
 # The Aggressive profile. A new agent gets `default`. A user may set an
 # agent's value anywhere up to `max`, or down to `min`. The numbers are taken
 # exactly as written. An agent that was saved within a limit that is lowered

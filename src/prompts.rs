@@ -191,10 +191,18 @@ pub fn checked(text: &str) -> Result<String, Refusal> {
 /// in the frame of its definition (PRM-002 to PRM-005).
 ///
 /// `values` are the settings of the agent that it is for, and `risk` holds
-/// the limits of the service. The request that carries the prompt carries
-/// the snapshot as data, apart from it.
-pub fn rendered(version: &prompt_version::Model, values: &Values, risk: &RiskSettings) -> String {
-    frame::render(Definition::of(version), &version.text, values, risk)
+/// the limits of the service. `record` is what the model that holds the role
+/// is told of its own decision experience (DXP-007): none where the prompt
+/// is for no agent, the model has no record, or the user switched it off.
+/// The request that carries the prompt carries the snapshot as data, apart
+/// from it.
+pub fn rendered(
+    version: &prompt_version::Model,
+    values: &Values,
+    risk: &RiskSettings,
+    record: Option<&str>,
+) -> String {
+    frame::render(Definition::of(version), &version.text, values, risk, record)
 }
 
 /// Stores the built-in text as version 1 of every definition that has no
@@ -469,7 +477,7 @@ pub mod tests {
                 created_at: now(),
             };
             assert_eq!(Definition::of(&version), definition);
-            let prompt = rendered(&version, &values, &risk);
+            let prompt = rendered(&version, &values, &risk, None);
             let Definition {
                 market,
                 timeframe,

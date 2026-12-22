@@ -39,6 +39,10 @@ pub struct Model {
     /// the user's confirmation (TEAM-007). Off unless the user switches it
     /// on.
     pub automatic_roles: bool,
+    /// Whether each role is told a short summary of its model's own recent
+    /// decision experience in its prompt (DXP-007). On unless the user
+    /// switches it off.
+    pub experience_in_prompts: bool,
     pub state: State,
     /// When the user archived the agent (AGT-001). An archived agent keeps
     /// its records, is shown apart and takes no further action. Archiving is

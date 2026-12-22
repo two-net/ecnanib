@@ -655,6 +655,16 @@ fn shown_settings(agent: &agent::Model) -> Vec<(&'static str, String)> {
         ("Minimum confidence", written(agent.min_confidence)),
         ("Daily AI budget", budget(agent.daily_ai_budget)),
         ("Monthly AI budget", budget(agent.monthly_ai_budget)),
+        // DXP-007.
+        (
+            "Record in prompts",
+            if agent.experience_in_prompts {
+                "On"
+            } else {
+                "Off"
+            }
+            .to_owned(),
+        ),
     ]
 }
 
@@ -1696,6 +1706,7 @@ mod tests {
         let boxes = [
             ("same_provider", &form.same_provider),
             ("automatic_roles", &form.automatic_roles),
+            ("experience_in_prompts", &form.experience_in_prompts),
         ];
         let ticked = boxes
             .into_iter()
@@ -2567,6 +2578,7 @@ mod tests {
 
     const SAME_PROVIDER: &str = r#"<input type="checkbox" name="same_provider" value="yes""#;
     const AUTOMATIC_ROLES: &str = r#"<input type="checkbox" name="automatic_roles" value="yes""#;
+    const RECORD: &str = r#"<input type="checkbox" name="experience_in_prompts" value="yes""#;
 
     /// Whether the page holds the box that `input` begins, and has it
     /// ticked. None if the page holds no such box, or more than one.
@@ -2627,6 +2639,9 @@ mod tests {
         // TEAM-007, TEAM-008: neither choice is made for the user.
         assert_eq!(ticked(&page, SAME_PROVIDER), Some(false), "{page}");
         assert_eq!(ticked(&page, AUTOMATIC_ROLES), Some(false), "{page}");
+        // DXP-007: the roles are told their record unless the user switches
+        // that off.
+        assert_eq!(ticked(&page, RECORD), Some(true), "{page}");
         assert!(page.contains("This reduces independent review"), "{page}");
 
         // Without a key no role takes a model: nothing is created, and the
@@ -2683,10 +2698,18 @@ mod tests {
         };
         let id = created(&state, &ada, &chosen).await;
         assert!(stored(db, id).await.automatic_roles);
+        assert!(stored(db, id).await.experience_in_prompts);
 
         // The page of the agent warns of it, and says what is switched on.
         let path = format!("/agents/{id}");
         let (_, _, page) = get(&state, &path, Some(&ada)).await;
+        assert!(
+            page.contains("<dt>Record in prompts</dt>\n          <dd>On</dd>"),
+            "{page}"
+        );
+        let report =
+            format!(r#"<a href="/agents/{id}/experience">Provider experience of this agent</a>"#);
+        assert!(page.contains(&report), "{page}");
         assert!(
             page.contains(
                 r#"<p class="warning" role="note">GPT holds more than one role. This reduces independent review"#
@@ -2721,9 +2744,32 @@ mod tests {
         let (_, _, page) = get(&state, &format!("{path}/edit"), Some(&ada)).await;
         assert_eq!(ticked(&page, SAME_PROVIDER), Some(false), "{page}");
         assert_eq!(ticked(&page, AUTOMATIC_ROLES), Some(false), "{page}");
+        assert_eq!(ticked(&page, RECORD), Some(true), "{page}");
         assert_eq!(count(&page, &selected(claude)), 1, "{page}");
         assert!(!page.contains("No valid key"), "{page}");
         assert!(!page.contains("You hold no valid key"), "{page}");
+
+        // DXP-007: sent without its box, the agent's roles are no longer
+        // told their record, and its pages say so.
+        let untold = Submitted {
+            experience_in_prompts: String::new(),
+            ..proposed.clone()
+        };
+        let (status, _, _) = post(&state, &path, Some(&ada), &fields(&untold)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(!stored(db, id).await.experience_in_prompts);
+        let (_, _, page) = get(&state, &path, Some(&ada)).await;
+        assert!(
+            page.contains("<dt>Record in prompts</dt>\n          <dd>Off</dd>"),
+            "{page}"
+        );
+        let (_, _, page) = get(&state, &format!("{path}/edit"), Some(&ada)).await;
+        assert_eq!(ticked(&page, RECORD), Some(false), "{page}");
+        let (_, _, page) = get(&state, &format!("{path}/prompts"), Some(&ada)).await;
+        assert!(
+            page.contains("The roles of this agent are not told how the stances of their models"),
+            "{page}"
+        );
     }
 
     /// TEAM-006, TEAM-007: the page of an agent shows how strong each model

@@ -488,6 +488,7 @@ pub mod tests {
             daily_ai_budget: None,
             monthly_ai_budget: None,
             automatic_roles: false,
+            experience_in_prompts: true,
             state: State::Running,
             archived_at: None,
             paused_until: None,

@@ -100,6 +100,7 @@
           <p class="hint">Unpriced: no price is known for the model, so what its calls cost cannot be told. Deprecated: its provider is going to remove it.</p>
           <label class="check"><input type="checkbox" name="same_provider" value="yes"{% if !form.same_provider.is_empty() %} checked{% endif %}> <span>Let one provider hold more than one role. This reduces independent review: a provider then checks its own work.</span></label>
           <label class="check"><input type="checkbox" name="automatic_roles" value="yes"{% if !form.automatic_roles.is_empty() %} checked{% endif %}> <span>Reassign the roles automatically. Once enough decisions are scored, the page of the agent shows how strong each model has proved in its role and recommends a team. With this box ticked, a recommended team is applied at the next candle close while the agent runs. Without it, a recommended team waits for your confirmation.</span></label>
+          <label class="check"><input type="checkbox" name="experience_in_prompts" value="yes"{% if !form.experience_in_prompts.is_empty() %} checked{% endif %}> <span>Tell each role its own record. Its prompt then says how the latest stances of its model were scored for this agent: how many were correct, and how its stated confidence compared. Without this box ticked, the prompts say nothing of it. The <a href="/experience">record</a> is kept either way.</span></label>
         </fieldset>
 
         <button type="submit">{% if editing.is_some() %}Save{% else %}Create agent{% endif %}</button>

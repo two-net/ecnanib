@@ -27,6 +27,7 @@ mod account;
 mod agents;
 mod credentials;
 mod decisions;
+mod experience;
 mod models;
 mod orders;
 mod prompts;
@@ -60,6 +61,7 @@ pub fn router(state: AppState) -> Router {
         .merge(agents::routes())
         .merge(credentials::routes())
         .merge(decisions::routes())
+        .merge(experience::routes())
         .merge(models::routes())
         .merge(prompts::routes())
         .merge(risk::routes())

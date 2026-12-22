@@ -42,6 +42,13 @@
             <dt>Confidence</dt>
             <dd>{{ confidence }} <small>from 0 to 1</small></dd>
 {% endif %}
+{% if let Some(scored) = item.scored %}
+            <dt>Scored</dt>
+            <dd>{{ scored.outcome }} <small>{{ scored.how }}</small>{% if let Some(rejected) = scored.rejected %} <small>{{ rejected }}</small>{% endif %}</dd>
+{% else if item.stance.is_some() %}
+            <dt>Scored</dt>
+            <dd>Not yet <small>A stance is scored against the price move that follows, once its evaluation horizon has passed.</small></dd>
+{% endif %}
 {% for fact in item.said %}
             <dt>{{ fact.0 }}</dt>
             <dd>{{ fact.1 }}</dd>

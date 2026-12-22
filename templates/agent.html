@@ -182,6 +182,7 @@
 {% endif %}
         <p class="hint">Strength is the share of a model's scored stances and closed trades in the role that turned out well, in your own {{ mode }} experience. A model is measured once {{ min_scored }} of its decisions in the role are scored. Automatic role assignment is {% if automatic %}on: a recommended team is applied without your confirmation{% else %}off: a recommended team is applied only when you confirm it{% endif %}.</p>
         <p><a href="/agents/{{ id }}/prompts">Read what each role is told</a></p>
+        <p><a href="/agents/{{ id }}/experience">Provider experience of this agent</a></p>
       </section>
 {% if archived.is_none() %}
 

@@ -3,10 +3,11 @@
 //! - **The decisions of an agent**, for its owner: every cycle, the newest
 //!   first, each with what the agent did and why.
 //! - **A decision**, for the owner of its agent: the decision record
-//!   (DEC-013). What each role said, with its model and its prompt version;
-//!   what the system computed of the proposal; the Risk Guard's result; the
-//!   orders that came of it; the calls with their tokens and their cost;
-//!   and the snapshot that it was all decided on.
+//!   (DEC-013). What each role said, with its model and its prompt version,
+//!   and how its stance was scored once the evaluation horizon had passed
+//!   (DXP-002); what the system computed of the proposal; the Risk Guard's
+//!   result; the orders that came of it; the calls with their tokens and
+//!   their cost; and the snapshot that it was all decided on.
 //!
 //! Another user's agent does not exist here (ACC-004), for an Administrator
 //! either (ADM-002).
@@ -39,6 +40,7 @@ use crate::{
         ai_call,
         credential::Service,
         decision::{self, Action, Status},
+        experience_score::{self, Outcome, WouldHave},
         provider_model,
     },
     decisions::{self, Call, Consultation, PAGE},
@@ -60,7 +62,7 @@ struct Addressed {
 }
 
 /// A number as an address writes an identifier.
-fn identifier(text: &str) -> Option<i64> {
+pub(super) fn identifier(text: &str) -> Option<i64> {
     let digits = !text.is_empty() && text.len() <= 18 && text.bytes().all(|b| b.is_ascii_digit());
     text.parse().ok().filter(|_| digits)
 }
@@ -159,7 +161,7 @@ fn moment(text: Option<String>) -> String {
 }
 
 /// A length of time in seconds, to a tenth.
-fn seconds(milliseconds: i64) -> String {
+pub(super) fn seconds(milliseconds: i64) -> String {
     let tenths = (milliseconds + 50) / 100;
     format!("{}.{} s", tenths / 10, tenths % 10)
 }
@@ -211,6 +213,8 @@ struct RoleView {
     version: Option<(String, i32)>,
     stance: Option<String>,
     confidence: Option<String>,
+    /// How the stance was scored (DXP-002). None while it is not.
+    scored: Option<Scored>,
     rationale: Option<String>,
     /// What else the role answered: the proposal, or the verdict.
     said: Vec<(&'static str, String)>,
@@ -221,6 +225,50 @@ struct RoleView {
     prompt: Option<String>,
     /// Whether what it was asked and what it answered is no longer kept.
     removed: bool,
+}
+
+/// How a stance was scored against the price move that followed
+/// (DXP-002).
+struct Scored {
+    outcome: &'static str,
+    /// The prices that it was judged on, and the rule.
+    how: String,
+    /// What the proposal that the role rejected would have come to
+    /// (DXP-004).
+    rejected: Option<&'static str>,
+}
+
+impl Scored {
+    fn of(score: &experience_score::Model) -> Option<Self> {
+        let outcome = match score.outcome? {
+            Outcome::Correct => "Correct",
+            Outcome::Incorrect => "Incorrect",
+            Outcome::Neutral => "Neither",
+        };
+        let price = |price: Option<Decimal>| or_dash(price.map(written));
+        let rule = score
+            .rule_version
+            .map_or_else(String::new, |version| format!(" Rule version {version}."));
+        Some(Self {
+            outcome,
+            how: format!(
+                "The price went from {} to {} over the evaluation horizon, and a move counted \
+                 from {}.{rule}",
+                price(score.reference_price),
+                price(score.horizon_price),
+                price(score.min_move),
+            ),
+            rejected: score
+                .rejected_would_have
+                .map(|would_have| match would_have {
+                    WouldHave::Won => "The proposal that it rejected would have won.",
+                    WouldHave::Lost => "The proposal that it rejected would have lost.",
+                    WouldHave::Neither => {
+                        "The proposal that it rejected would neither have won nor lost."
+                    }
+                }),
+        })
+    }
 }
 
 /// The Risk Guard's result (RSK-002).
@@ -383,6 +431,7 @@ fn role_view(consulted: &Consultation) -> RoleView {
         }),
         stance: stance.map(|stance| capitalized(&sea_orm::ActiveEnum::to_value(&stance))),
         confidence: confidence.map(written),
+        scored: score.as_ref().and_then(Scored::of),
         rationale: answer.and_then(|answer| told(answer, output::name::RATIONALE)),
         said: answer.map(said).unwrap_or_default(),
         reasons: reasons.unwrap_or_default(),
@@ -944,6 +993,74 @@ mod tests {
         assert!(!guard(&json!({})).passed);
     }
 
+    /// DXP-002: a score is told with what it was judged on. A stance that
+    /// is not scored has none.
+    #[test]
+    fn a_score_is_told_with_the_prices_it_was_judged_on() {
+        use sea_orm::IntoActiveModel;
+
+        let decimal = |text: &str| text.parse::<Decimal>().ok();
+        let recorded = experience_score::Model {
+            id: 1,
+            user_id: 7,
+            agent_id: 12,
+            decision_id: 3,
+            role: Role::RiskReviewer,
+            provider: crate::provider::ProviderId::Claude,
+            provider_model_id: 4,
+            prompt_version_id: 5,
+            mode: Mode::Paper,
+            market_type: crate::exchange::MarketType::Spot,
+            timeframe: crate::scheduler::Timeframe::H1,
+            pair: "BTCUSDT".to_owned(),
+            stance: Some(experience_score::Stance::Neutral),
+            confidence: decimal("0.5"),
+            outcome: None,
+            rule_version: None,
+            scored_at: None,
+            reference_price: None,
+            horizon_price: None,
+            min_move: None,
+            rejected_would_have: None,
+        };
+        assert!(Scored::of(&recorded).is_none());
+        // The stored values carry the zeros of their column.
+        let scored = experience_score::Model {
+            outcome: Some(Outcome::Correct),
+            rule_version: Some(1),
+            reference_price: decimal("50000.00"),
+            horizon_price: decimal("50049.50"),
+            min_move: decimal("50.0"),
+            rejected_would_have: Some(WouldHave::Neither),
+            ..recorded.clone()
+        };
+        let told = Scored::of(&scored).unwrap();
+        assert_eq!(told.outcome, "Correct");
+        assert_eq!(
+            told.how,
+            "The price went from 50000 to 50049.5 over the evaluation horizon, and a move \
+             counted from 50. Rule version 1."
+        );
+        assert_eq!(
+            told.rejected,
+            Some("The proposal that it rejected would neither have won nor lost.")
+        );
+        let outcomes = [
+            (Outcome::Correct, "Correct"),
+            (Outcome::Incorrect, "Incorrect"),
+            (Outcome::Neutral, "Neither"),
+        ];
+        for (outcome, word) in outcomes {
+            let scored = experience_score::Model {
+                outcome: Some(outcome),
+                ..scored.clone()
+            };
+            assert_eq!(Scored::of(&scored).unwrap().outcome, word);
+        }
+        // The entity is the row: nothing of it is left out here.
+        let _ = recorded.into_active_model();
+    }
+
     // The tests below need the database of `config.toml`:
     // `cargo test -- --ignored`
 
@@ -989,6 +1106,59 @@ mod tests {
         let (state, fakes) = service().await;
         let (token, user) = signed_up(&state, "ada@example.com", false).await;
         (desk_for(state, fakes, user).await, token)
+    }
+
+    /// DXP-002, DXP-004: the record of a decision says how each stance was
+    /// scored once the evaluation horizon has passed, with the prices that
+    /// it was judged on, and what a rejected proposal would have come to.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_record_says_how_each_stance_was_scored() {
+        use crate::{
+            decisions::tests::{ANALYSIS, PROPOSAL, SENTIMENT},
+            experience::tests::{REJECTION, due, hold_candles, swept},
+        };
+
+        let _turn = testing::TURN.lock().await;
+        let (desk, ada) = desk().await;
+        let state = &desk.state;
+        for (role, said) in Role::ALL
+            .into_iter()
+            .zip([ANALYSIS, SENTIMENT, PROPOSAL, REJECTION])
+        {
+            desk.role(role).always(said);
+        }
+        desk.run(close(), TimeDelta::seconds(2)).await;
+        let decision = desk.decisions().await.remove(0);
+        let address = format!("/agents/{}/decisions/{}", desk.ready.agent.id, decision.id);
+
+        // Before the horizon has passed.
+        let (status, _, page) = get(state, &address, Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let waiting = "<dt>Scored</dt>\n            <dd>Not yet <small>A stance is scored against the \
+                       price move that follows, once its evaluation horizon has passed.</small></dd>";
+        assert_eq!(count(&page, waiting), 4, "{page}");
+
+        // The price went down by 600: the Risk Reviewer was right to reject.
+        hold_candles(&desk, close(), &["50010", "49990", "50020", "49400"]);
+        swept(&desk, due(close())).await;
+        let (_, _, page) = get(state, &address, Some(&ada)).await;
+        assert!(!page.contains("Not yet"), "{page}");
+        let how = "<small>The price went from 50000 to 49400 over the evaluation horizon, and a \
+                   move counted from 50. Rule version 1.</small>";
+        for (role, outcome) in [
+            (Role::MarketAnalyst, "Incorrect"),
+            (Role::SentimentNewsAnalyst, "Incorrect"),
+            (Role::Strategist, "Incorrect"),
+            (Role::RiskReviewer, "Correct"),
+        ] {
+            let said = section(&page, role.slug());
+            let scored = format!("<dt>Scored</dt>\n            <dd>{outcome} {how}");
+            assert_eq!(count(said, &scored), 1, "{role}: {said}");
+            let rejected = "<small>The proposal that it rejected would have lost.</small>";
+            let judged = usize::from(role == Role::RiskReviewer);
+            assert_eq!(count(said, rejected), judged, "{role}: {said}");
+        }
     }
 
     /// DEC-013, DEC-014: the record of a decision shows what each role

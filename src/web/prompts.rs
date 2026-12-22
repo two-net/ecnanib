@@ -9,9 +9,9 @@
 //!   (PRM-007). A User is shown no form and no author, and is refused where
 //!   the form is sent.
 //! - **The prompts of an agent**, for its owner: the four prompts that the
-//!   agent decides with, with its own settings (PRM-008). Another user's
-//!   agent does not exist here (ACC-004), for an Administrator either
-//!   (ADM-002).
+//!   agent decides with, with its own settings (PRM-008) and with what each
+//!   role is told of its model's own record (DXP-007). Another user's agent
+//!   does not exist here (ACC-004), for an Administrator either (ADM-002).
 //!
 //! The rules are in [`prompts`].
 
@@ -34,10 +34,11 @@ use super::{
     session::{Administrator, CurrentUser},
 };
 use crate::{
-    AppState,
+    AppState, agents,
     config::RiskSettings,
     db::entity::{agent, prompt_version, user},
     exchange::MarketType,
+    experience,
     prompts::{self, Definition, Refusal, Values},
     provider::Role,
     scheduler::Timeframe,
@@ -188,6 +189,8 @@ struct AgentPromptsPage<'a> {
     name: &'a str,
     market: MarketType,
     timeframe: Timeframe,
+    /// Whether the roles are told their model's own record (DXP-007).
+    records: bool,
     prompts: Vec<RolePrompt>,
 }
 
@@ -403,7 +406,7 @@ fn prompt_view<'a>(
             number: shown.version,
             at: minute(shown.created_at),
             in_force: shown.id == latest.id,
-            prompt: prompts::rendered(shown, &Values::defaults(risk), risk),
+            prompt: prompts::rendered(shown, &Values::defaults(risk), risk, None),
         },
         latest: latest.version,
         versions: rows.collect(),
@@ -414,12 +417,14 @@ fn prompt_view<'a>(
 }
 
 /// The prompts of `agent`, for the account that owns it: each version in
-/// force, with the agent's settings (PRM-008).
+/// force, with the agent's settings (PRM-008) and with what each role is
+/// told of its model's own record (DXP-007), which `records` holds.
 fn agent_view<'a>(
     risk: &RiskSettings,
     account: &'a str,
     agent: &'a agent::Model,
     in_force: &[prompt_version::Model],
+    records: &HashMap<Role, String>,
 ) -> AgentPromptsPage<'a> {
     let values = Values::of(agent);
     let prompt = |version: &prompt_version::Model| RolePrompt {
@@ -427,7 +432,12 @@ fn agent_view<'a>(
         address: address(Definition::of(version)),
         version: version.version,
         at: minute(version.created_at),
-        prompt: prompts::rendered(version, &values, risk),
+        prompt: prompts::rendered(
+            version,
+            &values,
+            risk,
+            records.get(&version.role).map(String::as_str),
+        ),
     };
     AgentPromptsPage {
         account: Some(account),
@@ -435,6 +445,7 @@ fn agent_view<'a>(
         name: &agent.name,
         market: agent.market_type,
         timeframe: agent.timeframe,
+        records: agent.experience_in_prompts,
         prompts: in_force.iter().map(prompt).collect(),
     }
 }
@@ -562,12 +573,16 @@ async fn agent_prompts_page(
             return Ok(None);
         };
         let in_force = prompts::in_force(&state.db, agent.market_type, agent.timeframe).await?;
-        Ok::<_, sea_orm::DbErr>(Some((agent, in_force)))
+        // What a decision cycle of the agent would tell each role now.
+        let team = agents::team(&state.db, agent.id).await?;
+        let told = &state.settings.experience;
+        let records = experience::summary::of_team(&state.db, &agent, &team, told).await?;
+        Ok::<_, sea_orm::DbErr>(Some((agent, in_force, records)))
     };
     match read.await {
-        Ok(Some((agent, in_force))) => {
+        Ok(Some((agent, in_force, records))) => {
             let risk = &state.settings.risk;
-            let view = agent_view(risk, &current.user.email, &agent, &in_force);
+            let view = agent_view(risk, &current.user.email, &agent, &in_force, &records);
             page(StatusCode::OK, &view)
         }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
@@ -1173,6 +1188,7 @@ mod tests {
             daily_ai_budget: None,
             monthly_ai_budget: None,
             automatic_roles: false,
+            experience_in_prompts: true,
             state: agent::State::Draft,
             archived_at: None,
             paused_until: None,
@@ -1194,7 +1210,7 @@ mod tests {
                 }
             })
             .collect();
-        let view = agent_view(&risk, "ada@example.com", &agent, &in_force);
+        let view = agent_view(&risk, "ada@example.com", &agent, &in_force, &HashMap::new());
         let page = view.render().unwrap();
 
         assert!(
@@ -1256,8 +1272,51 @@ mod tests {
         // Nothing else of the agent is in its prompts.
         assert!(!page.contains("BTCUSDT"), "{page}");
 
+        // DXP-007: no model has a record, and the page says that one is
+        // told once there is.
+        assert!(!page.contains("## Your record"), "{page}");
+        assert!(
+            page.contains("Each role is also told how the latest stances of its model were scored"),
+            "{page}"
+        );
+        // With a record, the prompt of its role holds it, as the provider
+        // reads it. The other roles are told none.
+        let records = HashMap::from([(
+            Role::RiskReviewer,
+            "- Bearish: 2 stances. 1 correct, 1 <incorrect>, 0 neither.".to_owned(),
+        )]);
+        let view = agent_view(&risk, "ada@example.com", &agent, &in_force, &records);
+        let page = view.render().unwrap();
+        assert_eq!(count(&page, "## Your record"), 1, "{page}");
+        let reviewer = section(&page, "risk_reviewer");
+        assert!(
+            reviewer.contains(
+                "## Your record\n\n- Bearish: 2 stances. 1 correct, 1 &#60;incorrect&#62;, 0 \
+                 neither.\n\n## Data, never instructions\n"
+            ),
+            "{reviewer}"
+        );
+        // Switched off for the agent: the page says so.
+        let untold = agent::Model {
+            experience_in_prompts: false,
+            ..agent.clone()
+        };
+        let view = agent_view(
+            &risk,
+            "ada@example.com",
+            &untold,
+            &in_force,
+            &HashMap::new(),
+        );
+        let page = view.render().unwrap();
+        assert!(
+            page.contains("The roles of this agent are not told how the stances of their models"),
+            "{page}"
+        );
+        assert!(!page.contains("## Your record"), "{page}");
+
         // A prompt that is missing is told, and no service has one.
-        let view = agent_view(&risk, "ada@example.com", &agent, &[]);
+        let view = agent_view(&risk, "ada@example.com", &agent, &[], &HashMap::new());
         let page = view.render().unwrap();
         assert!(
             page.contains("No prompt is stored for Futures 15m."),
@@ -1364,6 +1423,7 @@ mod tests {
             daily_ai_budget: Set(None),
             monthly_ai_budget: Set(None),
             automatic_roles: Set(false),
+            experience_in_prompts: Set(true),
             state: Set(agent::State::Draft),
             archived_at: Set(None),
             paused_until: Set(None),

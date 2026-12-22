@@ -227,6 +227,7 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         daily_ai_budget: Set(Some(decimal("3.50"))),
         monthly_ai_budget: Set(None),
         automatic_roles: Set(false),
+        experience_in_prompts: Set(true),
         state: Set(agent::State::Draft),
         archived_at: Set(None),
         paused_until: Set(Some(at)),
@@ -432,6 +433,10 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         outcome: Set(None),
         rule_version: Set(None),
         scored_at: Set(None),
+        reference_price: Set(None),
+        horizon_price: Set(None),
+        min_move: Set(None),
+        rejected_would_have: Set(None),
         ..Default::default()
     }
     .insert(db)

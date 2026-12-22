@@ -18,6 +18,7 @@ mod m20261222_000005_agents;
 mod m20261222_000006_team;
 mod m20261222_000007_risk;
 mod m20261222_000008_exchange;
+mod m20261223_000009_experience;
 
 pub struct Migrator;
 
@@ -33,6 +34,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261222_000006_team::Migration),
             Box::new(m20261222_000007_risk::Migration),
             Box::new(m20261222_000008_exchange::Migration),
+            Box::new(m20261223_000009_experience::Migration),
         ]
     }
 }

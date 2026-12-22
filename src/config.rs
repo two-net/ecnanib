@@ -140,6 +140,7 @@ pub struct Settings {
     pub decision: DecisionSettings,
     pub initial_roles: InitialRoles,
     pub team: TeamSettings,
+    pub experience: ExperienceSettings,
     pub risk: RiskSettings,
     pub limits: LimitSettings,
     pub retention: RetentionSettings,
@@ -467,6 +468,31 @@ pub struct TeamSettings {
     pub min_scored_decisions: NonZeroU32,
 }
 
+/// Decision experience (DXP-002, DXP-006, DXP-007): how a stance is scored
+/// against the price move that followed, and how the record is told.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExperienceSettings {
+    /// The evaluation horizon: how many candles of the agent's timeframe
+    /// after a decision its stances are scored (DXP-002).
+    pub horizon_candles: NonZeroU32,
+    /// How far the price must have moved over the horizon to count as a
+    /// move, as a share of the average true range before the decision.
+    pub min_move_atr: Decimal,
+    /// The sample below which a rate is marked as not yet reliable
+    /// (DXP-006).
+    pub min_sample: NonZeroU32,
+    /// How many of its latest scored stances the summary covers that a model
+    /// is told of its own record (DXP-007).
+    pub summary_decisions: NonZeroU32,
+}
+
+impl ExperienceSettings {
+    /// The longest evaluation horizon, in candles. One request to the
+    /// exchange returns the candles of a horizon and those before it.
+    pub const LONGEST_HORIZON: u32 = 100;
+}
+
 /// The Aggressive profile (RSK-003). Percentages are written as percentages:
 /// 2.0 is 2%. Every number is exact, as the file writes it: an agent's value
 /// is compared with its limit as a decimal (DB-006).
@@ -725,6 +751,17 @@ impl Settings {
                     "this provider already holds another role; each of the four takes exactly one",
                 ));
             }
+        }
+
+        let experience = &self.experience;
+        if experience.horizon_candles.get() > ExperienceSettings::LONGEST_HORIZON {
+            return Err(invalid(
+                "experience.horizon_candles",
+                &format!("must be at most {}", ExperienceSettings::LONGEST_HORIZON),
+            ));
+        }
+        if experience.min_move_atr < Decimal::ZERO {
+            return Err(invalid("experience.min_move_atr", "must be 0 or more"));
         }
 
         self.risk.validate()?;
@@ -1025,6 +1062,10 @@ mod tests {
         );
         assert_eq!(settings.catalog.sync_interval_hours.get(), 24);
         assert_eq!(settings.team.min_scored_decisions.get(), 30);
+        assert_eq!(settings.experience.horizon_candles.get(), 4);
+        assert_eq!(settings.experience.min_move_atr, "0.5".parse().unwrap());
+        assert_eq!(settings.experience.min_sample.get(), 30);
+        assert_eq!(settings.experience.summary_decisions.get(), 50);
         assert_eq!(settings.limits.agents_per_user.get(), 10);
         assert_eq!(settings.limits.running_agents_per_user.get(), 5);
         assert_eq!(settings.retention.snapshots_days.get(), 30);
@@ -1720,6 +1761,17 @@ mod tests {
                 "team.min_scored_decisions",
             ),
             (
+                "horizon_candles = 4",
+                "horizon_candles",
+                "experience.horizon_candles",
+            ),
+            ("min_sample = 30", "min_sample", "experience.min_sample"),
+            (
+                "summary_decisions = 50",
+                "summary_decisions",
+                "experience.summary_decisions",
+            ),
+            (
                 "agents_per_user = 10",
                 "agents_per_user",
                 "limits.agents_per_user",
@@ -1772,6 +1824,26 @@ mod tests {
 
         let text = testutil::config_text().replace("15m = 90", "15m = 899");
         Settings::parse(&text).unwrap();
+    }
+
+    /// DXP-002: the evaluation horizon is one request of candles at most,
+    /// and the move that counts is no less than none.
+    #[test]
+    fn the_scoring_of_a_stance_stays_within_its_range() {
+        let error = error_after("horizon_candles = 4", "horizon_candles = 101");
+        assert_names(&error, "experience.horizon_candles", "101");
+        let error = error_after("min_move_atr = 0.5", "min_move_atr = -0.25");
+        assert_names(&error, "experience.min_move_atr", "0.25");
+        let error = error_after("min_move_atr = 0.5", "min_move_atr = \"half\"");
+        assert_names(&error, "experience.min_move_atr", "half");
+
+        // Any move counts, and the longest horizon.
+        let text = testutil::config_text()
+            .replace("horizon_candles = 4", "horizon_candles = 100")
+            .replace("min_move_atr = 0.5", "min_move_atr = 0");
+        let experience = Settings::parse(&text).unwrap().experience;
+        assert_eq!(experience.horizon_candles.get(), 100);
+        assert_eq!(experience.min_move_atr, Decimal::ZERO);
     }
 
     #[test]
