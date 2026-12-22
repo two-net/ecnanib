@@ -1208,9 +1208,10 @@ mod tests {
             assert!(!line.contains("change-me"), "{line}");
             assert!(!line.contains("7, 7"), "{line}");
             assert!(!line.contains("BwcHBwcH"), "{line}");
-            // The password, the master key, the sign-up code and four
-            // catalog keys.
-            assert_eq!(line.matches(MASK).count(), 7, "{line}");
+            // The password, the master key, the key before it (here none,
+            // which is not told either), the sign-up code and four catalog
+            // keys.
+            assert_eq!(line.matches(MASK).count(), 8, "{line}");
             assert!(line.contains("localhost"), "{line}");
         }
     }

@@ -39,6 +39,11 @@ connect_timeout_seconds = 10
 # base64. Generate one with:  openssl rand -base64 32
 # Without this key, no stored credential can be read again.
 master_key = ""
+# Leave empty, except to change the master key: put the key that was in use
+# here (secret) and the new one in master_key, then start the service. It
+# encrypts every stored credential again with the new key before it serves
+# anything. Then empty this setting again.
+previous_master_key = ""
 
 [administrators]
 # The accounts that may hold the Administrator role, by email address.

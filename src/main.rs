@@ -18,7 +18,9 @@ use crate::{
 
 mod accounts;
 mod agents;
+mod audit;
 mod config;
+mod credentials;
 mod db;
 mod exchange;
 mod logging;
@@ -124,6 +126,12 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
     accounts::apply_administrators(&state, Utc::now())
         .await
         .map_err(|error| anyhow!("cannot apply `administrators.emails`: {error}"))?;
+
+    // Before anything is served: every stored credential opens with the
+    // master key of the file, and with no other (KEY-010).
+    credentials::apply_master_key(&state, Utc::now())
+        .await
+        .map_err(|error| anyhow!("cannot use the stored credentials: {error}"))?;
 
     let address = state.settings.server.listen;
     let listener = TcpListener::bind(address)

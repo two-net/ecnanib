@@ -11,14 +11,17 @@ use axum::{
     Form, Router,
     extract::{Query, State},
     http::{HeaderValue, StatusCode, header},
-    response::{Html, IntoResponse, Redirect, Response},
+    response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use chrono::Utc;
 use sea_orm::PaginatorTrait;
 use serde::Deserialize;
 
-use super::session::{self, CurrentUser};
+use super::{
+    page,
+    session::{self, CurrentUser},
+};
 use crate::{
     AppState,
     accounts::{self, Refusal, SignedIn},
@@ -142,17 +145,6 @@ struct ClaimForm {
 #[derive(Deserialize)]
 struct Done {
     done: Option<String>,
-}
-
-/// A page of an account. No cache keeps it.
-fn page(status: StatusCode, template: &impl Template) -> Response {
-    match template.render() {
-        Ok(html) => (status, [(header::CACHE_CONTROL, "no-store")], Html(html)).into_response(),
-        Err(error) => {
-            tracing::error!(%error, "rendering a page");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
-    }
 }
 
 /// What to tell the user about an action that was not carried out. An error
@@ -847,7 +839,7 @@ mod tests {
         // What happens to an account is logged with the account.
         let event = entries
             .iter()
-            .find(|entry| entry["message"] == "account event")
+            .find(|entry| entry["message"] == "audit event")
             .expect("signing out is logged");
         assert_eq!(event["level"], "INFO");
         assert_eq!(event["action"], "sign_out");

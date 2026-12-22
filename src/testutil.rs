@@ -42,9 +42,10 @@ pub const SIGN_UP_CODE: &str = "test-sign-up-code-0123456789";
 pub fn config_text() -> String {
     let master_key = BASE64_STANDARD.encode(MASTER_KEY);
     include_str!("../config.example.toml")
+        // At the start of its line: `previous_master_key` stays empty.
         .replace(
-            "master_key = \"\"",
-            &format!("master_key = \"{master_key}\""),
+            "\nmaster_key = \"\"",
+            &format!("\nmaster_key = \"{master_key}\""),
         )
         .replace("emails = []", "emails = [\"admin@example.com\"]")
         .replace(
@@ -198,29 +199,45 @@ pub fn exchange_time() -> DateTime<Utc> {
     DateTime::from_timestamp(1_797_870_000, 0).unwrap()
 }
 
+/// The test doubles of a state, to say what they answer and to see what they
+/// were asked.
+pub struct Fakes {
+    pub exchange: Arc<FakeExchange>,
+    pub providers: HashMap<ProviderId, Arc<FakeProvider>>,
+}
+
 /// Application state with test doubles for every external system and no
 /// database connection.
 pub fn state() -> AppState {
-    let providers = ProviderId::ALL
+    state_with_fakes().0
+}
+
+/// The same state, and its test doubles.
+pub fn state_with_fakes() -> (AppState, Fakes) {
+    let exchange = Arc::new(FakeExchange::new(exchange_time()));
+    let fakes: HashMap<ProviderId, Arc<FakeProvider>> = ProviderId::ALL
         .into_iter()
         .map(|id| {
             let model = ModelInfo {
                 id: format!("{id}-fake-1"),
                 display_name: format!("{id} fake 1"),
             };
-            let provider: Arc<dyn Provider> = Arc::new(FakeProvider {
-                id,
-                models: vec![model],
-            });
-            (id, provider)
+            (id, Arc::new(FakeProvider::new(id, vec![model])))
         })
+        .collect();
+    let providers = fakes
+        .iter()
+        .map(|(id, fake)| (*id, fake.clone() as Arc<dyn Provider>))
         .collect::<HashMap<_, _>>();
-    AppState {
+    let state = AppState {
         settings: Arc::new(settings()),
         db: DatabaseConnection::default(),
-        exchange: Arc::new(FakeExchange {
-            time: exchange_time(),
-        }),
+        exchange: exchange.clone(),
         providers: Arc::new(providers),
-    }
+    };
+    let fakes = Fakes {
+        exchange,
+        providers: fakes,
+    };
+    (state, fakes)
 }

@@ -9,9 +9,8 @@
 //! environment (CFG-002).
 //!
 //! The file holds some settings ahead of the code that uses them (CFG-004):
-//! the master key and the outbound addresses (issue #7), the catalog schedule
-//! (#8), per-user limits (#9), the initial role map (#11), cycle deadlines
-//! (#12) and the risk profile (#13).
+//! the catalog schedule (issue #8), per-user limits (#9), the initial role
+//! map (#11), cycle deadlines (#12) and the risk profile (#13).
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -29,6 +28,7 @@ use anyhow::{Context, anyhow, bail};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use sea_orm::sqlx::postgres::PgSslMode;
 use serde::{Deserialize, Deserializer, de::Error as _};
+use zeroize::Zeroize;
 
 use crate::{provider::ProviderId, scheduler::Timeframe};
 
@@ -58,16 +58,38 @@ impl fmt::Debug for Secret {
     }
 }
 
+/// A secret leaves nothing in memory once it is no longer held (KEY-005).
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 /// The key that encrypts stored credentials (KEY-002): 32 random bytes,
 /// written in the file as base64.
 pub struct MasterKey([u8; MasterKey::LENGTH]);
 
 impl MasterKey {
-    const LENGTH: usize = 32;
+    pub const LENGTH: usize = 32;
+
+    const EXPECTED: &str =
+        "expected 32 random bytes in base64, for example from `openssl rand -base64 32`";
 
     /// The key itself. Pass it straight to the cipher.
     pub fn expose(&self) -> &[u8; Self::LENGTH] {
         &self.0
+    }
+
+    /// The key that the file writes as `text`.
+    fn decode(text: &str) -> Option<Self> {
+        let bytes = BASE64_STANDARD.decode(text.trim()).ok()?;
+        <[u8; Self::LENGTH]>::try_from(bytes).ok().map(Self)
+    }
+
+    /// A key that a test chooses.
+    #[cfg(test)]
+    pub fn from_bytes(bytes: [u8; Self::LENGTH]) -> Self {
+        Self(bytes)
     }
 }
 
@@ -80,16 +102,24 @@ impl fmt::Debug for MasterKey {
 impl<'de> Deserialize<'de> for MasterKey {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        BASE64_STANDARD
-            .decode(text.trim())
-            .ok()
-            .and_then(|bytes| <[u8; Self::LENGTH]>::try_from(bytes).ok())
-            .map(Self)
-            .ok_or_else(|| {
-                D::Error::custom(
-                    "expected 32 random bytes in base64, for example from `openssl rand -base64 32`",
-                )
-            })
+        Self::decode(&text).ok_or_else(|| D::Error::custom(Self::EXPECTED))
+    }
+}
+
+/// A master key that is empty in the file unless it is in use.
+fn optional_master_key<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<MasterKey>, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    match MasterKey::decode(&text) {
+        Some(key) => Ok(Some(key)),
+        None => Err(D::Error::custom(format_args!(
+            "{}, or nothing",
+            MasterKey::EXPECTED
+        ))),
     }
 }
 
@@ -144,6 +174,10 @@ pub struct DatabaseSettings {
 #[serde(deny_unknown_fields)]
 pub struct SecuritySettings {
     pub master_key: MasterKey,
+    /// The key that `master_key` replaces, while the stored credentials are
+    /// still encrypted with it (KEY-010). Empty in the file otherwise.
+    #[serde(deserialize_with = "optional_master_key")]
+    pub previous_master_key: Option<MasterKey>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -461,15 +495,18 @@ impl Settings {
     /// (LOG-004). A new secret setting is added here.
     pub fn secrets(&self) -> Vec<String> {
         let providers = &self.providers;
+        let security = &self.security;
+        // Without the padding, so that a key is found with and without it.
+        let as_written = |key: &MasterKey| {
+            let text = BASE64_STANDARD.encode(key.expose());
+            text.trim_end_matches('=').to_owned()
+        };
         let mut secrets = vec![
             self.database.password.expose().to_owned(),
-            // Without the padding, so that the key is found with and without it.
-            BASE64_STANDARD
-                .encode(self.security.master_key.expose())
-                .trim_end_matches('=')
-                .to_owned(),
+            as_written(&security.master_key),
             self.administrators.sign_up_code.expose().to_owned(),
         ];
+        secrets.extend(security.previous_master_key.as_ref().map(as_written));
         secrets.extend(
             [
                 &providers.claude,
@@ -485,6 +522,16 @@ impl Settings {
     /// The rules that the type of a single value cannot express.
     fn validate(&self) -> anyhow::Result<()> {
         filled_and_distinct("server.outbound_ips", &self.server.outbound_ips)?;
+
+        let security = &self.security;
+        let previous = security.previous_master_key.as_ref();
+        if previous.is_some_and(|previous| previous.expose() == security.master_key.expose()) {
+            return Err(invalid(
+                "security.previous_master_key",
+                "is the same key as `security.master_key`; leave it empty unless the master key \
+                 is being changed",
+            ));
+        }
 
         let emails = &self.administrators.emails;
         if let Some(index) = emails.iter().position(|email| !is_email(email)) {
@@ -884,7 +931,8 @@ mod tests {
         );
 
         let key = BASE64_STANDARD.encode(testutil::MASTER_KEY);
-        let text = TEMPLATE.replace("master_key = \"\"", &format!("master_key = \"{key}\""));
+        // At the start of its line: `previous_master_key` stays empty.
+        let text = TEMPLATE.replace("\nmaster_key = \"\"", &format!("\nmaster_key = \"{key}\""));
         assert!(
             error(&text).contains("`server.outbound_ips`"),
             "{}",
@@ -1007,6 +1055,48 @@ mod tests {
 
         let error = error_after(&line, "master_key = 424242");
         assert_names(&error, "security.master_key", "424242");
+    }
+
+    /// KEY-010: the key that `master_key` replaces is empty unless the
+    /// master key is being changed.
+    #[test]
+    fn previous_master_key_is_empty_or_another_key() {
+        let empty = "previous_master_key = \"\"";
+        let settings = testutil::settings();
+        assert!(settings.security.previous_master_key.is_none());
+        let blank = testutil::config_text().replace(empty, "previous_master_key = \"  \"");
+        let settings = Settings::parse(&blank).unwrap();
+        assert!(settings.security.previous_master_key.is_none());
+
+        let other = BASE64_STANDARD.encode([9; 32]);
+        let line = format!("previous_master_key = \"{other}\"");
+        let settings = Settings::parse(&testutil::config_text().replace(empty, &line)).unwrap();
+        let previous = settings.security.previous_master_key.as_ref().unwrap();
+        assert_eq!(previous.expose(), &[9; 32]);
+        assert_eq!(settings.security.master_key.expose(), &testutil::MASTER_KEY);
+        // LOG-004: it is a secret like the key it stood for.
+        let secrets = settings.secrets();
+        assert_eq!(secrets.len(), 8);
+        assert!(
+            secrets.contains(&other.trim_end_matches('=').to_owned()),
+            "{secrets:?}"
+        );
+        assert!(format!("{settings:?}").contains("Some(MasterKey(***))"));
+
+        for (wrong, secret) in [
+            (BASE64_STANDARD.encode([9; 31]), "CQkJCQkJ"),
+            ("hunter2!".to_owned(), "hunter2"),
+        ] {
+            let error = error_after(empty, &format!("previous_master_key = \"{wrong}\""));
+            assert_names(&error, "security.previous_master_key", secret);
+        }
+        // The same key twice is a file that was not finished.
+        let same = BASE64_STANDARD.encode(testutil::MASTER_KEY);
+        let error = error_after(empty, &format!("previous_master_key = \"{same}\""));
+        assert_names(&error, "security.previous_master_key", &same);
+        // It is a setting like every other: the file has to hold it.
+        let error = error_after(empty, "");
+        assert!(error.contains("previous_master_key"), "{error}");
     }
 
     #[test]

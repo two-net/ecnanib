@@ -22,15 +22,15 @@ use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, TimeDelta, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, ExprTrait, QueryFilter,
-    Set, SqlErr, TransactionTrait, prelude::Expr,
+    QuerySelect, Set, SqlErr, TransactionTrait, prelude::Expr,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    AppState,
+    AppState, audit,
     config::{self, AdministratorSettings, Secret},
-    db::entity::{Owned, agent, audit_event, credential, session, user},
+    db::entity::{Owned, agent, credential, session, user},
 };
 
 pub mod password;
@@ -146,7 +146,7 @@ pub async fn register(
         Err(error) => return Err(error.into()),
     };
     let details = json!({ "role": role_name(role) });
-    audit(
+    audit::record(
         &transaction,
         Some(user.id),
         "account_registered",
@@ -183,7 +183,7 @@ pub async fn sign_in(
         now,
     )
     .await?;
-    audit(&state.db, Some(user.id), "sign_in", None, now).await?;
+    audit::record(&state.db, Some(user.id), "sign_in", None, now).await?;
     let token = open_session(state, &state.db, user.id, now).await?;
     Ok(SignedIn { user, token })
 }
@@ -217,7 +217,7 @@ pub async fn sign_out(
         .filter(session::Column::TokenHash.eq(digest(token)))
         .exec(&state.db)
         .await?;
-    audit(&state.db, Some(user.id), "sign_out", None, now).await?;
+    audit::record(&state.db, Some(user.id), "sign_out", None, now).await?;
     Ok(())
 }
 
@@ -255,7 +255,7 @@ pub async fn change_password(
         .filter(session::Column::TokenHash.ne(digest(token)))
         .exec(&transaction)
         .await?;
-    audit(&transaction, Some(user.id), "password_changed", None, now).await?;
+    audit::record(&transaction, Some(user.id), "password_changed", None, now).await?;
     transaction.commit().await?;
     Ok(())
 }
@@ -296,7 +296,7 @@ pub async fn recover(
         .filter(session::Entity::OWNER.eq(user.id))
         .exec(&transaction)
         .await?;
-    audit(&transaction, Some(user.id), "password_reset", None, now).await?;
+    audit::record(&transaction, Some(user.id), "password_reset", None, now).await?;
     let token = open_session(state, &transaction, user.id, now).await?;
     transaction.commit().await?;
     Ok((SignedIn { user, token }, recovery_code))
@@ -325,7 +325,7 @@ pub async fn renew_recovery_code(
     account.recovery_code_hash = Set(Some(recovery_code_hash));
     account.updated_at = Set(now);
     account.update(&transaction).await?;
-    audit(
+    audit::record(
         &transaction,
         Some(user.id),
         "recovery_code_renewed",
@@ -371,7 +371,7 @@ pub async fn claim_administrator(
     account.role = Set(user::Role::Administrator);
     account.updated_at = Set(now);
     account.update(&transaction).await?;
-    audit(
+    audit::record(
         &transaction,
         Some(user.id),
         "administrator_claimed",
@@ -407,6 +407,13 @@ pub async fn delete(
     .await?;
 
     let transaction = state.db.begin().await?;
+    // Whatever stores something for the account holds it first, and so does
+    // this: they wait for each other in one order, and what comes after
+    // finds no account (ACC-007).
+    user::Entity::find_by_id(user.id)
+        .lock_exclusive()
+        .one(&transaction)
+        .await?;
     let agents = agent::Entity::update_many()
         .col_expr(agent::Column::State, Expr::value(agent::State::Stopped))
         .col_expr(agent::Column::UpdatedAt, Expr::value(now))
@@ -439,7 +446,7 @@ pub async fn delete(
     account.update(&transaction).await?;
 
     let details = json!({ "agents_stopped": agents, "credentials_destroyed": credentials });
-    audit(
+    audit::record(
         &transaction,
         Some(user.id),
         "account_deleted",
@@ -483,7 +490,7 @@ pub async fn apply_administrators(state: &AppState, now: DateTime<Utc>) -> Resul
         account.updated_at = Set(now);
         account.update(&transaction).await?;
         let details = json!({ "user": id, "role": role_name(user::Role::User) });
-        audit(&transaction, None, "role_changed", Some(details), now).await?;
+        audit::record(&transaction, None, "role_changed", Some(details), now).await?;
         transaction.commit().await?;
     }
     Ok(())
@@ -556,7 +563,7 @@ async fn attempt(
         return Ok(());
     }
 
-    audit(db, Some(user.id), failure, None, now).await?;
+    audit::record(db, Some(user.id), failure, None, now).await?;
     // Counted by the database, so that attempts made at the same time all
     // count.
     let counted = user::Entity::update_many()
@@ -581,7 +588,7 @@ async fn attempt(
     account.failed_attempts = Set(0);
     account.locked_until = Set(Some(now + TimeDelta::minutes(lock_minutes)));
     account.update(db).await?;
-    audit(db, Some(user.id), "account_locked", None, now).await?;
+    audit::record(db, Some(user.id), "account_locked", None, now).await?;
     Err(Refusal::Locked(lock_minutes).into())
 }
 
@@ -603,30 +610,6 @@ async fn open_session(
     .insert(db)
     .await?;
     Ok(Secret::new(token))
-}
-
-/// Writes an event to the audit trail (SEC-009).
-///
-/// `details` holds identifiers and counts, never an address or a secret: the
-/// trail outlives the account (ACC-007).
-async fn audit(
-    db: &impl ConnectionTrait,
-    actor: Option<i64>,
-    action: &'static str,
-    details: Option<Value>,
-    now: DateTime<Utc>,
-) -> Result<(), DbErr> {
-    audit_event::ActiveModel {
-        actor_user_id: Set(actor),
-        action: Set(action.to_owned()),
-        details: Set(details),
-        occurred_at: Set(now),
-        ..Default::default()
-    }
-    .insert(db)
-    .await?;
-    tracing::info!(user = actor, action, "account event");
-    Ok(())
 }
 
 /// An address as it is stored and compared: trimmed, in lower case.
@@ -714,7 +697,7 @@ mod tests {
     use super::*;
     use crate::{
         config::Settings,
-        db::{retention, testing},
+        db::{entity::audit_event, retention, testing},
         testutil,
     };
 

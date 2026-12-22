@@ -6,6 +6,7 @@
   --danger: light-dark(#b3261e, #ffb4ab);
   --on-danger: light-dark(#ffffff, #410002);
   --ok: light-dark(#1b6e3c, #86d9a0);
+  --caution: light-dark(#7a4f00, #f2c063);
 }
 
 body {
@@ -190,6 +191,45 @@ form + .hint {
 .notice {
   border-color: var(--ok);
   background: color-mix(in srgb, var(--ok) 12%, Canvas);
+}
+
+/* What the user should mend, within a section. */
+.warning {
+  margin: 1rem 0 0;
+  padding: 0.6rem 0.8rem;
+  border-inline-start: 0.25rem solid var(--caution);
+  background: color-mix(in srgb, var(--caution) 12%, Canvas);
+}
+
+/* The state of a stored key. Told by its word, and by its color too. */
+.state {
+  font-weight: 600;
+}
+
+.state.valid {
+  color: var(--ok);
+}
+
+.state.invalid {
+  color: var(--danger);
+}
+
+/* The addresses that the service's requests come from. */
+.addresses {
+  margin: 0.5rem 0 1rem;
+  padding: 0;
+  list-style: none;
+}
+
+.addresses code,
+dd code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+details form {
+  margin-bottom: 0.5rem;
 }
 
 .code code {

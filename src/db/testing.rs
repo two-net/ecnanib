@@ -145,6 +145,9 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         masked: Set("abcd…wxyz".to_owned()),
         validation_state: Set(credential::ValidationState::Valid),
         validated_at: Set(Some(at)),
+        spot_trading: Set(Some(true)),
+        futures_trading: Set(Some(true)),
+        ip_restricted: Set(Some(false)),
         created_at: Set(at),
         updated_at: Set(at),
         ..Default::default()

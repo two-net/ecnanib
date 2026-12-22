@@ -32,15 +32,18 @@ chmod 600 config.toml                # it holds secrets
 cargo run                            # or: cargo run -- /path/to/config.toml
 ```
 
-Before the first start, fill in the four settings that the template leaves
-blank:
+Before the first start, fill in these four settings, which the template
+leaves blank:
 
 | Setting | Value |
 |---|---|
 | `security.master_key` | The key that encrypts stored credentials. Generate it with `openssl rand -base64 32`. |
 | `administrators.emails` | The email addresses of the Administrator accounts. |
 | `administrators.sign_up_code` | What those accounts present to take the role. Generate it with `openssl rand -base64 24`. |
-| `server.outbound_ips` | The public IP addresses that the service's outbound requests come from. |
+| `server.outbound_ips` | The public IP addresses that the service's outbound requests come from. Users restrict their Binance keys to them. |
+
+`security.previous_master_key` stays empty. It is for
+[changing the master key](#changing-the-master-key).
 
 Only one instance runs against a database at a time. A second instance exits
 at start-up.
@@ -120,6 +123,75 @@ async fn agents(State(state): State<AppState>, current: CurrentUser) -> Response
 ```
 
 What is for Administrators only takes `Administrator` in its place.
+
+## Credentials
+
+A user brings their own keys: a Binance API key with its secret key, and a key
+for each AI provider that an agent of theirs uses. They store them on the
+Credentials page, one for each service. The service has no key of its own to
+trade or to decide with, and nothing stands in for a key that is missing.
+
+- **Checked, then stored.** A key is checked with a request that changes
+  nothing: Binance is asked what the key may do, and a provider is asked for
+  its models. Only a key that passed is stored. If its service does not accept
+  the key, or cannot be reached, nothing is stored and the key before it
+  stays as it was.
+- **Binance permissions.** A key must be allowed to trade on spot, on futures
+  or on both, and must not be allowed to withdraw. The service never
+  withdraws, and accepts no key that could. A running Live agent on a market
+  that the key may not trade on is paused.
+- **Addresses.** The page shows `server.outbound_ips`, for the user to
+  restrict their Binance key to, and warns while a key works from any
+  address. Keep the setting true: Binance refuses a restricted key that is
+  used from another address.
+- **Encrypted.** A key is stored under AES-256-GCM with `security.master_key`.
+  Every stored value has a nonce of its own and is bound to its user and its
+  service, so it does not open in another row. The database holds no key in
+  the clear, and neither does a backup of it. Whoever has the database and
+  `config.toml` has the keys.
+- **Never shown again.** A page shows a stored key masked: its first and last
+  four characters. A key is in no log entry and no page, and goes to the
+  service it is for and nowhere else. It is decrypted for the call that needs
+  it and wiped from memory after.
+- **Replaced, deleted, found invalid.** A user replaces or deletes a key at
+  any time, and has it checked again on the page. When a key is deleted, or
+  its service no longer accepts it, the running agents that depend on it are
+  paused and a notification is recorded for the user. On the Binance key
+  depend the Live agents. On a provider's key depend the agents with a role
+  on that provider, Paper and Live. They stay paused when a valid key is
+  stored again: resuming them is the user's to do.
+
+In code, `credentials::with_keys` is the only way to a stored key. The key
+exists while the call runs, in a `Secret`, which cannot be printed:
+
+```rust
+let answer = credentials::with_keys(&state, &stored, async |plain| match plain {
+    Plain::Exchange(keys) => state.exchange.key_permissions(keys).await,
+    Plain::Provider(_) => Err(ExchangeError::Auth),
+})
+.await?;
+```
+
+A call that its service refuses for the key (`Auth`) reports it with
+`credentials::found_invalid`, which pauses the agents that depend on the key.
+
+### Changing the master key
+
+1. Stop the service.
+2. In `config.toml`, move the value of `security.master_key` to
+   `security.previous_master_key`, and put a new key in `security.master_key`.
+3. Start the service. Before it serves anything, it encrypts every stored
+   credential again with the new key, all of them or none, and logs how many.
+4. Empty `security.previous_master_key`. The service runs the same while it
+   is still set.
+
+If a stored credential opens with neither key, the service does not start and
+changes nothing: the file holds the wrong key. Without the key that a
+credential was stored with, nobody reads it, the operator included, and its
+user has to store it again.
+
+A backup of the database from before the change opens with the old key only.
+Keep the old key for as long as you keep such a backup.
 
 ## Logging
 
@@ -214,7 +286,10 @@ service's own schema alone, but no instance may be running on the database.
 | `src/web.rs` | Web interface routes, and the refusal of requests from other sites |
 | `src/web/session.rs` | The session cookie, and the signed-in user of a request |
 | `src/web/account.rs` | Sign-up, sign-in, password reset and account settings pages |
+| `src/web/credentials.rs` | The Credentials page |
 | `src/accounts.rs`, `src/accounts/` | Account rules: registration, sessions, recovery, lockout, roles and deletion |
+| `src/credentials.rs`, `src/credentials/` | Credential rules: validation, encryption, masking, the agents that depend on a key, and the change of the master key |
+| `src/audit.rs` | The audit trail: who did what, and when |
 | `src/scheduler.rs` | The candle clock that starts decision cycles |
 | `src/agents.rs` | Where agents run at each candle close |
 | `src/exchange.rs`, `src/exchange/` | Exchange contract and the Binance adapter |

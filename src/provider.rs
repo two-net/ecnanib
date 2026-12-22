@@ -155,11 +155,44 @@ fn status_error(status: StatusCode, from_api: bool) -> ProviderError {
 /// A test double, so that agent logic runs with no external call (MNT-002).
 #[cfg(test)]
 pub mod fake {
+    use std::sync::Mutex;
+
     use super::*;
+
+    /// What the provider says to a key.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Answer {
+        Models,
+        Rejected,
+        Unreachable,
+    }
 
     pub struct FakeProvider {
         pub id: ProviderId,
         pub models: Vec<ModelInfo>,
+        answer: Mutex<Answer>,
+        asked_with: Mutex<Vec<String>>,
+    }
+
+    impl FakeProvider {
+        pub fn new(id: ProviderId, models: Vec<ModelInfo>) -> Self {
+            Self {
+                id,
+                models,
+                answer: Mutex::new(Answer::Models),
+                asked_with: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// What the provider says to a key from now on.
+        pub fn answer(&self, answer: Answer) {
+            *self.answer.lock().unwrap() = answer;
+        }
+
+        /// The key of every call so far, oldest first.
+        pub fn asked_with(&self) -> Vec<String> {
+            self.asked_with.lock().unwrap().clone()
+        }
     }
 
     #[async_trait]
@@ -168,8 +201,16 @@ pub mod fake {
             self.id
         }
 
-        async fn list_models(&self, _key: &Secret) -> Result<Vec<ModelInfo>, ProviderError> {
-            Ok(self.models.clone())
+        async fn list_models(&self, key: &Secret) -> Result<Vec<ModelInfo>, ProviderError> {
+            self.asked_with
+                .lock()
+                .unwrap()
+                .push(key.expose().to_owned());
+            match *self.answer.lock().unwrap() {
+                Answer::Models => Ok(self.models.clone()),
+                Answer::Rejected => Err(ProviderError::Auth),
+                Answer::Unreachable => Err(ProviderError::Timeout),
+            }
         }
     }
 }

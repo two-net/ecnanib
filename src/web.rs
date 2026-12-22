@@ -23,6 +23,7 @@ use self::session::CurrentUser;
 use crate::{AppState, config::LimitSettings, logging};
 
 mod account;
+mod credentials;
 pub mod session;
 
 /// The response header that tells a request's correlation identifier, so
@@ -49,11 +50,23 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/static/{*path}", get(asset))
         .merge(account::routes())
+        .merge(credentials::routes())
         // The layer added last is the outer one: a request that is refused
         // is correlated and logged like any other.
         .layer(middleware::from_fn(refuse_cross_site))
         .layer(middleware::from_fn(correlate))
         .with_state(state)
+}
+
+/// A page that shows what belongs to an account. No cache keeps it.
+fn page(status: StatusCode, template: &impl Template) -> Response {
+    match template.render() {
+        Ok(html) => (status, [(header::CACHE_CONTROL, "no-store")], Html(html)).into_response(),
+        Err(error) => {
+            tracing::error!(%error, "rendering a page");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 /// Gives every request a correlation identifier. Whatever is logged while
@@ -304,6 +317,34 @@ mod tests {
             assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
             assert_eq!(headers[header::LOCATION], "/sign-in", "{path}");
         }
+
+        // The credentials, and what is done with them (KEY-004).
+        let (state, fakes) = testutil::state_with_fakes();
+        let request = testutil::page("/credentials", None);
+        let (status, headers, body) = testutil::send(state.clone(), request).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers[header::LOCATION], "/sign-in");
+        assert_eq!(body, "");
+        for path in [
+            "/credentials/binance",
+            "/credentials/claude",
+            "/credentials/binance/check",
+            "/credentials/binance/delete",
+        ] {
+            let fields = [("api_key", "a-key-0123456789"), ("api_secret", "a-secret")];
+            let request = testutil::form(path, None, &fields);
+            let (status, headers, _) = testutil::send(state.clone(), request).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(headers[header::LOCATION], "/sign-in", "{path}");
+        }
+        // A visitor's key goes nowhere: no service was asked about it.
+        assert!(fakes.exchange.asked_with().is_empty());
+        assert!(
+            fakes
+                .providers
+                .values()
+                .all(|fake| fake.asked_with().is_empty())
+        );
 
         // Signing out without a session ends nothing, and still leaves the
         // browser without a token.
