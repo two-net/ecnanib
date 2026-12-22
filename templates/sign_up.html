@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+
+{% block title %}Sign up · Ecnanib{% endblock %}
+
+{% block content %}
+    <div class="sheet">
+      <h1>Sign up</h1>
+{% if let Some(error) = error %}
+      <p class="error" role="alert">{{ error }}</p>
+{% endif %}
+      <form method="post" action="/sign-up">
+        <label for="email">Email address</label>
+        <input id="email" name="email" type="email" autocomplete="username" maxlength="254" required value="{{ email }}">
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="new-password" minlength="{{ crate::accounts::password::SHORTEST }}" maxlength="{{ crate::accounts::password::LONGEST }}" required aria-describedby="password-rule">
+        <p class="hint" id="password-rule">{{ crate::accounts::password::SHORTEST }} to {{ crate::accounts::password::LONGEST }} characters.</p>
+        <details>
+          <summary>Do you operate this service?</summary>
+          <label for="sign_up_code">Administrator sign-up code</label>
+          <input id="sign_up_code" name="sign_up_code" type="password" autocomplete="off" aria-describedby="code-rule">
+          <p class="hint" id="code-rule">Only for an address that the configuration file names as an Administrator's.</p>
+        </details>
+        <button type="submit">Create account</button>
+      </form>
+      <p class="hint">Ecnanib sends no email. After sign-up you are shown a recovery code, which is the only way to reset a forgotten password.</p>
+      <p>Have an account? <a href="/sign-in">Sign in</a></p>
+    </div>
+{% endblock %}

@@ -9,9 +9,9 @@
 //! environment (CFG-002).
 //!
 //! The file holds some settings ahead of the code that uses them (CFG-004):
-//! the master key and the outbound addresses (issue #7), Administrators (#6),
-//! the catalog schedule (#8), per-user limits (#9), the initial role map
-//! (#11), cycle deadlines (#12) and the risk profile (#13).
+//! the master key and the outbound addresses (issue #7), the catalog schedule
+//! (#8), per-user limits (#9), the initial role map (#11), cycle deadlines
+//! (#12) and the risk profile (#13).
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -38,7 +38,6 @@ use crate::{provider::ProviderId, scheduler::Timeframe};
 pub struct Secret(String);
 
 impl Secret {
-    #[cfg(test)]
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
     }
@@ -101,6 +100,7 @@ pub struct Settings {
     pub database: DatabaseSettings,
     pub security: SecuritySettings,
     pub administrators: AdministratorSettings,
+    pub accounts: AccountSettings,
     pub logging: LoggingSettings,
     pub http: HttpSettings,
     pub exchange: ExchangeSettings,
@@ -149,10 +149,36 @@ pub struct SecuritySettings {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdministratorSettings {
-    /// The accounts that hold the Administrator role, by email address, in
-    /// lower case (ACC-006).
+    /// The accounts that may hold the Administrator role, by email address,
+    /// in lower case (ACC-006).
     #[serde(deserialize_with = "lower_case")]
     pub emails: Vec<String>,
+    /// What such an account presents to take the role. No email is sent, so
+    /// an address alone proves nothing about who registered it.
+    pub sign_up_code: Secret,
+}
+
+impl AdministratorSettings {
+    /// The fewest characters of the sign-up code.
+    const SHORTEST_SIGN_UP_CODE: usize = 20;
+
+    /// Whether the account of this address, in lower case, may hold the
+    /// Administrator role.
+    pub fn lists(&self, email: &str) -> bool {
+        self.emails.iter().any(|listed| listed == email)
+    }
+}
+
+/// Accounts and sign-in (ACC-002, SEC-004).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountSettings {
+    /// How long a sign-in lasts.
+    pub session_days: NonZeroU32,
+    /// How many failed attempts in a row lock an account.
+    pub lockout_failures: NonZeroU32,
+    /// How long a locked account stays locked.
+    pub lockout_minutes: NonZeroU32,
 }
 
 /// What is logged and where (LOG-002).
@@ -375,6 +401,8 @@ pub struct RetentionSettings {
     pub snapshots_days: NonZeroU32,
     pub provider_outputs_days: NonZeroU32,
     pub ai_calls_days: NonZeroU32,
+    /// How long the records of a deleted account are kept (ACC-007).
+    pub deleted_accounts_days: NonZeroU32,
     /// How often the job runs.
     pub cleanup_interval_hours: NonZeroU32,
 }
@@ -440,6 +468,7 @@ impl Settings {
                 .encode(self.security.master_key.expose())
                 .trim_end_matches('=')
                 .to_owned(),
+            self.administrators.sign_up_code.expose().to_owned(),
         ];
         secrets.extend(
             [
@@ -465,6 +494,13 @@ impl Settings {
             ));
         }
         filled_and_distinct("administrators.emails", emails)?;
+        let code = self.administrators.sign_up_code.expose().trim();
+        if code.chars().count() < AdministratorSettings::SHORTEST_SIGN_UP_CODE {
+            return Err(invalid(
+                "administrators.sign_up_code",
+                "expected at least 20 characters, for example from `openssl rand -base64 24`",
+            ));
+        }
 
         let logging = &self.logging;
         if logging
@@ -621,7 +657,7 @@ fn filled_and_distinct<T: Eq + Hash>(setting: &str, entries: &[T]) -> anyhow::Re
 
 /// The shape of an email address: one `@` with text on both sides and no
 /// white space. Whether the address exists is for its owner to prove.
-fn is_email(text: &str) -> bool {
+pub(crate) fn is_email(text: &str) -> bool {
     text.split_once('@').is_some_and(|(local, domain)| {
         !local.is_empty() && !domain.is_empty() && !domain.contains('@')
     }) && !text.contains(char::is_whitespace)
@@ -733,7 +769,7 @@ mod tests {
     use super::*;
     use crate::testutil;
 
-    /// The template as it is in the repository, with its three blanks.
+    /// The template as it is in the repository, with its four blanks.
     const TEMPLATE: &str = include_str!("../config.example.toml");
 
     /// The error for a valid file in which `from` is replaced by `to`.
@@ -762,6 +798,13 @@ mod tests {
         assert_eq!(settings.database.connect_timeout, Duration::from_secs(10));
         assert_eq!(settings.security.master_key.expose(), &testutil::MASTER_KEY);
         assert_eq!(settings.administrators.emails, ["admin@example.com"]);
+        assert_eq!(
+            settings.administrators.sign_up_code.expose(),
+            testutil::SIGN_UP_CODE
+        );
+        assert_eq!(settings.accounts.session_days.get(), 30);
+        assert_eq!(settings.accounts.lockout_failures.get(), 5);
+        assert_eq!(settings.accounts.lockout_minutes.get(), 15);
         assert_eq!(settings.logging.level.0, tracing::Level::INFO);
         assert!(settings.logging.overrides.is_empty());
         assert!(settings.logging.console.enabled);
@@ -790,6 +833,7 @@ mod tests {
         assert_eq!(settings.retention.snapshots_days.get(), 30);
         assert_eq!(settings.retention.provider_outputs_days.get(), 90);
         assert_eq!(settings.retention.ai_calls_days.get(), 365);
+        assert_eq!(settings.retention.deleted_accounts_days.get(), 30);
         assert_eq!(settings.retention.cleanup_interval_hours.get(), 24);
     }
 
@@ -829,9 +873,9 @@ mod tests {
     }
 
     /// SEC-008: the template holds no secret, so it does not start a service.
-    /// It is complete once the operator has filled in three settings.
+    /// It is complete once the operator has filled in four settings.
     #[test]
-    fn template_needs_the_three_operator_values() {
+    fn template_needs_the_four_operator_values() {
         let error = |text: &str| Settings::parse(text).unwrap_err().to_string();
         assert!(
             error(TEMPLATE).contains("`security.master_key`"),
@@ -855,6 +899,14 @@ mod tests {
         );
 
         let text = text.replace("emails = []", "emails = [\"admin@example.com\"]");
+        assert!(
+            error(&text).contains("`administrators.sign_up_code`"),
+            "{}",
+            error(&text)
+        );
+
+        let code = format!("sign_up_code = \"{}\"", testutil::SIGN_UP_CODE);
+        let text = text.replace("sign_up_code = \"\"", &code);
         Settings::parse(&text).unwrap();
         assert_eq!(text, testutil::config_text());
     }
@@ -1077,8 +1129,13 @@ mod tests {
             secrets.contains(&master_key.trim_end_matches('=').to_owned()),
             "{secrets:?}"
         );
-        // One for each secret setting: the password, the key, four providers.
-        assert_eq!(secrets.len(), 6);
+        assert!(
+            secrets.contains(&testutil::SIGN_UP_CODE.to_owned()),
+            "{secrets:?}"
+        );
+        // One for each secret setting: the password, the key, the sign-up
+        // code, four providers.
+        assert_eq!(secrets.len(), 7);
     }
 
     #[test]
@@ -1111,6 +1168,34 @@ mod tests {
         let text = testutil::config_text().replace(line, "emails = [\" Admin@Example.COM \"]");
         let settings = Settings::parse(&text).unwrap();
         assert_eq!(settings.administrators.emails, ["admin@example.com"]);
+        assert!(settings.administrators.lists("admin@example.com"));
+        assert!(!settings.administrators.lists("other@example.com"));
+    }
+
+    /// ACC-006: an address takes the role with a code that cannot be guessed.
+    #[test]
+    fn the_sign_up_code_is_at_least_20_characters() {
+        let line = format!("sign_up_code = \"{}\"", testutil::SIGN_UP_CODE);
+        for wrong in [
+            "",
+            "hunter2",
+            "hunter2-hunter2-19c",
+            "  hunter2-hunter2-19c   ",
+        ] {
+            let error = error_after(&line, &format!("sign_up_code = \"{wrong}\""));
+            assert_names(&error, "administrators.sign_up_code", "hunter2");
+        }
+        let error = error_after(&line, "sign_up_code = 424242");
+        assert_names(&error, "administrators.sign_up_code", "424242");
+        let error = error_after(&line, "");
+        assert!(
+            error.contains("administrators") && error.contains("sign_up_code"),
+            "{error}"
+        );
+
+        let text =
+            testutil::config_text().replace(&line, "sign_up_code = \"hunter2-hunter2-20ch\"");
+        Settings::parse(&text).unwrap();
     }
 
     #[test]
@@ -1158,6 +1243,22 @@ mod tests {
                 "snapshots_days = 30",
                 "snapshots_days",
                 "retention.snapshots_days",
+            ),
+            (
+                "deleted_accounts_days = 30",
+                "deleted_accounts_days",
+                "retention.deleted_accounts_days",
+            ),
+            ("session_days = 30", "session_days", "accounts.session_days"),
+            (
+                "lockout_failures = 5",
+                "lockout_failures",
+                "accounts.lockout_failures",
+            ),
+            (
+                "lockout_minutes = 15",
+                "lockout_minutes",
+                "accounts.lockout_minutes",
             ),
         ] {
             for wrong in ["0", "-4242", "42.42", "\"4242\""] {

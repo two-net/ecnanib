@@ -2,19 +2,62 @@
   color-scheme: light dark;
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   line-height: 1.5;
+  --line: color-mix(in srgb, CanvasText 30%, Canvas);
+  --danger: light-dark(#b3261e, #ffb4ab);
+  --on-danger: light-dark(#ffffff, #410002);
+  --ok: light-dark(#1b6e3c, #86d9a0);
 }
 
 body {
   margin: 0;
   min-height: 100vh;
   display: grid;
-  place-items: center;
+  /* Never wider than the screen, whatever a page holds. */
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto 1fr;
   background: Canvas;
   color: CanvasText;
 }
 
+.top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+  padding: 0.75rem 1.25rem;
+}
+
+.top nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 1rem;
+}
+
+.top form {
+  margin: 0;
+}
+
+.brand {
+  color: inherit;
+  font-weight: 650;
+  text-decoration: none;
+}
+
+.who {
+  max-width: 16rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.7;
+}
+
 main {
-  padding: 2rem;
+  place-self: center;
+  box-sizing: border-box;
+  max-width: 100%;
+  padding: 2rem clamp(1rem, 5vw, 2rem);
   text-align: center;
 }
 
@@ -41,4 +84,142 @@ h1 {
 
 .service li + li {
   margin-top: 1rem;
+}
+
+/* A page with a form: sign-up, sign-in, password reset, settings. */
+
+.sheet {
+  width: 26rem;
+  max-width: 100%;
+  text-align: start;
+}
+
+.sheet h1 {
+  margin-bottom: 1rem;
+  font-size: 1.75rem;
+  letter-spacing: -0.01em;
+}
+
+.sheet h2 {
+  margin: 0 0 0.5rem;
+  font-size: 1.125rem;
+}
+
+.sheet section {
+  margin-top: 2rem;
+  padding-top: 1.5rem;
+  border-top: 1px solid var(--line);
+}
+
+label {
+  display: block;
+  margin-top: 1rem;
+  font-weight: 600;
+}
+
+input {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: 0.25rem;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  background: Field;
+  color: FieldText;
+  font: inherit;
+}
+
+button,
+.button {
+  display: inline-block;
+  margin-top: 1.25rem;
+  padding: 0.55rem 1rem;
+  border: 1px solid CanvasText;
+  border-radius: 0.4rem;
+  background: CanvasText;
+  color: Canvas;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+button.plain {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: LinkText;
+  font-weight: inherit;
+  text-decoration: underline;
+}
+
+button.destructive {
+  border-color: var(--danger);
+  background: var(--danger);
+  color: var(--on-danger);
+}
+
+details {
+  margin-top: 1rem;
+}
+
+summary {
+  cursor: pointer;
+}
+
+.hint {
+  margin: 0.35rem 0 0;
+  font-size: 0.875rem;
+  opacity: 0.75;
+}
+
+form + .hint {
+  margin-top: 1.5rem;
+}
+
+.error,
+.notice {
+  margin: 0 0 1rem;
+  padding: 0.6rem 0.8rem;
+  border-inline-start: 0.25rem solid var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, Canvas);
+}
+
+.notice {
+  border-color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 12%, Canvas);
+}
+
+.code code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 1.125rem;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.code {
+  padding: 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  text-align: center;
+  /* Where the code does not fit on a line, in lines of the same length. */
+  text-wrap: balance;
+}
+
+dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.25rem 1rem;
+  margin: 0;
+}
+
+dt {
+  opacity: 0.7;
+}
+
+dd {
+  margin: 0;
+  overflow-wrap: anywhere;
 }

@@ -10,15 +10,18 @@ use std::{
 
 use axum::{
     Router,
-    http::{HeaderMap, StatusCode, Uri, header},
+    body::Body,
+    http::{HeaderMap, Request, StatusCode, Uri, header},
 };
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use chrono::{DateTime, Utc};
 use sea_orm::DatabaseConnection;
+use tower::ServiceExt;
 
 use crate::{
     AppState,
     config::{ProviderSettings, Secret, Settings},
+    db::entity::user,
     exchange::fake::FakeExchange,
     provider::{ModelInfo, Provider, ProviderId, fake::FakeProvider},
 };
@@ -31,7 +34,10 @@ pub fn key() -> Secret {
 
 pub const MASTER_KEY: [u8; 32] = [7; 32];
 
-/// The template, with the three settings that only an operator can give
+/// What an Administrator presents to take the role.
+pub const SIGN_UP_CODE: &str = "test-sign-up-code-0123456789";
+
+/// The template, with the four settings that only an operator can give
 /// filled in.
 pub fn config_text() -> String {
     let master_key = BASE64_STANDARD.encode(MASTER_KEY);
@@ -41,6 +47,10 @@ pub fn config_text() -> String {
             &format!("master_key = \"{master_key}\""),
         )
         .replace("emails = []", "emails = [\"admin@example.com\"]")
+        .replace(
+            "sign_up_code = \"\"",
+            &format!("sign_up_code = \"{SIGN_UP_CODE}\""),
+        )
         .replace("outbound_ips = []", "outbound_ips = [\"203.0.113.10\"]")
 }
 
@@ -98,6 +108,90 @@ pub fn has_key(headers: &HeaderMap, name: &str) -> bool {
     headers
         .get(name)
         .is_some_and(|value| value.as_bytes() == KEY.as_bytes())
+}
+
+/// What the web interface of a service in `state` answers to `request`: the
+/// status, the headers and the body.
+pub async fn send(state: AppState, request: Request<Body>) -> (StatusCode, HeaderMap, String) {
+    let response = crate::web::router(state).oneshot(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    (
+        parts.status,
+        parts.headers,
+        String::from_utf8(body.to_vec()).unwrap(),
+    )
+}
+
+/// A request for the page at `path`, with the session `token` if there is
+/// one.
+pub fn page(path: &str, token: Option<&str>) -> Request<Body> {
+    with_session(Request::get(path), token)
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// A form with `fields`, sent to `path` as a browser sends it from a page of
+/// the service, with the session `token` if there is one.
+pub fn form(path: &str, token: Option<&str>, fields: &[(&str, &str)]) -> Request<Body> {
+    let encode = |text: &str| -> String {
+        let escape = |byte: u8| match byte {
+            byte if byte.is_ascii_alphanumeric() => char::from(byte).to_string(),
+            byte => format!("%{byte:02X}"),
+        };
+        text.bytes().map(escape).collect()
+    };
+    let body: Vec<String> = fields
+        .iter()
+        .map(|(name, value)| format!("{}={}", encode(name), encode(value)))
+        .collect();
+    with_session(Request::post(path), token)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header("sec-fetch-site", "same-origin")
+        .body(Body::from(body.join("&")))
+        .unwrap()
+}
+
+fn with_session(
+    request: axum::http::request::Builder,
+    token: Option<&str>,
+) -> axum::http::request::Builder {
+    match token {
+        Some(token) => request.header(
+            header::COOKIE,
+            format!("theme=dark; {}={token}", crate::web::session::COOKIE),
+        ),
+        None => request,
+    }
+}
+
+/// The session token that a response gives the browser.
+pub fn session_token(headers: &HeaderMap) -> Option<String> {
+    let cookie = headers.get(header::SET_COOKIE)?.to_str().unwrap();
+    let (name, rest) = cookie.split_once('=')?;
+    assert_eq!(name, crate::web::session::COOKIE);
+    let token = rest.split(';').next()?;
+    (!token.is_empty()).then(|| token.to_owned())
+}
+
+/// An account as sign-up makes it, without what sign-up stores of secrets.
+pub fn user(id: i64) -> user::Model {
+    user::Model {
+        id,
+        email: format!("user-{id}@example.com"),
+        password_hash: String::new(),
+        role: user::Role::User,
+        theme: user::Theme::System,
+        motion: user::Motion::System,
+        terms_accepted_at: None,
+        risk_acknowledged_at: None,
+        recovery_code_hash: None,
+        failed_attempts: 0,
+        locked_until: None,
+        deleted_at: None,
+        created_at: exchange_time(),
+        updated_at: exchange_time(),
+    }
 }
 
 pub fn exchange_time() -> DateTime<Utc> {

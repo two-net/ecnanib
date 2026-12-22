@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+
+{% block title %}Settings · Ecnanib{% endblock %}
+
+{% block content %}
+    <div class="sheet">
+      <h1>Settings</h1>
+{% if let Some(notice) = notice %}
+      <p class="notice" role="status">{{ notice }}</p>
+{% endif %}
+{% if let Some(error) = error %}
+      <p class="error" role="alert">{{ error }}</p>
+{% endif %}
+
+      <section aria-labelledby="account">
+        <h2 id="account">Account</h2>
+        <dl>
+          <dt>Email address</dt>
+          <dd>{{ email }}</dd>
+          <dt>Role</dt>
+          <dd>{% if administrator %}Administrator{% else %}User{% endif %}</dd>
+        </dl>
+      </section>
+
+      <section aria-labelledby="change-password">
+        <h2 id="change-password">Password</h2>
+        <form method="post" action="/settings/password">
+          <label for="current_password">Current password</label>
+          <input id="current_password" name="current_password" type="password" autocomplete="current-password" required>
+          <label for="new_password">New password</label>
+          <input id="new_password" name="new_password" type="password" autocomplete="new-password" minlength="{{ crate::accounts::password::SHORTEST }}" maxlength="{{ crate::accounts::password::LONGEST }}" required aria-describedby="password-rule">
+          <p class="hint" id="password-rule">{{ crate::accounts::password::SHORTEST }} to {{ crate::accounts::password::LONGEST }} characters. Changing it ends every other sign-in.</p>
+          <button type="submit">Change password</button>
+        </form>
+      </section>
+
+      <section aria-labelledby="recovery-code">
+        <h2 id="recovery-code">Recovery code</h2>
+        <p>The recovery code resets a forgotten password. If you have lost it, get a new one. The one before it stops working.</p>
+        <form method="post" action="/settings/recovery-code">
+          <label for="recovery_password">Password</label>
+          <input id="recovery_password" name="password" type="password" autocomplete="current-password" required>
+          <button type="submit">Show a new recovery code</button>
+        </form>
+      </section>
+{% if may_claim %}
+
+      <section aria-labelledby="administrator">
+        <h2 id="administrator">Administrator</h2>
+        <p>The configuration file names this address as an Administrator's. The account takes the role with the sign-up code from that file.</p>
+        <form method="post" action="/settings/administrator">
+          <label for="sign_up_code">Administrator sign-up code</label>
+          <input id="sign_up_code" name="sign_up_code" type="password" autocomplete="off" required>
+          <button type="submit">Take the Administrator role</button>
+        </form>
+      </section>
+{% endif %}
+
+      <section class="danger" aria-labelledby="delete-account">
+        <h2 id="delete-account">Delete account</h2>
+        <p>Deleting your account cannot be undone. At once:</p>
+        <ul>
+          <li>Your agents are stopped: {{ agents }} now.</li>
+          <li>Your stored credentials are destroyed: {{ credentials }} now.</li>
+          <li>Your email address and your password are removed, and you are signed out everywhere.</li>
+        </ul>
+        <p>What is left of your records is removed within {{ deleted_accounts_days }} days.</p>
+        <p><strong>Close your open positions first.</strong> Ecnanib can no longer reach your Binance account once its credentials are destroyed. A position that is still open stays on Binance, under the protective orders it has there.</p>
+        <form method="post" action="/settings/delete-account">
+          <label for="delete_password">Password</label>
+          <input id="delete_password" name="password" type="password" autocomplete="current-password" required>
+          <button type="submit" class="destructive">Delete my account</button>
+        </form>
+      </section>
+    </div>
+{% endblock %}

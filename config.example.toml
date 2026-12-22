@@ -7,8 +7,9 @@
 # Every setting is required. The service reads no setting from environment
 # variables. A changed setting takes effect at the next start.
 #
-# Three settings are blank here and must be filled in before the first start:
-# security.master_key, administrators.emails and server.outbound_ips.
+# Four settings are blank here and must be filled in before the first start:
+# security.master_key, administrators.emails, administrators.sign_up_code and
+# server.outbound_ips.
 #
 # Start with another file:  ecnanib /path/to/config.toml
 
@@ -40,8 +41,21 @@ connect_timeout_seconds = 10
 master_key = ""
 
 [administrators]
-# The accounts that hold the Administrator role, by email address.
+# The accounts that may hold the Administrator role, by email address.
 emails = []
+# What such an account presents to take the role, at sign-up or later in its
+# settings (secret): at least 20 characters. Listing an address is not enough.
+# Generate one with:  openssl rand -base64 24
+sign_up_code = ""
+
+# Accounts and sign-in.
+[accounts]
+# How long a sign-in lasts. After that the user signs in again.
+session_days = 30
+# How many failed attempts in a row lock an account, and for how long. A wrong
+# password and a wrong recovery code both count.
+lockout_failures = 5
+lockout_minutes = 15
 
 # What the service logs and where. Credentials, passwords, session tokens and
 # the master key are masked before an entry reaches an output.
@@ -152,5 +166,8 @@ running_agents_per_user = 5
 snapshots_days = 30
 provider_outputs_days = 90
 ai_calls_days = 365
+# How long the records of a deleted account are kept. Its email address, its
+# password and its stored credentials go at once.
+deleted_accounts_days = 30
 # How often the job runs. It also runs at every start.
 cleanup_interval_hours = 24

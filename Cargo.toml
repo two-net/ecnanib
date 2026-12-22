@@ -7,11 +7,13 @@ rust-version = "1.94.1"
 [dependencies]
 anthropic = { version = "0.3.0", default-features = false, features = ["reqwest-0_13", "rustls"] }
 anyhow = "1.0.105"
+argon2 = "0.6.0"
 askama = "0.16.1"
 async-trait = "0.1.92"
 axum = "0.8.9"
 base64 = "0.23.1"
 chrono = "0.4.46"
+getrandom = "0.4.4"
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "rustls"] }
 rust-embed = { version = "8.14.0", features = ["debug-embed", "mime-guess"] }
@@ -21,6 +23,7 @@ sea-orm-migration = { version = "2.0.4", default-features = false, features = ["
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 serde_path_to_error = "0.1.20"
+sha2 = "0.11.3"
 thiserror = "2.0.21"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "signal", "time", "net", "sync"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
@@ -30,6 +33,14 @@ tracing-appender = "0.2.6"
 tracing-log = "0.2.0"
 tracing-subscriber = "0.3.24"
 uuid = { version = "1.29.3", features = ["v4"] }
+
+# A password hash is slow on purpose (SEC-002). Without optimization it takes
+# seconds, also in tests.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
 
 [dev-dependencies]
 log = "0.4.35"

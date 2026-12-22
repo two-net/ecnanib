@@ -10,7 +10,7 @@ use askama::Template;
 use axum::{
     Json, Router,
     extract::{Path, Request, State},
-    http::{HeaderName, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::get,
@@ -19,7 +19,11 @@ use rust_embed::Embed;
 use serde_json::{Value, json};
 use tracing::Instrument;
 
+use self::session::CurrentUser;
 use crate::{AppState, config::LimitSettings, logging};
+
+mod account;
+pub mod session;
 
 /// The response header that tells a request's correlation identifier, so
 /// that a report from a user can be matched with the log.
@@ -33,6 +37,8 @@ struct Assets;
 #[derive(Template)]
 #[template(path = "home.html")]
 struct Home<'a> {
+    /// The address of the signed-in user: every page shows it.
+    account: Option<&'a str>,
     /// Shown as they are configured: they are the same for every account.
     limits: &'a LimitSettings,
 }
@@ -42,6 +48,10 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(home))
         .route("/health", get(health))
         .route("/static/{*path}", get(asset))
+        .merge(account::routes())
+        // The layer added last is the outer one: a request that is refused
+        // is correlated and logged like any other.
+        .layer(middleware::from_fn(refuse_cross_site))
         .layer(middleware::from_fn(correlate))
         .with_state(state)
 }
@@ -50,7 +60,7 @@ pub fn router(state: AppState) -> Router {
 /// the request is served carries it (LOG-003).
 ///
 /// The path is logged without its query string, which can hold a token
-/// (LOG-004). Issue #6 records the signed-in `user` on this span.
+/// (LOG-004). [`CurrentUser`] records the signed-in `user` on this span.
 async fn correlate(request: Request, next: Next) -> Response {
     let id = logging::correlation_id();
     let span = tracing::info_span!(
@@ -77,8 +87,52 @@ async fn correlate(request: Request, next: Next) -> Response {
     serve.instrument(span).await
 }
 
-async fn home(State(state): State<AppState>) -> Result<Html<String>, StatusCode> {
+/// What a person reads whose browser sent a form from the page of another
+/// site.
+const SENT_FROM_ELSEWHERE: &str =
+    "This form was not sent from a page of this service. Open the service and try again.";
+
+/// Refuses a request that changes something and that the page of another
+/// site made the browser send (SEC-005). Every form of the service is sent
+/// with POST, the sign-in form included, and none is sent from elsewhere.
+async fn refuse_cross_site(request: Request, next: Next) -> Response {
+    let reads = matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    );
+    if !reads && is_cross_site(request.headers()) {
+        tracing::warn!("request from another site refused");
+        // With words, so that a browser shows them and not a page of its own.
+        return (StatusCode::FORBIDDEN, SENT_FROM_ELSEWHERE).into_response();
+    }
+    next.run(request).await
+}
+
+/// Whether the browser says that a page of another site made the request.
+fn is_cross_site(headers: &HeaderMap) -> bool {
+    // A current browser says where every request comes from. `none` is the
+    // user's own doing, such as a typed address.
+    if let Some(site) = headers.get("sec-fetch-site") {
+        return !matches!(site.as_bytes(), b"same-origin" | b"none");
+    }
+    // An older one names the origin of the page that sends a form. It must
+    // be the host that the request is for.
+    let text = |name| headers.get(name).and_then(|value| value.to_str().ok());
+    match (text(header::ORIGIN), text(header::HOST)) {
+        (Some(origin), Some(host)) => origin
+            .split_once("://")
+            .is_none_or(|(_, origin_host)| !origin_host.eq_ignore_ascii_case(host)),
+        // No browser: nothing sends its cookies along unasked.
+        _ => false,
+    }
+}
+
+async fn home(
+    State(state): State<AppState>,
+    current: Option<CurrentUser>,
+) -> Result<Html<String>, StatusCode> {
     let page = Home {
+        account: current.as_ref().map(|current| current.user.email.as_str()),
         limits: &state.settings.limits,
     };
     page.render().map(Html).map_err(|error| {
@@ -192,6 +246,160 @@ mod tests {
             body.contains("Agents per account: 10. Running at the same time: 5."),
             "{body}"
         );
+    }
+
+    /// ACC-001, ACC-002: a visitor finds the way in, and the forms.
+    #[tokio::test]
+    async fn a_visitor_is_served_the_account_forms() {
+        let (_, _, body) = get("/").await;
+        for link in [
+            "<a href=\"/sign-in\">Sign in</a>",
+            "<a href=\"/sign-up\">Sign up</a>",
+        ] {
+            assert!(body.contains(link), "`{link}` is not in:\n{body}");
+        }
+        assert!(!body.contains("/settings"), "{body}");
+        assert!(!body.contains("/sign-out"), "{body}");
+
+        for path in ["/sign-up", "/sign-in", "/reset-password"] {
+            let request = testutil::page(path, None);
+            let (status, headers, body) = testutil::send(testutil::state(), request).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            let form = format!("<form method=\"post\" action=\"{path}\">");
+            assert!(body.contains(&form), "{path}:\n{body}");
+            // What an account's page shows is kept by no cache.
+            assert_eq!(headers[header::CACHE_CONTROL], "no-store", "{path}");
+        }
+
+        // The pages tell the rules that the service applies.
+        let request = testutil::page("/sign-up", None);
+        let (_, _, body) = testutil::send(testutil::state(), request).await;
+        assert!(body.contains("12 to 128 characters."), "{body}");
+        assert!(
+            body.contains("minlength=\"12\" maxlength=\"128\""),
+            "{body}"
+        );
+        assert!(body.contains("name=\"sign_up_code\""), "{body}");
+        assert!(body.contains("Ecnanib sends no email."), "{body}");
+    }
+
+    /// ACC-004: what belongs to an account is served to nobody without its
+    /// session.
+    #[tokio::test]
+    async fn the_settings_are_served_to_nobody_without_a_session() {
+        let request = testutil::page("/settings", None);
+        let (status, headers, body) = testutil::send(testutil::state(), request).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers[header::LOCATION], "/sign-in");
+        assert_eq!(body, "");
+
+        for path in [
+            "/settings/password",
+            "/settings/recovery-code",
+            "/settings/administrator",
+            "/settings/delete-account",
+        ] {
+            let request = testutil::form(path, None, &[("password", "correct horse battery")]);
+            let (status, headers, _) = testutil::send(testutil::state(), request).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(headers[header::LOCATION], "/sign-in", "{path}");
+        }
+
+        // Signing out without a session ends nothing, and still leaves the
+        // browser without a token.
+        let request = testutil::form("/sign-out", None, &[]);
+        let (status, headers, _) = testutil::send(testutil::state(), request).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers[header::LOCATION], "/");
+        assert_eq!(testutil::session_token(&headers), None);
+        assert!(headers.contains_key(header::SET_COOKIE));
+    }
+
+    /// SEC-005: what a page of another site makes the browser send is told
+    /// apart from what the service's own pages send.
+    #[test]
+    fn a_request_from_another_site_is_told_apart() {
+        fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+            let pairs = pairs.iter().map(|(name, value)| {
+                (
+                    HeaderName::from_static(name),
+                    HeaderValue::from_static(value),
+                )
+            });
+            pairs.collect()
+        }
+        let here = ("host", "ecnanib.example");
+
+        for own in [
+            vec![("sec-fetch-site", "same-origin")],
+            // The user's own doing, such as a typed address.
+            vec![("sec-fetch-site", "none")],
+            // The browser's word counts, whatever else is sent.
+            vec![
+                ("sec-fetch-site", "same-origin"),
+                ("origin", "https://evil.example"),
+                here,
+            ],
+            vec![("origin", "https://ecnanib.example"), here],
+            vec![("origin", "https://Ecnanib.Example"), here],
+            vec![
+                ("origin", "http://127.0.0.1:8080"),
+                ("host", "127.0.0.1:8080"),
+            ],
+            // No browser.
+            vec![],
+            vec![here],
+        ] {
+            assert!(!is_cross_site(&headers(&own)), "{own:?}");
+        }
+        for other in [
+            vec![("sec-fetch-site", "cross-site")],
+            // Another host of the same domain is another site here.
+            vec![("sec-fetch-site", "same-site")],
+            vec![
+                ("sec-fetch-site", "cross-site"),
+                ("origin", "https://ecnanib.example"),
+                here,
+            ],
+            vec![("origin", "https://evil.example"), here],
+            vec![("origin", "https://ecnanib.example.evil.example"), here],
+            vec![("origin", "https://ecnanib.example:8443"), here],
+            vec![("origin", "null"), here],
+        ] {
+            assert!(is_cross_site(&headers(&other)), "{other:?}");
+        }
+    }
+
+    /// SEC-005: a form that another site sends is refused, the sign-in form
+    /// included. A page is read from anywhere.
+    #[tokio::test]
+    async fn a_form_sent_from_another_site_is_refused() {
+        let sent_from = |site: &'static str| {
+            Request::post("/sign-out")
+                .header("sec-fetch-site", site)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let (status, headers, body) =
+            testutil::send(testutil::state(), sent_from("cross-site")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, SENT_FROM_ELSEWHERE);
+        // Refused, it is still a request with an identifier.
+        assert!(headers.contains_key(CORRELATION_ID));
+        assert!(!headers.contains_key(header::SET_COOKIE));
+
+        let (status, _, _) = testutil::send(testutil::state(), sent_from("same-origin")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+
+        for path in ["/", "/sign-in"] {
+            let followed = Request::get(path)
+                .header("sec-fetch-site", "cross-site")
+                .body(Body::empty())
+                .unwrap();
+            let (status, _, _) = testutil::send(testutil::state(), followed).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+        }
     }
 
     #[tokio::test]

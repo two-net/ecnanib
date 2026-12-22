@@ -11,13 +11,17 @@
 use sea_orm_migration::{MigrationTrait, MigratorTrait};
 
 mod m20261222_000001_initial_schema;
+mod m20261222_000002_accounts;
 
 pub struct Migrator;
 
 impl MigratorTrait for Migrator {
     /// In the order they are applied.
     fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-        vec![Box::new(m20261222_000001_initial_schema::Migration)]
+        vec![
+            Box::new(m20261222_000001_initial_schema::Migration),
+            Box::new(m20261222_000002_accounts::Migration),
+        ]
     }
 }
 

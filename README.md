@@ -32,13 +32,14 @@ chmod 600 config.toml                # it holds secrets
 cargo run                            # or: cargo run -- /path/to/config.toml
 ```
 
-Before the first start, fill in the three settings that the template leaves
+Before the first start, fill in the four settings that the template leaves
 blank:
 
 | Setting | Value |
 |---|---|
 | `security.master_key` | The key that encrypts stored credentials. Generate it with `openssl rand -base64 32`. |
 | `administrators.emails` | The email addresses of the Administrator accounts. |
+| `administrators.sign_up_code` | What those accounts present to take the role. Generate it with `openssl rand -base64 24`. |
 | `server.outbound_ips` | The public IP addresses that the service's outbound requests come from. |
 
 Only one instance runs against a database at a time. A second instance exits
@@ -67,6 +68,58 @@ Some libraries apply an environment variable whatever the application tells
 them. The service does not start while one of these is set: `PGHOSTADDR`,
 `PGOPTIONS`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`, `SSL_CERT_FILE`,
 `SSL_CERT_DIR` or `TOKIO_UNSTABLE_SHARDED_BLOCKING_QUEUE`.
+
+## Accounts
+
+A visitor signs up with an email address and a password, and is a User. The
+service sends no email, so it never learns whether an address belongs to the
+person who typed it. Two things follow:
+
+- **Recovery code.** Sign-up shows a recovery code once. With the address and
+  the code, a user resets a forgotten password. Without the code nobody can,
+  the operator included. A signed-in user gets a new code in Settings.
+- **Administrators.** An account is an Administrator when its address is in
+  `administrators.emails` and it has presented `administrators.sign_up_code`,
+  at sign-up or later in Settings. Being listed is not enough. An account
+  whose address is no longer listed loses the role at the next start.
+
+The rest:
+
+- **Passwords** have 12 to 128 characters and are stored as salted Argon2id
+  hashes.
+- **Sessions.** A sign-in lasts `accounts.session_days`. The browser holds a
+  token in the cookie `__Host-session`, and the database holds only the
+  token's SHA-256. Changing the password ends every other session, and
+  resetting it ends them all.
+- **HTTPS.** The service itself speaks HTTP: put it behind a proxy that
+  terminates TLS and passes the `Host` header on. The cookie is `Secure`, so a
+  browser returns it over HTTPS only. To try the service out without TLS, use
+  Chrome or Firefox at `http://localhost:8080`: they treat `localhost` as
+  secure. Safari does not accept the cookie over plain HTTP, so nobody stays
+  signed in there.
+- **Lockout.** After `accounts.lockout_failures` failed attempts in a row, an
+  account accepts none for `accounts.lockout_minutes`. A wrong password, a
+  wrong recovery code and, in Settings, a wrong sign-up code all count.
+- **Deletion.** A user deletes their account in Settings. At once, its agents
+  are stopped and its stored credentials, its address, its password and its
+  sessions are destroyed. What it still owns is removed once
+  `retention.deleted_accounts_days` have passed. The audit trail keeps its
+  events, without the account.
+- **Other sites.** A form that the page of another site makes the browser
+  send is refused.
+
+In code, a handler takes the signed-in user as `CurrentUser` and reads what
+the user owns through it. No page takes a user's identifier from its address
+or from a form, so a request reaches the rows of its own user and no others:
+
+```rust
+async fn agents(State(state): State<AppState>, current: CurrentUser) -> Response {
+    let agents = current.find::<agent::Entity>().all(&state.db).await;
+    // ...
+}
+```
+
+What is for Administrators only takes `Administrator` in its place.
 
 ## Logging
 
@@ -128,7 +181,8 @@ PostgreSQL is the only place the service keeps data.
 - No table is partitioned. A job removes high-volume records once they are
   older than their period in `[retention]`: snapshots, provider outputs and AI
   calls. AI calls are first summarized by day in `ai_call_summaries`, so that
-  lifetime cost stays complete.
+  lifetime cost stays complete. The same job removes sessions that have
+  expired and accounts that were deleted.
 
 To change the schema, change the entity, add a migration that makes the same
 change, and list it in `src/db/migration.rs`. A migration that has been
@@ -157,7 +211,10 @@ service's own schema alone, but no instance may be running on the database.
 | `src/db/entity.rs`, `src/db/entity/` | The data model: one entity for each table |
 | `src/db/migration.rs`, `src/db/migration/` | The migrations that create and change the schema |
 | `src/db/retention.rs` | The job that removes records past their retention period |
-| `src/web.rs` | Web interface routes |
+| `src/web.rs` | Web interface routes, and the refusal of requests from other sites |
+| `src/web/session.rs` | The session cookie, and the signed-in user of a request |
+| `src/web/account.rs` | Sign-up, sign-in, password reset and account settings pages |
+| `src/accounts.rs`, `src/accounts/` | Account rules: registration, sessions, recovery, lockout, roles and deletion |
 | `src/scheduler.rs` | The candle clock that starts decision cycles |
 | `src/agents.rs` | Where agents run at each candle close |
 | `src/exchange.rs`, `src/exchange/` | Exchange contract and the Binance adapter |

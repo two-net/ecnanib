@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, path::Path, process::ExitCode, sync::Arc};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 use chrono::Utc;
 use sea_orm::DatabaseConnection;
 use tokio::net::TcpListener;
@@ -16,6 +16,7 @@ use crate::{
     provider::{Provider, ProviderId},
 };
 
+mod accounts;
 mod agents;
 mod config;
 mod db;
@@ -117,6 +118,12 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
         settings: Arc::new(settings),
         db,
     };
+
+    // Before anything is served: an account whose address is no longer
+    // listed does not act as an Administrator (ACC-006).
+    accounts::apply_administrators(&state, Utc::now())
+        .await
+        .map_err(|error| anyhow!("cannot apply `administrators.emails`: {error}"))?;
 
     let address = state.settings.server.listen;
     let listener = TcpListener::bind(address)

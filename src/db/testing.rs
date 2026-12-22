@@ -11,7 +11,7 @@ use serde_json::json;
 use super::entity::{
     agent, ai_call, ai_call_summary, ai_call_token, audit_event, credential, decision,
     experience_score, lesson, model_price, notification, order, order_fill, prompt_version,
-    provider_model, provider_output, role_assignment, snapshot, trade, user,
+    provider_model, provider_output, role_assignment, session, snapshot, trade, user,
 };
 use crate::{
     config::Settings,
@@ -81,6 +81,7 @@ pub fn decimal(text: &str) -> Decimal {
 /// One row of every table.
 pub struct Seed {
     pub user: user::Model,
+    pub session: session::Model,
     pub credential: credential::Model,
     pub provider_model: provider_model::Model,
     pub model_price: model_price::Model,
@@ -113,8 +114,23 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         motion: Set(user::Motion::System),
         terms_accepted_at: Set(Some(at)),
         risk_acknowledged_at: Set(None),
+        recovery_code_hash: Set(Some(vec![0, 159, 146, 150, 255])),
+        failed_attempts: Set(0),
+        locked_until: Set(None),
+        deleted_at: Set(None),
         created_at: Set(at),
         updated_at: Set(at),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap();
+
+    let session = session::ActiveModel {
+        user_id: Set(user.id),
+        token_hash: Set(format!("not a real hash, {name}").into_bytes()),
+        created_at: Set(at),
+        expires_at: Set(at),
         ..Default::default()
     }
     .insert(db)
@@ -434,6 +450,7 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
 
     Seed {
         user,
+        session,
         credential,
         provider_model,
         model_price,

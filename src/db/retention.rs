@@ -7,6 +7,10 @@
 //!   for good is in `decisions` and `experience_scores`;
 //! - AI calls are summarized into `ai_call_summaries` and then removed, so
 //!   that lifetime cost stays exact (COST-004).
+//!
+//! The job also removes what an account leaves behind: a session once it has
+//! expired, and a deleted account, with everything it owns, once its own
+//! period has passed (ACC-007).
 
 use std::{collections::HashMap, num::NonZeroU32, time::Duration};
 
@@ -19,7 +23,9 @@ use sea_orm::{
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use super::entity::{ai_call, ai_call_summary, ai_call_token, provider_output, snapshot};
+use super::entity::{
+    ai_call, ai_call_summary, ai_call_token, provider_output, session, snapshot, user,
+};
 use crate::{
     AppState,
     config::RetentionSettings,
@@ -34,6 +40,8 @@ const BATCH: u64 = 5_000;
 /// What one sweep removed.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Removed {
+    pub accounts: u64,
+    pub sessions: u64,
     pub snapshots: u64,
     pub provider_outputs: u64,
     pub ai_calls: u64,
@@ -47,6 +55,8 @@ pub async fn run(state: AppState, shutdown: CancellationToken) {
         let one_sweep = async {
             match sweep(&state.db, settings, Utc::now(), &shutdown).await {
                 Ok(removed) => tracing::info!(
+                    accounts = removed.accounts,
+                    sessions = removed.sessions,
                     snapshots = removed.snapshots,
                     provider_outputs = removed.provider_outputs,
                     ai_calls = removed.ai_calls,
@@ -79,6 +89,24 @@ pub async fn sweep(
     now: DateTime<Utc>,
     shutdown: &CancellationToken,
 ) -> Result<Removed, DbErr> {
+    // First, so that nothing of a deleted account is summarized below. Only a
+    // deleted account has the time that this filters by.
+    let accounts = remove_older::<user::Entity>(
+        db,
+        user::Column::Id,
+        user::Column::DeletedAt,
+        cutoff(now, settings.deleted_accounts_days),
+        shutdown,
+    )
+    .await?;
+    let sessions = remove_older::<session::Entity>(
+        db,
+        session::Column::Id,
+        session::Column::ExpiresAt,
+        now,
+        shutdown,
+    )
+    .await?;
     let snapshots = remove_older::<snapshot::Entity>(
         db,
         snapshot::Column::DecisionId,
@@ -98,6 +126,8 @@ pub async fn sweep(
     let ai_calls =
         summarize_and_remove_ai_calls(db, cutoff(now, settings.ai_calls_days), shutdown).await?;
     Ok(Removed {
+        accounts,
+        sessions,
         snapshots,
         provider_outputs,
         ai_calls,
@@ -483,6 +513,7 @@ mod tests {
                 snapshots: 1,
                 provider_outputs: 1,
                 ai_calls: 4,
+                ..Removed::default()
             }
         );
 

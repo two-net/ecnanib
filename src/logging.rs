@@ -83,12 +83,14 @@ const DEBUG_ONLY: [&str; 2] = ["prompt", "provider_output"];
 /// A property holds a secret if its name ends in one of these, whatever the
 /// case, with `-` and `.` read as `_`. So `session_token`, `x-api-key` and
 /// `listenKey` are secrets, and `input_tokens` is not.
-const SECRET_NAMES: [&str; 13] = [
+const SECRET_NAMES: [&str; 15] = [
     "password",
     "passwd",
     "secret",
     "token",
     "key",
+    "recovery_code",
+    "sign_up_code",
     "apikey",
     "signature",
     "credential",
@@ -988,6 +990,9 @@ mod tests {
             "session_id",
             "authorization",
             "cookie",
+            "recovery_code",
+            "new_recovery_code",
+            "sign_up_code",
         ] {
             assert!(Redactor::is_secret(name), "{name}");
             assert!(Redactor::is_secret(&name.to_uppercase()), "{name}");
@@ -1018,6 +1023,8 @@ mod tests {
             "error",
             "path",
             "status",
+            "status_code",
+            "code",
         ] {
             assert!(!Redactor::is_secret(name), "{name}");
         }
@@ -1201,8 +1208,9 @@ mod tests {
             assert!(!line.contains("change-me"), "{line}");
             assert!(!line.contains("7, 7"), "{line}");
             assert!(!line.contains("BwcHBwcH"), "{line}");
-            // The password, the master key and four catalog keys.
-            assert_eq!(line.matches(MASK).count(), 6, "{line}");
+            // The password, the master key, the sign-up code and four
+            // catalog keys.
+            assert_eq!(line.matches(MASK).count(), 7, "{line}");
             assert!(line.contains("localhost"), "{line}");
         }
     }

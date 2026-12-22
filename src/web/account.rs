@@ -1,0 +1,862 @@
+//! The pages of an account: sign-up, sign-in and password reset (ACC-001,
+//! ACC-002), and the account part of the settings (ACC-002, ACC-006,
+//! ACC-007).
+//!
+//! The rules are in [`accounts`]. A form is sent with POST, and what it
+//! holds goes nowhere but there: a refused form comes back with the address
+//! filled in, never with a password or a code.
+
+use askama::Template;
+use axum::{
+    Form, Router,
+    extract::{Query, State},
+    http::{HeaderValue, StatusCode, header},
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::{get, post},
+};
+use chrono::Utc;
+use sea_orm::PaginatorTrait;
+use serde::Deserialize;
+
+use super::session::{self, CurrentUser};
+use crate::{
+    AppState,
+    accounts::{self, Refusal, SignedIn},
+    db::entity::{agent, credential, user},
+};
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/sign-up", get(sign_up_page).post(sign_up))
+        .route("/sign-in", get(sign_in_page).post(sign_in))
+        .route("/sign-out", post(sign_out))
+        .route("/reset-password", get(reset_page).post(reset))
+        .route("/settings", get(settings_page))
+        .route("/settings/password", post(change_password))
+        .route("/settings/recovery-code", post(renew_recovery_code))
+        .route("/settings/administrator", post(claim_administrator))
+        .route("/settings/delete-account", post(delete_account))
+}
+
+#[derive(Template)]
+#[template(path = "sign_up.html")]
+struct SignUpPage<'a> {
+    account: Option<&'a str>,
+    error: Option<String>,
+    email: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "sign_in.html")]
+struct SignInPage<'a> {
+    account: Option<&'a str>,
+    error: Option<String>,
+    email: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "reset_password.html")]
+struct ResetPage<'a> {
+    account: Option<&'a str>,
+    error: Option<String>,
+    email: &'a str,
+}
+
+/// Shows a recovery code, once.
+#[derive(Template)]
+#[template(path = "recovery_code.html")]
+struct RecoveryCodePage<'a> {
+    account: Option<&'a str>,
+    /// What just happened.
+    occasion: &'a str,
+    code: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "settings.html")]
+struct SettingsPage<'a> {
+    account: Option<&'a str>,
+    notice: Option<&'static str>,
+    error: Option<String>,
+    email: &'a str,
+    administrator: bool,
+    /// The address is an Administrator's and the account has not taken the
+    /// role yet.
+    may_claim: bool,
+    // What deleting the account stops and destroys.
+    agents: u64,
+    credentials: u64,
+    deleted_accounts_days: u32,
+}
+
+#[derive(Template)]
+#[template(path = "message.html")]
+struct MessagePage<'a> {
+    account: Option<&'a str>,
+    title: &'a str,
+    message: &'a str,
+}
+
+// The forms. None can be printed: each holds a secret.
+
+#[derive(Deserialize)]
+struct SignUpForm {
+    email: String,
+    password: String,
+    #[serde(default)]
+    sign_up_code: String,
+}
+
+#[derive(Deserialize)]
+struct SignInForm {
+    email: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct ResetForm {
+    email: String,
+    recovery_code: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordForm {
+    current_password: String,
+    new_password: String,
+}
+
+/// A form that is confirmed with the account's password.
+#[derive(Deserialize)]
+struct PasswordForm {
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct ClaimForm {
+    sign_up_code: String,
+}
+
+/// What a settings form that was carried out leaves in the address of the
+/// page it returns to.
+#[derive(Deserialize)]
+struct Done {
+    done: Option<String>,
+}
+
+/// A page of an account. No cache keeps it.
+fn page(status: StatusCode, template: &impl Template) -> Response {
+    match template.render() {
+        Ok(html) => (status, [(header::CACHE_CONTROL, "no-store")], Html(html)).into_response(),
+        Err(error) => {
+            tracing::error!(%error, "rendering a page");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// What to tell the user about an action that was not carried out. An error
+/// that is not the user's to mend is logged and answered as it is.
+fn refused(error: accounts::Error) -> Result<(StatusCode, String), Response> {
+    match error {
+        accounts::Error::Refused(refusal) => {
+            let status = match refusal {
+                Refusal::Locked(_) => StatusCode::TOO_MANY_REQUESTS,
+                _ => StatusCode::UNPROCESSABLE_ENTITY,
+            };
+            Ok((status, refusal.to_string()))
+        }
+        error => {
+            tracing::error!(%error, "an account action failed");
+            Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+    }
+}
+
+/// `response`, which also gives the browser the session that was opened.
+fn with_session(state: &AppState, signed_in: &SignedIn, response: Response) -> Response {
+    let cookie = session::cookie(signed_in.token.expose(), accounts::session_lifetime(state));
+    with_cookie(cookie, response)
+}
+
+fn with_cookie(cookie: HeaderValue, mut response: Response) -> Response {
+    response.headers_mut().insert(header::SET_COOKIE, cookie);
+    response
+}
+
+fn recovery_code_page(email: &str, occasion: &str, code: &str) -> Response {
+    let page_of_code = RecoveryCodePage {
+        account: Some(email),
+        occasion,
+        code,
+    };
+    page(StatusCode::OK, &page_of_code)
+}
+
+async fn sign_up_page() -> Response {
+    let form = SignUpPage {
+        account: None,
+        error: None,
+        email: "",
+    };
+    page(StatusCode::OK, &form)
+}
+
+async fn sign_up(State(state): State<AppState>, Form(form): Form<SignUpForm>) -> Response {
+    let registered = accounts::register(
+        &state,
+        &form.email,
+        &form.password,
+        &form.sign_up_code,
+        Utc::now(),
+    )
+    .await;
+    match registered.map_err(refused) {
+        Ok((signed_in, recovery_code)) => {
+            let shown = recovery_code_page(
+                &signed_in.user.email,
+                "Your account is ready, and you are signed in.",
+                recovery_code.expose(),
+            );
+            with_session(&state, &signed_in, shown)
+        }
+        Err(Ok((status, error))) => {
+            let form = SignUpPage {
+                account: None,
+                error: Some(error),
+                email: &form.email,
+            };
+            page(status, &form)
+        }
+        Err(Err(response)) => response,
+    }
+}
+
+async fn sign_in_page() -> Response {
+    let form = SignInPage {
+        account: None,
+        error: None,
+        email: "",
+    };
+    page(StatusCode::OK, &form)
+}
+
+async fn sign_in(State(state): State<AppState>, Form(form): Form<SignInForm>) -> Response {
+    let signed_in = accounts::sign_in(&state, &form.email, &form.password, Utc::now()).await;
+    match signed_in.map_err(refused) {
+        Ok(signed_in) => with_session(&state, &signed_in, Redirect::to("/").into_response()),
+        Err(Ok((status, error))) => {
+            let form = SignInPage {
+                account: None,
+                error: Some(error),
+                email: &form.email,
+            };
+            page(status, &form)
+        }
+        Err(Err(response)) => response,
+    }
+}
+
+/// Without a session there is nothing to end, and the answer is the same.
+async fn sign_out(State(state): State<AppState>, current: Option<CurrentUser>) -> Response {
+    if let Some(current) = current {
+        let ended = accounts::sign_out(&state, &current.user, current.token(), Utc::now()).await;
+        if let Err(error) = ended {
+            tracing::error!(%error, "signing out");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }
+    with_cookie(session::no_cookie(), Redirect::to("/").into_response())
+}
+
+async fn reset_page() -> Response {
+    let form = ResetPage {
+        account: None,
+        error: None,
+        email: "",
+    };
+    page(StatusCode::OK, &form)
+}
+
+async fn reset(State(state): State<AppState>, Form(form): Form<ResetForm>) -> Response {
+    let recovered = accounts::recover(
+        &state,
+        &form.email,
+        &form.recovery_code,
+        &form.password,
+        Utc::now(),
+    )
+    .await;
+    match recovered.map_err(refused) {
+        Ok((signed_in, recovery_code)) => {
+            let shown = recovery_code_page(
+                &signed_in.user.email,
+                "Your password is changed, and you are signed in. Every other sign-in has ended. \
+                 The recovery code you just used no longer works: this is your new one.",
+                recovery_code.expose(),
+            );
+            with_session(&state, &signed_in, shown)
+        }
+        Err(Ok((status, error))) => {
+            let form = ResetPage {
+                account: None,
+                error: Some(error),
+                email: &form.email,
+            };
+            page(status, &form)
+        }
+        Err(Err(response)) => response,
+    }
+}
+
+/// The settings of `current`, after an action that was carried out
+/// (`notice`), one that was not (`error`), or neither.
+async fn settings(
+    state: &AppState,
+    current: &CurrentUser,
+    status: StatusCode,
+    notice: Option<&'static str>,
+    error: Option<String>,
+) -> Response {
+    let agents = current.find::<agent::Entity>().count(&state.db);
+    let credentials = current.find::<credential::Entity>().count(&state.db);
+    let (agents, credentials) = match tokio::try_join!(agents, credentials) {
+        Ok(counts) => counts,
+        Err(error) => {
+            tracing::error!(%error, "counting what an account owns");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let user = &current.user;
+    let settings = SettingsPage {
+        account: Some(&user.email),
+        notice,
+        error,
+        email: &user.email,
+        administrator: user.role == user::Role::Administrator,
+        may_claim: accounts::may_claim_administrator(state, user),
+        agents,
+        credentials,
+        deleted_accounts_days: state.settings.retention.deleted_accounts_days.get(),
+    };
+    page(status, &settings)
+}
+
+/// The settings again, after an action on them. One that was carried out
+/// leads back to the page with `done`, so that reloading it repeats nothing.
+async fn settings_after(
+    state: &AppState,
+    current: &CurrentUser,
+    done: &'static str,
+    outcome: Result<(), accounts::Error>,
+) -> Response {
+    match outcome.map_err(refused) {
+        Ok(()) => Redirect::to(&format!("/settings?done={done}")).into_response(),
+        Err(Ok((status, error))) => settings(state, current, status, None, Some(error)).await,
+        Err(Err(response)) => response,
+    }
+}
+
+async fn settings_page(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Query(done): Query<Done>,
+) -> Response {
+    // Only what is known is shown: nothing of the address reaches the page.
+    let notice = match done.done.as_deref() {
+        Some("password") => Some("Your password is changed. Every other sign-in has ended."),
+        Some("administrator") => Some("This account is now an Administrator."),
+        _ => None,
+    };
+    settings(&state, &current, StatusCode::OK, notice, None).await
+}
+
+async fn change_password(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Form(form): Form<ChangePasswordForm>,
+) -> Response {
+    let changed = accounts::change_password(
+        &state,
+        &current.user,
+        current.token(),
+        &form.current_password,
+        &form.new_password,
+        Utc::now(),
+    )
+    .await;
+    settings_after(&state, &current, "password", changed).await
+}
+
+async fn renew_recovery_code(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Form(form): Form<PasswordForm>,
+) -> Response {
+    let renewed =
+        accounts::renew_recovery_code(&state, &current.user, &form.password, Utc::now()).await;
+    match renewed.map_err(refused) {
+        Ok(recovery_code) => recovery_code_page(
+            &current.user.email,
+            "This is your new recovery code. The one before it no longer works.",
+            recovery_code.expose(),
+        ),
+        Err(Ok((status, error))) => settings(&state, &current, status, None, Some(error)).await,
+        Err(Err(response)) => response,
+    }
+}
+
+async fn claim_administrator(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Form(form): Form<ClaimForm>,
+) -> Response {
+    let claimed =
+        accounts::claim_administrator(&state, &current.user, &form.sign_up_code, Utc::now()).await;
+    settings_after(&state, &current, "administrator", claimed).await
+}
+
+async fn delete_account(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Form(form): Form<PasswordForm>,
+) -> Response {
+    let deleted = accounts::delete(&state, &current.user, &form.password, Utc::now()).await;
+    match deleted.map_err(refused) {
+        Ok(()) => {
+            let days = state.settings.retention.deleted_accounts_days;
+            let message = format!(
+                "Your agents are stopped, and your stored credentials, your email address and \
+                 your password are gone. What is left of your records is removed within {days} \
+                 days."
+            );
+            let gone = MessagePage {
+                account: None,
+                title: "Your account is deleted",
+                message: &message,
+            };
+            with_cookie(session::no_cookie(), page(StatusCode::OK, &gone))
+        }
+        Err(Ok((status, error))) => settings(&state, &current, status, None, Some(error)).await,
+        Err(Err(response)) => response,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::http::HeaderMap;
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    use super::*;
+    use crate::{
+        config::{LogFormat, LogLevel, Settings},
+        db::testing,
+        logging, testutil,
+    };
+
+    // These tests need the database of `config.toml`:
+    // `cargo test -- --ignored`
+
+    const PASSWORD: &str = "correct horse battery";
+    const OTHER_PASSWORD: &str = "staple battery horse";
+    const WRONG_PASSWORD: &str = "wrong horse battery";
+
+    /// A service on an empty database, with the settings of the template.
+    async fn service() -> AppState {
+        AppState {
+            db: testing::migrated_schema(testing::SCHEMA).await,
+            ..testutil::state()
+        }
+    }
+
+    async fn get(
+        state: &AppState,
+        path: &str,
+        token: Option<&str>,
+    ) -> (StatusCode, HeaderMap, String) {
+        testutil::send(state.clone(), testutil::page(path, token)).await
+    }
+
+    async fn post(
+        state: &AppState,
+        path: &str,
+        token: Option<&str>,
+        fields: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, String) {
+        testutil::send(state.clone(), testutil::form(path, token, fields)).await
+    }
+
+    /// Signs up at the page and returns the session token and the recovery
+    /// code.
+    async fn signed_up(state: &AppState, email: &str) -> (String, String) {
+        let fields = [("email", email), ("password", PASSWORD)];
+        let (status, headers, body) = post(state, "/sign-up", None, &fields).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        (
+            testutil::session_token(&headers).unwrap(),
+            shown_code(&body),
+        )
+    }
+
+    /// The recovery code that a page shows.
+    fn shown_code(page: &str) -> String {
+        let (_, rest) = page.split_once("<code>").expect("a page with a code");
+        let (code, _) = rest.split_once("</code>").unwrap();
+        assert_eq!(code.len(), 39, "{code}");
+        code.to_owned()
+    }
+
+    async fn user_id(state: &AppState, email: &str) -> i64 {
+        let user = user::Entity::find()
+            .filter(user::Column::Email.eq(email))
+            .one(&state.db)
+            .await
+            .unwrap();
+        user.expect("the account exists").id
+    }
+
+    /// ACC-001, ACC-002: register, sign in and sign out, at the pages.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_visitor_signs_up_signs_in_and_signs_out() {
+        let _turn = testing::TURN.lock().await;
+        let state = service().await;
+        let email = "ada@example.com";
+
+        // Sign-up signs in, and shows the recovery code.
+        let fields = [("email", " Ada@Example.com"), ("password", PASSWORD)];
+        let (status, headers, body) = post(&state, "/sign-up", None, &fields).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let token = testutil::session_token(&headers).unwrap();
+        let cookie = headers[header::SET_COOKIE].to_str().unwrap();
+        assert!(
+            cookie.ends_with("; Max-Age=2592000; Path=/; Secure; HttpOnly; SameSite=Lax"),
+            "{cookie}"
+        );
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        shown_code(&body);
+        assert!(body.contains("It is shown this once."), "{body}");
+        assert!(!body.contains(PASSWORD), "{body}");
+
+        // Every page knows the user now.
+        let (status, _, body) = get(&state, "/", Some(&token)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains("<span class=\"who\">ada@example.com</span>"),
+            "{body}"
+        );
+        assert!(body.contains("action=\"/sign-out\""), "{body}");
+        assert!(!body.contains("/sign-up"), "{body}");
+        let (status, headers, body) = get(&state, "/settings", Some(&token)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert!(body.contains("<dd>ada@example.com</dd>"), "{body}");
+        assert!(body.contains("<dd>User</dd>"), "{body}");
+        assert!(body.contains("Your agents are stopped: 0 now."), "{body}");
+        assert!(body.contains("removed within 30 days"), "{body}");
+        assert!(!body.contains("Administrator"), "{body}");
+
+        // A form that is refused comes back with the address, and with no
+        // secret.
+        let fields = [("email", email), ("password", OTHER_PASSWORD)];
+        let (status, headers, body) = post(&state, "/sign-up", None, &fields).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            body.contains("This address cannot be registered."),
+            "{body}"
+        );
+        assert!(body.contains("value=\"ada@example.com\""), "{body}");
+        assert!(!body.contains(OTHER_PASSWORD), "{body}");
+        assert!(!headers.contains_key(header::SET_COOKIE));
+        let fields = [("email", "bob@example.com"), ("password", "hunter2")];
+        let (status, _, body) = post(&state, "/sign-up", None, &fields).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            body.contains("A password has 12 to 128 characters."),
+            "{body}"
+        );
+        assert!(!body.contains("hunter2"), "{body}");
+
+        // Signed out, the token opens nothing.
+        let (status, headers, _) = post(&state, "/sign-out", Some(&token), &[]).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers[header::LOCATION], "/");
+        assert_eq!(testutil::session_token(&headers), None);
+        let (status, headers, _) = get(&state, "/settings", Some(&token)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers[header::LOCATION], "/sign-in");
+        let (_, _, body) = get(&state, "/", Some(&token)).await;
+        assert!(!body.contains(email), "{body}");
+
+        // Sign-in. What is typed into the form is shown as text (SEC-005).
+        let fields = [("email", email), ("password", WRONG_PASSWORD)];
+        let (status, headers, body) = post(&state, "/sign-in", None, &fields).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            body.contains("The email address or the password is wrong."),
+            "{body}"
+        );
+        assert!(!headers.contains_key(header::SET_COOKIE));
+        let markup = "\"><script>alert(1)</script>";
+        let fields = [("email", markup), ("password", PASSWORD)];
+        let (status, _, body) = post(&state, "/sign-in", None, &fields).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!body.contains("<script>"), "{body}");
+
+        let fields = [("email", email), ("password", PASSWORD)];
+        let (status, headers, _) = post(&state, "/sign-in", None, &fields).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers[header::LOCATION], "/");
+        let again = testutil::session_token(&headers).unwrap();
+        assert_ne!(again, token);
+        let (status, _, _) = get(&state, "/settings", Some(&again)).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // SEC-004: after five failures in a row the account is locked, and
+        // says for how long.
+        let fields = [("email", email), ("password", WRONG_PASSWORD)];
+        for _ in 0..4 {
+            let (status, _, _) = post(&state, "/sign-in", None, &fields).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let (status, _, body) = post(&state, "/sign-in", None, &fields).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            body.contains("Too many failed attempts. Try again in 15 minutes."),
+            "{body}"
+        );
+        let fields = [("email", email), ("password", PASSWORD)];
+        let (status, headers, _) = post(&state, "/sign-in", None, &fields).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(!headers.contains_key(header::SET_COOKIE));
+    }
+
+    /// ACC-002: reset a forgotten password, at the page.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_forgotten_password_is_reset_with_the_recovery_code() {
+        let _turn = testing::TURN.lock().await;
+        let state = service().await;
+        let email = "ada@example.com";
+        let (token, code) = signed_up(&state, email).await;
+
+        let wrong = [
+            ("email", email),
+            ("recovery_code", "0000-0000"),
+            ("password", OTHER_PASSWORD),
+        ];
+        let (status, headers, body) = post(&state, "/reset-password", None, &wrong).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            body.contains("The email address or the recovery code is wrong."),
+            "{body}"
+        );
+        assert!(body.contains("value=\"ada@example.com\""), "{body}");
+        assert!(!body.contains("0000-0000"), "{body}");
+        assert!(!headers.contains_key(header::SET_COOKIE));
+
+        let right = [
+            ("email", email),
+            ("recovery_code", code.as_str()),
+            ("password", OTHER_PASSWORD),
+        ];
+        let (status, headers, body) = post(&state, "/reset-password", None, &right).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_ne!(shown_code(&body), code);
+        assert!(!body.contains(OTHER_PASSWORD), "{body}");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+
+        // The session from before has ended, and a new one is open.
+        let (status, _, _) = get(&state, "/settings", Some(&token)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let new_token = testutil::session_token(&headers).unwrap();
+        let (status, _, _) = get(&state, "/settings", Some(&new_token)).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // The code is used up, and the new password is the password.
+        let (status, _, _) = post(&state, "/reset-password", None, &right).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let fields = [("email", email), ("password", PASSWORD)];
+        let (status, _, _) = post(&state, "/sign-in", None, &fields).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let fields = [("email", email), ("password", OTHER_PASSWORD)];
+        let (status, _, _) = post(&state, "/sign-in", None, &fields).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+    }
+
+    /// ACC-002, ACC-006, ACC-007: the account part of the settings.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_settings_change_and_delete_the_account() {
+        let _turn = testing::TURN.lock().await;
+        let state = service().await;
+        let email = "late@example.com";
+        let (token, code) = signed_up(&state, email).await;
+        let token = Some(token.as_str());
+
+        // The password.
+        let wrong = [
+            ("current_password", WRONG_PASSWORD),
+            ("new_password", OTHER_PASSWORD),
+        ];
+        let (status, _, body) = post(&state, "/settings/password", token, &wrong).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            body.contains("<p class=\"error\" role=\"alert\">The password is wrong.</p>"),
+            "{body}"
+        );
+        assert!(body.contains("<dd>late@example.com</dd>"), "{body}");
+        let right = [
+            ("current_password", PASSWORD),
+            ("new_password", OTHER_PASSWORD),
+        ];
+        let (status, headers, _) = post(&state, "/settings/password", token, &right).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers[header::LOCATION], "/settings?done=password");
+        let (status, _, body) = get(&state, "/settings?done=password", token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Your password is changed."), "{body}");
+        // The page says only what it knows.
+        let (_, _, body) = get(&state, "/settings?done=%3Cb%3Ehunter2%3C%2Fb%3E", token).await;
+        assert!(!body.contains("hunter2"), "{body}");
+        assert!(!body.contains("role=\"status\""), "{body}");
+
+        // A new recovery code.
+        let password = [("password", OTHER_PASSWORD)];
+        let (status, headers, body) =
+            post(&state, "/settings/recovery-code", token, &password).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_ne!(shown_code(&body), code);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        let (status, _, body) = post(
+            &state,
+            "/settings/recovery-code",
+            token,
+            &[("password", PASSWORD)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!body.contains("<code>"), "{body}");
+
+        // The Administrator role is offered to a listed address only, and
+        // taken with the sign-up code.
+        let (_, _, body) = get(&state, "/settings", token).await;
+        assert!(!body.contains("/settings/administrator"), "{body}");
+        let claim = [("sign_up_code", testutil::SIGN_UP_CODE)];
+        let (status, _, _) = post(&state, "/settings/administrator", token, &claim).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let listed = testutil::config_text().replace(
+            "emails = [\"admin@example.com\"]",
+            "emails = [\"admin@example.com\", \"late@example.com\"]",
+        );
+        let state = AppState {
+            settings: Arc::new(Settings::parse(&listed).unwrap()),
+            ..state
+        };
+        let (_, _, body) = get(&state, "/settings", token).await;
+        assert!(
+            body.contains("action=\"/settings/administrator\""),
+            "{body}"
+        );
+        assert!(body.contains("<dd>User</dd>"), "{body}");
+        let wrong = [("sign_up_code", "wrong-code-wrong-code")];
+        let (status, _, body) = post(&state, "/settings/administrator", token, &wrong).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(body.contains("The code is wrong"), "{body}");
+        let (status, headers, _) = post(&state, "/settings/administrator", token, &claim).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers[header::LOCATION], "/settings?done=administrator");
+        let (_, _, body) = get(&state, "/settings?done=administrator", token).await;
+        assert!(body.contains("<dd>Administrator</dd>"), "{body}");
+        assert!(
+            body.contains("This account is now an Administrator."),
+            "{body}"
+        );
+        assert!(
+            !body.contains("action=\"/settings/administrator\""),
+            "{body}"
+        );
+
+        // Deletion takes the password, and leaves nothing to sign in to.
+        let id = user_id(&state, email).await;
+        let wrong = [("password", WRONG_PASSWORD)];
+        let (status, _, _) = post(&state, "/settings/delete-account", token, &wrong).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let (status, headers, body) =
+            post(&state, "/settings/delete-account", token, &password).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("Your account is deleted"), "{body}");
+        assert!(body.contains("removed within 30 days"), "{body}");
+        assert_eq!(testutil::session_token(&headers), None);
+        assert!(headers.contains_key(header::SET_COOKIE));
+
+        let (status, _, _) = get(&state, "/settings", token).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let fields = [("email", email), ("password", OTHER_PASSWORD)];
+        let (status, _, _) = post(&state, "/sign-in", None, &fields).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let gone = user::Entity::find_by_id(id).one(&state.db).await.unwrap();
+        let gone = gone.unwrap();
+        assert_eq!(gone.email, format!("deleted-{id}"));
+        assert!(gone.deleted_at.is_some());
+    }
+
+    /// LOG-003: the entries of a signed-in user's request carry the user.
+    /// LOG-004: none carries the session token.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_entries_of_a_request_carry_its_user() {
+        let _turn = testing::TURN.lock().await;
+        let state = service().await;
+        let email = "ada@example.com";
+        let (token, _) = signed_up(&state, email).await;
+        let id = user_id(&state, email).await;
+
+        let mut settings = testutil::settings().logging;
+        settings.level = LogLevel(tracing::Level::DEBUG);
+        let (subscriber, lines) = logging::testing::capture(&settings, LogFormat::Json, &[]);
+        // The test runs on one thread, so this covers the whole request.
+        let _logging = tracing::subscriber::set_default(subscriber);
+        // Make the places that log known, then have them asked again: see
+        // `entries_of_a_request_carry_its_correlation_identifier`.
+        get(&state, "/settings", Some(&token)).await;
+        tracing::callsite::rebuild_interest_cache();
+        let before = lines.all().len();
+
+        get(&state, "/settings", Some(&token)).await;
+        get(&state, "/settings", None).await;
+        post(&state, "/sign-out", Some(&token), &[]).await;
+
+        let entries = lines.json().split_off(before);
+        let served: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry["message"] == "request served")
+            .collect();
+        assert_eq!(served.len(), 3, "{entries:?}");
+        assert_eq!(served[0]["user"], id);
+        assert_eq!(served[0]["status"], 200);
+        assert_eq!(served[0]["path"], "/settings");
+        // Nobody is signed in.
+        assert!(served[1].get("user").is_none(), "{}", served[1]);
+        assert_eq!(served[1]["status"], 303);
+        assert_eq!(served[2]["user"], id);
+
+        // What happens to an account is logged with the account.
+        let event = entries
+            .iter()
+            .find(|entry| entry["message"] == "account event")
+            .expect("signing out is logged");
+        assert_eq!(event["level"], "INFO");
+        assert_eq!(event["action"], "sign_out");
+        assert_eq!(event["user"], id);
+        assert_eq!(event["correlation_id"], served[2]["correlation_id"]);
+
+        for line in lines.all() {
+            assert!(!line.contains(&token), "{line}");
+            assert!(!line.contains(email), "{line}");
+        }
+    }
+}

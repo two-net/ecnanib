@@ -284,6 +284,7 @@ mod tests {
                 "provider_models",
                 "provider_outputs",
                 "role_assignments",
+                "sessions",
                 "snapshots",
                 "trades",
                 "users",

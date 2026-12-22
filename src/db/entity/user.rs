@@ -20,6 +20,17 @@ pub struct Model {
     pub terms_accepted_at: Option<DateTimeUtc>,
     /// When the user acknowledged the risk disclosure (LEG-002).
     pub risk_acknowledged_at: Option<DateTimeUtc>,
+    /// The SHA-256 of the recovery code, which resets a forgotten password
+    /// (ACC-002). Null for an account that has none.
+    pub recovery_code_hash: Option<Vec<u8>>,
+    /// Failed attempts in a row at the password or the recovery code
+    /// (SEC-004).
+    pub failed_attempts: i32,
+    /// Until when the account accepts no attempt (SEC-004).
+    pub locked_until: Option<DateTimeUtc>,
+    /// When the user deleted the account (ACC-007). The retention job removes
+    /// the row, and what it owns, once its period has passed.
+    pub deleted_at: Option<DateTimeUtc>,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
 }

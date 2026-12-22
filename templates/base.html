@@ -8,6 +8,19 @@
   <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
+  <header class="top">
+    <a class="brand" href="/">Ecnanib</a>
+    <nav aria-label="Account">
+{% if let Some(address) = account %}
+      <span class="who">{{ address }}</span>
+      <a href="/settings">Settings</a>
+      <form method="post" action="/sign-out"><button type="submit" class="plain">Sign out</button></form>
+{% else %}
+      <a href="/sign-in">Sign in</a>
+      <a href="/sign-up">Sign up</a>
+{% endif %}
+    </nav>
+  </header>
   <main>
 {% block content %}{% endblock %}
   </main>

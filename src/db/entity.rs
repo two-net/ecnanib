@@ -35,23 +35,114 @@ pub mod prompt_version;
 pub mod provider_model;
 pub mod provider_output;
 pub mod role_assignment;
+pub mod session;
 pub mod snapshot;
 pub mod trade;
 pub mod user;
+
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Select};
+
+/// A table whose rows belong to a user (DB-007).
+///
+/// What a request reads or changes in such a table, it finds through
+/// [`Owned::OWNER`], so that it reaches the rows of its own user and no
+/// others (ACC-004, SEC-003).
+pub trait Owned: EntityTrait {
+    /// The column that holds the owner's identifier.
+    const OWNER: Self::Column;
+
+    /// The rows that the user `id` owns.
+    fn owned_by(id: i64) -> Select<Self> {
+        Self::find().filter(Self::OWNER.eq(id))
+    }
+}
+
+macro_rules! owned {
+    ($($entity:ident),* $(,)?) => {
+        $(impl Owned for $entity::Entity {
+            const OWNER: Self::Column = $entity::Column::UserId;
+        })*
+
+        /// The tables that implement [`Owned`].
+        #[cfg(test)]
+        fn owned_tables() -> Vec<&'static str> {
+            use sea_orm::EntityName;
+            vec![$($entity::Entity.table_name()),*]
+        }
+    };
+}
+
+owned!(
+    agent,
+    ai_call,
+    ai_call_summary,
+    ai_call_token,
+    credential,
+    decision,
+    experience_score,
+    lesson,
+    notification,
+    order,
+    order_fill,
+    provider_output,
+    role_assignment,
+    session,
+    snapshot,
+    trade,
+);
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
     use chrono::{DateTime, Utc};
-    use sea_orm::{DbBackend, EntityTrait, PaginatorTrait, Schema};
+    use sea_orm::{
+        DbBackend, EntityTrait, PaginatorTrait, Schema, sea_query::TableCreateStatement,
+    };
 
     use super::*;
     use crate::db::testing::{self, lines};
 
-    /// The tables that the foreign keys of `entity` refer to.
-    fn refers_to<E: EntityTrait>(entity: E) -> Vec<String> {
-        let table = Schema::new(DbBackend::Postgres).create_table_from_entity(entity);
+    /// The table of every entity, as the entities define it.
+    fn defined_tables() -> Vec<TableCreateStatement> {
+        let schema = Schema::new(DbBackend::Postgres);
+        macro_rules! tables {
+            ($($entity:ident),*) => {
+                vec![$(schema.create_table_from_entity($entity::Entity)),*]
+            };
+        }
+        tables!(
+            user,
+            session,
+            credential,
+            provider_model,
+            model_price,
+            prompt_version,
+            agent,
+            role_assignment,
+            decision,
+            snapshot,
+            provider_output,
+            ai_call,
+            ai_call_token,
+            ai_call_summary,
+            trade,
+            order,
+            order_fill,
+            experience_score,
+            lesson,
+            notification,
+            audit_event
+        )
+    }
+
+    fn name_of(table: &TableCreateStatement) -> String {
+        let name = table.get_table_name().expect("a table has a name");
+        name.sea_orm_table().to_string()
+    }
+
+    /// The tables that the foreign keys of `table` refer to.
+    fn references(table: &TableCreateStatement) -> Vec<String> {
         let keys = table.get_foreign_key_create_stmts().iter();
         keys.map(|key| {
             let to = key.get_foreign_key().get_ref_table();
@@ -62,6 +153,11 @@ mod tests {
         .collect()
     }
 
+    /// The tables that the foreign keys of `entity` refer to.
+    fn refers_to<E: EntityTrait>(entity: E) -> Vec<String> {
+        references(&Schema::new(DbBackend::Postgres).create_table_from_entity(entity))
+    }
+
     /// SVC-003: the service is organized around individual accounts only. A
     /// user refers to no other table, so nothing stands above an account.
     #[test]
@@ -70,6 +166,73 @@ mod tests {
         assert_eq!(refers_to(user::Entity), none);
         // The check does see a key where there is one.
         assert_eq!(refers_to(agent::Entity), ["users"]);
+    }
+
+    /// ACC-005: nothing is shared between users. A row has at most one user,
+    /// so no table can give one user a part in what another owns.
+    #[test]
+    fn no_table_relates_one_user_to_another() {
+        let tables = defined_tables();
+        assert_eq!(tables.len(), 21);
+        for table in &tables {
+            let users = references(table).iter().filter(|to| *to == "users").count();
+            assert!(users <= 1, "{} refers to {users} users", name_of(table));
+        }
+    }
+
+    /// ACC-005 and ACC-008: the data model holds nothing that stands above an
+    /// account, and nothing to charge for.
+    ///
+    /// A team is not looked for by name: the product's own team is the four
+    /// providers of an agent (TEAM-002). A team of users would relate one
+    /// user to another, which the test above rules out.
+    #[test]
+    fn the_data_model_has_no_tenant_and_no_billing() {
+        const ABSENT: [&str; 10] = [
+            // ACC-005
+            "tenant",
+            "organization",
+            "organisation",
+            "workspace",
+            // ACC-008
+            "payment",
+            "plan",
+            "subscription",
+            "trial",
+            "billing",
+            "invoice",
+        ];
+        for table in defined_tables() {
+            let table_name = name_of(&table);
+            let columns = table
+                .get_columns()
+                .iter()
+                .map(|column| column.get_column_name());
+            for name in columns.chain([table_name.clone()]) {
+                for word in name.split('_') {
+                    let word = word.trim_end_matches('s');
+                    assert!(
+                        !ABSENT.contains(&word),
+                        "`{name}` of `{table_name}` names a {word}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// ACC-004: every table with an owner is read through its owner.
+    #[test]
+    fn every_owned_table_has_an_owner_column() {
+        let owned = owned_tables();
+        assert_eq!(owned.len(), 16);
+        for table in defined_tables() {
+            let has_owner = table
+                .get_columns()
+                .iter()
+                .any(|column| column.get_column_name() == "user_id");
+            let name = name_of(&table);
+            assert_eq!(has_owner, owned.contains(&name.as_str()), "{name}");
+        }
     }
 
     // The tests below need the database of `config.toml`:
@@ -131,6 +294,7 @@ mod tests {
         Schema::new(DbBackend::Postgres)
             .builder()
             .register(user::Entity)
+            .register(session::Entity)
             .register(credential::Entity)
             .register(provider_model::Entity)
             .register(model_price::Entity)
@@ -192,6 +356,7 @@ mod tests {
         }
         assert_stored!(
             user,
+            session,
             credential,
             provider_model,
             model_price,
@@ -348,7 +513,7 @@ mod tests {
              WHERE table_schema = current_schema() AND column_name = 'user_id'",
         )
         .await;
-        assert_eq!(owned.len(), 15, "{owned:?}");
+        assert_eq!(owned.len(), 16, "{owned:?}");
         for table in owned {
             let owners = lines(
                 &db,
