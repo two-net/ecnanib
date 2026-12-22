@@ -16,7 +16,9 @@
 //! providers the user holds no key for (TEAM-005). The page of an agent shows
 //! how strong each model has proved in its role and the team that this
 //! recommends (TEAM-006), which the user applies there (TEAM-007). Both warn
-//! where one provider holds more than one role (TEAM-008).
+//! where one provider holds more than one role (TEAM-008). The page of an
+//! agent also lists its latest decisions, each with why the agent acted or
+//! held (DEC-014).
 
 use std::collections::{HashMap, HashSet};
 
@@ -32,7 +34,7 @@ use chrono::Utc;
 use sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, prelude::Decimal};
 use serde::Deserialize;
 
-use super::{minute, page, session::CurrentUser};
+use super::{decisions::Line, minute, page, session::CurrentUser};
 use crate::{
     AppState,
     agents::{
@@ -47,6 +49,7 @@ use crate::{
         credential::Service,
         provider_model,
     },
+    decisions,
     exchange::MarketType,
     provider::{ProviderId, Role},
     scheduler::Timeframe,
@@ -54,6 +57,9 @@ use crate::{
 
 /// How many events of its history the page of an agent shows.
 const HISTORY: u64 = 50;
+
+/// How many of its latest decisions the page of an agent shows.
+const LATEST_DECISIONS: u64 = 10;
 
 pub fn routes() -> Router<AppState> {
     let mut routes = Router::new()
@@ -185,6 +191,8 @@ struct AgentPage<'a> {
     /// Whether its mode can change as it is now.
     mode_changeable: bool,
     can_archive: bool,
+    /// The latest decisions (DEC-014).
+    decisions: Vec<Line>,
     history: Vec<Told>,
 }
 
@@ -514,6 +522,7 @@ async fn agent_view(
         .iter()
         .filter_map(told)
         .collect();
+    let decided = decisions::timeline(db, agent.id, None, LATEST_DECISIONS).await?;
     let view = AgentPage {
         account: Some(&current.user.email),
         notice,
@@ -541,6 +550,7 @@ async fn agent_view(
         holds_position,
         mode_changeable: !archived && changeable.market,
         can_archive: !archived && agent.state.is_at_rest() && !holds_position,
+        decisions: decided.iter().map(Line::of).collect(),
         history,
     };
     Ok(page(status, &view))

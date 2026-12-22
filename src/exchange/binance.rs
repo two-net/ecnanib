@@ -4,11 +4,17 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::{StatusCode, header::HeaderValue};
-use serde::Deserialize;
+use sea_orm::prelude::Decimal;
+use serde::{Deserialize, de::DeserializeOwned};
 use sha2::Sha256;
 
-use super::{ApiKeys, Exchange, ExchangeError, KeyPermissions, MarketType};
+use super::{
+    ApiKeys, Candle, Exchange, ExchangeError, Funding, Interval, KeyPermissions, MarketType,
+};
 use crate::config::{BinanceSettings, Secret};
+
+/// The most candles that one request returns on both markets.
+const MOST_CANDLES: u32 = 1000;
 
 /// The header that carries the API key of a signed request.
 const API_KEY_HEADER: &str = "X-MBX-APIKEY";
@@ -31,6 +37,75 @@ impl Binance {
             http,
         }
     }
+
+    /// Public market data: the request carries no key (EXC-002).
+    async fn public<T: DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<T, ExchangeError> {
+        let response = request.send().await.map_err(transport_error)?;
+        let status = response.status();
+        if status.is_success() {
+            return response.json().await.map_err(transport_error);
+        }
+        let body = response.text().await.unwrap_or_default();
+        match serde_json::from_str::<ApiError>(&body).map(|error| error.code) {
+            // -1121: the market has no such symbol.
+            Ok(-1121) => Err(ExchangeError::InvalidResponse(
+                "the exchange lists no such pair on this market".to_owned(),
+            )),
+            _ => Err(status_error(status)),
+        }
+    }
+}
+
+/// How Binance writes the length of a candle.
+fn interval_name(interval: Interval) -> &'static str {
+    match interval {
+        Interval::M15 => "15m",
+        Interval::H1 => "1h",
+        Interval::H4 => "4h",
+        Interval::D1 => "1d",
+        Interval::W1 => "1w",
+    }
+}
+
+/// A number as Binance writes one: decimal text. Nothing is rounded.
+fn number(text: &str) -> Result<Decimal, ExchangeError> {
+    Decimal::from_str_exact(text)
+        .map_err(|_| ExchangeError::InvalidResponse("a number is not a decimal".to_owned()))
+}
+
+/// A candle and the last millisecond it covers, from a row of the candle
+/// list: open time, open, high, low, close, volume, close time, and more
+/// that the service does not read.
+fn candle(row: &[serde_json::Value]) -> Option<(Candle, i64)> {
+    let time = |at: usize| row.get(at)?.as_i64();
+    let price = |at: usize| Decimal::from_str_exact(row.get(at)?.as_str()?).ok();
+    let candle = Candle {
+        open_time: DateTime::from_timestamp_millis(time(0)?)?,
+        open: price(1)?,
+        high: price(2)?,
+        low: price(3)?,
+        close: price(4)?,
+        volume: price(5)?,
+    };
+    Some((candle, time(6)?))
+}
+
+#[derive(Deserialize)]
+struct Ticker {
+    price: String,
+}
+
+/// What `/fapi/v1/premiumIndex` tells of a perpetual contract, as far as
+/// the service asks.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PremiumIndex {
+    mark_price: String,
+    last_funding_rate: String,
+    next_funding_time: i64,
 }
 
 #[derive(Deserialize)]
@@ -71,6 +146,68 @@ impl Exchange for Binance {
         let body: ServerTime = response.json().await.map_err(transport_error)?;
         DateTime::from_timestamp_millis(body.server_time)
             .ok_or_else(|| ExchangeError::InvalidResponse("server time out of range".into()))
+    }
+
+    async fn candles(
+        &self,
+        market: MarketType,
+        pair: &str,
+        interval: Interval,
+        count: u32,
+        until: DateTime<Utc>,
+    ) -> Result<Vec<Candle>, ExchangeError> {
+        let url = match market {
+            MarketType::Spot => format!("{}/api/v3/klines", self.spot_url),
+            MarketType::Futures => format!("{}/fapi/v1/klines", self.futures_url),
+        };
+        let count = count.min(MOST_CANDLES - 1);
+        let until = until.timestamp_millis();
+        // The candles that opened before `until`. The newest of them may
+        // still be open, so one more is asked for and that one is dropped.
+        let query = [
+            ("symbol", pair.to_owned()),
+            ("interval", interval_name(interval).to_owned()),
+            ("endTime", (until - 1).to_string()),
+            ("limit", (count + 1).to_string()),
+        ];
+        let rows: Vec<Vec<serde_json::Value>> =
+            self.public(self.http.get(url).query(&query)).await?;
+        let mut candles = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let (candle, last_millisecond) = candle(row).ok_or_else(|| {
+                ExchangeError::InvalidResponse("a candle is not as documented".to_owned())
+            })?;
+            if last_millisecond < until {
+                candles.push(candle);
+            }
+        }
+        candles.sort_by_key(|candle| candle.open_time);
+        let surplus = candles.len().saturating_sub(count as usize);
+        candles.drain(..surplus);
+        Ok(candles)
+    }
+
+    async fn price(&self, market: MarketType, pair: &str) -> Result<Decimal, ExchangeError> {
+        let url = match market {
+            MarketType::Spot => format!("{}/api/v3/ticker/price", self.spot_url),
+            MarketType::Futures => format!("{}/fapi/v2/ticker/price", self.futures_url),
+        };
+        let request = self.http.get(url).query(&[("symbol", pair)]);
+        let ticker: Ticker = self.public(request).await?;
+        number(&ticker.price)
+    }
+
+    async fn funding(&self, pair: &str) -> Result<Funding, ExchangeError> {
+        let url = format!("{}/fapi/v1/premiumIndex", self.futures_url);
+        let request = self.http.get(url).query(&[("symbol", pair)]);
+        let index: PremiumIndex = self.public(request).await?;
+        Ok(Funding {
+            mark_price: number(&index.mark_price)?,
+            rate: number(&index.last_funding_rate)?,
+            next_at: DateTime::from_timestamp_millis(index.next_funding_time).ok_or_else(|| {
+                ExchangeError::InvalidResponse("funding time out of range".into())
+            })?,
+        })
     }
 
     async fn key_permissions(&self, keys: &ApiKeys) -> Result<KeyPermissions, ExchangeError> {
@@ -249,12 +386,16 @@ mod tests {
         })
     }
 
-    fn binance(base_url: &str) -> Binance {
-        let settings = BinanceSettings {
+    fn settings(base_url: &str) -> BinanceSettings {
+        BinanceSettings {
             spot_url: base_url.to_owned(),
             futures_url: base_url.to_owned(),
-        };
-        Binance::new(&settings, testutil::http_client())
+            fees: testutil::settings().exchange.binance.fees,
+        }
+    }
+
+    fn binance(base_url: &str) -> Binance {
+        Binance::new(&settings(base_url), testutil::http_client())
     }
 
     #[tokio::test]
@@ -302,10 +443,7 @@ mod tests {
     async fn gives_up_after_the_configured_timeout() {
         let silent = get(std::future::pending::<()>);
         let base_url = testutil::serve(Router::new().route("/api/v3/time", silent)).await;
-        let settings = BinanceSettings {
-            spot_url: base_url.clone(),
-            futures_url: base_url,
-        };
+        let settings = settings(&base_url);
         let limits = HttpSettings {
             timeout: Duration::from_millis(50),
             connect_timeout: Duration::from_secs(5),
@@ -456,6 +594,223 @@ mod tests {
         assert_eq!(
             format!("{:?}", keys(API_KEY, API_SECRET)),
             "ApiKeys { key: Secret(***), secret: Secret(***) }"
+        );
+    }
+
+    /// A row of Binance's candle list. `open` is in minutes of 2026-12-22,
+    /// and the candle is `minutes` long.
+    fn row(open: i64, minutes: i64, close: &str) -> serde_json::Value {
+        let open_time = 1_797_897_600_000 + open * 60_000;
+        json!([
+            open_time,
+            "88000.10",
+            "88500.00",
+            "87900.50",
+            close,
+            "12.34500",
+            open_time + minutes * 60_000 - 1,
+            "1086000.12",
+            4321,
+            "6.1",
+            "540000.5",
+            "0"
+        ])
+    }
+
+    fn at(minutes: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp_millis(1_797_897_600_000 + minutes * 60_000).unwrap()
+    }
+
+    /// DEC-002, EXC-002: candles are read with no key, oldest first, and a
+    /// candle that is still open is not among them.
+    #[tokio::test]
+    async fn reads_the_closed_candles_of_each_market() {
+        type Asked = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+        let asked = Asked::default();
+        let klines = |path: &'static str, asked: Asked| {
+            get(
+                move |headers: HeaderMap, RawQuery(query): RawQuery| async move {
+                    assert!(headers.get("x-mbx-apikey").is_none());
+                    let query = query.unwrap_or_default();
+                    asked.lock().unwrap().push((path.to_owned(), query.clone()));
+                    // The 15m candles of 12:00 to 12:45, and the 1h candles of
+                    // 11:00 and 12:00, as they are at 12:45.
+                    if query.contains("interval=15m") {
+                        Json(json!([
+                            row(720, 15, "88100.00"),
+                            row(735, 15, "88200.00"),
+                            row(750, 15, "88300.00")
+                        ]))
+                    } else {
+                        Json(json!([row(660, 60, "88050.00"), row(720, 60, "88300.00")]))
+                    }
+                },
+            )
+        };
+        let router = Router::new()
+            .route("/api/v3/klines", klines("spot", asked.clone()))
+            .route("/fapi/v1/klines", klines("futures", asked.clone()));
+        let exchange = binance(&testutil::serve(router).await);
+
+        let candles = exchange
+            .candles(MarketType::Spot, "BTCUSDT", Interval::M15, 2, at(765))
+            .await
+            .unwrap();
+        // Three closed candles were listed, and two were asked for.
+        let closes: Vec<String> = candles.iter().map(|c| c.close.to_string()).collect();
+        assert_eq!(closes, ["88200.00", "88300.00"]);
+        assert_eq!(candles[1].open_time, at(750));
+        assert_eq!(candles[1].open.to_string(), "88000.10");
+        assert_eq!(candles[1].high.to_string(), "88500.00");
+        assert_eq!(candles[1].low.to_string(), "87900.50");
+        assert_eq!(candles[1].volume.to_string(), "12.34500");
+
+        // The 1h candle of 12:00 is open until 13:00.
+        let context = exchange
+            .candles(MarketType::Futures, "BTCUSDT", Interval::H1, 48, at(765))
+            .await
+            .unwrap();
+        assert_eq!(context.len(), 1);
+        assert_eq!(context[0].open_time, at(660));
+        // At 13:00 it has closed.
+        let context = exchange
+            .candles(MarketType::Futures, "BTCUSDT", Interval::H1, 48, at(780))
+            .await
+            .unwrap();
+        assert_eq!(context.len(), 2);
+
+        let asked = asked.lock().unwrap().clone();
+        let end = at(765).timestamp_millis() - 1;
+        assert_eq!(
+            asked[0],
+            (
+                "spot".to_owned(),
+                format!("symbol=BTCUSDT&interval=15m&endTime={end}&limit=3")
+            )
+        );
+        assert_eq!(
+            asked[1],
+            (
+                "futures".to_owned(),
+                format!("symbol=BTCUSDT&interval=1h&endTime={end}&limit=49")
+            )
+        );
+        for (interval, name) in [
+            (Interval::H4, "4h"),
+            (Interval::D1, "1d"),
+            (Interval::W1, "1w"),
+        ] {
+            assert_eq!(interval_name(interval), name);
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_the_price_of_each_market() {
+        let router = Router::new()
+            .route(
+                "/api/v3/ticker/price",
+                get(|RawQuery(query): RawQuery| async move {
+                    assert_eq!(query.as_deref(), Some("symbol=ETHUSDT"));
+                    Json(json!({ "symbol": "ETHUSDT", "price": "4321.09000000" }))
+                }),
+            )
+            .route(
+                "/fapi/v2/ticker/price",
+                get(|| async {
+                    Json(json!({
+                        "symbol": "ETHUSDT", "price": "4322.15", "time": 1_797_870_000_000_i64
+                    }))
+                }),
+            );
+        let exchange = binance(&testutil::serve(router).await);
+
+        let spot = exchange.price(MarketType::Spot, "ETHUSDT").await.unwrap();
+        let futures = exchange.price(MarketType::Futures, "ETHUSDT").await;
+        assert_eq!(spot.to_string(), "4321.09000000");
+        assert_eq!(futures.unwrap().to_string(), "4322.15");
+    }
+
+    #[tokio::test]
+    async fn reads_the_mark_price_and_the_funding() {
+        let router = Router::new().route(
+            "/fapi/v1/premiumIndex",
+            get(|RawQuery(query): RawQuery| async move {
+                assert_eq!(query.as_deref(), Some("symbol=BTCUSDT"));
+                Json(json!({
+                    "symbol": "BTCUSDT",
+                    "markPrice": "88123.45678901",
+                    "indexPrice": "88120.00000000",
+                    "estimatedSettlePrice": "88119.5",
+                    "lastFundingRate": "0.00010000",
+                    "interestRate": "0.00010000",
+                    "nextFundingTime": 1_797_897_600_000_i64,
+                    "time": 1_797_870_000_000_i64
+                }))
+            }),
+        );
+        let exchange = binance(&testutil::serve(router).await);
+
+        let funding = exchange.funding("BTCUSDT").await.unwrap();
+        assert_eq!(funding.mark_price.to_string(), "88123.45678901");
+        assert_eq!(funding.rate.to_string(), "0.00010000");
+        assert_eq!(funding.next_at, at(0));
+    }
+
+    /// Market data that is not as documented is refused, not guessed at.
+    #[tokio::test]
+    async fn rejects_market_data_that_is_not_as_documented() {
+        let unknown = || async {
+            let body = json!({ "code": -1121, "msg": "Invalid symbol." });
+            (StatusCode::BAD_REQUEST, Json(body))
+        };
+        let router = Router::new()
+            .route("/api/v3/klines", get(unknown))
+            .route(
+                "/fapi/v1/klines",
+                get(|| async { Json(json!([[1_797_897_600_000_i64, "88000.10", "oops"]])) }),
+            )
+            .route(
+                "/api/v3/ticker/price",
+                get(|| async { Json(json!({ "symbol": "BTCUSDT", "price": "1e5" })) }),
+            )
+            .route(
+                "/fapi/v2/ticker/price",
+                get(|| async { StatusCode::TOO_MANY_REQUESTS }),
+            )
+            .route(
+                "/fapi/v1/premiumIndex",
+                get(|| async { Json(json!({ "markPrice": "88000.1", "lastFundingRate": "" })) }),
+            );
+        let exchange = binance(&testutil::serve(router).await);
+
+        let candles = exchange
+            .candles(MarketType::Spot, "NOSUCHPAIR", Interval::M15, 2, at(765))
+            .await;
+        let Err(ExchangeError::InvalidResponse(reason)) = candles else {
+            panic!("{candles:?}");
+        };
+        assert!(reason.contains("no such pair"), "{reason}");
+        let candles = exchange
+            .candles(MarketType::Futures, "BTCUSDT", Interval::M15, 2, at(765))
+            .await;
+        assert!(
+            matches!(candles, Err(ExchangeError::InvalidResponse(_))),
+            "{candles:?}"
+        );
+        let price = exchange.price(MarketType::Spot, "BTCUSDT").await;
+        assert!(
+            matches!(price, Err(ExchangeError::InvalidResponse(_))),
+            "{price:?}"
+        );
+        let price = exchange.price(MarketType::Futures, "BTCUSDT").await;
+        assert!(
+            matches!(price, Err(ExchangeError::RateLimited)),
+            "{price:?}"
+        );
+        let funding = exchange.funding("BTCUSDT").await;
+        assert!(
+            matches!(funding, Err(ExchangeError::InvalidResponse(_))),
+            "{funding:?}"
         );
     }
 

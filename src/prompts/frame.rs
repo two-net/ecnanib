@@ -104,8 +104,8 @@ impl fmt::Display for Context {
 /// (PRM-002). The values are proposals (TBC).
 ///
 /// The snapshot of a cycle holds the candles that this says it holds
-/// (DEC-002): issue #12 reads `context`, `candles` and `context_candles`
-/// here.
+/// (DEC-002): `decisions::snapshot` reads `context`, `candles` and
+/// `context_candles` here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Horizon {
     /// How long a position is expected to be held.

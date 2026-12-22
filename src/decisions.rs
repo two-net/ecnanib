@@ -1,0 +1,3203 @@
+//! The decision cycle (DEC-001 to DEC-014): how an agent decides.
+//!
+//! The rules, which `web::decisions` puts on a page. Nothing here knows
+//! about a request.
+//!
+//! - **Once a candle.** At every candle close, [`run_due`] starts one cycle
+//!   for each running agent of that timeframe (DEC-001). Agents on the same
+//!   market and pair share one read of the market data (PRF-003).
+//! - **Never two at once.** A cycle that finds the one before it still
+//!   running is recorded as skipped (DEC-012).
+//! - **Snapshot first.** The cycle assembles the [`snapshot`] and stores it
+//!   before it asks anyone (DEC-002). Every number in it is computed here
+//!   (DEC-003).
+//! - **Four roles, in order.** The Market Analyst and the Sentiment & News
+//!   Analyst are asked together, then the Strategist with both analyses,
+//!   then the Risk Reviewer with everything before it (DEC-006). All four
+//!   are asked in every cycle, also when the Strategist proposes to hold, so
+//!   that each stance is recorded (DXP-001).
+//! - **Checked answers.** An answer is valid by the format of its prompt, or
+//!   the role is asked once more and told what was wrong (DEC-004). A call
+//!   that fails is made again as often as the configuration file says. A
+//!   role that still gives no answer fails the cycle, and the roles after it
+//!   are not asked (DEC-011).
+//! - **Three gates.** An order is planned only when the Strategist proposes
+//!   it, the Risk Reviewer approves it and the Risk Guard passes it
+//!   (DEC-009). [`settle`] decides, and nothing a provider says can decide
+//!   otherwise. Whatever goes wrong, the cycle holds: a failed call, a
+//!   missed deadline (DEC-010), a stop of the service (REL-003).
+//! - **All recorded.** The snapshot, each prompt as it was sent, each
+//!   answer, each call with its tokens and its cost at the prices of that
+//!   moment, the final decision and the Risk Guard's result make the
+//!   decision record (DEC-013, COST-001, COST-002).
+//!
+//! **How a cycle ends**, as `final_decision.reason` says it:
+//!
+//! | Status | Action | Reason |
+//! |---|---|---|
+//! | completed | hold | `proposed_hold`: the Strategist proposed to hold |
+//! | completed | hold | `does_not_apply`: to open while a position is open, or to close or adjust without one |
+//! | completed | hold | `rejected`: the Risk Reviewer rejected the proposal |
+//! | completed | hold | `levels`: a stop-loss or take-profit on the wrong side |
+//! | completed | hold | `risk_guard`: the Risk Guard did not pass the plan |
+//! | completed | as proposed | `approved`: all three gates passed |
+//! | failed | hold | `call_failed`: a role gave no usable answer |
+//! | failed | hold | `cannot_decide`: a role without a usable model, prompt or key |
+//! | failed | hold | `no_snapshot`: the exchange could not be read |
+//! | failed | hold | `deadline`, `shutdown`, `restart`, `internal` |
+//! | skipped | none | `previous_running` |
+//!
+//! No order is sent here. Issue #13 writes the Risk Guard, which passes
+//! nothing until then, and issue #14 turns an approved plan into orders.
+//!
+//! A cycle is given the time it starts at, so that a test decides it. What
+//! passes after that is measured.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::Duration,
+};
+
+use chrono::{DateTime, TimeDelta, Utc};
+use sea_orm::{
+    ActiveEnum, ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    prelude::{Decimal, Expr},
+};
+use serde_json::{Map, Value, json};
+use tokio::{task::JoinSet, time::Instant};
+use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
+
+use crate::{
+    AppState, agents, catalog,
+    credentials::{self, Plain},
+    db::entity::{
+        Owned, agent, ai_call, ai_call_token,
+        credential::{self, Service, ValidationState},
+        decision::{self, Action, Status},
+        experience_score, order, prompt_version, provider_model, provider_output,
+        snapshot as snapshot_row,
+        trade::{self, Direction},
+    },
+    exchange::MarketType,
+    logging,
+    prompts::{
+        self,
+        output::{self, Answer, name},
+    },
+    provider::{ProviderError, Question, Reply, Role},
+    risk::{self, Plan, Verdict},
+    scheduler::Timeframe,
+};
+
+pub mod indicators;
+pub mod sizing;
+pub mod snapshot;
+
+use sizing::{Levels, WrongLevels};
+use snapshot::{Holdings, MarketData};
+
+/// How long a call that failed is left alone before it is made again. A
+/// call that timed out has waited already, and is made again at once.
+const RETRY_PAUSE: Duration = Duration::from_secs(1);
+
+/// How long after its deadline a cycle may still be writing its record. One
+/// that is recorded as running after that is not running.
+const OVERDUE: TimeDelta = TimeDelta::seconds(60);
+
+/// How many decisions a page of the timeline holds.
+pub const PAGE: u64 = 50;
+
+/// Why a cycle ended as it did: `final_decision.reason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    ProposedHold,
+    DoesNotApply,
+    Rejected,
+    Levels,
+    RiskGuard,
+    Approved,
+    CallFailed,
+    CannotDecide,
+    NoSnapshot,
+    Deadline,
+    Shutdown,
+    Restart,
+    Internal,
+    PreviousRunning,
+}
+
+impl Reason {
+    pub const ALL: [Self; 14] = [
+        Self::ProposedHold,
+        Self::DoesNotApply,
+        Self::Rejected,
+        Self::Levels,
+        Self::RiskGuard,
+        Self::Approved,
+        Self::CallFailed,
+        Self::CannotDecide,
+        Self::NoSnapshot,
+        Self::Deadline,
+        Self::Shutdown,
+        Self::Restart,
+        Self::Internal,
+        Self::PreviousRunning,
+    ];
+
+    /// The reason as a decision record writes it.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::ProposedHold => "proposed_hold",
+            Self::DoesNotApply => "does_not_apply",
+            Self::Rejected => "rejected",
+            Self::Levels => "levels",
+            Self::RiskGuard => "risk_guard",
+            Self::Approved => "approved",
+            Self::CallFailed => "call_failed",
+            Self::CannotDecide => "cannot_decide",
+            Self::NoSnapshot => "no_snapshot",
+            Self::Deadline => "deadline",
+            Self::Shutdown => "shutdown",
+            Self::Restart => "restart",
+            Self::Internal => "internal",
+            Self::PreviousRunning => "previous_running",
+        }
+    }
+
+    /// The reason that `slug` names, if it names one.
+    pub fn named(slug: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|reason| reason.slug() == slug)
+    }
+}
+
+/// How a call to a role failed for good (DEC-011).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallFailure {
+    /// The answer was not in the format, twice (DEC-004).
+    InvalidOutput,
+    TimedOut,
+    RateLimited,
+    Unavailable,
+    /// The provider refused the user's key (KEY-009).
+    KeyRejected,
+}
+
+impl CallFailure {
+    const ALL: [Self; 5] = [
+        Self::InvalidOutput,
+        Self::TimedOut,
+        Self::RateLimited,
+        Self::Unavailable,
+        Self::KeyRejected,
+    ];
+
+    fn slug(self) -> &'static str {
+        match self {
+            Self::InvalidOutput => "invalid_output",
+            Self::TimedOut => "timed_out",
+            Self::RateLimited => "rate_limited",
+            Self::Unavailable => "unavailable",
+            Self::KeyRejected => "key_rejected",
+        }
+    }
+
+    /// For the user.
+    fn sentence(self) -> &'static str {
+        match self {
+            Self::InvalidOutput => "its answer was not in the format that its prompt demands",
+            Self::TimedOut => "its provider did not answer in time",
+            Self::RateLimited => "its provider limits how often it is asked, and refused",
+            Self::Unavailable => "its provider could not be reached, or failed",
+            Self::KeyRejected => "its provider rejected the stored key",
+        }
+    }
+}
+
+/// Why a proposal cannot be carried out as it stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unfit {
+    /// To open while a position is open: an agent has one at most.
+    PositionOpen,
+    /// To close or adjust what is not there.
+    NoPosition,
+    /// The levels of a position that is opened, against its entry.
+    Entry(WrongLevels),
+    /// The levels of protective orders, against the current price.
+    Protection(WrongLevels),
+}
+
+impl Unfit {
+    const ALL: [Self; 8] = [
+        Self::PositionOpen,
+        Self::NoPosition,
+        Self::Entry(WrongLevels::NotAPrice),
+        Self::Entry(WrongLevels::StopLoss),
+        Self::Entry(WrongLevels::TakeProfit),
+        Self::Protection(WrongLevels::NotAPrice),
+        Self::Protection(WrongLevels::StopLoss),
+        Self::Protection(WrongLevels::TakeProfit),
+    ];
+
+    fn reason(self) -> Reason {
+        match self {
+            Self::PositionOpen | Self::NoPosition => Reason::DoesNotApply,
+            Self::Entry(_) | Self::Protection(_) => Reason::Levels,
+        }
+    }
+
+    fn slug(self) -> &'static str {
+        match self {
+            Self::PositionOpen => "position_open",
+            Self::NoPosition => "no_position",
+            Self::Entry(WrongLevels::NotAPrice) => "entry_price",
+            Self::Entry(WrongLevels::StopLoss) => "entry_stop_loss",
+            Self::Entry(WrongLevels::TakeProfit) => "entry_take_profit",
+            Self::Protection(WrongLevels::NotAPrice) => "protection_price",
+            Self::Protection(WrongLevels::StopLoss) => "protection_stop_loss",
+            Self::Protection(WrongLevels::TakeProfit) => "protection_take_profit",
+        }
+    }
+
+    /// For the user, and for the Risk Reviewer.
+    fn sentence(self) -> &'static str {
+        match self {
+            Self::PositionOpen => "the agent holds a position already, and it holds one at most",
+            Self::NoPosition => "the agent holds no position",
+            Self::Entry(WrongLevels::NotAPrice) | Self::Protection(WrongLevels::NotAPrice) => {
+                "a price in it is not above 0"
+            }
+            Self::Entry(WrongLevels::StopLoss) => {
+                "its stop-loss is not on the losing side of its entry price"
+            }
+            Self::Entry(WrongLevels::TakeProfit) => {
+                "its take-profit is not on the winning side of its entry price"
+            }
+            Self::Protection(WrongLevels::StopLoss) => {
+                "its stop-loss is not on the losing side of the current price"
+            }
+            Self::Protection(WrongLevels::TakeProfit) => {
+                "its take-profit is not on the winning side of the current price"
+            }
+        }
+    }
+}
+
+/// An action as a sentence names it.
+fn in_words(action: Action) -> &'static str {
+    match action {
+        Action::OpenLong => "open a long position",
+        Action::OpenShort => "open a short position",
+        Action::Close => "close the position",
+        Action::Adjust => "adjust the protective orders",
+        Action::Hold => "hold",
+    }
+}
+
+fn action_named(slug: &str) -> Option<Action> {
+    Action::try_from_value(&slug.to_owned()).ok()
+}
+
+/// How a cycle ended: what the decision record says of it (DEC-013).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ending {
+    pub status: Status,
+    /// The final decision. None for a cycle that was skipped: it decided
+    /// nothing.
+    pub action: Option<Action>,
+    pub reason: Reason,
+    /// More of the reason, in the service's own words and identifiers.
+    /// Never a provider's text.
+    detail: Map<String, Value>,
+    /// What the system computed of the proposal, where it got that far.
+    pub plan: Option<Plan>,
+    /// The Risk Guard's result, where the plan reached it (RSK-002).
+    pub risk_guard: Option<Verdict>,
+}
+
+impl Ending {
+    fn new(status: Status, action: Option<Action>, reason: Reason) -> Self {
+        Self {
+            status,
+            action,
+            reason,
+            detail: Map::new(),
+            plan: None,
+            risk_guard: None,
+        }
+    }
+
+    /// The cycle ran to its end and holds.
+    fn hold(reason: Reason) -> Self {
+        Self::new(Status::Completed, Some(Action::Hold), reason)
+    }
+
+    /// The cycle did not run to its end. It holds: nothing is opened
+    /// (DEC-010, DEC-011).
+    fn failed(reason: Reason) -> Self {
+        Self::new(Status::Failed, Some(Action::Hold), reason)
+    }
+
+    /// DEC-012.
+    fn skipped(running: i64) -> Self {
+        Self::new(Status::Skipped, None, Reason::PreviousRunning).with("running_decision", running)
+    }
+
+    fn with(mut self, name: &str, value: impl Into<Value>) -> Self {
+        self.detail.insert(name.to_owned(), value.into());
+        self
+    }
+
+    /// The final decision in full, as the record holds it.
+    pub fn to_json(&self) -> Value {
+        let mut decision = self.detail.clone();
+        let action = self.action.map(|action| action.to_value());
+        decision.insert("action".to_owned(), json!(action));
+        decision.insert("reason".to_owned(), json!(self.reason.slug()));
+        if let Some(plan) = &self.plan {
+            decision.insert("plan".to_owned(), plan.to_json());
+        }
+        Value::Object(decision)
+    }
+}
+
+/// Why the agent acted or held, in a sentence for its user (DEC-014).
+/// `final_decision` is what [`Ending::to_json`] stored.
+pub fn why(final_decision: &Value) -> String {
+    let word = |name: &str| final_decision.get(name).and_then(Value::as_str);
+    let proposed = word("proposed")
+        .and_then(action_named)
+        .map_or("act", in_words);
+    let role = word("role")
+        .and_then(Role::named)
+        .map_or_else(|| "A role".to_owned(), |role| format!("The {role}"));
+    let unfit = || {
+        let problem = word("problem")?;
+        Unfit::ALL.into_iter().find(|unfit| unfit.slug() == problem)
+    };
+    let Some(reason) = word("reason").and_then(Reason::named) else {
+        return "The record does not say why.".to_owned();
+    };
+    match reason {
+        Reason::ProposedHold => "The Strategist proposed to hold.".to_owned(),
+        Reason::DoesNotApply | Reason::Levels => {
+            let problem = unfit().map_or("it cannot be carried out", Unfit::sentence);
+            format!("The Strategist proposed to {proposed}, and that was not used: {problem}.")
+        }
+        Reason::Rejected => {
+            format!("The Strategist proposed to {proposed}, and the Risk Reviewer rejected it.")
+        }
+        Reason::RiskGuard => format!(
+            "The Strategist proposed to {proposed} and the Risk Reviewer approved it, but the \
+             Risk Guard did not pass it."
+        ),
+        Reason::Approved => format!(
+            "The Strategist proposed to {proposed}, the Risk Reviewer approved it and the Risk \
+             Guard passed it."
+        ),
+        Reason::CallFailed => {
+            let failure = word("failure")
+                .and_then(|slug| {
+                    CallFailure::ALL
+                        .into_iter()
+                        .find(|kind| kind.slug() == slug)
+                })
+                .map_or("its call failed", CallFailure::sentence);
+            format!("{role} gave no answer to decide with: {failure}. Nothing was opened.")
+        }
+        Reason::CannotDecide => {
+            let missing = match word("missing") {
+                Some("model") => "no model that can be used",
+                Some("prompt") => "no prompt",
+                Some("key") => "no valid key for its provider",
+                _ => "not all it needs",
+            };
+            format!("{role} has {missing}, so the agent could not decide.")
+        }
+        Reason::NoSnapshot => {
+            "The market data could not be read from the exchange, so there was nothing to decide \
+             on."
+            .to_owned()
+        }
+        Reason::Deadline => {
+            "The cycle did not finish before its deadline, so the agent held.".to_owned()
+        }
+        Reason::Shutdown => "The service was stopped while the cycle ran.".to_owned(),
+        Reason::Restart => {
+            "The service stopped while the cycle ran. The cycle was ended when the service \
+             started again."
+                .to_owned()
+        }
+        Reason::Internal => "The service failed while the cycle ran.".to_owned(),
+        Reason::PreviousRunning => {
+            "The cycle before this one was still running, so this one was skipped.".to_owned()
+        }
+    }
+}
+
+/// The time within the cycles of one candle close: the time they were
+/// started at, and what has passed since.
+#[derive(Debug, Clone, Copy)]
+struct Clock {
+    at: DateTime<Utc>,
+    since: Instant,
+}
+
+impl Clock {
+    fn starting(at: DateTime<Utc>) -> Self {
+        Self {
+            at,
+            since: Instant::now(),
+        }
+    }
+
+    fn now(&self) -> DateTime<Utc> {
+        let passed = TimeDelta::from_std(self.since.elapsed()).unwrap_or(TimeDelta::MAX);
+        self.at
+            .checked_add_signed(passed)
+            .unwrap_or(DateTime::<Utc>::MAX_UTC)
+    }
+}
+
+/// What ends a cycle from outside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Halt {
+    /// DEC-010.
+    Deadline,
+    /// REL-003.
+    Shutdown,
+}
+
+impl Halt {
+    fn ending(self) -> Ending {
+        Ending::failed(match self {
+            Self::Deadline => Reason::Deadline,
+            Self::Shutdown => Reason::Shutdown,
+        })
+    }
+}
+
+/// What every wait of a cycle is held to.
+#[derive(Debug, Clone)]
+struct Limits {
+    clock: Clock,
+    deadline: DateTime<Utc>,
+    shutdown: CancellationToken,
+}
+
+impl Limits {
+    fn time_left(&self) -> Duration {
+        let left = self.deadline - self.clock.now();
+        left.to_std().unwrap_or(Duration::ZERO)
+    }
+
+    /// What ends the cycle now, if anything does.
+    fn halted(&self) -> Option<Halt> {
+        if self.shutdown.is_cancelled() {
+            Some(Halt::Shutdown)
+        } else if self.time_left().is_zero() {
+            Some(Halt::Deadline)
+        } else {
+            None
+        }
+    }
+
+    /// Waits for `work`, for no longer than `limit`, the deadline and the
+    /// service allow. `Ok(None)`: `limit` was reached first. Work that would
+    /// start after the deadline, or during a stop, is not started.
+    async fn bound<T>(
+        &self,
+        limit: Duration,
+        work: impl Future<Output = T>,
+    ) -> Result<Option<T>, Halt> {
+        if let Some(halt) = self.halted() {
+            return Err(halt);
+        }
+        let left = self.time_left();
+        tokio::select! {
+            biased;
+            () = self.shutdown.cancelled() => Err(Halt::Shutdown),
+            done = tokio::time::timeout(limit.min(left), work) => match done {
+                Ok(done) => Ok(Some(done)),
+                Err(_) if limit < left => Ok(None),
+                Err(_) => Err(Halt::Deadline),
+            },
+        }
+    }
+}
+
+/// Starts one decision cycle for every running agent of `timeframe`, whose
+/// candle closed at `close`, and returns when all of them have ended
+/// (DEC-001).
+///
+/// `now` is the time this is called at. `shutdown` ends the cycles that
+/// still run: they are recorded as held (REL-003).
+///
+/// One agent's failure holds up no other.
+pub async fn run_due(
+    state: &AppState,
+    timeframe: Timeframe,
+    close: DateTime<Utc>,
+    now: DateTime<Utc>,
+    shutdown: &CancellationToken,
+) {
+    let clock = Clock::starting(now);
+    let due = agent::Entity::find()
+        .filter(agent::Column::State.eq(agent::State::Running))
+        .filter(agent::Column::Timeframe.eq(timeframe))
+        .filter(agent::Column::ArchivedAt.is_null())
+        .order_by_asc(agent::Column::Id)
+        .all(&state.db)
+        .await;
+    let due = match due {
+        Ok(due) => due,
+        Err(error) => {
+            tracing::error!(%error, %timeframe, "reading the agents that decide");
+            return;
+        }
+    };
+    // Agents on one market and pair read the same market data: once.
+    let mut together: BTreeMap<(&'static str, String), Vec<agent::Model>> = BTreeMap::new();
+    for agent in due {
+        let shared = (agent.market_type.slug(), agent.pair.clone());
+        together.entry(shared).or_default().push(agent);
+    }
+    let mut pairs = JoinSet::new();
+    for agents in together.into_values() {
+        let limits = Limits {
+            clock,
+            deadline: close + state.settings.decision.deadline_seconds.get(timeframe),
+            shutdown: shutdown.clone(),
+        };
+        pairs.spawn(decide_together(state.clone(), agents, close, limits));
+    }
+    while let Some(ended) = pairs.join_next().await {
+        if let Err(error) = ended {
+            tracing::error!(%error, %timeframe, "the cycles of a pair ended without a result");
+        }
+    }
+}
+
+/// Runs the cycles of `agents`, which are on one market, pair and
+/// timeframe.
+async fn decide_together(
+    state: AppState,
+    agents: Vec<agent::Model>,
+    close: DateTime<Utc>,
+    limits: Limits,
+) {
+    let Some(first) = agents.first() else {
+        return;
+    };
+    let (market, pair, timeframe) = (first.market_type, first.pair.clone(), first.timeframe);
+    let mut begun = Vec::new();
+    for agent in agents {
+        match begin(&state, &agent, close, limits.clock.now()).await {
+            Ok(Some(decision)) => begun.push((agent, decision)),
+            Ok(None) => {}
+            Err(error) => {
+                let (user, agent) = (agent.user_id, agent.id);
+                tracing::error!(user, agent, %error, "a decision cycle could not start");
+            }
+        }
+    }
+    if begun.is_empty() {
+        return;
+    }
+
+    let exchange = state.exchange.as_ref();
+    let pauses = &snapshot::FRESH_PAUSES;
+    let read = MarketData::read(exchange, market, &pair, timeframe, close, pauses);
+    let read = match limits.bound(Duration::MAX, read).await {
+        Ok(Some(Ok(data))) => Ok(data),
+        Ok(Some(Err(error))) => {
+            // LOG-005.
+            tracing::warn!(market = market.slug(), pair, %error, "market data could not be read");
+            Err(Ending::failed(Reason::NoSnapshot))
+        }
+        Ok(None) | Err(Halt::Deadline) => Err(Halt::Deadline.ending()),
+        Err(Halt::Shutdown) => Err(Halt::Shutdown.ending()),
+    };
+    let read = Arc::new(read);
+
+    let mut cycles = JoinSet::new();
+    let mut running = HashMap::new();
+    for (agent, decision) in begun {
+        let span = tracing::info_span!(
+            "cycle",
+            user = agent.user_id,
+            agent = agent.id,
+            cycle = decision.id,
+            correlation_id = %logging::correlation_id(),
+        );
+        let cycle = Arc::new(Cycle {
+            state: state.clone(),
+            agent,
+            decision,
+            limits: limits.clone(),
+        });
+        let run = cycle.clone().run(read.clone()).instrument(span.clone());
+        running.insert(cycles.spawn(run).id(), (cycle, span));
+    }
+    while let Some(ended) = cycles.join_next_with_id().await {
+        let Err(error) = ended else {
+            continue;
+        };
+        // The cycle did not end by itself. Its record must not stay as
+        // running, or it would stand in the way of every cycle after it.
+        if let Some((cycle, span)) = running.get(&error.id()) {
+            let ended = async {
+                tracing::error!(%error, "the decision cycle broke off");
+                cycle.finish(Ending::failed(Reason::Internal)).await;
+            };
+            ended.instrument(span.clone()).await;
+        }
+    }
+}
+
+/// Stores the decision that a cycle of `agent` for the candle that closed at
+/// `close` works on, and returns it. None if no cycle starts: one of the
+/// agent is still running, and this one is recorded as skipped (DEC-012).
+async fn begin(
+    state: &AppState,
+    agent: &agent::Model,
+    close: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<Option<decision::Model>, DbErr> {
+    let transaction = state.db.begin().await?;
+    let of_agent = || decision::Entity::find().filter(decision::Column::AgentId.eq(agent.id));
+    let decided = of_agent()
+        .filter(decision::Column::CandleCloseAt.eq(close))
+        .one(&transaction)
+        .await?;
+    if decided.is_some() {
+        // An agent has one cycle for each candle (DEC-001).
+        let (user, agent) = (agent.user_id, agent.id);
+        tracing::warn!(user, agent, %close, "the agent has a decision for this candle already");
+        return Ok(None);
+    }
+    let running = of_agent()
+        .filter(decision::Column::Status.eq(Status::Running))
+        .order_by_desc(decision::Column::Id)
+        .one(&transaction)
+        .await?;
+    let stored = |ending: Option<&Ending>| decision::ActiveModel {
+        user_id: Set(agent.user_id),
+        agent_id: Set(agent.id),
+        mode: Set(agent.mode),
+        candle_close_at: Set(close),
+        status: Set(ending.map_or(Status::Running, |ending| ending.status)),
+        action: Set(ending.and_then(|ending| ending.action)),
+        final_decision: Set(ending.map(Ending::to_json)),
+        risk_guard: Set(None),
+        ai_cost: Set(ending.map(|_| Decimal::ZERO)),
+        started_at: Set(now),
+        finished_at: Set(ending.map(|_| now)),
+        ..Default::default()
+    };
+    let begun = match running {
+        None => Some(stored(None).insert(&transaction).await?),
+        Some(previous) => {
+            let skipped = stored(Some(&Ending::skipped(previous.id)));
+            let skipped = skipped.insert(&transaction).await?;
+            let (user, agent_id, cycle) = (agent.user_id, agent.id, skipped.id);
+            tracing::warn!(
+                user,
+                agent = agent_id,
+                cycle,
+                running = previous.id,
+                "decision cycle skipped: the one before it is still running"
+            );
+            // A cycle ends by its deadline. One that is recorded as running
+            // long after it is not running: it broke off before its record
+            // was written. It is ended here, so that it stands in the way
+            // of this cycle and of none after it.
+            let deadline = state
+                .settings
+                .decision
+                .deadline_seconds
+                .get(agent.timeframe);
+            if now > previous.candle_close_at + deadline + OVERDUE {
+                finish(
+                    &transaction,
+                    previous.id,
+                    &Ending::failed(Reason::Deadline),
+                    now,
+                )
+                .await?;
+            }
+            None
+        }
+    };
+    transaction.commit().await?;
+    Ok(begun)
+}
+
+/// Writes how the decision `id` ended, if it is still recorded as running.
+/// Says whether it was.
+async fn finish(
+    db: &impl ConnectionTrait,
+    id: i64,
+    ending: &Ending,
+    now: DateTime<Utc>,
+) -> Result<bool, DbErr> {
+    // What the cycle's calls cost. Unknown if that of any call is
+    // (COST-003).
+    let costs: Vec<Option<Decimal>> = ai_call::Entity::find()
+        .select_only()
+        .column(ai_call::Column::Cost)
+        .filter(ai_call::Column::DecisionId.eq(id))
+        .into_tuple()
+        .all(db)
+        .await?;
+    let cost = costs
+        .into_iter()
+        .try_fold(Decimal::ZERO, |sum, cost| Some(sum + cost?));
+    let risk_guard = ending.risk_guard.as_ref().map(Verdict::to_json);
+    let ended = decision::Entity::update_many()
+        .col_expr(decision::Column::Status, Expr::value(ending.status))
+        .col_expr(decision::Column::Action, Expr::value(ending.action))
+        .col_expr(
+            decision::Column::FinalDecision,
+            Expr::value(Some(ending.to_json())),
+        )
+        .col_expr(decision::Column::RiskGuard, Expr::value(risk_guard))
+        .col_expr(decision::Column::AiCost, Expr::value(cost))
+        .col_expr(decision::Column::FinishedAt, Expr::value(Some(now)))
+        .filter(decision::Column::Id.eq(id))
+        .filter(decision::Column::Status.eq(Status::Running))
+        .exec(db)
+        .await?;
+    Ok(ended.rows_affected == 1)
+}
+
+/// Ends every decision that is recorded as running, at start-up (REL-001):
+/// the stop of the service interrupted its cycle, and a missed cycle is not
+/// replayed. Returns how many there were.
+///
+/// Only one instance is active, and this one runs no cycle yet, so none of
+/// them is running.
+pub async fn abandon_running(db: &DatabaseConnection, now: DateTime<Utc>) -> Result<u64, DbErr> {
+    let running: Vec<i64> = decision::Entity::find()
+        .select_only()
+        .column(decision::Column::Id)
+        .filter(decision::Column::Status.eq(Status::Running))
+        .order_by_asc(decision::Column::Id)
+        .into_tuple()
+        .all(db)
+        .await?;
+    let mut abandoned = 0;
+    for id in running {
+        if finish(db, id, &Ending::failed(Reason::Restart), now).await? {
+            abandoned += 1;
+        }
+    }
+    if abandoned > 0 {
+        tracing::warn!(
+            abandoned,
+            "decision cycles that a stop interrupted were ended as hold"
+        );
+    }
+    Ok(abandoned)
+}
+
+/// A role of the team, with all it needs to be asked.
+struct Seat {
+    role: Role,
+    model: provider_model::Model,
+    version: prompt_version::Model,
+    credential: credential::Model,
+    /// The prompt as the provider reads it.
+    prompt: String,
+    live_search: bool,
+}
+
+/// What asking a role led to: its valid answer, or why there is none.
+type Consulted = Result<Answer, Stopped>;
+
+/// Why a role gave no answer to decide with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stopped {
+    Failed(Role, CallFailure),
+    Halted(Halt),
+}
+
+impl Stopped {
+    fn ending(self) -> Ending {
+        match self {
+            Self::Halted(halt) => halt.ending(),
+            Self::Failed(role, failure) => Ending::failed(Reason::CallFailed)
+                .with("role", role.slug())
+                .with("failure", failure.slug()),
+        }
+    }
+}
+
+/// One cycle of one agent.
+struct Cycle {
+    state: AppState,
+    agent: agent::Model,
+    decision: decision::Model,
+    limits: Limits,
+}
+
+impl Cycle {
+    async fn run(self: Arc<Self>, market: Arc<Result<MarketData, Ending>>) {
+        let ending = match self.decide(&market).await {
+            Ok(ending) => ending,
+            Err(error) => {
+                tracing::error!(%error, "the decision cycle failed");
+                Ending::failed(Reason::Internal)
+            }
+        };
+        self.finish(ending).await;
+    }
+
+    async fn finish(&self, ending: Ending) {
+        let now = self.limits.clock.now();
+        let (status, reason) = (ending.status.to_value(), ending.reason.slug());
+        let action = ending.action.map(|action| action.to_value());
+        match finish(&self.state.db, self.decision.id, &ending, now).await {
+            // LOG-005.
+            Ok(true) => tracing::info!(status, action, reason, "decision made"),
+            Ok(false) => tracing::warn!(reason, "the decision was ended before its cycle was"),
+            Err(error) => tracing::error!(%error, reason, "the decision could not be recorded"),
+        }
+    }
+
+    /// Runs the cycle to its ending. An error is one of the database: the
+    /// cycle then ends as failed.
+    async fn decide(&self, market: &Result<MarketData, Ending>) -> Result<Ending, DbErr> {
+        let db = &self.state.db;
+        let market = match market {
+            Ok(market) => market,
+            Err(ending) => return Ok(ending.clone()),
+        };
+
+        // DEC-002: the snapshot is assembled and stored before anyone is
+        // asked.
+        let holdings = Holdings::read(db, &self.agent).await?;
+        let fees = self.state.settings.exchange.binance.fees;
+        let fees = fees.get(self.agent.market_type);
+        let taken_at = self.limits.clock.now();
+        let close = self.decision.candle_close_at;
+        let snapshot = snapshot::assemble(&self.agent, market, &holdings, fees, close, taken_at);
+        snapshot_row::ActiveModel {
+            decision_id: Set(self.decision.id),
+            user_id: Set(self.agent.user_id),
+            content: Set(snapshot.clone()),
+            created_at: Set(taken_at),
+        }
+        .insert(db)
+        .await?;
+
+        let [market_analyst, sentiment_analyst, strategist, reviewer] = match self.seats().await? {
+            Ok(seats) => seats,
+            Err(ending) => return Ok(ending),
+        };
+
+        // DEC-006: the two analysts, together.
+        let mut data = json!({ "snapshot": snapshot });
+        let given = data.to_string();
+        let (analysis, sentiment) = tokio::join!(
+            self.consult(&market_analyst, &given),
+            self.consult(&sentiment_analyst, &given),
+        );
+        let (analysis, sentiment) = match (analysis?, sentiment?) {
+            (Ok(analysis), Ok(sentiment)) => (analysis, sentiment),
+            (Err(stopped), _) | (_, Err(stopped)) => return Ok(stopped.ending()),
+        };
+        data[Role::MarketAnalyst.slug()] = analysis.to_json();
+        data[Role::SentimentNewsAnalyst.slug()] = sentiment.to_json();
+
+        // Then the Strategist, given both analyses.
+        let proposal = match self.consult(&strategist, &data.to_string()).await? {
+            Ok(proposal) => proposal,
+            Err(stopped) => return Ok(stopped.ending()),
+        };
+        // DEC-003: what the proposal comes to is computed here.
+        let position = holdings.position.as_ref();
+        let planned = plan_of(&self.agent, &proposal, position, market.price);
+        data[Role::Strategist.slug()] = proposal.to_json();
+        data["computed"] = computed(&planned);
+
+        // Then the Risk Reviewer, given everything before it.
+        let review = match self.consult(&reviewer, &data.to_string()).await? {
+            Ok(review) => review,
+            Err(stopped) => return Ok(stopped.ending()),
+        };
+        if let Some(halt) = self.limits.halted() {
+            return Ok(halt.ending());
+        }
+        let guard = |plan: &Plan| risk::guard(&self.agent, plan, &self.state.settings.risk);
+        Ok(settle(&self.agent, &proposal, &review, planned, guard))
+    }
+
+    /// The four roles of the agent, in the order they are consulted, each
+    /// with its model, its prompt and its key. Or how the cycle ends,
+    /// because a role lacks one of them.
+    ///
+    /// The prompts are the versions in force now: a version that is
+    /// published while the cycle runs is the next cycle's (PRM-007).
+    async fn seats(&self) -> Result<Result<[Seat; 4], Ending>, DbErr> {
+        let db = &self.state.db;
+        let agent = &self.agent;
+        let team = agents::team(db, agent.id).await?;
+        let versions = prompts::in_force(db, agent.market_type, agent.timeframe).await?;
+        let keys = credential::Entity::owned_by(agent.user_id).all(db).await?;
+        let values = prompts::Values::of(agent);
+        let mut seats = Vec::new();
+        for (role, model) in team {
+            let lacks = |what: &str| {
+                tracing::warn!(role = role.slug(), lacks = what, "a role cannot be asked");
+                let ending = Ending::failed(Reason::CannotDecide);
+                Ok(Err(ending.with("role", role.slug()).with("missing", what)))
+            };
+            let Some(model) = model.filter(|model| model.status.is_usable()) else {
+                return lacks("model");
+            };
+            let Some(version) = versions.iter().find(|version| version.role == role) else {
+                return lacks("prompt");
+            };
+            let service = Service::from(model.provider);
+            let valid = |key: &&credential::Model| {
+                key.service == service && key.validation_state == ValidationState::Valid
+            };
+            let Some(credential) = keys.iter().find(valid) else {
+                return lacks("key");
+            };
+            seats.push(Seat {
+                role,
+                prompt: prompts::rendered(version, &values, &self.state.settings.risk),
+                // The provider's own search, unless the catalog knows that
+                // the model has none.
+                live_search: role == Role::SentimentNewsAnalyst && model.live_search != Some(false),
+                model,
+                version: version.clone(),
+                credential: credential.clone(),
+            });
+        }
+        Ok(seats.try_into().map_err(|_| {
+            tracing::error!("the team has not four roles");
+            Ending::failed(Reason::Internal)
+        }))
+    }
+
+    /// Asks the role of `seat` to answer `data`, and records what came of
+    /// it: what it was asked and what it answered (DEC-013), and its stance
+    /// with the model and the prompt version that gave it (DXP-001,
+    /// PRM-006).
+    async fn consult(&self, seat: &Seat, data: &str) -> Result<Consulted, DbErr> {
+        let provider = seat.model.provider;
+        let span = tracing::info_span!("call", provider = %provider, model = seat.model.model_id);
+        let (calls, prompt, consulted) = self.ask(seat, data).instrument(span).await?;
+        if calls == 0 {
+            // The cycle was over before the role was asked.
+            return Ok(consulted);
+        }
+        let (agent, now) = (&self.agent, self.limits.clock.now());
+        let answer = consulted.as_ref().ok();
+        let transaction = self.state.db.begin().await?;
+        provider_output::ActiveModel {
+            user_id: Set(agent.user_id),
+            decision_id: Set(self.decision.id),
+            role: Set(seat.role),
+            prompt: Set(prompt),
+            output: Set(answer.map(Answer::to_json)),
+            created_at: Set(now),
+            ..Default::default()
+        }
+        .insert(&transaction)
+        .await?;
+        experience_score::ActiveModel {
+            user_id: Set(agent.user_id),
+            agent_id: Set(agent.id),
+            decision_id: Set(self.decision.id),
+            role: Set(seat.role),
+            provider: Set(provider),
+            provider_model_id: Set(seat.model.id),
+            prompt_version_id: Set(seat.version.id),
+            mode: Set(agent.mode),
+            market_type: Set(agent.market_type),
+            timeframe: Set(agent.timeframe),
+            pair: Set(agent.pair.clone()),
+            stance: Set(answer.map(Answer::stance)),
+            confidence: Set(answer.map(Answer::confidence)),
+            outcome: Set(None),
+            rule_version: Set(None),
+            scored_at: Set(None),
+            ..Default::default()
+        }
+        .insert(&transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(consulted)
+    }
+
+    /// Calls the provider of `seat` until it gives a valid answer or the
+    /// role is given up. Returns how many calls it made, the prompt of the
+    /// last one and what came of them. Every call is recorded (COST-001).
+    async fn ask(&self, seat: &Seat, data: &str) -> Result<(u32, String, Consulted), DbErr> {
+        let settings = &self.state.settings.decision;
+        let role = seat.role.slug();
+        let mut prompt = seat.prompt.clone();
+        let mut retries_left = settings.call_retries;
+        let mut corrected = false;
+        let mut calls = 0;
+        let consulted = loop {
+            if let Some(halt) = self.limits.halted() {
+                break Err(Stopped::Halted(halt));
+            }
+            let question = Question {
+                model: &seat.model.model_id,
+                prompt: &prompt,
+                data,
+                live_search: seat.live_search,
+                // DEC-010: the limit of a call, and never past the deadline.
+                timeout: settings.call_timeout.min(self.limits.time_left()),
+            };
+            // LOG-006: at debug only.
+            tracing::debug!(role, prompt = %prompt, "asking a provider");
+            let called_at = self.limits.clock.now();
+            let started = Instant::now();
+            let replied = self.call(seat, &question).await;
+            let took = started.elapsed();
+            calls += 1;
+            let failure = match replied {
+                Err(halt) => {
+                    // The call was made, whatever became of it.
+                    let failed = ai_call::Outcome::Failed;
+                    self.record_call(seat, failed, called_at, took, &[]).await?;
+                    break Err(Stopped::Halted(halt));
+                }
+                Ok(Ok(reply)) => {
+                    tracing::debug!(role, provider_output = %reply.text, "a provider answered");
+                    match output::checked(seat.role, self.agent.market_type, &reply.text) {
+                        Ok(answer) => {
+                            let succeeded = ai_call::Outcome::Succeeded;
+                            self.record_call(seat, succeeded, called_at, took, &reply.tokens)
+                                .await?;
+                            break Ok(answer);
+                        }
+                        Err(invalid) => {
+                            let outcome = ai_call::Outcome::InvalidOutput;
+                            self.record_call(seat, outcome, called_at, took, &reply.tokens)
+                                .await?;
+                            tracing::warn!(role, problem = %invalid, "a provider's answer is not valid");
+                            if corrected {
+                                break Err(Stopped::Failed(seat.role, CallFailure::InvalidOutput));
+                            }
+                            // DEC-004: asked once more, and told what was
+                            // wrong.
+                            corrected = true;
+                            prompt = format!("{}\n\n{}", seat.prompt, invalid.correction());
+                            continue;
+                        }
+                    }
+                }
+                Ok(Err(error)) => {
+                    let (outcome, failure) = match error {
+                        ProviderError::Auth => (ai_call::Outcome::Failed, CallFailure::KeyRejected),
+                        ProviderError::Timeout => {
+                            (ai_call::Outcome::TimedOut, CallFailure::TimedOut)
+                        }
+                        ProviderError::RateLimited => {
+                            (ai_call::Outcome::Failed, CallFailure::RateLimited)
+                        }
+                        ProviderError::Unavailable(_) | ProviderError::InvalidResponse(_) => {
+                            (ai_call::Outcome::Failed, CallFailure::Unavailable)
+                        }
+                    };
+                    self.record_call(seat, outcome, called_at, took, &[])
+                        .await?;
+                    // LOG-005.
+                    tracing::warn!(role, %error, "a provider call failed");
+                    failure
+                }
+            };
+            if failure == CallFailure::KeyRejected {
+                // Another call with the same key is refused the same way.
+                self.key_rejected(seat).await;
+                break Err(Stopped::Failed(seat.role, failure));
+            }
+            // A call that the deadline cut short is the deadline's.
+            if let Some(halt) = self.limits.halted() {
+                break Err(Stopped::Halted(halt));
+            }
+            if retries_left == 0 {
+                break Err(Stopped::Failed(seat.role, failure));
+            }
+            retries_left -= 1;
+            if failure != CallFailure::TimedOut {
+                let pause = tokio::time::sleep(RETRY_PAUSE);
+                if let Err(halt) = self.limits.bound(Duration::MAX, pause).await {
+                    break Err(Stopped::Halted(halt));
+                }
+            }
+        };
+        Ok((calls, prompt, consulted))
+    }
+
+    /// One call to the provider of `seat`, with the user's key (KEY-005).
+    /// It ends by the limit of the question, whatever the adapter does.
+    async fn call(
+        &self,
+        seat: &Seat,
+        question: &Question<'_>,
+    ) -> Result<Result<Reply, ProviderError>, Halt> {
+        let Some(provider) = self.state.providers.get(&seat.model.provider) else {
+            let none = "the service has no adapter for the provider".to_owned();
+            return Ok(Err(ProviderError::Unavailable(none)));
+        };
+        let asking =
+            credentials::with_keys(&self.state, &seat.credential, async |plain| match plain {
+                Plain::Provider(key) => provider.ask(key, question).await,
+                Plain::Exchange(_) => Err(ProviderError::Unavailable(
+                    "the stored key is not a provider's".to_owned(),
+                )),
+            });
+        tokio::select! {
+            biased;
+            () = self.limits.shutdown.cancelled() => Err(Halt::Shutdown),
+            asked = tokio::time::timeout(question.timeout, asking) => Ok(match asked {
+                Err(_) => Err(ProviderError::Timeout),
+                Ok(Ok(replied)) => replied,
+                Ok(Err(error)) => {
+                    tracing::error!(%error, "a stored key could not be opened");
+                    Err(ProviderError::Unavailable(
+                        "the stored key could not be opened".to_owned(),
+                    ))
+                }
+            }),
+        }
+    }
+
+    /// KEY-009: the provider refused the key. Every running agent that
+    /// depends on it is paused, and the user is notified.
+    async fn key_rejected(&self, seat: &Seat) {
+        let service = Service::from(seat.model.provider);
+        let refused = credentials::Refusal::Rejected(service);
+        let now = self.limits.clock.now();
+        let found = credentials::found_invalid(&self.state, &seat.credential, refused, None, now);
+        match found.await {
+            Ok(agents_paused) => {
+                tracing::warn!(agents_paused, "a provider rejected the stored key");
+            }
+            // The key was replaced since the cycle read it, perhaps.
+            Err(error) => tracing::warn!(%error, "a rejected key was not marked as invalid"),
+        }
+    }
+
+    /// Records one call (COST-001): its outcome, its time, the tokens that
+    /// the provider reported and the unit prices in force when it was made
+    /// (COST-002).
+    async fn record_call(
+        &self,
+        seat: &Seat,
+        outcome: ai_call::Outcome,
+        called_at: DateTime<Utc>,
+        took: Duration,
+        tokens: &[(&'static str, i64)],
+    ) -> Result<(), DbErr> {
+        let agent = &self.agent;
+        let transaction = self.state.db.begin().await?;
+        let prices = catalog::prices_of(&transaction, seat.model.id, called_at).await?;
+        let call = ai_call::ActiveModel {
+            user_id: Set(agent.user_id),
+            agent_id: Set(Some(agent.id)),
+            decision_id: Set(Some(self.decision.id)),
+            purpose: Set(ai_call::Purpose::Decision),
+            role: Set(Some(seat.role)),
+            provider: Set(seat.model.provider),
+            provider_model_id: Set(Some(seat.model.id)),
+            cost: Set(cost_of(&prices, tokens)),
+            outcome: Set(outcome),
+            called_at: Set(called_at),
+            response_ms: Set(i32::try_from(took.as_millis()).unwrap_or(i32::MAX)),
+            ..Default::default()
+        }
+        .insert(&transaction)
+        .await?;
+        for (token_type, count) in tokens {
+            ai_call_token::ActiveModel {
+                ai_call_id: Set(call.id),
+                token_type: Set((*token_type).to_owned()),
+                user_id: Set(agent.user_id),
+                tokens: Set(*count),
+                unit_price: Set(prices.get(token_type).map(|price| price.usd_per_million)),
+            }
+            .insert(&transaction)
+            .await?;
+        }
+        transaction.commit().await
+    }
+}
+
+/// What a call that used `tokens` costs at `prices`, in US dollars. None is
+/// unknown, and never nothing (COST-003): the model is not priced, or it
+/// used tokens of a type that has no price.
+fn cost_of(prices: &catalog::Prices, tokens: &[(&'static str, i64)]) -> Option<Decimal> {
+    if !prices.is_priced() {
+        return None;
+    }
+    let million = Decimal::from(1_000_000);
+    tokens
+        .iter()
+        .try_fold(Decimal::ZERO, |cost, (token_type, count)| {
+            if *count == 0 {
+                return Some(cost);
+            }
+            let unit = prices.get(token_type)?.usd_per_million;
+            Some(cost + Decimal::from(*count) * unit / million)
+        })
+}
+
+/// What carrying out `proposal` would take, as the system computes it
+/// (DEC-003): nothing for a proposal to hold, and otherwise the plan with
+/// its levels and, for a position that is opened, its size.
+///
+/// `position` is the agent's open position and `price` the current price,
+/// which a market entry is sized at.
+pub fn plan_of(
+    agent: &agent::Model,
+    proposal: &Answer,
+    position: Option<&trade::Model>,
+    price: Decimal,
+) -> Result<Option<Plan>, Unfit> {
+    let action = proposal.action().unwrap_or(Action::Hold);
+    let stop_loss = proposal.price(name::STOP_LOSS);
+    let take_profit = proposal.price(name::TAKE_PROFIT);
+    let direction = match action {
+        Action::Hold => return Ok(None),
+        Action::OpenLong => Direction::Long,
+        Action::OpenShort => Direction::Short,
+        Action::Close | Action::Adjust => {
+            let position = position.ok_or(Unfit::NoPosition)?;
+            if action == Action::Adjust {
+                // A protective order on the wrong side of the price would
+                // be filled at once.
+                let levels = Levels {
+                    direction: position.direction,
+                    entry: price,
+                    stop_loss: stop_loss.unwrap_or_default(),
+                    take_profit: take_profit.unwrap_or_default(),
+                };
+                levels.check().map_err(Unfit::Protection)?;
+            }
+            let protects = action == Action::Adjust;
+            return Ok(Some(Plan {
+                action,
+                direction: None,
+                entry_at_limit: None,
+                entry_price: None,
+                stop_loss: stop_loss.filter(|_| protects),
+                take_profit: take_profit.filter(|_| protects),
+                size: None,
+            }));
+        }
+    };
+    if position.is_some() {
+        return Err(Unfit::PositionOpen);
+    }
+    let at_limit = proposal.enters_at_limit().unwrap_or(false);
+    let limit = proposal.price(name::ENTRY_PRICE).filter(|_| at_limit);
+    let levels = Levels {
+        direction,
+        entry: limit.unwrap_or(price),
+        stop_loss: stop_loss.unwrap_or_default(),
+        take_profit: take_profit.unwrap_or_default(),
+    };
+    let leverage = match agent.market_type {
+        MarketType::Spot => 1,
+        MarketType::Futures => proposal
+            .leverage()
+            .and_then(|leverage| u32::try_from(leverage).ok())
+            .unwrap_or(1),
+    };
+    let risk = agent.risk_per_trade_percent;
+    let size = sizing::size(agent.allocated_capital, risk, leverage, &levels);
+    Ok(Some(Plan {
+        action,
+        direction: Some(direction),
+        entry_at_limit: Some(at_limit),
+        entry_price: Some(levels.entry),
+        stop_loss: Some(levels.stop_loss),
+        take_profit: Some(levels.take_profit),
+        size: Some(size.map_err(Unfit::Entry)?),
+    }))
+}
+
+/// What the Risk Reviewer is told of the proposal beside the proposal
+/// itself: the system's own numbers for it.
+fn computed(planned: &Result<Option<Plan>, Unfit>) -> Value {
+    const NOTE: &str = "Computed by the system from the Strategist's proposal and the agent's \
+                        settings. A position is sized so that its stop-loss loses the risk \
+                        amount. A market entry is sized at the current price.";
+    match planned {
+        Ok(plan) => json!({
+            "note": NOTE,
+            "can_be_carried_out": true,
+            "plan": plan.as_ref().map(Plan::to_json),
+        }),
+        Err(unfit) => json!({
+            "note": NOTE,
+            "can_be_carried_out": false,
+            "problem": unfit.sentence(),
+        }),
+    }
+}
+
+/// The final decision of a cycle in which every role answered (DEC-009).
+///
+/// An order is planned only when the Strategist proposes it, the Risk
+/// Reviewer approves it and `guard`, the Risk Guard, passes it. Everything
+/// else holds. `planned` is what [`plan_of`] made of the proposal.
+///
+/// Fixed program logic: `proposal` and `review` are read for their action
+/// and their verdict, and nothing else in them can change what is decided.
+pub fn settle(
+    agent: &agent::Model,
+    proposal: &Answer,
+    review: &Answer,
+    planned: Result<Option<Plan>, Unfit>,
+    guard: impl FnOnce(&Plan) -> Verdict,
+) -> Ending {
+    let proposed = proposal.action().unwrap_or(Action::Hold);
+    let verdict = review.verdict().unwrap_or(output::REJECT);
+    let said = |ending: Ending| {
+        ending
+            .with("proposed", proposed.to_value())
+            .with("verdict", verdict)
+    };
+    let planned = match planned {
+        Ok(None) => return said(Ending::hold(Reason::ProposedHold)),
+        Ok(Some(plan)) => Ok(plan),
+        Err(unfit) => Err(unfit),
+    };
+    // What does not apply is not the Risk Reviewer's to approve.
+    if let Err(unfit @ (Unfit::PositionOpen | Unfit::NoPosition)) = planned {
+        return said(Ending::hold(unfit.reason())).with("problem", unfit.slug());
+    }
+    if verdict != output::APPROVE && verdict != output::APPROVE_REDUCED {
+        return said(Ending::hold(Reason::Rejected));
+    }
+    let mut plan = match planned {
+        Ok(plan) => plan,
+        Err(unfit) => return said(Ending::hold(unfit.reason())).with("problem", unfit.slug()),
+    };
+    // DEC-008: with reduced risk, the position is sized again. A reviewer
+    // lowers the agent's risk, and cannot raise it.
+    let reduced = review
+        .reduced_risk_percent()
+        .filter(|reduced| *reduced < agent.risk_per_trade_percent);
+    if let (Some(reduced), Some(size)) = (reduced, plan.size.as_ref()) {
+        let levels = plan
+            .direction
+            .zip(plan.entry_price)
+            .zip(plan.stop_loss.zip(plan.take_profit));
+        let resized = levels.and_then(|((direction, entry), (stop_loss, take_profit))| {
+            let levels = Levels {
+                direction,
+                entry,
+                stop_loss,
+                take_profit,
+            };
+            sizing::size(agent.allocated_capital, reduced, size.leverage, &levels).ok()
+        });
+        if let Some(resized) = resized {
+            plan.size = Some(resized);
+        }
+    }
+    let passed = guard(&plan);
+    let mut ending = if passed.passed {
+        Ending::new(Status::Completed, Some(plan.action), Reason::Approved)
+    } else {
+        Ending::hold(Reason::RiskGuard)
+    };
+    ending.plan = Some(plan);
+    ending.risk_guard = Some(passed);
+    said(ending)
+}
+
+/// The decisions of the agent `agent_id`, the newest first and at most
+/// `limit`: those before the decision `before`, or the latest.
+pub async fn timeline(
+    db: &impl ConnectionTrait,
+    agent_id: i64,
+    before: Option<i64>,
+    limit: u64,
+) -> Result<Vec<decision::Model>, DbErr> {
+    let mut decisions = decision::Entity::find()
+        .filter(decision::Column::AgentId.eq(agent_id))
+        .order_by_desc(decision::Column::Id)
+        .limit(limit);
+    if let Some(before) = before {
+        decisions = decisions.filter(decision::Column::Id.lt(before));
+    }
+    decisions.all(db).await
+}
+
+/// One call of a decision record, with the tokens it used (COST-001).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    pub call: ai_call::Model,
+    /// By token type, in the order of their names.
+    pub tokens: Vec<ai_call_token::Model>,
+}
+
+/// What a decision record holds of one role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Consultation {
+    pub role: Role,
+    /// The stance, with the model and the prompt version that gave it. None
+    /// for a role that was not asked.
+    pub score: Option<experience_score::Model>,
+    pub model: Option<provider_model::Model>,
+    pub version: Option<prompt_version::Model>,
+    /// What the role was asked and what it answered. None for a role that
+    /// was not asked, and once the retention period has passed (DB-005).
+    pub output: Option<provider_output::Model>,
+    /// Oldest first.
+    pub calls: Vec<Call>,
+}
+
+/// A decision record beside its decision (DEC-013).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    /// None for a cycle that made none, and once the retention period has
+    /// passed (DB-005).
+    pub snapshot: Option<snapshot_row::Model>,
+    /// The four roles, in the order they are consulted.
+    pub roles: Vec<Consultation>,
+    /// The orders that the decision led to.
+    pub orders: Vec<order::Model>,
+}
+
+/// The record of `decision`: what DEC-013 names beside the decision itself.
+pub async fn record(
+    db: &impl ConnectionTrait,
+    decision: &decision::Model,
+) -> Result<Record, DbErr> {
+    let snapshot = snapshot_row::Entity::find_by_id(decision.id)
+        .one(db)
+        .await?;
+    let scores = experience_score::Entity::find()
+        .filter(experience_score::Column::DecisionId.eq(decision.id))
+        .all(db)
+        .await?;
+    let outputs = provider_output::Entity::find()
+        .filter(provider_output::Column::DecisionId.eq(decision.id))
+        .order_by_asc(provider_output::Column::Id)
+        .all(db)
+        .await?;
+    let calls = ai_call::Entity::find()
+        .filter(ai_call::Column::DecisionId.eq(decision.id))
+        .order_by_asc(ai_call::Column::CalledAt)
+        .order_by_asc(ai_call::Column::Id)
+        .all(db)
+        .await?;
+    let call_ids: Vec<i64> = calls.iter().map(|call| call.id).collect();
+    let mut tokens: HashMap<i64, Vec<ai_call_token::Model>> = HashMap::new();
+    let used = ai_call_token::Entity::find()
+        .filter(ai_call_token::Column::AiCallId.is_in(call_ids))
+        .order_by_asc(ai_call_token::Column::TokenType)
+        .all(db)
+        .await?;
+    for used in used {
+        tokens.entry(used.ai_call_id).or_default().push(used);
+    }
+    let model_ids = scores.iter().map(|score| score.provider_model_id);
+    let models = provider_model::Entity::find()
+        .filter(provider_model::Column::Id.is_in(model_ids))
+        .all(db)
+        .await?;
+    let version_ids = scores.iter().map(|score| score.prompt_version_id);
+    let versions = prompt_version::Entity::find()
+        .filter(prompt_version::Column::Id.is_in(version_ids))
+        .all(db)
+        .await?;
+    let orders = order::Entity::find()
+        .filter(order::Column::DecisionId.eq(decision.id))
+        .order_by_asc(order::Column::Id)
+        .all(db)
+        .await?;
+
+    let roles = Role::ALL
+        .into_iter()
+        .map(|role| {
+            let score = scores.iter().find(|score| score.role == role).cloned();
+            let of_score = score.as_ref();
+            let model = of_score.and_then(|score| {
+                let held = |model: &&provider_model::Model| model.id == score.provider_model_id;
+                models.iter().find(held).cloned()
+            });
+            let version = of_score.and_then(|score| {
+                let used = |version: &&prompt_version::Model| version.id == score.prompt_version_id;
+                versions.iter().find(used).cloned()
+            });
+            let of_role = calls.iter().filter(|call| call.role == Some(role));
+            Consultation {
+                role,
+                score,
+                model,
+                version,
+                output: outputs.iter().find(|output| output.role == role).cloned(),
+                calls: of_role
+                    .map(|call| Call {
+                        call: call.clone(),
+                        tokens: tokens.remove(&call.id).unwrap_or_default(),
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+    Ok(Record {
+        snapshot,
+        roles,
+        orders,
+    })
+}
+
+#[cfg(test)]
+pub mod tests {
+    use sea_orm::PaginatorTrait;
+
+    use super::*;
+    use crate::{
+        agents::{
+            Submitted,
+            tests::{PROVIDERS, Ready, catalog, form, keys, now, service_with, set_state},
+        },
+        db::{
+            entity::{model_price, notification, user},
+            testing,
+        },
+        provider::{
+            ProviderId,
+            fake::{FakeProvider, Fault, TOKENS},
+            token_type,
+        },
+        testutil::{self, Fakes},
+    };
+
+    fn decimal(text: &str) -> Decimal {
+        text.parse().unwrap()
+    }
+
+    fn answer(role: Role, market: MarketType, said: &Value) -> Answer {
+        output::checked(role, market, &said.to_string()).unwrap()
+    }
+
+    /// What a Strategist answers on `market`, with `more` beside its stance.
+    fn proposal(market: MarketType, more: Value) -> Answer {
+        let mut said = json!({ "stance": "bullish", "confidence": 0.7, "rationale": "A setup." });
+        let more = more.as_object().unwrap().clone();
+        said.as_object_mut().unwrap().extend(more);
+        answer(Role::Strategist, market, &said)
+    }
+
+    /// A proposal to open a long position on Futures, at a limit.
+    fn long() -> Answer {
+        proposal(
+            MarketType::Futures,
+            json!({
+                "action": "open_long", "entry_type": "limit", "entry_price": "50000",
+                "stop_loss": "49500", "take_profit": "51500", "leverage": 5
+            }),
+        )
+    }
+
+    /// What a Risk Reviewer answers, with a risk per trade if it reduces it.
+    fn review(verdict: &str, reduced: Option<&str>) -> Answer {
+        let mut said = json!({
+            "stance": "neutral", "confidence": 0.6, "rationale": "Checked.",
+            "verdict": verdict, "reasons": ["A reason."]
+        });
+        if let Some(reduced) = reduced {
+            said["risk_per_trade_percent"] = serde_json::from_str(reduced).unwrap();
+        }
+        answer(Role::RiskReviewer, MarketType::Futures, &said)
+    }
+
+    fn passes(_: &Plan) -> Verdict {
+        Verdict {
+            passed: true,
+            refusals: Vec::new(),
+        }
+    }
+
+    /// The Risk Guard, where no plan may reach it.
+    fn unasked(_: &Plan) -> Verdict {
+        panic!("the Risk Guard was asked")
+    }
+
+    /// An agent on Futures 1H: 1000 allocated, 2% a trade, 5x.
+    fn futures() -> agent::Model {
+        snapshot::tests::agent(MarketType::Futures, Timeframe::H1)
+    }
+
+    fn position(agent: &agent::Model, direction: Direction) -> trade::Model {
+        snapshot::tests::position(agent, direction)
+    }
+
+    fn told(ending: &Ending) -> (Status, Option<Action>, Reason) {
+        (ending.status, ending.action, ending.reason)
+    }
+
+    /// DEC-003, MNT-001: the system computes what a proposal comes to.
+    #[test]
+    fn a_proposal_is_planned_and_sized_by_the_system() {
+        let agent = futures();
+        let price = decimal("50100");
+        // 2% of 1000 is 20, and the stop is 500 from the entry.
+        let plan = plan_of(&agent, &long(), None, price).unwrap().unwrap();
+        assert_eq!(plan.action, Action::OpenLong);
+        assert_eq!(
+            plan.to_json(),
+            json!({
+                "direction": "long",
+                "entry_type": "limit",
+                "entry_price": "50000",
+                "stop_loss": "49500",
+                "take_profit": "51500",
+                "size": {
+                    "quantity": "0.04",
+                    "notional": "2000",
+                    "margin": "400",
+                    "risk_amount": "20",
+                    "risk_per_trade_percent": "2",
+                    "leverage": 5,
+                    "reward_to_risk": "3",
+                },
+            })
+        );
+
+        // A market entry is sized at the current price: 20 over 100.
+        let short = proposal(
+            MarketType::Futures,
+            json!({
+                "action": "open_short", "entry_type": "market", "stop_loss": "50200",
+                "take_profit": "49900", "leverage": 2
+            }),
+        );
+        let plan = plan_of(&agent, &short, None, price).unwrap().unwrap();
+        assert_eq!(plan.action, Action::OpenShort);
+        assert_eq!(plan.direction, Some(Direction::Short));
+        assert_eq!(plan.entry_at_limit, Some(false));
+        assert_eq!(plan.entry_price, Some(price));
+        let size = plan.size.unwrap();
+        assert_eq!(size.quantity, decimal("0.2"));
+        assert_eq!(size.notional, decimal("10020"));
+        assert_eq!(size.margin, decimal("5010"));
+        assert_eq!(size.reward_to_risk, decimal("2"));
+
+        // On Spot nothing is borrowed.
+        let spot = snapshot::tests::agent(MarketType::Spot, Timeframe::H1);
+        let buy = proposal(
+            MarketType::Spot,
+            json!({
+                "action": "open_long", "entry_type": "market", "stop_loss": "49600",
+                "take_profit": "51100"
+            }),
+        );
+        let size = plan_of(&spot, &buy, None, price).unwrap().unwrap().size;
+        let size = size.unwrap();
+        assert_eq!((size.leverage, size.quantity), (1, decimal("0.04")));
+        assert_eq!(size.margin, size.notional);
+
+        // To hold takes nothing.
+        let hold = proposal(MarketType::Futures, json!({ "action": "hold" }));
+        assert_eq!(plan_of(&agent, &hold, None, price), Ok(None));
+
+        // What cannot be carried out as it stands.
+        let held = position(&agent, Direction::Long);
+        assert_eq!(
+            plan_of(&agent, &long(), Some(&held), price),
+            Err(Unfit::PositionOpen)
+        );
+        let close = proposal(MarketType::Futures, json!({ "action": "close" }));
+        assert_eq!(plan_of(&agent, &close, None, price), Err(Unfit::NoPosition));
+        let closing = plan_of(&agent, &close, Some(&held), price)
+            .unwrap()
+            .unwrap();
+        assert_eq!(closing.action, Action::Close);
+        assert_eq!(closing.to_json()["stop_loss"], Value::Null);
+        assert_eq!(closing.size, None);
+        let wrong = proposal(
+            MarketType::Futures,
+            json!({
+                "action": "open_long", "entry_type": "market", "stop_loss": "50200",
+                "take_profit": "51500", "leverage": 5
+            }),
+        );
+        let unfit = Unfit::Entry(WrongLevels::StopLoss);
+        assert_eq!(plan_of(&agent, &wrong, None, price), Err(unfit));
+
+        // Protective orders are placed against the current price.
+        let adjust = |stop_loss: &str, take_profit: &str| {
+            proposal(
+                MarketType::Futures,
+                json!({ "action": "adjust", "stop_loss": stop_loss, "take_profit": take_profit }),
+            )
+        };
+        let trailed = plan_of(&agent, &adjust("49800", "52000"), Some(&held), price);
+        let trailed = trailed.unwrap().unwrap();
+        assert_eq!(trailed.action, Action::Adjust);
+        assert_eq!(trailed.stop_loss, Some(decimal("49800")));
+        assert_eq!(trailed.take_profit, Some(decimal("52000")));
+        assert_eq!((trailed.direction, trailed.size), (None, None));
+        assert_eq!(
+            plan_of(&agent, &adjust("50200", "52000"), Some(&held), price),
+            Err(Unfit::Protection(WrongLevels::StopLoss))
+        );
+        assert_eq!(
+            plan_of(&agent, &adjust("49800", "50000"), Some(&held), price),
+            Err(Unfit::Protection(WrongLevels::TakeProfit))
+        );
+        // A short is protected the other way round.
+        let sold = position(&agent, Direction::Short);
+        plan_of(&agent, &adjust("50200", "49000"), Some(&sold), price).unwrap();
+        assert_eq!(
+            plan_of(&agent, &adjust("49800", "49000"), Some(&sold), price),
+            Err(Unfit::Protection(WrongLevels::StopLoss))
+        );
+        assert_eq!(
+            plan_of(&agent, &adjust("49800", "52000"), None, price),
+            Err(Unfit::NoPosition)
+        );
+    }
+
+    /// DEC-009: an order is planned only when the Strategist proposes it,
+    /// the Risk Reviewer approves it and the Risk Guard passes it. Every
+    /// other way a cycle with four answers can end holds.
+    #[test]
+    fn an_order_is_planned_only_through_three_gates() {
+        let agent = futures();
+        let price = decimal("50100");
+        let planned = plan_of(&agent, &long(), None, price);
+        let approve = review(output::APPROVE, None);
+
+        // All three.
+        let ending = settle(&agent, &long(), &approve, planned.clone(), passes);
+        assert_eq!(
+            told(&ending),
+            (Status::Completed, Some(Action::OpenLong), Reason::Approved)
+        );
+        assert_eq!(
+            ending.risk_guard,
+            Some(passes(&ending.plan.clone().unwrap()))
+        );
+        let decided = ending.to_json();
+        assert_eq!(decided["action"], "open_long");
+        assert_eq!(decided["reason"], "approved");
+        assert_eq!(decided["proposed"], "open_long");
+        assert_eq!(decided["verdict"], "approve");
+        assert_eq!(decided["plan"]["size"]["quantity"], "0.04");
+
+        // The Risk Guard as it is: not built, so nothing passes it.
+        let risk = testutil::settings().risk;
+        let guard = |plan: &Plan| risk::guard(&agent, plan, &risk);
+        let ending = settle(&agent, &long(), &approve, planned.clone(), guard);
+        assert_eq!(
+            told(&ending),
+            (Status::Completed, Some(Action::Hold), Reason::RiskGuard)
+        );
+        let verdict = ending.risk_guard.clone().unwrap();
+        assert!(!verdict.passed);
+        assert_eq!(verdict.refusals[0].rule, risk::NOT_BUILT);
+        let decided = ending.to_json();
+        assert_eq!(decided["action"], "hold");
+        assert_eq!(decided["reason"], "risk_guard");
+        assert_eq!(decided["proposed"], "open_long");
+        // What was planned is kept, though nothing comes of it.
+        assert_eq!(decided["plan"]["size"]["quantity"], "0.04");
+
+        // The Risk Reviewer rejects: the Risk Guard is not asked.
+        let reject = review(output::REJECT, None);
+        let ending = settle(&agent, &long(), &reject, planned.clone(), unasked);
+        assert_eq!(
+            told(&ending),
+            (Status::Completed, Some(Action::Hold), Reason::Rejected)
+        );
+        assert_eq!(ending.to_json()["verdict"], "reject");
+        assert_eq!((&ending.plan, &ending.risk_guard), (&None, &None));
+
+        // The Strategist proposes to hold, whatever the Risk Reviewer says.
+        let hold = proposal(MarketType::Futures, json!({ "action": "hold" }));
+        for verdict in [&approve, &reject] {
+            let ending = settle(&agent, &hold, verdict, Ok(None), unasked);
+            assert_eq!(
+                told(&ending),
+                (Status::Completed, Some(Action::Hold), Reason::ProposedHold)
+            );
+        }
+
+        // What does not apply, and levels on the wrong side.
+        for (unfit, reason, problem) in [
+            (Unfit::PositionOpen, Reason::DoesNotApply, "position_open"),
+            (Unfit::NoPosition, Reason::DoesNotApply, "no_position"),
+            (
+                Unfit::Entry(WrongLevels::StopLoss),
+                Reason::Levels,
+                "entry_stop_loss",
+            ),
+            (
+                Unfit::Protection(WrongLevels::TakeProfit),
+                Reason::Levels,
+                "protection_take_profit",
+            ),
+        ] {
+            let ending = settle(&agent, &long(), &approve, Err(unfit), unasked);
+            assert_eq!(
+                told(&ending),
+                (Status::Completed, Some(Action::Hold), reason)
+            );
+            assert_eq!(ending.to_json()["problem"], problem);
+            assert_eq!(ending.plan, None);
+        }
+        // A rejection is told as one, where the levels are wrong as well.
+        let wrong = Err(Unfit::Entry(WrongLevels::StopLoss));
+        let ending = settle(&agent, &long(), &reject, wrong, unasked);
+        assert_eq!(ending.reason, Reason::Rejected);
+
+        // To close and to adjust pass the same gates.
+        let held = position(&agent, Direction::Long);
+        let close = proposal(MarketType::Futures, json!({ "action": "close" }));
+        let planned = plan_of(&agent, &close, Some(&held), price);
+        let ending = settle(&agent, &close, &approve, planned.clone(), passes);
+        assert_eq!(
+            told(&ending),
+            (Status::Completed, Some(Action::Close), Reason::Approved)
+        );
+        let ending = settle(&agent, &close, &reject, planned, unasked);
+        assert_eq!(ending.action, Some(Action::Hold));
+    }
+
+    /// DEC-008: with reduced risk the position is sized again by the same
+    /// rule. A reviewer lowers the agent's risk, and cannot raise it.
+    #[test]
+    fn a_reduced_risk_sizes_the_position_again() {
+        let agent = futures();
+        let planned = plan_of(&agent, &long(), None, decimal("50100"));
+        let size_with = |reduced: &str| {
+            let reduced = review(output::APPROVE_REDUCED, Some(reduced));
+            let ending = settle(&agent, &long(), &reduced, planned.clone(), passes);
+            assert_eq!(ending.action, Some(Action::OpenLong));
+            assert_eq!(ending.to_json()["verdict"], "approve_reduced");
+            ending.plan.unwrap().size.unwrap()
+        };
+        // A quarter of the agent's 2%.
+        let reduced = size_with("0.5");
+        assert_eq!(reduced.risk_percent, decimal("0.5"));
+        assert_eq!(reduced.risk_amount, decimal("5"));
+        assert_eq!(reduced.quantity, decimal("0.01"));
+        assert_eq!(reduced.margin, decimal("100"));
+        assert_eq!(reduced.leverage, 5);
+        // No more than the agent's own.
+        for raised in ["2", "3.5", "100"] {
+            let size = size_with(raised);
+            assert_eq!(size.risk_percent, decimal("2"), "{raised}");
+            assert_eq!(size.quantity, decimal("0.04"), "{raised}");
+        }
+        // The Risk Guard is given the plan as it is carried out.
+        let reduced = review(output::APPROVE_REDUCED, Some("1"));
+        let seen = |plan: &Plan| {
+            assert_eq!(plan.size.as_ref().unwrap().quantity, decimal("0.02"));
+            passes(plan)
+        };
+        settle(&agent, &long(), &reduced, planned.clone(), seen);
+    }
+
+    /// DEC-014: every way a cycle ends is written one way, and is told to
+    /// the user in a sentence.
+    #[test]
+    fn every_ending_is_told_in_a_sentence() {
+        let slugs: Vec<&str> = Reason::ALL.iter().map(|reason| reason.slug()).collect();
+        for (at, reason) in Reason::ALL.into_iter().enumerate() {
+            assert_eq!(Reason::named(reason.slug()), Some(reason));
+            assert!(!slugs[..at].contains(&reason.slug()), "{}", reason.slug());
+            let sentence = why(&json!({ "reason": reason.slug() }));
+            assert!(sentence.ends_with('.') && sentence.len() > 20, "{sentence}");
+        }
+        assert_eq!(Reason::named("something else"), None);
+        let unfit: Vec<&str> = Unfit::ALL.iter().map(|unfit| unfit.slug()).collect();
+        for (at, slug) in unfit.iter().enumerate() {
+            assert!(!unfit[..at].contains(slug), "{slug}");
+        }
+
+        let agent = futures();
+        let approve = review(output::APPROVE, None);
+        let planned = plan_of(&agent, &long(), None, decimal("50100"));
+        let risk = testutil::settings().risk;
+        let guard = |plan: &Plan| risk::guard(&agent, plan, &risk);
+        let held = settle(&agent, &long(), &approve, planned.clone(), guard);
+        assert_eq!(
+            why(&held.to_json()),
+            "The Strategist proposed to open a long position and the Risk Reviewer approved it, \
+             but the Risk Guard did not pass it."
+        );
+        let opened = settle(&agent, &long(), &approve, planned.clone(), passes);
+        assert_eq!(
+            why(&opened.to_json()),
+            "The Strategist proposed to open a long position, the Risk Reviewer approved it and \
+             the Risk Guard passed it."
+        );
+        let rejected = settle(
+            &agent,
+            &long(),
+            &review(output::REJECT, None),
+            planned,
+            unasked,
+        );
+        assert_eq!(
+            why(&rejected.to_json()),
+            "The Strategist proposed to open a long position, and the Risk Reviewer rejected it."
+        );
+        let unfit = Err(Unfit::PositionOpen);
+        let unused = settle(&agent, &long(), &approve, unfit, unasked);
+        assert_eq!(
+            why(&unused.to_json()),
+            "The Strategist proposed to open a long position, and that was not used: the agent \
+             holds a position already, and it holds one at most."
+        );
+        let failed = Stopped::Failed(Role::SentimentNewsAnalyst, CallFailure::TimedOut).ending();
+        assert_eq!(
+            told(&failed),
+            (Status::Failed, Some(Action::Hold), Reason::CallFailed)
+        );
+        assert_eq!(
+            why(&failed.to_json()),
+            "The Sentiment & News Analyst gave no answer to decide with: its provider did not \
+             answer in time. Nothing was opened."
+        );
+        for failure in CallFailure::ALL {
+            let ending = Stopped::Failed(Role::Strategist, failure).ending();
+            let sentence = why(&ending.to_json());
+            assert!(sentence.contains(failure.sentence()), "{sentence}");
+        }
+        let skipped = Ending::skipped(41);
+        assert_eq!(
+            told(&skipped),
+            (Status::Skipped, None, Reason::PreviousRunning)
+        );
+        assert_eq!(
+            skipped.to_json(),
+            json!({ "action": null, "reason": "previous_running", "running_decision": 41 })
+        );
+        for halt in [Halt::Deadline, Halt::Shutdown] {
+            let ending = halt.ending();
+            assert_eq!(
+                (ending.status, ending.action),
+                (Status::Failed, Some(Action::Hold))
+            );
+        }
+        assert_eq!(why(&json!({})), "The record does not say why.");
+    }
+
+    fn price(token_type: &str, usd_per_million: &str) -> model_price::Model {
+        model_price::Model {
+            id: 0,
+            provider_model_id: 1,
+            token_type: token_type.to_owned(),
+            usd_per_million: decimal(usd_per_million),
+            source: model_price::Source::Provider,
+            effective_from: now(),
+            created_at: now(),
+        }
+    }
+
+    /// COST-002, COST-003: a cost is the tokens at their unit prices. It is
+    /// unknown where a price is missing, and never nothing.
+    #[test]
+    fn a_cost_is_unknown_where_a_price_is_missing() {
+        let priced: catalog::Prices = [price("input", "3"), price("output", "15")]
+            .into_iter()
+            .collect();
+        // 1000 at 3 and 200 at 15, for a million each.
+        assert_eq!(cost_of(&priced, &TOKENS), Some(decimal("0.006")));
+        assert_eq!(cost_of(&priced, &[]), Some(Decimal::ZERO));
+        let cached = [("input", 1_000), ("output", 200), ("cache_read", 500)];
+        assert_eq!(cost_of(&priced, &cached), None);
+        // A type that was not used needs no price.
+        let unused = [("input", 1_000), ("output", 200), ("cache_read", 0)];
+        assert_eq!(cost_of(&priced, &unused), Some(decimal("0.006")));
+        let with_cache: catalog::Prices = [
+            price("input", "3"),
+            price("output", "15"),
+            price("cache_read", "0.3"),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(cost_of(&with_cache, &cached), Some(decimal("0.00615")));
+
+        // An unpriced model: whatever it used, and though it used nothing.
+        let unpriced = catalog::Prices::default();
+        assert_eq!(cost_of(&unpriced, &TOKENS), None);
+        assert_eq!(cost_of(&unpriced, &[]), None);
+        let half: catalog::Prices = [price("input", "3")].into_iter().collect();
+        assert_eq!(cost_of(&half, &[("input", 10)]), None);
+    }
+
+    // The tests below need the database of `config.toml`:
+    // `cargo test -- --ignored`
+
+    pub const ANALYSIS: &str =
+        r#"{"stance": "bullish", "confidence": 0.7, "rationale": "Higher lows on rising volume."}"#;
+    pub const SENTIMENT: &str =
+        r#"{"stance": "neutral", "confidence": 0.4, "rationale": "Nothing new is reported."}"#;
+    pub const PROPOSAL: &str = r#"{"stance": "bullish", "confidence": 0.65, "rationale": "A pullback to support.", "action": "open_long", "entry_type": "market", "stop_loss": "49000", "take_profit": "52000"}"#;
+    pub const APPROVAL: &str = r#"{"stance": "bullish", "confidence": 0.6, "rationale": "The setup stands.", "verdict": "approve", "reasons": ["The stop-loss is where the idea fails."]}"#;
+
+    /// The candle close of the first cycle of a test.
+    pub fn close() -> DateTime<Utc> {
+        snapshot::tests::close()
+    }
+
+    fn hours(count: i64) -> TimeDelta {
+        TimeDelta::hours(count)
+    }
+
+    fn seconds(count: i64) -> TimeDelta {
+        TimeDelta::seconds(count)
+    }
+
+    /// A service with one user whose one agent runs, on Spot 1H, and an
+    /// exchange that holds the candle that closed at [`close`].
+    pub struct Desk {
+        pub state: AppState,
+        pub fakes: Fakes,
+        pub ready: Ready,
+    }
+
+    pub async fn desk() -> Desk {
+        desk_with(&testutil::config_text()).await
+    }
+
+    pub async fn desk_with(text: &str) -> Desk {
+        let (state, fakes) = service_with(text).await;
+        let user = testing::account(&state.db, "ada", now()).await;
+        desk_for(state, fakes, user).await
+    }
+
+    /// The same for `user`, whose account the service holds already.
+    pub async fn desk_for(state: AppState, fakes: Fakes, user: user::Model) -> Desk {
+        prompts::apply_builtin(&state.db, now()).await.unwrap();
+        let team = catalog(&state.db).await;
+        keys(&state, &user, &PROVIDERS).await;
+        let submitted = form(&state, &team);
+        let agent = agents::create(&state, &user, &submitted, now())
+            .await
+            .unwrap();
+        let desk = Desk {
+            state,
+            fakes,
+            ready: Ready { user, team, agent },
+        };
+        set_state(&desk.state.db, &desk.ready.agent, agent::State::Running).await;
+        desk.candle(close());
+        desk
+    }
+
+    impl Desk {
+        /// The exchange holds the candle that closed at `close`.
+        pub fn candle(&self, close: DateTime<Utc>) {
+            let market = snapshot::tests::market(Timeframe::H1, close);
+            self.fakes.exchange.market(Some(market));
+        }
+
+        /// The test doubles of the models that hold the four roles, in the
+        /// order of the roles.
+        fn roles(&self) -> [&FakeProvider; 4] {
+            use ProviderId::{Claude, Gemini, Gpt, Grok};
+            [Gemini, Grok, Gpt, Claude].map(|id| self.fakes.providers[&id].as_ref())
+        }
+
+        pub fn role(&self, role: Role) -> &FakeProvider {
+            let at = Role::ALL.iter().position(|known| *known == role).unwrap();
+            self.roles()[at]
+        }
+
+        /// Every role answers what it is asked, validly, from now on.
+        pub fn agree(&self) {
+            for (fake, said) in self
+                .roles()
+                .into_iter()
+                .zip([ANALYSIS, SENTIMENT, PROPOSAL, APPROVAL])
+            {
+                fake.always(said);
+            }
+        }
+
+        /// The candle of one hour closes at `close`, and the service
+        /// notices it `after` that.
+        pub async fn run(&self, close: DateTime<Utc>, after: TimeDelta) {
+            let shutdown = CancellationToken::new();
+            run_due(&self.state, Timeframe::H1, close, close + after, &shutdown).await;
+        }
+
+        /// The decisions of the agent, oldest first.
+        pub async fn decisions(&self) -> Vec<decision::Model> {
+            let agent = self.ready.agent.id;
+            let mut decided = timeline(&self.state.db, agent, None, 100).await.unwrap();
+            decided.reverse();
+            decided
+        }
+
+        /// The one decision of the agent.
+        async fn decision(&self) -> decision::Model {
+            let mut decided = self.decisions().await;
+            assert_eq!(decided.len(), 1, "{decided:?}");
+            decided.remove(0)
+        }
+
+        /// The calls of `decision`, oldest first, as role and outcome.
+        async fn calls(&self, decision: &decision::Model) -> Vec<(Role, ai_call::Outcome)> {
+            let calls = ai_call::Entity::find()
+                .filter(ai_call::Column::DecisionId.eq(decision.id))
+                .order_by_asc(ai_call::Column::Id)
+                .all(&self.state.db)
+                .await
+                .unwrap();
+            calls
+                .into_iter()
+                .map(|call| (call.role.unwrap(), call.outcome))
+                .collect()
+        }
+
+        /// How many questions each role was asked so far, in the order of
+        /// the roles.
+        fn asked(&self) -> [usize; 4] {
+            self.roles().map(|fake| fake.questions().len())
+        }
+
+        /// The model of `role` costs `input` and `output` US dollars for a
+        /// million tokens, from an hour before the first candle close.
+        pub async fn priced(&self, role: Role, input: &str, output: &str, from: DateTime<Utc>) {
+            let at = Role::ALL.iter().position(|known| *known == role).unwrap();
+            for (token_type, usd) in [(token_type::INPUT, input), (token_type::OUTPUT, output)] {
+                model_price::ActiveModel {
+                    provider_model_id: Set(self.ready.team[at].id),
+                    token_type: Set(token_type.to_owned()),
+                    usd_per_million: Set(decimal(usd)),
+                    source: Set(model_price::Source::Provider),
+                    effective_from: Set(from),
+                    created_at: Set(from),
+                    ..Default::default()
+                }
+                .insert(&self.state.db)
+                .await
+                .unwrap();
+            }
+        }
+    }
+
+    fn reason(decision: &decision::Model) -> &str {
+        let decided = decision.final_decision.as_ref().expect("the cycle ended");
+        decided["reason"].as_str().unwrap()
+    }
+
+    /// The status, the action and the reason of a decision.
+    fn ended(decision: &decision::Model) -> (Status, Option<Action>, &str) {
+        (decision.status, decision.action, reason(decision))
+    }
+
+    fn data(fake: &FakeProvider) -> Value {
+        let asked = fake.questions();
+        assert_eq!(asked.len(), 1);
+        serde_json::from_str(&asked[0].data).unwrap()
+    }
+
+    fn names(data: &Value) -> Vec<&str> {
+        let mut names: Vec<&str> = data
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// DEC-001, DEC-002, DEC-006, DEC-009, DEC-013: at a candle close a
+    /// running agent takes a snapshot, asks its four roles in order and
+    /// records all of it. Nothing is ordered.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_cycle_asks_the_four_roles_in_order_and_records_everything() {
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        let db = &desk.state.db;
+        let Ready { user, team, agent } = &desk.ready;
+        desk.agree();
+        // The catalog does not say that the Sentiment & News Analyst's model
+        // has no live search.
+        let mut searching: provider_model::ActiveModel = team[1].clone().into();
+        searching.live_search = Set(None);
+        let searching = searching.update(db).await.unwrap();
+        // COST-002: the prices in force at the time of the call, and not
+        // those that come after it.
+        for role in Role::ALL {
+            desk.priced(role, "2", "10", close() - hours(1)).await;
+            desk.priced(role, "200", "1000", close() + hours(1)).await;
+        }
+
+        desk.run(close(), seconds(2)).await;
+
+        let decision = desk.decision().await;
+        assert_eq!((decision.user_id, decision.agent_id), (user.id, agent.id));
+        assert_eq!(decision.mode, agent::Mode::Paper);
+        assert_eq!(decision.candle_close_at, close());
+        // The service noticed the close two seconds after it.
+        let started = decision.started_at;
+        assert!(
+            started >= close() + seconds(2) && started < close() + seconds(3),
+            "{started}"
+        );
+        let finished = decision.finished_at.unwrap();
+        assert!(
+            finished >= started && finished < close() + seconds(60),
+            "{finished}"
+        );
+        // DEC-009: proposed and approved, and held by the Risk Guard.
+        assert_eq!(
+            ended(&decision),
+            (Status::Completed, Some(Action::Hold), "risk_guard")
+        );
+        let decided = decision.final_decision.as_ref().unwrap();
+        assert_eq!(decided["proposed"], "open_long");
+        assert_eq!(decided["verdict"], "approve");
+        // DEC-003: 2% of 1000 over the distance from 50001.5 to 49000.
+        let plan = &decided["plan"];
+        assert_eq!(plan["entry_type"], "market");
+        assert_eq!(plan["entry_price"], "50001.5");
+        assert_eq!(plan["size"]["risk_amount"], "20");
+        assert_eq!(plan["size"]["quantity"], "0.01997004");
+        assert_eq!(plan["size"]["leverage"], 1);
+        assert_eq!(plan["size"]["margin"], plan["size"]["notional"]);
+        let guard = decision.risk_guard.as_ref().unwrap();
+        assert_eq!(guard["passed"], false);
+        assert_eq!(guard["refusals"][0]["rule"], "not_built");
+        // Four calls of 1000 tokens at 2 and 200 at 10, for a million each.
+        assert_eq!(decision.ai_cost, Some(decimal("0.016")));
+        assert_eq!(order::Entity::find().count(db).await.unwrap(), 0);
+        assert_eq!(trade::Entity::find().count(db).await.unwrap(), 0);
+
+        // DEC-002: the snapshot, as every role was given it.
+        let record = record(db, &decision).await.unwrap();
+        let snapshot = record.snapshot.as_ref().unwrap();
+        assert_eq!(snapshot.user_id, user.id);
+        assert_eq!(snapshot.content["price"], "50001.5");
+        assert_eq!(snapshot.content["candle_close_at"], "2026-12-22T12:00:00Z");
+        assert_eq!(
+            snapshot.content["candles"]["rows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            120
+        );
+        assert_eq!(snapshot.content["capital"]["available"], "1000");
+        assert_eq!(
+            desk.fakes.exchange.market_reads(),
+            [
+                "candles 1H spot BTCUSDT",
+                "candles 4H spot BTCUSDT",
+                "price spot BTCUSDT"
+            ]
+        );
+
+        // DEC-006: each role once, the two analysts before the Strategist
+        // and the Strategist before the Risk Reviewer.
+        assert_eq!(desk.asked(), [1; 4]);
+        let [market_analyst, sentiment, strategist, reviewer] = desk.roles();
+        let order = |fake: &FakeProvider| fake.questions()[0].order;
+        assert!(order(market_analyst) < order(strategist));
+        assert!(order(sentiment) < order(strategist));
+        assert!(order(strategist) < order(reviewer));
+        // Each is given the snapshot, and what the roles before it said.
+        let given = data(market_analyst);
+        assert_eq!(names(&given), ["snapshot"]);
+        assert_eq!(given["snapshot"], snapshot.content);
+        assert_eq!(data(sentiment), given);
+        let given = data(strategist);
+        assert_eq!(
+            names(&given),
+            ["market_analyst", "sentiment_news_analyst", "snapshot"]
+        );
+        assert_eq!(given["market_analyst"]["stance"], "bullish");
+        assert_eq!(
+            given["sentiment_news_analyst"]["rationale"],
+            "Nothing new is reported."
+        );
+        let given = data(reviewer);
+        assert_eq!(
+            names(&given),
+            [
+                "computed",
+                "market_analyst",
+                "sentiment_news_analyst",
+                "snapshot",
+                "strategist"
+            ]
+        );
+        assert_eq!(given["snapshot"], snapshot.content);
+        assert_eq!(given["strategist"]["action"], "open_long");
+        assert_eq!(given["computed"]["can_be_carried_out"], true);
+        assert_eq!(given["computed"]["plan"], *plan);
+
+        let in_force = prompts::in_force(db, MarketType::Spot, Timeframe::H1)
+            .await
+            .unwrap();
+        let limit = desk.state.settings.decision.call_timeout;
+        for (at, role) in Role::ALL.into_iter().enumerate() {
+            let asked = &desk.roles()[at].questions()[0];
+            // KEY-005: with the user's own key for that provider.
+            assert!(asked.key.starts_with("sk-test-"), "{role}");
+            assert_eq!(asked.model, team[at].model_id);
+            assert!(
+                asked.prompt.starts_with(&format!("# {role}, Spot 1H\n")),
+                "{}",
+                asked.prompt
+            );
+            // PRM-005: the prompt and the data travel apart.
+            assert!(!asked.prompt.contains("candle_close_at"));
+            assert_eq!(asked.timeout, limit);
+            // Only the Sentiment & News Analyst searches.
+            assert_eq!(
+                asked.live_search,
+                role == Role::SentimentNewsAnalyst,
+                "{role}"
+            );
+
+            // DEC-013: what the role was asked and what it answered.
+            let consulted = &record.roles[at];
+            assert_eq!(consulted.role, role);
+            let kept = consulted.output.as_ref().unwrap();
+            assert_eq!(kept.prompt, asked.prompt);
+            let said: Value =
+                serde_json::from_str([ANALYSIS, SENTIMENT, PROPOSAL, APPROVAL][at]).unwrap();
+            assert_eq!(kept.output.as_ref(), Some(&said));
+            // DXP-001, PRM-006: its stance, with the model and the prompt
+            // version that gave it.
+            let score = consulted.score.as_ref().unwrap();
+            assert_eq!((score.user_id, score.agent_id), (user.id, agent.id));
+            assert_eq!(
+                (score.provider, score.provider_model_id),
+                (team[at].provider, team[at].id)
+            );
+            assert_eq!(score.prompt_version_id, in_force[at].id);
+            assert_eq!(consulted.version.as_ref(), Some(&in_force[at]));
+            assert_eq!(
+                consulted.model.as_ref().map(|model| model.id),
+                Some(team[at].id)
+            );
+            assert_eq!(score.mode, agent::Mode::Paper);
+            assert_eq!(score.market_type, MarketType::Spot);
+            assert_eq!(
+                (score.timeframe, score.pair.as_str()),
+                (Timeframe::H1, "BTCUSDT")
+            );
+            let stance = said["stance"].as_str().unwrap();
+            assert_eq!(
+                score.stance.map(|stance| stance.to_value()).as_deref(),
+                Some(stance)
+            );
+            assert_eq!(
+                score.confidence.map(|c| c.to_string()),
+                Some(said["confidence"].to_string())
+            );
+            assert_eq!((score.outcome, score.scored_at), (None, None));
+
+            // COST-001: the call, with its tokens and the unit prices.
+            assert_eq!(consulted.calls.len(), 1, "{role}");
+            let Call { call, tokens } = &consulted.calls[0];
+            assert_eq!((call.user_id, call.agent_id), (user.id, Some(agent.id)));
+            assert_eq!(call.decision_id, Some(decision.id));
+            assert_eq!(call.purpose, ai_call::Purpose::Decision);
+            assert_eq!((call.role, call.provider), (Some(role), team[at].provider));
+            assert_eq!(call.provider_model_id, Some(team[at].id));
+            assert_eq!(call.outcome, ai_call::Outcome::Succeeded);
+            assert_eq!(call.cost, Some(decimal("0.004")));
+            assert!(call.called_at >= decision.started_at && call.called_at <= finished);
+            assert!(call.response_ms >= 0);
+            let used: Vec<(&str, i64, Option<Decimal>)> = tokens
+                .iter()
+                .map(|used| (used.token_type.as_str(), used.tokens, used.unit_price))
+                .collect();
+            assert_eq!(
+                used,
+                [
+                    ("input", 1_000, Some(decimal("2"))),
+                    ("output", 200, Some(decimal("10")))
+                ]
+            );
+        }
+        assert!(record.orders.is_empty());
+
+        // The agent keeps running, and decides again at the next close. By
+        // then the catalog says that the model has no live search.
+        let mut plain: provider_model::ActiveModel = searching.into();
+        plain.live_search = Set(Some(false));
+        plain.update(db).await.unwrap();
+        desk.candle(close() + hours(1));
+        desk.run(close() + hours(1), seconds(1)).await;
+        let decided = desk.decisions().await;
+        assert_eq!(decided.len(), 2);
+        assert!(!sentiment.questions()[1].live_search);
+        assert_eq!(decided[1].candle_close_at, close() + hours(1));
+        assert_eq!(ended(&decided[1]), ended(&decided[0]));
+        assert_eq!(desk.asked(), [2; 4]);
+        // DEC-001: one cycle for a candle. The same close starts no other.
+        desk.run(close() + hours(1), seconds(5)).await;
+        assert_eq!(desk.decisions().await.len(), 2);
+        assert_eq!(desk.asked(), [2; 4]);
+
+        // The newest first, a page at a time.
+        let latest = timeline(db, agent.id, None, 1).await.unwrap();
+        assert_eq!(latest[0].id, decided[1].id);
+        let before = timeline(db, agent.id, Some(decided[1].id), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            before.iter().map(|d| d.id).collect::<Vec<_>>(),
+            [decided[0].id]
+        );
+    }
+
+    /// DEC-004, DEC-011: an answer that is not in the format is asked for
+    /// once more, with what was wrong. A second one fails the call: the
+    /// cycle holds, and the roles after it are not asked.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn an_invalid_answer_is_asked_for_once_more() {
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        let db = &desk.state.db;
+        desk.agree();
+        let market_analyst = desk.role(Role::MarketAnalyst);
+        let strategist = desk.role(Role::Strategist);
+
+        // Once: the role is told what was wrong, and answers.
+        market_analyst.say(r#"I think it goes up. {"stance": "bullish", "rationale": "hunter2"}"#);
+        strategist.say("```json\n{\"stance\": \"up\"}\n```");
+        desk.run(close(), seconds(1)).await;
+        let decision = desk.decision().await;
+        assert_eq!(
+            ended(&decision),
+            (Status::Completed, Some(Action::Hold), "risk_guard")
+        );
+        assert_eq!(desk.asked(), [2, 1, 2, 1]);
+        let asked = market_analyst.questions();
+        assert!(!asked[0].prompt.contains("Your last answer was not used"));
+        let correction = "\n\nYour last answer was not used: `confidence` is missing. Answer again, \
+                          in the format of the Output section.";
+        assert_eq!(asked[1].prompt, format!("{}{correction}", asked[0].prompt));
+        // Nothing of the answer comes back in the prompt.
+        assert!(!asked[1].prompt.contains("hunter2"));
+        assert_eq!(asked[1].data, asked[0].data);
+        let again = &strategist.questions()[1].prompt;
+        assert!(again.ends_with(
+            "Your last answer was not used: `stance` is not one of the words of the format. \
+             Answer again, in the format of the Output section."
+        ));
+        use ai_call::Outcome::{InvalidOutput, Succeeded};
+        assert_eq!(
+            desk.calls(&decision)
+                .await
+                .iter()
+                .filter(|call| call.1 == InvalidOutput)
+                .count(),
+            2
+        );
+        let kept = record(db, &decision).await.unwrap();
+        // The prompt as it was last sent, and the answer that was valid.
+        let of_analyst = &kept.roles[0];
+        assert_eq!(of_analyst.output.as_ref().unwrap().prompt, asked[1].prompt);
+        assert_eq!(
+            of_analyst.output.as_ref().unwrap().output.as_ref().unwrap()["stance"],
+            "bullish"
+        );
+        let outcomes: Vec<_> = of_analyst
+            .calls
+            .iter()
+            .map(|call| call.call.outcome)
+            .collect();
+        assert_eq!(outcomes, [InvalidOutput, Succeeded]);
+        // The tokens of an answer that was not used are used all the same.
+        assert_eq!(of_analyst.calls[0].tokens.len(), 2);
+
+        // Twice: the call has failed.
+        desk.candle(close() + hours(1));
+        let sentiment = desk.role(Role::SentimentNewsAnalyst);
+        sentiment.say("Nothing to report.");
+        sentiment.say(r#"{"stance": "neutral", "confidence": 40, "rationale": "Quiet."}"#);
+        desk.run(close() + hours(1), seconds(1)).await;
+        let decided = desk.decisions().await;
+        let decision = &decided[1];
+        assert_eq!(
+            ended(decision),
+            (Status::Failed, Some(Action::Hold), "call_failed")
+        );
+        let said = decision.final_decision.as_ref().unwrap();
+        assert_eq!(said["role"], "sentiment_news_analyst");
+        assert_eq!(said["failure"], "invalid_output");
+        assert_eq!(decision.risk_guard, None);
+        // The other analyst was asked with it. Nobody was asked after them.
+        assert_eq!(desk.asked(), [3, 3, 2, 1]);
+        let kept = record(db, decision).await.unwrap();
+        let of_sentiment = &kept.roles[1];
+        let outcomes: Vec<_> = of_sentiment
+            .calls
+            .iter()
+            .map(|call| call.call.outcome)
+            .collect();
+        assert_eq!(outcomes, [InvalidOutput, InvalidOutput]);
+        // DEC-013: what it was asked is kept, and that it gave no answer.
+        let output = of_sentiment.output.as_ref().unwrap();
+        assert_eq!(output.output, None);
+        // The prompt as it was last sent: with what was wrong the first time.
+        assert!(output.prompt.ends_with(
+            "Your last answer was not used: the answer is not one JSON object. Answer again, in \
+             the format of the Output section."
+        ));
+        let score = of_sentiment.score.as_ref().unwrap();
+        assert_eq!((score.stance, score.confidence), (None, None));
+        assert!(kept.roles[0].score.as_ref().unwrap().stance.is_some());
+        for unasked in &kept.roles[2..] {
+            assert_eq!(
+                (&unasked.score, &unasked.output),
+                (&None, &None),
+                "{}",
+                unasked.role
+            );
+            assert!(unasked.calls.is_empty());
+        }
+        assert!(kept.snapshot.is_some());
+    }
+
+    /// DEC-010, DEC-011: a call that fails is made again as often as the
+    /// configuration file says. After that the cycle holds.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_failed_call_is_made_again_as_often_as_configured() {
+        let _turn = testing::TURN.lock().await;
+        let text = agents::tests::config_with("call_retries = 1", "call_retries = 2");
+        let desk = desk_with(&text).await;
+        let db = &desk.state.db;
+        desk.agree();
+        use ai_call::Outcome::{Failed, Succeeded, TimedOut};
+
+        // Two failures, and then an answer.
+        let market_analyst = desk.role(Role::MarketAnalyst);
+        market_analyst.fail(Fault::TimedOut);
+        market_analyst.fail(Fault::TimedOut);
+        // A provider that refuses for now is left alone for a moment.
+        desk.role(Role::Strategist).fail(Fault::Limited);
+        desk.run(close(), seconds(1)).await;
+        let decision = desk.decision().await;
+        assert_eq!(
+            ended(&decision),
+            (Status::Completed, Some(Action::Hold), "risk_guard")
+        );
+        assert_eq!(desk.asked(), [3, 1, 2, 1]);
+        let kept = record(db, &decision).await.unwrap();
+        let outcomes = |at: usize| -> Vec<ai_call::Outcome> {
+            kept.roles[at]
+                .calls
+                .iter()
+                .map(|call| call.call.outcome)
+                .collect()
+        };
+        assert_eq!(outcomes(0), [TimedOut, TimedOut, Succeeded]);
+        assert_eq!(outcomes(2), [Failed, Succeeded]);
+        // A call that got no answer reports no tokens.
+        assert!(kept.roles[0].calls[0].tokens.is_empty());
+        let asked = market_analyst.questions();
+        assert_eq!(asked[2].prompt, asked[0].prompt);
+        let took = decision.finished_at.unwrap() - decision.started_at;
+        assert!(took >= TimeDelta::from_std(RETRY_PAUSE).unwrap(), "{took}");
+
+        // Three failures: the call has failed, and nobody else is asked.
+        desk.candle(close() + hours(1));
+        let reviewer = desk.role(Role::RiskReviewer);
+        for _ in 0..3 {
+            reviewer.fail(Fault::TimedOut);
+        }
+        desk.run(close() + hours(1), seconds(1)).await;
+        let decided = desk.decisions().await;
+        assert_eq!(
+            ended(&decided[1]),
+            (Status::Failed, Some(Action::Hold), "call_failed")
+        );
+        let said = decided[1].final_decision.as_ref().unwrap();
+        assert_eq!(
+            (&said["role"], &said["failure"]),
+            (&json!("risk_reviewer"), &json!("timed_out"))
+        );
+        assert_eq!(desk.asked(), [4, 2, 3, 4]);
+        let calls = desk.calls(&decided[1]).await;
+        assert_eq!(calls[3..], [(Role::RiskReviewer, TimedOut); 3]);
+
+        // A provider that cannot be reached, with no retry at all.
+        let text = agents::tests::config_with("call_retries = 1", "call_retries = 0");
+        let desk = desk_with(&text).await;
+        desk.agree();
+        desk.role(Role::Strategist).fail(Fault::Unreachable);
+        desk.run(close(), seconds(1)).await;
+        let decision = desk.decision().await;
+        assert_eq!(
+            ended(&decision),
+            (Status::Failed, Some(Action::Hold), "call_failed")
+        );
+        let said = decision.final_decision.as_ref().unwrap();
+        assert_eq!(
+            (&said["role"], &said["failure"]),
+            (&json!("strategist"), &json!("unavailable"))
+        );
+        assert_eq!(desk.asked(), [1, 1, 1, 0]);
+    }
+
+    /// DEC-010: a cycle that misses its deadline ends as hold. No call
+    /// outlasts the deadline.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_cycle_that_misses_its_deadline_holds() {
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        desk.agree();
+        let deadline = desk
+            .state
+            .settings
+            .decision
+            .deadline_seconds
+            .get(Timeframe::H1);
+        let deadline = TimeDelta::from_std(deadline).unwrap();
+
+        // The Market Analyst's provider takes longer than is left.
+        let market_analyst = desk.role(Role::MarketAnalyst);
+        market_analyst.delay(Duration::from_secs(30));
+        let left = TimeDelta::milliseconds(1_500);
+        desk.run(close(), deadline - left).await;
+        let decision = desk.decision().await;
+        assert_eq!(
+            ended(&decision),
+            (Status::Failed, Some(Action::Hold), "deadline")
+        );
+        assert_eq!(decision.risk_guard, None);
+        let finished = decision.finished_at.unwrap();
+        assert!(finished >= close() + deadline, "{finished}");
+        assert!(finished < close() + deadline + seconds(5), "{finished}");
+        // The call was given what was left, and is recorded as timed out.
+        let asked = market_analyst.questions();
+        assert_eq!(asked.len(), 1);
+        assert!(
+            asked[0].timeout <= left.to_std().unwrap(),
+            "{:?}",
+            asked[0].timeout
+        );
+        assert!(
+            asked[0].timeout > Duration::from_millis(200),
+            "{:?}",
+            asked[0].timeout
+        );
+        let calls = desk.calls(&decision).await;
+        assert!(
+            calls.contains(&(Role::MarketAnalyst, ai_call::Outcome::TimedOut)),
+            "{calls:?}"
+        );
+        assert_eq!(desk.asked(), [1, 1, 0, 0]);
+        market_analyst.delay(Duration::ZERO);
+
+        // A close that is noticed after the deadline: nobody is asked.
+        desk.candle(close() + hours(1));
+        desk.run(close() + hours(1), deadline + seconds(1)).await;
+        let decided = desk.decisions().await;
+        assert_eq!(
+            ended(&decided[1]),
+            (Status::Failed, Some(Action::Hold), "deadline")
+        );
+        assert_eq!(decided[1].ai_cost, Some(Decimal::ZERO));
+        assert_eq!(desk.asked(), [1, 1, 0, 0]);
+        let kept = record(&desk.state.db, &decided[1]).await.unwrap();
+        assert_eq!(kept.snapshot, None);
+    }
+
+    /// REL-003: a stop of the service ends the cycles that run. Each is
+    /// recorded, as hold.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_stop_of_the_service_ends_a_cycle_as_hold() {
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        desk.agree();
+        let market_analyst = desk.role(Role::MarketAnalyst);
+        market_analyst.delay(Duration::from_secs(20));
+
+        // The service is stopped while a provider is asked.
+        let shutdown = CancellationToken::new();
+        let stop = async {
+            while market_analyst.questions().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            shutdown.cancel();
+        };
+        let started = Instant::now();
+        let cycles = run_due(
+            &desk.state,
+            Timeframe::H1,
+            close(),
+            close() + seconds(1),
+            &shutdown,
+        );
+        tokio::join!(cycles, stop);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let decision = desk.decision().await;
+        assert_eq!(
+            ended(&decision),
+            (Status::Failed, Some(Action::Hold), "shutdown")
+        );
+        assert!(decision.finished_at.is_some());
+        // The call that was under way is recorded: it was made.
+        let calls = desk.calls(&decision).await;
+        assert!(
+            calls.contains(&(Role::MarketAnalyst, ai_call::Outcome::Failed)),
+            "{calls:?}"
+        );
+        assert_eq!(desk.asked()[2..], [0, 0]);
+
+        // A close during the stop: recorded, and nobody is asked.
+        desk.candle(close() + hours(1));
+        let before = desk.asked();
+        run_due(
+            &desk.state,
+            Timeframe::H1,
+            close() + hours(1),
+            close() + hours(1),
+            &shutdown,
+        )
+        .await;
+        let decided = desk.decisions().await;
+        assert_eq!(
+            ended(&decided[1]),
+            (Status::Failed, Some(Action::Hold), "shutdown")
+        );
+        assert_eq!(desk.asked(), before);
+    }
+
+    /// A decision of the agent that is recorded as running, for the candle
+    /// that closed at `close`.
+    pub async fn running(desk: &Desk, close: DateTime<Utc>) -> decision::Model {
+        let agent = &desk.ready.agent;
+        decision::ActiveModel {
+            user_id: Set(agent.user_id),
+            agent_id: Set(agent.id),
+            mode: Set(agent.mode),
+            candle_close_at: Set(close),
+            status: Set(Status::Running),
+            action: Set(None),
+            final_decision: Set(None),
+            risk_guard: Set(None),
+            ai_cost: Set(None),
+            started_at: Set(close),
+            finished_at: Set(None),
+            ..Default::default()
+        }
+        .insert(&desk.state.db)
+        .await
+        .unwrap()
+    }
+
+    /// DEC-012: the cycles of one agent do not overlap. A cycle that finds
+    /// the one before it still running is skipped, and recorded as skipped.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_cycle_is_skipped_while_the_one_before_it_runs() {
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        desk.agree();
+        // A cycle that started a moment ago, and has its deadline ahead.
+        let before = running(&desk, close() - seconds(60)).await;
+
+        desk.run(close(), seconds(1)).await;
+        let decided = desk.decisions().await;
+        assert_eq!(decided.len(), 2);
+        assert_eq!(decided[0], before);
+        let skipped = &decided[1];
+        assert_eq!(ended(skipped), (Status::Skipped, None, "previous_running"));
+        assert_eq!(skipped.candle_close_at, close());
+        assert_eq!(
+            skipped.final_decision.as_ref().unwrap()["running_decision"],
+            before.id
+        );
+        assert_eq!(skipped.finished_at, Some(skipped.started_at));
+        assert_eq!(skipped.ai_cost, Some(Decimal::ZERO));
+        // Nothing was read and nobody was asked.
+        assert!(desk.fakes.exchange.market_reads().is_empty());
+        assert_eq!(desk.asked(), [0; 4]);
+        let kept = record(&desk.state.db, skipped).await.unwrap();
+        assert_eq!(kept.snapshot, None);
+
+        // At the next close the first one is long past its deadline: it
+        // broke off before its record was written. This cycle is skipped as
+        // well, and the record of the first is ended, as hold.
+        desk.candle(close() + hours(1));
+        desk.run(close() + hours(1), seconds(1)).await;
+        let decided = desk.decisions().await;
+        assert_eq!(
+            ended(&decided[2]),
+            (Status::Skipped, None, "previous_running")
+        );
+        assert_eq!(
+            ended(&decided[0]),
+            (Status::Failed, Some(Action::Hold), "deadline")
+        );
+        let released = decided[0].finished_at.unwrap();
+        let noticed = close() + hours(1) + seconds(1);
+        assert!(
+            released >= noticed && released < noticed + seconds(5),
+            "{released}"
+        );
+        assert_eq!(desk.asked(), [0; 4]);
+
+        // So the close after that finds nothing in its way.
+        desk.candle(close() + hours(2));
+        desk.run(close() + hours(2), seconds(1)).await;
+        let decided = desk.decisions().await;
+        assert_eq!(
+            ended(&decided[3]),
+            (Status::Completed, Some(Action::Hold), "risk_guard")
+        );
+        assert_eq!(desk.asked(), [1; 4]);
+    }
+
+    /// REL-001: a cycle that a stop of the service interrupted is ended
+    /// when the service starts again. It is not replayed.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_cycle_that_a_stop_interrupted_is_ended_at_start_up() {
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        let db = &desk.state.db;
+        desk.agree();
+        desk.run(close(), seconds(1)).await;
+        let finished = desk.decision().await;
+        let interrupted = running(&desk, close() + hours(1)).await;
+        // It had made a call, whose cost nobody knows.
+        ai_call::ActiveModel {
+            user_id: Set(interrupted.user_id),
+            agent_id: Set(Some(interrupted.agent_id)),
+            decision_id: Set(Some(interrupted.id)),
+            purpose: Set(ai_call::Purpose::Decision),
+            role: Set(Some(Role::MarketAnalyst)),
+            provider: Set(ProviderId::Gemini),
+            provider_model_id: Set(Some(desk.ready.team[0].id)),
+            cost: Set(None),
+            outcome: Set(ai_call::Outcome::Succeeded),
+            called_at: Set(close() + hours(1)),
+            response_ms: Set(900),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+
+        let restarted = close() + hours(1) + seconds(600);
+        assert_eq!(abandon_running(db, restarted).await.unwrap(), 1);
+        let decided = desk.decisions().await;
+        assert_eq!(decided[0], finished);
+        assert_eq!(
+            ended(&decided[1]),
+            (Status::Failed, Some(Action::Hold), "restart")
+        );
+        assert_eq!(decided[1].finished_at, Some(restarted));
+        // COST-003: unknown, not nothing.
+        assert_eq!(decided[1].ai_cost, None);
+        assert_eq!(abandon_running(db, restarted).await.unwrap(), 0);
+        assert_eq!(desk.asked(), [1; 4]);
+
+        // The agent decides again at the next close.
+        desk.candle(close() + hours(2));
+        desk.run(close() + hours(2), seconds(1)).await;
+        let decided = desk.decisions().await;
+        assert_eq!(
+            ended(&decided[2]),
+            (Status::Completed, Some(Action::Hold), "risk_guard")
+        );
+    }
+
+    /// DEC-001, PRF-003: every running agent of the timeframe decides, and
+    /// no other. Agents on one market and pair share one read of the
+    /// market.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn only_running_agents_of_the_timeframe_decide() {
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        let (state, db) = (&desk.state, &desk.state.db);
+        let Ready { user, team, agent } = &desk.ready;
+        desk.agree();
+        let another = async |name: &str, timeframe: &str, pair: &str, running: bool| {
+            let submitted = Submitted {
+                name: name.to_owned(),
+                timeframe: timeframe.to_owned(),
+                pair: pair.to_owned(),
+                ..form(state, team)
+            };
+            let made = agents::create(state, user, &submitted, now())
+                .await
+                .unwrap();
+            if running {
+                set_state(db, &made, agent::State::Running).await;
+            }
+            made
+        };
+        let same_pair = another("Second", "1H", "BTCUSDT", true).await;
+        let other_pair = another("Third", "1H", "ETHUSDT", true).await;
+        let at_rest = another("Draft", "1H", "BTCUSDT", false).await;
+        let four_hours = another("Slow", "4H", "BTCUSDT", true).await;
+        let paused = another("Paused", "1H", "BTCUSDT", false).await;
+        set_state(db, &paused, agent::State::Paused).await;
+
+        desk.run(close(), seconds(1)).await;
+
+        let of = async |agent: &agent::Model| timeline(db, agent.id, None, 10).await.unwrap();
+        for decides in [agent, &same_pair, &other_pair] {
+            let decided = of(decides).await;
+            assert_eq!(decided.len(), 1, "{}", decides.name);
+            assert_eq!(decided[0].candle_close_at, close());
+            assert_eq!(
+                ended(&decided[0]),
+                (Status::Completed, Some(Action::Hold), "risk_guard")
+            );
+        }
+        for rests in [&at_rest, &four_hours, &paused] {
+            assert!(of(rests).await.is_empty(), "{}", rests.name);
+        }
+        // One read for the two agents on BTCUSDT, and one for the third.
+        let mut reads = desk.fakes.exchange.market_reads();
+        reads.sort();
+        assert_eq!(
+            reads,
+            [
+                "candles 1H spot BTCUSDT",
+                "candles 1H spot ETHUSDT",
+                "candles 4H spot BTCUSDT",
+                "candles 4H spot ETHUSDT",
+                "price spot BTCUSDT",
+                "price spot ETHUSDT",
+            ]
+        );
+        assert_eq!(desk.asked(), [3; 4]);
+        // Each has a snapshot of its own, of its own pair.
+        let own = snapshot_row::Entity::find_by_id(of(&other_pair).await[0].id)
+            .one(db)
+            .await;
+        assert_eq!(own.unwrap().unwrap().content["pair"], "ETHUSDT");
+
+        // The close of four hours is the other agent's, too.
+        let later = close() + hours(4);
+        let market = snapshot::tests::market(Timeframe::H4, later);
+        desk.fakes.exchange.market(Some(market));
+        let shutdown = CancellationToken::new();
+        run_due(state, Timeframe::H4, later, later + seconds(1), &shutdown).await;
+        assert_eq!(of(&four_hours).await.len(), 1);
+        assert_eq!(of(agent).await.len(), 1);
+
+        // An archived agent takes no further action.
+        let mut archived: agent::ActiveModel = same_pair.clone().into();
+        archived.state = Set(agent::State::Running);
+        archived.archived_at = Set(Some(now()));
+        archived.update(db).await.unwrap();
+        desk.candle(close() + hours(5));
+        desk.run(close() + hours(5), seconds(1)).await;
+        assert_eq!(of(&same_pair).await.len(), 1);
+        assert_eq!(of(agent).await.len(), 2);
+    }
+
+    /// KEY-009: a provider that refuses the user's key is not asked again.
+    /// The key is marked as invalid, the agents that depend on it are
+    /// paused and the user is told.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_refused_key_pauses_the_agent() {
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        let db = &desk.state.db;
+        let Ready { user, agent, .. } = &desk.ready;
+        desk.agree();
+        desk.role(Role::Strategist).fail(Fault::Rejected);
+
+        desk.run(close(), seconds(1)).await;
+
+        let decision = desk.decision().await;
+        assert_eq!(
+            ended(&decision),
+            (Status::Failed, Some(Action::Hold), "call_failed")
+        );
+        let said = decision.final_decision.as_ref().unwrap();
+        assert_eq!(
+            (&said["role"], &said["failure"]),
+            (&json!("strategist"), &json!("key_rejected"))
+        );
+        // Once: the same key is refused the same way.
+        assert_eq!(desk.asked(), [1, 1, 1, 0]);
+        let calls = desk.calls(&decision).await;
+        assert_eq!(calls[2], (Role::Strategist, ai_call::Outcome::Failed));
+
+        let key = credential::Entity::owned_by(user.id)
+            .filter(credential::Column::Service.eq(Service::Gpt))
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(key.validation_state, ValidationState::Invalid);
+        let paused = agent::Entity::find_by_id(agent.id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(paused.state, agent::State::Paused);
+        let told = notification::Entity::owned_by(user.id)
+            .filter(notification::Column::Event.eq(notification::Event::CredentialInvalid))
+            .count(db)
+            .await
+            .unwrap();
+        assert_eq!(told, 1);
+
+        // A paused agent does not decide.
+        desk.candle(close() + hours(1));
+        desk.run(close() + hours(1), seconds(1)).await;
+        assert_eq!(desk.decisions().await.len(), 1);
+    }
+
+    /// COST-003: a cycle that called a model whose cost is not known has an
+    /// unknown cost, and never none.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_cost_that_is_not_known_is_recorded_as_unknown() {
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        let db = &desk.state.db;
+        desk.agree();
+        // Three models are priced. The Risk Reviewer's is not.
+        for role in &Role::ALL[..3] {
+            desk.priced(*role, "2", "10", close() - hours(1)).await;
+        }
+        desk.run(close(), seconds(1)).await;
+        let decision = desk.decision().await;
+        assert_eq!(decision.status, Status::Completed);
+        assert_eq!(decision.ai_cost, None);
+        let kept = record(db, &decision).await.unwrap();
+        let costs: Vec<Option<Decimal>> = kept
+            .roles
+            .iter()
+            .map(|role| role.calls[0].call.cost)
+            .collect();
+        let known = Some(decimal("0.004"));
+        assert_eq!(costs, [known, known, known, None]);
+        let unpriced = &kept.roles[3].calls[0].tokens;
+        assert_eq!(unpriced.len(), 2);
+        assert!(unpriced.iter().all(|used| used.unit_price.is_none()));
+
+        // All four are priced, and one answer used tokens of a type that
+        // has no price.
+        desk.priced(Role::RiskReviewer, "3", "15", close()).await;
+        desk.role(Role::MarketAnalyst).say_with(Reply {
+            text: ANALYSIS.to_owned(),
+            tokens: vec![
+                (token_type::INPUT, 400),
+                (token_type::OUTPUT, 100),
+                (token_type::CACHE_READ, 600),
+            ],
+        });
+        desk.candle(close() + hours(1));
+        desk.run(close() + hours(1), seconds(1)).await;
+        let decided = desk.decisions().await;
+        assert_eq!(decided[1].ai_cost, None);
+        let kept = record(db, &decided[1]).await.unwrap();
+        let cached = &kept.roles[0].calls[0];
+        assert_eq!(cached.call.cost, None);
+        let used: Vec<(&str, Option<Decimal>)> = cached
+            .tokens
+            .iter()
+            .map(|used| (used.token_type.as_str(), used.unit_price))
+            .collect();
+        assert_eq!(
+            used,
+            [
+                ("cache_read", None),
+                ("input", Some(decimal("2"))),
+                ("output", Some(decimal("10")))
+            ]
+        );
+        assert_eq!(kept.roles[3].calls[0].call.cost, Some(decimal("0.006")));
+
+        // With every price known, so is the cost: 3 × 0.004 and 0.006.
+        desk.candle(close() + hours(2));
+        desk.run(close() + hours(2), seconds(1)).await;
+        assert_eq!(desk.decisions().await[2].ai_cost, Some(decimal("0.018")));
+    }
+
+    /// A cycle that cannot decide holds, and says what it lacked: the
+    /// market data, or a role's model or key.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_cycle_that_cannot_decide_holds_and_says_why() {
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        let db = &desk.state.db;
+        let Ready { user, team, .. } = &desk.ready;
+        desk.agree();
+
+        // The exchange cannot be read.
+        desk.fakes.exchange.market(None);
+        desk.run(close(), seconds(1)).await;
+        let decision = desk.decision().await;
+        assert_eq!(
+            ended(&decision),
+            (Status::Failed, Some(Action::Hold), "no_snapshot")
+        );
+        assert_eq!(decision.ai_cost, Some(Decimal::ZERO));
+        assert_eq!(record(db, &decision).await.unwrap().snapshot, None);
+        assert_eq!(desk.asked(), [0; 4]);
+
+        // The user's key for a provider is gone.
+        credential::Entity::delete_many()
+            .filter(credential::Column::UserId.eq(user.id))
+            .filter(credential::Column::Service.eq(Service::Grok))
+            .exec(db)
+            .await
+            .unwrap();
+        desk.candle(close() + hours(1));
+        desk.run(close() + hours(1), seconds(1)).await;
+        let decided = desk.decisions().await;
+        assert_eq!(
+            ended(&decided[1]),
+            (Status::Failed, Some(Action::Hold), "cannot_decide")
+        );
+        let said = decided[1].final_decision.as_ref().unwrap();
+        assert_eq!(
+            (&said["role"], &said["missing"]),
+            (&json!("sentiment_news_analyst"), &json!("key"))
+        );
+        // The snapshot was taken, and nobody was asked.
+        assert!(record(db, &decided[1]).await.unwrap().snapshot.is_some());
+        assert_eq!(desk.asked(), [0; 4]);
+
+        // The provider took a model away.
+        let mut removed: provider_model::ActiveModel = team[0].clone().into();
+        removed.status = Set(provider_model::Status::Removed);
+        removed.update(db).await.unwrap();
+        desk.candle(close() + hours(2));
+        desk.run(close() + hours(2), seconds(1)).await;
+        let decided = desk.decisions().await;
+        let said = decided[2].final_decision.as_ref().unwrap();
+        assert_eq!(reason(&decided[2]), "cannot_decide");
+        assert_eq!(
+            (&said["role"], &said["missing"]),
+            (&json!("market_analyst"), &json!("model"))
+        );
+        assert_eq!(desk.asked(), [0; 4]);
+    }
+}

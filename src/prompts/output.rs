@@ -4,18 +4,20 @@
 //! [`fields`] is the one place that says what an answer holds: the stance,
 //! the confidence and the rationale of every role (DEC-005), the proposal of
 //! the Strategist (DEC-007) and the verdict of the Risk Reviewer (DEC-008).
-//! The Output section of every prompt is written from it, and issue #12
+//! The Output section of every prompt is written from it, and [`checked`]
 //! validates what a provider answers against it: a field is in an answer
 //! exactly when its [`When`] holds, and is of its [`Kind`].
 //!
 //! The words of a stance and of an action are those of the data model, so a
 //! prompt asks for what a decision record stores.
 
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 
-use sea_orm::{ActiveEnum, Iterable};
+use sea_orm::{ActiveEnum, Iterable, prelude::Decimal};
+use serde_json::{Map, Value};
 
 use crate::{
+    catalog::plain_decimal,
     db::entity::{decision::Action, experience_score::Stance},
     exchange::MarketType,
     provider::Role,
@@ -305,9 +307,636 @@ pub fn section(role: Role, market: MarketType) -> String {
     section
 }
 
+/// The longest reply that is looked at, in bytes. A valid answer is a
+/// fraction of it.
+const LONGEST_REPLY: usize = 64 * 1024;
+
+/// The most digits of a price before its decimal point, and after it.
+const PRICE_DIGITS: (usize, u32) = (12, 12);
+
+/// The answer of a role, valid by its format (DEC-004). [`checked`] makes
+/// one and nothing else does, so what reads it need not check it again.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Answer(Map<String, Value>);
+
+/// Why a reply is not a valid answer. It names the field at fault and says
+/// what is wrong with it. It repeats nothing of the reply: that is a
+/// model's text, and may be anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invalid {
+    /// The field at fault, where it is one of the format.
+    pub field: Option<&'static str>,
+    pub reason: &'static str,
+}
+
+impl fmt::Display for Invalid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.field {
+            Some(field) => write!(f, "`{field}` {}", self.reason),
+            None => f.write_str(self.reason),
+        }
+    }
+}
+
+impl Invalid {
+    fn answer(reason: &'static str) -> Self {
+        Self {
+            field: None,
+            reason,
+        }
+    }
+
+    /// What a role is told when it is asked once more (DEC-004), after the
+    /// prompt it was first given.
+    pub fn correction(&self) -> String {
+        format!(
+            "Your last answer was not used: {self}. Answer again, in the format of the Output \
+             section."
+        )
+    }
+}
+
+/// The valid answer in `reply`, the text that a model answered a prompt of
+/// `role` on `market` with (DEC-004).
+///
+/// The answer is the first JSON object of the reply. What a model puts
+/// around it, such as a code fence or the sources of a search, is not the
+/// answer and is not kept. A field that the object holds as `null` is taken
+/// as left out.
+pub fn checked(role: Role, market: MarketType, reply: &str) -> Result<Answer, Invalid> {
+    if reply.len() > LONGEST_REPLY {
+        return Err(Invalid::answer("the answer is too long"));
+    }
+    let mut given =
+        first_object(reply).ok_or_else(|| Invalid::answer("the answer is not one JSON object"))?;
+    given.retain(|_, value| !value.is_null());
+
+    let fields = fields(role, market);
+    let mut answer = Map::new();
+    for field in &fields {
+        let belongs = match &field.when {
+            When::Always => true,
+            // The field it depends on comes before it, and is checked.
+            When::With(on, words) => answer
+                .get(*on)
+                .and_then(Value::as_str)
+                .is_some_and(|held| words.iter().any(|word| word == held)),
+        };
+        let invalid = |reason| Invalid {
+            field: Some(field.name),
+            reason,
+        };
+        match (given.remove(field.name), belongs) {
+            (None, false) => {}
+            (None, true) => return Err(invalid("is missing")),
+            (Some(_), false) => return Err(invalid("does not belong in this answer")),
+            (Some(value), true) => {
+                field.kind.check(&value).map_err(invalid)?;
+                answer.insert(field.name.to_owned(), value);
+            }
+        }
+    }
+    if !given.is_empty() {
+        return Err(Invalid::answer(
+            "the answer holds a field that the format does not have",
+        ));
+    }
+    Ok(Answer(answer))
+}
+
+/// The first JSON object in `text`, whatever is around it.
+fn first_object(text: &str) -> Option<Map<String, Value>> {
+    text.match_indices('{').find_map(|(at, _)| {
+        let mut values = serde_json::Deserializer::from_str(&text[at..]).into_iter::<Value>();
+        match values.next() {
+            Some(Ok(Value::Object(object))) => Some(object),
+            _ => None,
+        }
+    })
+}
+
+/// A JSON number as an exact decimal. It is read from the digits the number
+/// is written with, so 0.55 is 0.55.
+fn decimal(value: &Value) -> Option<Decimal> {
+    let written = value.as_number()?.to_string();
+    Decimal::from_str_exact(&written)
+        .or_else(|_| Decimal::from_scientific(&written))
+        .ok()
+}
+
+/// A text with something in it, of at most `longest` characters.
+fn is_text(value: &Value, longest: usize) -> bool {
+    value
+        .as_str()
+        .is_some_and(|text| !text.trim().is_empty() && text.chars().count() <= longest)
+}
+
+impl Kind {
+    /// What is wrong with `value` for a field of this kind, if anything is.
+    fn check(&self, value: &Value) -> Result<(), &'static str> {
+        let valid = match self {
+            Self::OneOf(words) => value
+                .as_str()
+                .is_some_and(|held| words.iter().any(|word| word == held)),
+            Self::Share => {
+                decimal(value).is_some_and(|share| (Decimal::ZERO..=Decimal::ONE).contains(&share))
+            }
+            Self::Price => value
+                .as_str()
+                .and_then(|text| plain_decimal(text, PRICE_DIGITS.0, PRICE_DIGITS.1))
+                .is_some_and(|price| price > Decimal::ZERO),
+            Self::Whole => value
+                .as_i64()
+                .is_some_and(|whole| (1..=i64::from(i32::MAX)).contains(&whole)),
+            Self::Percent => decimal(value)
+                .is_some_and(|percent| percent > Decimal::ZERO && percent <= Decimal::ONE_HUNDRED),
+            Self::Text(longest) => is_text(value, *longest),
+            Self::Texts { most, longest } => value.as_array().is_some_and(|texts| {
+                (1..=*most).contains(&texts.len())
+                    && texts.iter().all(|text| is_text(text, *longest))
+            }),
+        };
+        if valid {
+            return Ok(());
+        }
+        Err(match self {
+            Self::OneOf(_) => "is not one of the words of the format",
+            Self::Share => "is not a number from 0 to 1",
+            Self::Price => {
+                "is not a price above 0, written as a string of digits with a decimal point \
+                 where it has a fraction"
+            }
+            Self::Whole => "is not a whole number of 1 or more",
+            Self::Percent => "is not a percentage above 0, written as a number",
+            Self::Text(_) => "is not a text, is empty or is too long",
+            Self::Texts { .. } => {
+                "is not a list of texts, or has too few, too many, an empty one or one too long"
+            }
+        })
+    }
+}
+
+impl Answer {
+    fn word(&self, name: &str) -> Option<&str> {
+        self.0.get(name).and_then(Value::as_str)
+    }
+
+    /// DEC-005.
+    pub fn stance(&self) -> Stance {
+        let word = self.word(name::STANCE);
+        let stance = Stance::iter().find(|stance| Some(stance.to_value().as_str()) == word);
+        stance.expect("a checked answer holds a stance")
+    }
+
+    /// DEC-005: from 0 to 1.
+    pub fn confidence(&self) -> Decimal {
+        let confidence = self.0.get(name::CONFIDENCE).and_then(decimal);
+        confidence.expect("a checked answer holds a confidence")
+    }
+
+    /// What the Strategist proposes (DEC-007). None in the answer of
+    /// another role.
+    pub fn action(&self) -> Option<Action> {
+        let word = self.word(name::ACTION)?;
+        Action::iter().find(|action| action.to_value() == word)
+    }
+
+    /// Whether a proposal to open enters with a limit order. None where
+    /// nothing is opened.
+    pub fn enters_at_limit(&self) -> Option<bool> {
+        self.word(name::ENTRY_TYPE).map(|kind| kind == "limit")
+    }
+
+    /// A price of the answer: one of the fields of [`Kind::Price`].
+    pub fn price(&self, name: &str) -> Option<Decimal> {
+        plain_decimal(self.word(name)?, PRICE_DIGITS.0, PRICE_DIGITS.1)
+    }
+
+    pub fn leverage(&self) -> Option<i32> {
+        let leverage = self.0.get(name::LEVERAGE)?.as_i64()?;
+        i32::try_from(leverage).ok()
+    }
+
+    /// What the Risk Reviewer returns (DEC-008): one of [`VERDICTS`]. None
+    /// in the answer of another role.
+    pub fn verdict(&self) -> Option<&str> {
+        self.word(name::VERDICT)
+    }
+
+    /// The risk per trade that the Risk Reviewer reduces the agent's to, as
+    /// a percentage.
+    pub fn reduced_risk_percent(&self) -> Option<Decimal> {
+        self.0.get(name::RISK_PER_TRADE_PERCENT).and_then(decimal)
+    }
+
+    /// The answer as a decision record stores it, and as the roles after
+    /// this one are given it.
+    pub fn to_json(&self) -> Value {
+        Value::Object(self.0.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    /// A valid answer of each role, on Futures.
+    fn valid(role: Role) -> Value {
+        let mut answer = json!({
+            "stance": "bullish",
+            "confidence": 0.72,
+            "rationale": "Higher lows on rising volume."
+        });
+        let more = match role {
+            Role::MarketAnalyst | Role::SentimentNewsAnalyst => json!({}),
+            Role::Strategist => json!({
+                "action": "open_long",
+                "entry_type": "limit",
+                "entry_price": "88000.5",
+                "stop_loss": "86500",
+                "take_profit": "91000",
+                "leverage": 3
+            }),
+            Role::RiskReviewer => json!({
+                "verdict": "approve_reduced",
+                "reasons": ["Funding is high.", "The stop is wide."],
+                "risk_per_trade_percent": 1.25
+            }),
+        };
+        answer
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        answer
+    }
+
+    /// `valid(role)` with `change` applied to it, as a reply.
+    fn changed(role: Role, change: impl FnOnce(&mut Map<String, Value>)) -> String {
+        let mut answer = valid(role);
+        change(answer.as_object_mut().unwrap());
+        answer.to_string()
+    }
+
+    fn refusal(role: Role, market: MarketType, reply: &str) -> (Option<&'static str>, String) {
+        let invalid = checked(role, market, reply).unwrap_err();
+        (invalid.field, invalid.to_string())
+    }
+
+    /// DEC-004, DEC-005: an answer in the format is taken, and read as what
+    /// it says.
+    #[test]
+    fn a_valid_answer_of_each_role_is_taken() {
+        let futures = MarketType::Futures;
+        for role in Role::ALL {
+            let answer = checked(role, futures, &valid(role).to_string()).unwrap();
+            assert_eq!(answer.to_json(), valid(role), "{role}");
+            assert_eq!(answer.stance(), Stance::Bullish);
+            assert_eq!(answer.confidence().to_string(), "0.72");
+        }
+        let analysis = checked(
+            Role::MarketAnalyst,
+            futures,
+            &valid(Role::MarketAnalyst).to_string(),
+        );
+        let analysis = analysis.unwrap();
+        assert_eq!(analysis.action(), None);
+        assert_eq!(analysis.verdict(), None);
+
+        // DEC-007.
+        let proposal = valid(Role::Strategist).to_string();
+        let proposal = checked(Role::Strategist, futures, &proposal).unwrap();
+        assert_eq!(proposal.action(), Some(Action::OpenLong));
+        assert_eq!(proposal.enters_at_limit(), Some(true));
+        assert_eq!(
+            proposal.price(name::ENTRY_PRICE).unwrap().to_string(),
+            "88000.5"
+        );
+        assert_eq!(
+            proposal.price(name::STOP_LOSS).unwrap().to_string(),
+            "86500"
+        );
+        assert_eq!(
+            proposal.price(name::TAKE_PROFIT).unwrap().to_string(),
+            "91000"
+        );
+        assert_eq!(proposal.leverage(), Some(3));
+
+        // DEC-008.
+        let review = valid(Role::RiskReviewer).to_string();
+        let review = checked(Role::RiskReviewer, futures, &review).unwrap();
+        assert_eq!(review.verdict(), Some(APPROVE_REDUCED));
+        assert_eq!(review.reduced_risk_percent().unwrap().to_string(), "1.25");
+    }
+
+    /// A field is in an answer exactly when it applies: what does not apply
+    /// is left out, or is `null`.
+    #[test]
+    fn a_field_is_there_exactly_when_it_applies() {
+        let futures = MarketType::Futures;
+        let strategist = Role::Strategist;
+        let take = |reply: &str| checked(strategist, futures, reply);
+
+        // A market entry has no entry price, a hold has nothing more.
+        let market = changed(strategist, |answer| {
+            answer.insert("entry_type".into(), json!("market"));
+            answer.remove("entry_price");
+        });
+        let answer = take(&market).unwrap();
+        assert_eq!(answer.enters_at_limit(), Some(false));
+        assert_eq!(answer.price(name::ENTRY_PRICE), None);
+        let hold = json!({
+            "stance": "neutral", "confidence": 0.4, "rationale": "No setup.", "action": "hold",
+            "entry_type": null, "entry_price": null, "stop_loss": null, "take_profit": null,
+            "leverage": null
+        });
+        let answer = take(&hold.to_string()).unwrap();
+        assert_eq!(answer.action(), Some(Action::Hold));
+        assert_eq!(answer.to_json().as_object().unwrap().len(), 4);
+        assert_eq!(answer.leverage(), None);
+        // Adjust moves the protective orders, and opens nothing.
+        let adjust = json!({
+            "stance": "bullish", "confidence": 0.6, "rationale": "Trail the stop.",
+            "action": "adjust", "stop_loss": "87000", "take_profit": "92000"
+        });
+        assert_eq!(
+            take(&adjust.to_string()).unwrap().action(),
+            Some(Action::Adjust)
+        );
+
+        for (reply, field) in [
+            (
+                changed(strategist, |a| drop(a.remove("stop_loss"))),
+                "stop_loss",
+            ),
+            (
+                changed(strategist, |a| drop(a.remove("leverage"))),
+                "leverage",
+            ),
+            (
+                changed(strategist, |a| drop(a.remove("entry_price"))),
+                "entry_price",
+            ),
+            (
+                changed(strategist, |a| drop(a.remove("confidence"))),
+                "confidence",
+            ),
+            (
+                changed(strategist, |a| drop(a.insert("stance".into(), json!(null)))),
+                "stance",
+            ),
+        ] {
+            let (at, said) = refusal(strategist, futures, &reply);
+            assert_eq!(at, Some(field));
+            assert_eq!(said, format!("`{field}` is missing"));
+        }
+        for (reply, field) in [
+            (
+                changed(strategist, |a| {
+                    drop(a.insert("action".into(), json!("hold")))
+                }),
+                "entry_type",
+            ),
+            (
+                changed(strategist, |a| {
+                    drop(a.insert("action".into(), json!("close")))
+                }),
+                "entry_type",
+            ),
+            (
+                changed(strategist, |a| {
+                    drop(a.insert("entry_type".into(), json!("market")))
+                }),
+                "entry_price",
+            ),
+        ] {
+            let (at, said) = refusal(strategist, futures, &reply);
+            assert_eq!(at, Some(field));
+            assert_eq!(said, format!("`{field}` does not belong in this answer"));
+        }
+        let reviewer = Role::RiskReviewer;
+        let approve = changed(reviewer, |a| {
+            drop(a.insert("verdict".into(), json!("approve")))
+        });
+        let (at, _) = refusal(reviewer, futures, &approve);
+        assert_eq!(at, Some("risk_per_trade_percent"));
+        let reduced = changed(reviewer, |a| drop(a.remove("risk_per_trade_percent")));
+        let (at, _) = refusal(reviewer, futures, &reduced);
+        assert_eq!(at, Some("risk_per_trade_percent"));
+
+        // PRM-003: on Spot there is no short and no leverage.
+        let spot = MarketType::Spot;
+        let (at, _) = refusal(strategist, spot, &valid(strategist).to_string());
+        assert_eq!(at, None);
+        let long = changed(strategist, |a| drop(a.remove("leverage")));
+        checked(strategist, spot, &long).unwrap();
+        let short = changed(strategist, |a| {
+            a.insert("action".into(), json!("open_short"));
+        });
+        checked(strategist, futures, &short).unwrap();
+        let short = changed(strategist, |a| {
+            a.insert("action".into(), json!("open_short"));
+            a.remove("leverage");
+        });
+        let (at, said) = refusal(strategist, spot, &short);
+        assert_eq!(at, Some("action"));
+        assert_eq!(said, "`action` is not one of the words of the format");
+    }
+
+    /// A field is of its kind, or the answer is not valid.
+    #[test]
+    fn a_field_is_of_its_kind() {
+        let futures = MarketType::Futures;
+        let long = "x".repeat(601);
+        let cases: Vec<(Role, &str, Value, bool)> = vec![
+            (Role::MarketAnalyst, "stance", json!("Bullish"), false),
+            (Role::MarketAnalyst, "stance", json!("up"), false),
+            (Role::MarketAnalyst, "stance", json!(1), false),
+            (Role::MarketAnalyst, "stance", json!("bearish"), true),
+            (Role::MarketAnalyst, "confidence", json!(0), true),
+            (Role::MarketAnalyst, "confidence", json!(1), true),
+            (Role::MarketAnalyst, "confidence", json!(1.0), true),
+            (Role::MarketAnalyst, "confidence", json!(0.0000001), true),
+            (Role::MarketAnalyst, "confidence", json!(1.01), false),
+            (Role::MarketAnalyst, "confidence", json!(-0.1), false),
+            (Role::MarketAnalyst, "confidence", json!(72), false),
+            (Role::MarketAnalyst, "confidence", json!("0.7"), false),
+            (Role::MarketAnalyst, "rationale", json!(""), false),
+            (Role::MarketAnalyst, "rationale", json!("   "), false),
+            (Role::MarketAnalyst, "rationale", json!(long), false),
+            (
+                Role::MarketAnalyst,
+                "rationale",
+                json!("x".repeat(600)),
+                true,
+            ),
+            (Role::MarketAnalyst, "rationale", json!(["a"]), false),
+            (Role::Strategist, "stop_loss", json!(86500), false),
+            (Role::Strategist, "stop_loss", json!("86,500"), false),
+            (Role::Strategist, "stop_loss", json!("8.65e4"), false),
+            (Role::Strategist, "stop_loss", json!("-86500"), false),
+            (Role::Strategist, "stop_loss", json!("0"), false),
+            (Role::Strategist, "stop_loss", json!("0.00"), false),
+            (Role::Strategist, "stop_loss", json!("$86500"), false),
+            (Role::Strategist, "stop_loss", json!("86500."), false),
+            (Role::Strategist, "stop_loss", json!("0.00001234"), true),
+            (Role::Strategist, "stop_loss", json!(" 86500.25 "), true),
+            (Role::Strategist, "leverage", json!(0), false),
+            (Role::Strategist, "leverage", json!(2.5), false),
+            (Role::Strategist, "leverage", json!("3"), false),
+            (Role::Strategist, "leverage", json!(-3), false),
+            (
+                Role::Strategist,
+                "leverage",
+                json!(3_000_000_000_i64),
+                false,
+            ),
+            (Role::Strategist, "leverage", json!(1), true),
+            (Role::Strategist, "entry_type", json!("stop"), false),
+            (Role::RiskReviewer, "verdict", json!("approved"), false),
+            (Role::RiskReviewer, "reasons", json!([]), false),
+            (
+                Role::RiskReviewer,
+                "reasons",
+                json!("Funding is high."),
+                false,
+            ),
+            (Role::RiskReviewer, "reasons", json!(["a", ""]), false),
+            (Role::RiskReviewer, "reasons", json!(["a", 2]), false),
+            (
+                Role::RiskReviewer,
+                "reasons",
+                json!(["a", "b", "c", "d", "e", "f"]),
+                false,
+            ),
+            (
+                Role::RiskReviewer,
+                "reasons",
+                json!(["x".repeat(201)]),
+                false,
+            ),
+            (
+                Role::RiskReviewer,
+                "reasons",
+                json!(["a", "b", "c", "d", "e"]),
+                true,
+            ),
+            (
+                Role::RiskReviewer,
+                "risk_per_trade_percent",
+                json!(0),
+                false,
+            ),
+            (
+                Role::RiskReviewer,
+                "risk_per_trade_percent",
+                json!(-1),
+                false,
+            ),
+            (
+                Role::RiskReviewer,
+                "risk_per_trade_percent",
+                json!("1.5"),
+                false,
+            ),
+            (
+                Role::RiskReviewer,
+                "risk_per_trade_percent",
+                json!(101),
+                false,
+            ),
+            (Role::RiskReviewer, "risk_per_trade_percent", json!(1), true),
+        ];
+        for (role, field, value, valid) in cases {
+            let reply = changed(role, |answer| {
+                drop(answer.insert(field.into(), value.clone()))
+            });
+            match checked(role, futures, &reply) {
+                Ok(_) => assert!(valid, "{role} `{field}`: {value} was taken"),
+                Err(invalid) => {
+                    assert!(!valid, "{role} `{field}`: {value} was refused: {invalid}");
+                    assert_eq!(invalid.field, Some(field), "{value}");
+                }
+            }
+        }
+    }
+
+    /// The answer is the one JSON object of the reply, whatever a model
+    /// puts around it. What is no object, or holds what the format does not
+    /// have, is not an answer.
+    #[test]
+    fn the_answer_is_the_first_json_object_of_the_reply() {
+        let futures = MarketType::Futures;
+        let role = Role::SentimentNewsAnalyst;
+        let answer = valid(role).to_string();
+        for reply in [
+            format!("```json\n{answer}\n```"),
+            format!("Here is my analysis:\n\n{answer}\n\nSources: [1] https://example.com/{{a}}"),
+            format!("  \n{answer}"),
+            format!("Sets like {{a, b}} aside, {answer} {{\"stance\": \"bearish\"}}"),
+        ] {
+            let taken = checked(role, futures, &reply).unwrap();
+            assert_eq!(taken.to_json(), valid(role), "{reply}");
+        }
+
+        for reply in [
+            String::new(),
+            "I cannot help with that.".to_owned(),
+            "[\"bullish\", 0.7]".to_owned(),
+            "\"bullish\"".to_owned(),
+            // Cut short.
+            answer[..answer.len() - 2].to_owned(),
+            "{stance: bullish}".to_owned(),
+        ] {
+            let (at, said) = refusal(role, futures, &reply);
+            assert_eq!(at, None, "{reply}");
+            assert_eq!(said, "the answer is not one JSON object", "{reply}");
+        }
+
+        let extra = changed(role, |answer| {
+            answer.insert("hunter2".into(), json!("hunter2"));
+        });
+        let (at, said) = refusal(role, futures, &extra);
+        assert_eq!(at, None);
+        assert_eq!(
+            said,
+            "the answer holds a field that the format does not have"
+        );
+        // An analyst proposes nothing.
+        let (at, _) = refusal(role, futures, &valid(Role::Strategist).to_string());
+        assert_eq!(at, None);
+
+        let endless = format!("{}{answer}", " ".repeat(LONGEST_REPLY));
+        let (_, said) = refusal(role, futures, &endless);
+        assert_eq!(said, "the answer is too long");
+    }
+
+    /// DEC-004: the role is told what was wrong when it is asked again, in
+    /// words that repeat nothing of what it answered.
+    #[test]
+    fn a_refusal_repeats_nothing_of_the_reply() {
+        let futures = MarketType::Futures;
+        let reply = changed(Role::Strategist, |answer| {
+            answer.insert("stop_loss".into(), json!("hunter2"));
+        });
+        let invalid = checked(Role::Strategist, futures, &reply).unwrap_err();
+        let correction = invalid.correction();
+        assert!(
+            correction.contains("`stop_loss` is not a price above 0"),
+            "{correction}"
+        );
+        assert!(
+            correction.starts_with("Your last answer was not used: "),
+            "{correction}"
+        );
+        assert!(!correction.contains("hunter2"), "{correction}");
+
+        let reply = "hunter2 {\"hunter2\": \"hunter2\"}";
+        let invalid = checked(Role::Strategist, futures, reply).unwrap_err();
+        assert!(!format!("{invalid} {invalid:?}").contains("hunter2"));
+        assert!(!invalid.correction().contains("hunter2"));
+    }
 
     fn names(role: Role, market: MarketType) -> Vec<&'static str> {
         let fields = fields(role, market);

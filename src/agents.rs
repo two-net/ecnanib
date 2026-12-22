@@ -56,6 +56,7 @@ use sea_orm::{
     sea_query::{ExprTrait, LockType, OnConflict},
 };
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 pub use self::settings::{Invalid, Settings, Submitted};
 use crate::{
@@ -67,6 +68,7 @@ use crate::{
         credential::{self, Service, ValidationState},
         notification, provider_model, role_assignment, trade, user,
     },
+    decisions,
     exchange::MarketType,
     notifications,
     provider::Role,
@@ -80,18 +82,26 @@ const BY_THE_USER: &str = "user";
 /// an agent with automatic role assignment (TEAM-007).
 const AUTOMATIC: &str = "automatic";
 
-/// Called by the scheduler when a candle of `timeframe` closes.
+/// Called by the scheduler when a candle of `timeframe` closes. Returns when
+/// what the close started has ended.
 ///
-/// Issue #12 starts one decision cycle here for every running agent of that
-/// timeframe. Before that, an agent with automatic role assignment gets the
-/// team that its measurements recommend (TEAM-007), so that the cycle decides
-/// with it.
-pub async fn on_candle_close(state: AppState, timeframe: Timeframe, close_time: DateTime<Utc>) {
+/// Every running agent of that timeframe decides once (DEC-001). Before
+/// that, an agent with automatic role assignment gets the team that its
+/// measurements recommend (TEAM-007), so that its cycle decides with it.
+///
+/// `shutdown` ends the cycles that still run (REL-003).
+pub async fn on_candle_close(
+    state: AppState,
+    timeframe: Timeframe,
+    close_time: DateTime<Utc>,
+    shutdown: CancellationToken,
+) {
     tracing::info!(%timeframe, %close_time, "candle close");
     let reassigned = reassign_automatically(&state, timeframe, close_time).await;
     if reassigned > 0 {
         tracing::info!(%timeframe, reassigned, "teams reassigned automatically");
     }
+    decisions::run_due(&state, timeframe, close_time, Utc::now(), &shutdown).await;
 }
 
 /// What changes the state of an agent (AGT-001, AGT-004).
@@ -3363,9 +3373,19 @@ pub mod tests {
         assert_eq!(audited(db).await.len(), events);
 
         // The scheduler calls this at the close of a candle of one day.
-        on_candle_close(state.clone(), Timeframe::D1, at(24)).await;
+        let shutdown = CancellationToken::new();
+        on_candle_close(state.clone(), Timeframe::D1, at(24), shutdown).await;
         assert_eq!(models_of(db, &daily).await, exchanged);
         assert_eq!(reload(db, &daily).await.updated_at, at(24));
+        // DEC-001: and the agent of that timeframe decided, with the team
+        // it was just given.
+        let decided = decisions::timeline(db, daily.id, None, 10).await.unwrap();
+        assert_eq!(decided.len(), 1);
+        assert_eq!(decided[0].candle_close_at, at(24));
+        let hourly = decisions::timeline(db, automatic.id, None, 10)
+            .await
+            .unwrap();
+        assert!(hourly.is_empty());
 
         // Switched off again, nothing is applied without the user. The
         // recommendation waits for a confirmation, which the user gives.

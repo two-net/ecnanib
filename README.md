@@ -360,9 +360,9 @@ are Claude, Gemini, GPT and Grok, and no other.
   roles that moved and the models before and after, and the history of the
   agent shows it.
 
-Stances are scored and trades are closed by decision cycles and trading,
-which are not built yet. Until then no model has a strength and nothing is
-recommended.
+A [decision cycle](#decisions) records the stance of each role. A stance is
+scored when the trade it led to is closed, and neither scoring nor trading is
+built yet. Until then no model has a strength and nothing is recommended.
 
 In code, `agents::team::strengths` counts what is measured, `team::review`
 gives the team of an agent with its strengths and its recommendation,
@@ -430,8 +430,66 @@ with the four prompts of its own market type and timeframe.
 
 In code, `prompts::in_force` gives the four versions for a market type and a
 timeframe, `prompts::rendered` the text that a provider reads, and
-`prompts::output::fields` the fields of a role's answer. Decision cycles,
-which send the prompts and record the versions they used, are not built yet.
+`prompts::output::fields` the fields of a role's answer. A
+[decision cycle](#decisions) sends the prompts and records the versions it
+used.
+
+## Decisions
+
+A running agent decides once at the close of every candle of its timeframe.
+One decision is one cycle: the service takes a snapshot of the market, asks
+the four roles of the agent, and records what they said and what came of it.
+
+- **Snapshot.** The closed candles of the agent's timeframe and of a wider
+  one, the price, the indicators, the agent's position, its resting orders,
+  its capital and the fees of `[exchange.binance.fees]`. On Futures also the
+  mark price, the funding rate and the agent's leverage. The service computes
+  the indicators, over the candles of the snapshot and sixty before them.
+  Agents on the same market and pair share one read of the market. Every role
+  is given the whole snapshot.
+- **Four roles, in order.** The Market Analyst and the Sentiment & News
+  Analyst are asked together. Then the Strategist is asked with both
+  analyses, and then the Risk Reviewer with everything before it and with
+  what the service computed of the proposal. Each is asked with the user's
+  own key for its provider. The Sentiment & News Analyst is asked with the
+  provider's live search, unless the catalog says that its model has none.
+- **A model proposes, the service computes.** The Strategist proposes an
+  action and its prices. The size of the position is the service's: the
+  quantity at which the stop-loss loses the agent's risk per trade. The Risk
+  Reviewer can approve with a lower risk, and the position is then sized
+  again by the same rule.
+- **Answers are checked.** An answer must be the JSON object that its prompt
+  demands. One that is not is asked for once more, with what was wrong. A
+  second one fails the call.
+- **Three gates.** An order is planned only when the Strategist proposes it,
+  the Risk Reviewer approves it and the Risk Guard passes it. In every other
+  case the agent holds. The Risk Guard and order placement are not built yet.
+  Until then the Risk Guard passes nothing: every cycle ends as hold, and no
+  order is sent or simulated.
+- **Bounded.** `decision.call_timeout_seconds` limits one call, and a call
+  that failed is made again `decision.call_retries` times. A cycle ends
+  within `decision.deadline_seconds` of the candle close. A call that fails
+  for good, a missed deadline and a stop of the service each end the cycle as
+  hold.
+- **One at a time.** The cycles of one agent do not overlap. A cycle that
+  finds the one before it still running is recorded as skipped. A cycle that
+  a stop of the service interrupted is ended at the next start, and is not
+  run again.
+- **Recorded.** The decision record holds the snapshot, the prompt and the
+  answer of each role with its model and its prompt version, every AI call
+  with its tokens and its estimated cost, and the final decision with its
+  reason. The page of an agent lists its latest decisions, and the page of a
+  decision shows the record. A cost is unknown where a price is missing, and
+  is never shown as nothing. What a provider bills for a search is not in it.
+
+A provider's refusal of a user's key marks the key as invalid, pauses the
+agents that depend on it and tells the user.
+
+In code, `decisions::run_due` runs the cycles of a candle close,
+`decisions::snapshot` takes the snapshot, `decisions::sizing` sizes a
+position, `prompts::output::checked` checks an answer, `decisions::settle`
+tells what a cycle ends as, and `risk::guard` is where the checks of the Risk
+Guard go.
 
 ## Logging
 
@@ -530,6 +588,7 @@ service's own schema alone, but no instance may be running on the database.
 | `src/web/models.rs` | The Models page, with the Administrator's synchronization and prices |
 | `src/web/agents.rs` | The agent pages: the dashboard, the editor, the page of an agent and the switch to Live |
 | `src/web/prompts.rs` | The Prompts page, the page of a prompt with the Administrator's form, and the prompts of an agent |
+| `src/web/decisions.rs` | The decisions of an agent, and the page of a decision record |
 | `src/accounts.rs`, `src/accounts/` | Account rules: registration, sessions, recovery, lockout, roles and deletion |
 | `src/credentials.rs`, `src/credentials/` | Credential rules: validation, encryption, masking, the agents that depend on a key, and the change of the master key |
 | `src/catalog.rs` | Catalog rules: synchronization with the providers, prices, and the agents that use a model that goes |
@@ -538,7 +597,9 @@ service's own schema alone, but no instance may be running on the database.
 | `src/scheduler.rs` | The candle clock that starts decision cycles |
 | `src/agents.rs`, `src/agents/` | Agent rules: settings and their limits, the five states and what changes them, what an agent needs to run, Live activation, and where agents run at each candle close |
 | `src/agents/team.rs` | Team rules: the strength of a model in a role, the recommended team, and the team that a new agent is proposed |
-| `src/prompts.rs`, `src/prompts/` | Prompt rules: the thirty-two definitions and their versions, the built-in texts, what every prompt states, and the format of an answer |
+| `src/prompts.rs`, `src/prompts/` | Prompt rules: the thirty-two definitions and their versions, the built-in texts, what every prompt states, and the format of an answer with its check |
+| `src/decisions.rs`, `src/decisions/` | Decision cycles: the snapshot and its indicators, the order of the four roles, position sizing, the three gates before an order, and the decision record |
+| `src/risk.rs` | The Risk Guard, which checks a plan before an order. It passes nothing yet |
 | `src/exchange.rs`, `src/exchange/` | Exchange contract and the Binance adapter |
 | `src/provider.rs`, `src/provider/` | AI provider contract and the Claude, Gemini, GPT and Grok adapters |
 | `templates/`, `static/` | Pages and assets, compiled into the binary |

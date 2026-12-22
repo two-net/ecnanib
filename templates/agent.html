@@ -110,6 +110,37 @@
       </section>
 {% endif %}
 
+      <section aria-labelledby="decisions">
+        <h2 id="decisions">Decisions</h2>
+{% if decisions.is_empty() %}
+        <p>The agent has decided nothing yet. It decides at the close of every candle of its timeframe while it runs.</p>
+{% else %}
+        <div class="scroll" role="region" aria-label="Latest decisions" tabindex="0">
+          <table class="decisions">
+            <thead>
+              <tr>
+                <th scope="col">Candle close</th>
+                <th scope="col">Status</th>
+                <th scope="col">Decision</th>
+                <th scope="col">Why</th>
+              </tr>
+            </thead>
+            <tbody>
+{% for line in decisions %}
+              <tr>
+                <th scope="row"><a href="/agents/{{ id }}/decisions/{{ line.id }}"><time>{{ line.close }}</time></a></th>
+                <td><span class="state {{ line.status.0 }}">{{ line.status.1 }}</span></td>
+                <td>{{ line.action }}</td>
+                <td class="why">{{ line.why }}</td>
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <p><a href="/agents/{{ id }}/decisions">All decisions</a></p>
+{% endif %}
+      </section>
+
       <section aria-labelledby="history">
         <h2 id="history">History</h2>
 {% if history.is_empty() %}

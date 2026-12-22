@@ -5,8 +5,15 @@ use reqwest::StatusCode;
 use sea_orm::prelude::Decimal;
 use serde::Deserialize;
 
-use super::{ModelInfo, Provider, ProviderError, ProviderId, TokenPrice, fetch_json, token_type};
+use super::{
+    ModelInfo, Provider, ProviderError, ProviderId, Question, Reply, TokenPrice, fetch_json,
+    responses, token_type,
+};
 use crate::config::{ProviderSettings, Secret};
+
+/// The tools that let a model search the web and X (TEAM-002). The provider
+/// bills what they fetch apart from the tokens.
+const SEARCH_TOOLS: [&str; 2] = ["web_search", "x_search"];
 
 pub struct Grok {
     base_url: String,
@@ -102,6 +109,18 @@ impl Provider for Grok {
         });
         Ok(models.collect())
     }
+
+    async fn ask(&self, key: &Secret, question: &Question<'_>) -> Result<Reply, ProviderError> {
+        responses::ask(
+            &self.http,
+            &self.base_url,
+            key,
+            question,
+            &SEARCH_TOOLS,
+            rejects_key,
+        )
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -115,7 +134,90 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::testutil;
+    use crate::{provider::responses::tests as api, testutil};
+
+    fn question(live_search: bool) -> Question<'static> {
+        Question {
+            model: "grok-test-1",
+            prompt: "You are the Sentiment & News Analyst.",
+            data: "{\"pair\": \"BTCUSDT\"}",
+            live_search,
+            timeout: std::time::Duration::from_secs(5),
+        }
+    }
+
+    /// TEAM-002, COST-001: with a search allowed, the model gets the tools
+    /// for the web and for X. Its reasoning is counted beside its output,
+    /// and is output.
+    #[tokio::test]
+    async fn asks_a_model_one_question_with_live_search() {
+        let usage = json!({
+            "input_tokens": 4000,
+            "input_tokens_details": { "cached_tokens": 1000 },
+            "output_tokens": 90,
+            "output_tokens_details": { "reasoning_tokens": 110 },
+            "total_tokens": 4200,
+            "num_sources_used": 4,
+            "num_server_side_tools_used": 2
+        });
+        let (router, received) = api::server(api::completed("{\"stance\": \"neutral\"}", usage));
+        let grok = grok(router).await;
+
+        let reply = grok.ask(&testutil::key(), &question(true)).await.unwrap();
+        assert_eq!(reply.text, "{\"stance\": \"neutral\"}");
+        assert_eq!(
+            reply.tokens,
+            [
+                (token_type::INPUT, 3000),
+                (token_type::OUTPUT, 200),
+                (token_type::CACHE_READ, 1000)
+            ]
+        );
+        let sent = received.lock().unwrap()[0].clone();
+        assert_eq!(
+            sent,
+            json!({
+                "model": "grok-test-1",
+                "instructions": "You are the Sentiment & News Analyst.",
+                "input": [{ "role": "user", "content": "{\"pair\": \"BTCUSDT\"}" }],
+                "max_output_tokens": 16000,
+                "store": false,
+                "tools": [{ "type": "web_search" }, { "type": "x_search" }]
+            })
+        );
+
+        grok.ask(&testutil::key(), &question(false)).await.unwrap();
+        let sent = received.lock().unwrap()[1].clone();
+        assert!(sent.get("tools").is_none(), "{sent}");
+    }
+
+    /// xAI answers a wrong key with 400, also to a question.
+    #[tokio::test]
+    async fn a_question_reports_a_rejected_key() {
+        let refuse = || async {
+            let body = json!({
+                "code": "invalid-argument",
+                "error": "Incorrect API key provided. You can obtain an API key from https://console.x.ai."
+            });
+            (StatusCode::BAD_REQUEST, Json(body))
+        };
+        let router = Router::new().route("/v1/responses", axum::routing::post(refuse));
+        let result = grok(router)
+            .await
+            .ask(&Secret::new("wrong"), &question(true))
+            .await;
+        assert!(matches!(result, Err(ProviderError::Auth)), "{result:?}");
+
+        let limited = api::failing(StatusCode::TOO_MANY_REQUESTS);
+        let result = grok(limited)
+            .await
+            .ask(&testutil::key(), &question(true))
+            .await;
+        assert!(
+            matches!(result, Err(ProviderError::RateLimited)),
+            "{result:?}"
+        );
+    }
 
     async fn models(headers: HeaderMap) -> Response {
         if !testutil::has_bearer(&headers) {

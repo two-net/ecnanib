@@ -1,0 +1,1520 @@
+//! The decision pages (DEC-014): what an agent decided, and why.
+//!
+//! - **The decisions of an agent**, for its owner: every cycle, the newest
+//!   first, each with what the agent did and why.
+//! - **A decision**, for the owner of its agent: the decision record
+//!   (DEC-013). What each role said, with its model and its prompt version;
+//!   what the system computed of the proposal; the Risk Guard's result; the
+//!   calls with their tokens and their cost; and the snapshot that it was
+//!   all decided on.
+//!
+//! Another user's agent does not exist here (ACC-004), for an Administrator
+//! either (ADM-002).
+//!
+//! What a provider wrote is shown as the text it is. A record keeps its
+//! snapshot and its answers for the retention periods of the configuration
+//! file (DB-005): a page says so where a part is gone.
+//!
+//! The rules are in [`decisions`].
+
+use askama::Template;
+use axum::{
+    Router,
+    extract::{FromRequestParts, Path, Query, State},
+    http::{StatusCode, request::Parts},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use chrono::{DateTime, Utc};
+use sea_orm::{ColumnTrait, DbErr, QueryFilter, prelude::Decimal};
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::{agents::owned, minute, page, session::CurrentUser};
+use crate::{
+    AppState,
+    agents::settings::written,
+    db::entity::{
+        agent::Mode,
+        ai_call,
+        credential::Service,
+        decision::{self, Action, Status},
+        provider_model,
+    },
+    decisions::{self, Call, Consultation, PAGE},
+    prompts::output,
+    provider::Role,
+};
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/agents/{id}/decisions", get(decisions_page))
+        .route("/agents/{id}/decisions/{decision}", get(decision_page))
+}
+
+/// The agent and the decision that the address of a request names. An
+/// address that holds no two numbers names none, and does not exist.
+struct Addressed {
+    agent: i64,
+    decision: i64,
+}
+
+/// A number as an address writes an identifier.
+fn identifier(text: &str) -> Option<i64> {
+    let digits = !text.is_empty() && text.len() <= 18 && text.bytes().all(|b| b.is_ascii_digit());
+    text.parse().ok().filter(|_| digits)
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Addressed {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, StatusCode> {
+        let named = Path::<(String, String)>::from_request_parts(parts, state).await;
+        let numbers = named.ok().and_then(|Path((agent, decision))| {
+            Some(Self {
+                agent: identifier(&agent)?,
+                decision: identifier(&decision)?,
+            })
+        });
+        numbers.ok_or(StatusCode::NOT_FOUND)
+    }
+}
+
+/// A decision as a list tells it: what the agent did, and why.
+pub(super) struct Line {
+    pub id: i64,
+    /// The candle close that it decided at, in UTC.
+    pub close: String,
+    /// As a style names the status, and as a person reads it.
+    pub status: (&'static str, &'static str),
+    pub action: &'static str,
+    pub why: String,
+    /// What its AI calls cost.
+    pub cost: String,
+}
+
+impl Line {
+    pub(super) fn of(decision: &decision::Model) -> Self {
+        let status = match decision.status {
+            Status::Running => ("running", "Running"),
+            Status::Completed => ("completed", "Decided"),
+            Status::Skipped => ("skipped", "Skipped"),
+            Status::Failed => ("failed", "Failed"),
+        };
+        let action = match (decision.status, decision.action) {
+            (Status::Running, _) => "Deciding",
+            (_, Some(Action::OpenLong)) => "Open long",
+            (_, Some(Action::OpenShort)) => "Open short",
+            (_, Some(Action::Close)) => "Close",
+            (_, Some(Action::Adjust)) => "Adjust",
+            (_, Some(Action::Hold)) => "Hold",
+            (_, None) => "No decision",
+        };
+        let why = match (&decision.final_decision, decision.status) {
+            (Some(decided), _) => decisions::why(decided),
+            (None, Status::Running) => "The cycle is running.".to_owned(),
+            (None, _) => "The record does not say why.".to_owned(),
+        };
+        Self {
+            id: decision.id,
+            close: minute(decision.candle_close_at),
+            status,
+            action,
+            why,
+            cost: match decision.status {
+                Status::Running => String::new(),
+                _ => dollars(decision.ai_cost),
+            },
+        }
+    }
+}
+
+/// A cost in US dollars. One that is not known is said to be unknown, and
+/// is never shown as nothing (COST-003).
+fn dollars(cost: Option<Decimal>) -> String {
+    match cost {
+        Some(cost) => format!("${}", written(cost.round_dp(6))),
+        None => "Unknown".to_owned(),
+    }
+}
+
+/// A time to the second, in UTC.
+fn second(at: DateTime<Utc>) -> String {
+    at.format("%H:%M:%S UTC").to_string()
+}
+
+/// A time that a snapshot holds, to the second, in UTC. A dash where it
+/// holds none.
+fn moment(text: Option<String>) -> String {
+    let Some(text) = text else {
+        return "—".to_owned();
+    };
+    match DateTime::parse_from_rfc3339(&text) {
+        Ok(at) => at
+            .with_timezone(&Utc)
+            .format("%Y-%m-%d %H:%M:%S UTC")
+            .to_string(),
+        Err(_) => text,
+    }
+}
+
+/// A length of time in seconds, to a tenth.
+fn seconds(milliseconds: i64) -> String {
+    let tenths = (milliseconds + 50) / 100;
+    format!("{}.{} s", tenths / 10, tenths % 10)
+}
+
+#[derive(Template)]
+#[template(path = "decisions.html")]
+struct DecisionsPage<'a> {
+    account: Option<&'a str>,
+    agent_id: i64,
+    agent_name: &'a str,
+    lines: Vec<Line>,
+    /// Whether these are the latest decisions.
+    latest: bool,
+    /// The decision that the next page starts before, if there is one.
+    older: Option<i64>,
+}
+
+#[derive(Template)]
+#[template(path = "decision.html")]
+struct DecisionPage<'a> {
+    account: Option<&'a str>,
+    agent_id: i64,
+    agent_name: &'a str,
+    mode: Mode,
+    line: Line,
+    started: String,
+    /// How long the cycle took.
+    took: Option<String>,
+    roles: Vec<RoleView>,
+    /// What the system computed of the proposal (DEC-003).
+    plan: Vec<(&'static str, String)>,
+    guard: Option<Guard>,
+    orders: usize,
+    calls: Vec<CallRow>,
+    snapshot: Option<Snapshot>,
+    /// How long a record keeps its snapshot and its answers, in days.
+    snapshot_days: u32,
+    outputs_days: u32,
+}
+
+/// What a decision record holds of one role.
+struct RoleView {
+    role: Role,
+    asked: bool,
+    /// The model that held the role, and its provider.
+    model: Option<(String, Service)>,
+    /// The address and the number of the prompt version.
+    version: Option<(String, i32)>,
+    stance: Option<String>,
+    confidence: Option<String>,
+    rationale: Option<String>,
+    /// What else the role answered: the proposal, or the verdict.
+    said: Vec<(&'static str, String)>,
+    reasons: Vec<String>,
+    /// How its calls ended, where none gave a valid answer.
+    failed: Option<String>,
+    /// The prompt as it was sent.
+    prompt: Option<String>,
+    /// Whether what it was asked and what it answered is no longer kept.
+    removed: bool,
+}
+
+/// The Risk Guard's result (RSK-002).
+struct Guard {
+    passed: bool,
+    refusals: Vec<String>,
+}
+
+struct CallRow {
+    role: String,
+    model: String,
+    at: String,
+    took: String,
+    outcome: (&'static str, &'static str),
+    tokens: String,
+    cost: String,
+}
+
+/// The snapshot of a decision record, as a person reads it.
+struct Snapshot {
+    facts: Vec<(&'static str, String)>,
+    /// The names of the two timeframes.
+    timeframes: (String, String),
+    /// An indicator, and its value on each of the two.
+    indicators: Vec<(&'static str, String, String)>,
+    candles: Vec<Candles>,
+}
+
+struct Candles {
+    interval: String,
+    rows: Vec<Vec<String>>,
+}
+
+/// What a snapshot or an answer holds under `name`, as text. Nothing where
+/// it holds nothing.
+fn told(value: &Value, name: &str) -> Option<String> {
+    match value.get(name)? {
+        Value::Null => None,
+        Value::String(text) => Some(text.clone()),
+        other => Some(other.to_string()),
+    }
+}
+
+fn or_dash(text: Option<String>) -> String {
+    text.unwrap_or_else(|| "—".to_owned())
+}
+
+/// A word that the service wrote, with a capital.
+fn capitalized(word: &str) -> String {
+    let mut letters = word.chars();
+    match letters.next() {
+        Some(first) => first.to_uppercase().chain(letters).collect(),
+        None => String::new(),
+    }
+}
+
+/// What a role answered beside its stance: the Strategist's proposal
+/// (DEC-007), or the Risk Reviewer's verdict (DEC-008).
+fn said(answer: &Value) -> Vec<(&'static str, String)> {
+    let mut said = Vec::new();
+    let named = |name: &str| told(answer, name);
+    if let Some(action) = named(output::name::ACTION) {
+        let action = match action.as_str() {
+            "open_long" => "Open a long position",
+            "open_short" => "Open a short position",
+            "close" => "Close the position",
+            "adjust" => "Adjust the protective orders",
+            "hold" => "Hold",
+            _ => "Something that this build does not know",
+        };
+        said.push(("Proposal", action.to_owned()));
+    }
+    if let Some(entry) = named(output::name::ENTRY_TYPE) {
+        let entry = match named(output::name::ENTRY_PRICE) {
+            Some(price) => format!("{} at {price}", capitalized(&entry)),
+            None => capitalized(&entry),
+        };
+        said.push(("Entry", entry));
+    }
+    for (label, name) in [
+        ("Stop-loss", output::name::STOP_LOSS),
+        ("Take-profit", output::name::TAKE_PROFIT),
+    ] {
+        if let Some(price) = named(name) {
+            said.push((label, price));
+        }
+    }
+    if let Some(leverage) = named(output::name::LEVERAGE) {
+        said.push(("Leverage", format!("{leverage}x")));
+    }
+    if let Some(verdict) = named(output::name::VERDICT) {
+        let verdict = match verdict.as_str() {
+            output::APPROVE => "Approve",
+            output::APPROVE_REDUCED => "Approve with reduced risk",
+            output::REJECT => "Reject",
+            _ => "Something that this build does not know",
+        };
+        said.push(("Verdict", verdict.to_owned()));
+    }
+    if let Some(risk) = named(output::name::RISK_PER_TRADE_PERCENT) {
+        said.push(("Reduced risk per trade", format!("{risk}%")));
+    }
+    said
+}
+
+fn outcome(outcome: ai_call::Outcome) -> (&'static str, &'static str) {
+    match outcome {
+        ai_call::Outcome::Succeeded => ("valid", "Answered"),
+        ai_call::Outcome::InvalidOutput => ("invalid", "Invalid answer"),
+        ai_call::Outcome::TimedOut => ("invalid", "Timed out"),
+        ai_call::Outcome::Failed => ("invalid", "Failed"),
+    }
+}
+
+fn role_view(consulted: &Consultation) -> RoleView {
+    let Consultation {
+        role,
+        score,
+        model,
+        version,
+        output: kept,
+        calls,
+    } = consulted;
+    let asked = score.is_some() || !calls.is_empty();
+    let answer = kept.as_ref().and_then(|kept| kept.output.as_ref());
+    // The stance outlives the answer (DB-005).
+    let stance = score.as_ref().and_then(|score| score.stance);
+    let confidence = score.as_ref().and_then(|score| score.confidence);
+    let reasons = answer
+        .and_then(|answer| answer.get(output::name::REASONS)?.as_array())
+        .map(|reasons| {
+            reasons
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        });
+    let answered = calls
+        .iter()
+        .any(|call| call.call.outcome == ai_call::Outcome::Succeeded);
+    let ended: Vec<&str> = calls
+        .iter()
+        .map(|call| outcome(call.call.outcome).1)
+        .collect();
+    RoleView {
+        role: *role,
+        asked,
+        model: model
+            .as_ref()
+            .map(|model| (model.display_name.clone(), model.provider.into())),
+        version: version.as_ref().map(|version| {
+            let address = format!(
+                "/prompts/{}/{}/{}?version={}",
+                version.market_type.slug(),
+                version.timeframe,
+                version.role.slug(),
+                version.version
+            );
+            (address, version.version)
+        }),
+        stance: stance.map(|stance| capitalized(&sea_orm::ActiveEnum::to_value(&stance))),
+        confidence: confidence.map(written),
+        rationale: answer.and_then(|answer| told(answer, output::name::RATIONALE)),
+        said: answer.map(said).unwrap_or_default(),
+        reasons: reasons.unwrap_or_default(),
+        failed: (asked && !answered && !ended.is_empty())
+            .then(|| ended.join(", then ").to_lowercase()),
+        prompt: kept.as_ref().map(|kept| kept.prompt.clone()),
+        removed: asked && kept.is_none(),
+    }
+}
+
+/// The plan of a final decision, as the system computed it.
+fn plan(decided: &Value) -> Vec<(&'static str, String)> {
+    let Some(plan) = decided.get("plan") else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    let mut row = |label: &'static str, from: &Value, name: &str, unit: &str| {
+        if let Some(value) = told(from, name) {
+            rows.push((label, format!("{}{unit}", capitalized(&value))));
+        }
+    };
+    row("Direction", plan, "direction", "");
+    row("Entry", plan, "entry_type", "");
+    row("Entry price", plan, "entry_price", "");
+    row("Stop-loss", plan, "stop_loss", "");
+    row("Take-profit", plan, "take_profit", "");
+    if let Some(size) = plan.get("size").filter(|size| !size.is_null()) {
+        row("Quantity", size, "quantity", "");
+        row("Value at entry", size, "notional", "");
+        row("Margin", size, "margin", "");
+        row("Risk per trade", size, "risk_per_trade_percent", "%");
+        row("Loss at the stop-loss", size, "risk_amount", "");
+        row("Reward to risk", size, "reward_to_risk", "");
+        row("Leverage", size, "leverage", "x");
+    }
+    rows
+}
+
+fn guard(result: &Value) -> Guard {
+    let refusals = result.get("refusals").and_then(Value::as_array);
+    Guard {
+        passed: result
+            .get("passed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        refusals: refusals
+            .into_iter()
+            .flatten()
+            .filter_map(|refusal| told(refusal, "detail"))
+            .collect(),
+    }
+}
+
+fn call_row(role: Role, call: &Call, models: &[&provider_model::Model]) -> CallRow {
+    let model = models
+        .iter()
+        .find(|model| Some(model.id) == call.call.provider_model_id)
+        .map_or_else(
+            || Service::from(call.call.provider).to_string(),
+            |model| model.display_name.clone(),
+        );
+    let tokens: Vec<String> = call
+        .tokens
+        .iter()
+        .map(|used| format!("{} {}", used.token_type.replace('_', " "), used.tokens))
+        .collect();
+    CallRow {
+        role: role.to_string(),
+        model,
+        at: second(call.call.called_at),
+        took: seconds(call.call.response_ms.into()),
+        outcome: outcome(call.call.outcome),
+        tokens: if tokens.is_empty() {
+            "None reported".to_owned()
+        } else {
+            tokens.join(", ")
+        },
+        cost: dollars(call.call.cost),
+    }
+}
+
+const INDICATORS: [(&str, &str); 9] = [
+    ("EMA 20", "ema_20"),
+    ("EMA 50", "ema_50"),
+    ("RSI 14", "rsi_14"),
+    ("ATR 14", "atr_14"),
+    ("ATR 14, % of price", "atr_14_percent_of_price"),
+    ("Highest high of 20", "highest_high_20"),
+    ("Lowest low of 20", "lowest_low_20"),
+    ("Volume against its average of 20", "volume_vs_average_20"),
+    ("MACD 12/26/9 histogram", "macd_12_26_9"),
+];
+
+fn snapshot(content: &Value) -> Snapshot {
+    let named = |name: &str| told(content, name);
+    let within = |part: &str, name: &str| content.get(part).and_then(|part| told(part, name));
+    let mut facts = vec![
+        ("Taken", moment(named("taken_at"))),
+        ("Price", or_dash(named("price"))),
+    ];
+    let position = content
+        .get("position")
+        .filter(|position| !position.is_null());
+    facts.push((
+        "Position",
+        match position {
+            None => "None".to_owned(),
+            Some(position) => format!(
+                "{} {} at {}, unrealized result {}",
+                capitalized(&or_dash(told(position, "direction"))),
+                or_dash(told(position, "quantity")),
+                or_dash(told(position, "entry_price")),
+                or_dash(told(position, "unrealized_result")),
+            ),
+        },
+    ));
+    let orders = content.get("orders").and_then(Value::as_array);
+    facts.push(("Resting orders", orders.map_or(0, Vec::len).to_string()));
+    for (label, name) in [
+        ("Allocated capital", "allocated"),
+        ("Committed", "committed"),
+        ("Available", "available"),
+        ("Result so far", "realized_result"),
+    ] {
+        facts.push((label, or_dash(within("capital", name))));
+    }
+    let fee = |name: &str| or_dash(within("fees", name));
+    facts.push((
+        "Fees",
+        format!(
+            "{}% maker, {}% taker",
+            fee("maker_percent"),
+            fee("taker_percent")
+        ),
+    ));
+    if content.get("futures").is_some() {
+        let futures = |name: &str| or_dash(within("futures", name));
+        facts.push(("Mark price", futures("mark_price")));
+        facts.push((
+            "Funding rate",
+            format!("{}%", futures("funding_rate_percent")),
+        ));
+        facts.push(("Next funding", moment(within("futures", "next_funding_at"))));
+        facts.push(("Leverage", format!("{}x", futures("leverage"))));
+        let liquidation = within("futures", "liquidation_price");
+        facts.push((
+            "Liquidation price",
+            liquidation.map_or_else(
+                || "None: no position".to_owned(),
+                |price| format!("{price} (estimate)"),
+            ),
+        ));
+    }
+
+    let timeframes = (
+        or_dash(named("timeframe")),
+        or_dash(named("context_timeframe")),
+    );
+    let indicator = |timeframe: &str, name: &str| {
+        let of = content.get("indicators")?.get(timeframe)?;
+        match name {
+            "macd_12_26_9" => told(of.get(name)?, "histogram"),
+            name => told(of, name),
+        }
+    };
+    let indicators = INDICATORS
+        .into_iter()
+        .map(|(label, name)| {
+            (
+                label,
+                or_dash(indicator(&timeframes.0, name)),
+                or_dash(indicator(&timeframes.1, name)),
+            )
+        })
+        .collect();
+    let candles = ["candles", "context_candles"]
+        .into_iter()
+        .filter_map(|part| {
+            let part = content.get(part)?;
+            let rows = part.get("rows")?.as_array()?;
+            let cells = |row: &Value| -> Option<Vec<String>> {
+                let cells = row.as_array()?.iter();
+                Some(
+                    cells
+                        .map(|cell| cell.as_str().unwrap_or_default().to_owned())
+                        .collect(),
+                )
+            };
+            Some(Candles {
+                interval: or_dash(told(part, "interval")),
+                // The newest first, as the rest of the page is.
+                rows: rows.iter().rev().filter_map(cells).collect(),
+            })
+        })
+        .collect();
+    Snapshot {
+        facts,
+        timeframes,
+        indicators,
+        candles,
+    }
+}
+
+/// What the address of the list asks for.
+#[derive(Deserialize)]
+struct Asked {
+    /// The decision that the page starts before.
+    before: Option<String>,
+}
+
+async fn decisions_page(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Path(id): Path<String>,
+    Query(asked): Query<Asked>,
+) -> Response {
+    let Some(id) = identifier(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let before = match asked.before.as_deref().map(identifier) {
+        None => None,
+        Some(Some(before)) => Some(before),
+        Some(None) => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let read = async {
+        let Some(agent) = owned(&state, &current, id).await? else {
+            return Ok(None);
+        };
+        // One more than a page holds tells whether another follows.
+        let decided = decisions::timeline(&state.db, agent.id, before, PAGE + 1).await?;
+        Ok::<_, DbErr>(Some((agent, decided)))
+    };
+    match read.await {
+        Ok(Some((agent, mut decided))) => {
+            let more = decided.len() as u64 > PAGE;
+            decided.truncate(PAGE as usize);
+            let view = DecisionsPage {
+                account: Some(&current.user.email),
+                agent_id: agent.id,
+                agent_name: &agent.name,
+                older: decided.last().filter(|_| more).map(|last| last.id),
+                lines: decided.iter().map(Line::of).collect(),
+                latest: before.is_none(),
+            };
+            page(StatusCode::OK, &view)
+        }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => {
+            tracing::error!(%error, "reading the decisions of an agent");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+async fn decision_page(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    addressed: Addressed,
+) -> Response {
+    let read = async {
+        let Some(agent) = owned(&state, &current, addressed.agent).await? else {
+            return Ok(None);
+        };
+        // Through the owner, and of this agent: no other record is found.
+        let decided = current
+            .find::<decision::Entity>()
+            .filter(decision::Column::Id.eq(addressed.decision))
+            .filter(decision::Column::AgentId.eq(agent.id))
+            .one(&state.db)
+            .await?;
+        let Some(decided) = decided else {
+            return Ok(None);
+        };
+        let record = decisions::record(&state.db, &decided).await?;
+        Ok::<_, DbErr>(Some((agent, decided, record)))
+    };
+    match read.await {
+        Ok(Some((agent, decided, record))) => {
+            let models: Vec<&provider_model::Model> = record
+                .roles
+                .iter()
+                .filter_map(|role| role.model.as_ref())
+                .collect();
+            let calls = record.roles.iter().flat_map(|consulted| {
+                let models = &models;
+                consulted
+                    .calls
+                    .iter()
+                    .map(move |call| call_row(consulted.role, call, models))
+            });
+            let took = decided
+                .finished_at
+                .map(|finished| seconds((finished - decided.started_at).num_milliseconds()));
+            let retention = &state.settings.retention;
+            let view = DecisionPage {
+                account: Some(&current.user.email),
+                agent_id: agent.id,
+                agent_name: &agent.name,
+                mode: decided.mode,
+                line: Line::of(&decided),
+                started: second(decided.started_at),
+                took,
+                roles: record.roles.iter().map(role_view).collect(),
+                plan: decided
+                    .final_decision
+                    .as_ref()
+                    .map(plan)
+                    .unwrap_or_default(),
+                guard: decided.risk_guard.as_ref().map(guard),
+                orders: record.orders.len(),
+                calls: calls.collect(),
+                snapshot: record.snapshot.as_ref().map(|kept| snapshot(&kept.content)),
+                snapshot_days: retention.snapshots_days.get(),
+                outputs_days: retention.provider_outputs_days.get(),
+            };
+            page(StatusCode::OK, &view)
+        }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => {
+            tracing::error!(%error, "reading a decision record");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::{HeaderMap, header};
+    use chrono::TimeDelta;
+    use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+    use serde_json::json;
+
+    use super::*;
+    use crate::{
+        agents::{
+            self, Submitted,
+            tests::{form, now, service, set_state},
+        },
+        db::{
+            entity::{agent, provider_output, snapshot as snapshot_row, user},
+            testing,
+        },
+        decisions::tests::{Desk, close, desk_for, running},
+        testutil,
+    };
+
+    const PASSWORD: &str = "correct horse battery";
+
+    fn count(page: &str, part: &str) -> usize {
+        page.matches(part).count()
+    }
+
+    /// The part of a page under the heading with `id`: a section, or the
+    /// article of a role.
+    fn section<'a>(page: &'a str, id: &str) -> &'a str {
+        let labelled = format!(r#" aria-labelledby="{id}">"#);
+        let at = page.find(&labelled).unwrap_or_else(|| panic!("{page}"));
+        let from = page[..at].rfind('<').expect("the part opens");
+        let tag = page[from + 1..at].split(' ').next().unwrap_or_default();
+        let end = format!("</{tag}>");
+        let length = page[from..].find(&end).expect("the part ends");
+        &page[from..from + length]
+    }
+
+    fn decided(status: Status, action: Option<Action>, said: Option<Value>) -> decision::Model {
+        decision::Model {
+            id: 41,
+            user_id: 7,
+            agent_id: 12,
+            mode: Mode::Paper,
+            candle_close_at: close(),
+            status,
+            action,
+            final_decision: said,
+            risk_guard: None,
+            ai_cost: Some("0.0160000000".parse().unwrap()),
+            started_at: close(),
+            finished_at: Some(close() + TimeDelta::seconds(9)),
+        }
+    }
+
+    /// DEC-014: a list tells what the agent did and why, in words.
+    #[test]
+    fn a_line_tells_what_the_agent_did_and_why() {
+        let held = decided(
+            Status::Completed,
+            Some(Action::Hold),
+            Some(json!({ "action": "hold", "reason": "rejected", "proposed": "open_short" })),
+        );
+        let line = Line::of(&held);
+        assert_eq!((line.id, line.close.as_str()), (41, "2026-12-22 12:00 UTC"));
+        assert_eq!(line.status, ("completed", "Decided"));
+        assert_eq!(line.action, "Hold");
+        assert_eq!(
+            line.why,
+            "The Strategist proposed to open a short position, and the Risk Reviewer rejected it."
+        );
+        assert_eq!(line.cost, "$0.016");
+
+        let skipped = decision::Model {
+            ai_cost: Some(Decimal::ZERO),
+            ..decided(
+                Status::Skipped,
+                None,
+                Some(json!({ "reason": "previous_running" })),
+            )
+        };
+        let line = Line::of(&skipped);
+        assert_eq!(
+            (line.status.1, line.action, line.cost.as_str()),
+            ("Skipped", "No decision", "$0")
+        );
+        assert!(line.why.contains("was skipped"), "{}", line.why);
+
+        // COST-003: a cost that is not known is never shown as nothing.
+        let failed = decision::Model {
+            ai_cost: None,
+            ..decided(
+                Status::Failed,
+                Some(Action::Hold),
+                Some(
+                    json!({ "reason": "call_failed", "role": "strategist", "failure": "timed_out" }),
+                ),
+            )
+        };
+        let line = Line::of(&failed);
+        assert_eq!((line.status, line.action), (("failed", "Failed"), "Hold"));
+        assert_eq!(line.cost, "Unknown");
+        assert_eq!(dollars(None), "Unknown");
+        assert_eq!(dollars(Some("0.00000049".parse().unwrap())), "$0");
+        assert_eq!(dollars(Some("12.3456789".parse().unwrap())), "$12.345679");
+
+        // A cycle that runs has decided nothing, and cost nothing yet.
+        let running = decision::Model {
+            ai_cost: None,
+            finished_at: None,
+            ..decided(Status::Running, None, None)
+        };
+        let line = Line::of(&running);
+        assert_eq!((line.status.1, line.action), ("Running", "Deciding"));
+        assert_eq!(
+            (line.why.as_str(), line.cost.as_str()),
+            ("The cycle is running.", "")
+        );
+        for (action, word) in [
+            (Action::OpenLong, "Open long"),
+            (Action::OpenShort, "Open short"),
+            (Action::Close, "Close"),
+            (Action::Adjust, "Adjust"),
+        ] {
+            let acted = decided(
+                Status::Completed,
+                Some(action),
+                Some(json!({ "reason": "approved" })),
+            );
+            assert_eq!(Line::of(&acted).action, word);
+        }
+
+        assert_eq!(seconds(0), "0.0 s");
+        assert_eq!(seconds(1_234), "1.2 s");
+        assert_eq!(seconds(8_960), "9.0 s");
+        assert_eq!(second(close()), "12:00:00 UTC");
+        assert_eq!(
+            moment(Some("2026-12-22T12:00:02Z".to_owned())),
+            "2026-12-22 12:00:02 UTC"
+        );
+        assert_eq!(moment(Some("soon".to_owned())), "soon");
+        assert_eq!(moment(None), "—");
+    }
+
+    /// An address names a decision by two numbers, and by nothing else.
+    #[test]
+    fn an_address_names_numbers_only() {
+        assert_eq!(identifier("41"), Some(41));
+        assert_eq!(identifier("0"), Some(0));
+        for other in [
+            "",
+            "x",
+            "-1",
+            "+1",
+            "4 1",
+            "1e3",
+            "4.0",
+            "９",
+            "9999999999999999999",
+        ] {
+            assert_eq!(identifier(other), None, "{other}");
+        }
+    }
+
+    /// DEC-007, DEC-008: the proposal and the verdict are told in words. A
+    /// word that this build does not know is not repeated.
+    #[test]
+    fn a_proposal_and_a_verdict_are_told_in_words() {
+        let proposal = json!({
+            "stance": "bearish", "confidence": 0.7, "rationale": "A lower high.",
+            "action": "open_short", "entry_type": "limit", "entry_price": "50100",
+            "stop_loss": "50600", "take_profit": "48900", "leverage": 3
+        });
+        assert_eq!(
+            said(&proposal),
+            [
+                ("Proposal", "Open a short position".to_owned()),
+                ("Entry", "Limit at 50100".to_owned()),
+                ("Stop-loss", "50600".to_owned()),
+                ("Take-profit", "48900".to_owned()),
+                ("Leverage", "3x".to_owned()),
+            ]
+        );
+        let market = json!({ "action": "open_long", "entry_type": "market", "stop_loss": "1" });
+        assert_eq!(said(&market)[1], ("Entry", "Market".to_owned()));
+        let verdict = json!({ "verdict": "approve_reduced", "risk_per_trade_percent": 0.5 });
+        assert_eq!(
+            said(&verdict),
+            [
+                ("Verdict", "Approve with reduced risk".to_owned()),
+                ("Reduced risk per trade", "0.5%".to_owned()),
+            ]
+        );
+        let unknown = json!({ "action": "<b>buy</b>", "verdict": "maybe" });
+        let told: Vec<String> = said(&unknown).into_iter().map(|row| row.1).collect();
+        assert_eq!(told, ["Something that this build does not know"; 2]);
+        assert!(said(&json!({ "stance": "neutral" })).is_empty());
+
+        // RSK-002: the Risk Guard's result, as it was recorded.
+        let result = json!({
+            "passed": false,
+            "refusals": [{ "rule": "not_built", "detail": "No check is built yet." }]
+        });
+        let view = guard(&result);
+        assert!(!view.passed);
+        assert_eq!(view.refusals, ["No check is built yet."]);
+        assert!(guard(&json!({ "passed": true, "refusals": [] })).passed);
+        assert!(!guard(&json!({})).passed);
+    }
+
+    // The tests below need the database of `config.toml`:
+    // `cargo test -- --ignored`
+
+    async fn get(
+        state: &AppState,
+        path: &str,
+        token: Option<&str>,
+    ) -> (StatusCode, HeaderMap, String) {
+        testutil::send(state.clone(), testutil::page(path, token)).await
+    }
+
+    /// Signs up at the page, with the sign-up code if `administrator`.
+    /// Returns the session token and the account.
+    async fn signed_up(
+        state: &AppState,
+        email: &str,
+        administrator: bool,
+    ) -> (String, user::Model) {
+        let code = if administrator {
+            testutil::SIGN_UP_CODE
+        } else {
+            ""
+        };
+        let fields = [
+            ("email", email),
+            ("password", PASSWORD),
+            ("sign_up_code", code),
+        ];
+        let request = testutil::form("/sign-up", None, &fields);
+        let (status, headers, body) = testutil::send(state.clone(), request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let user = user::Entity::find()
+            .filter(user::Column::Email.eq(email))
+            .one(&state.db)
+            .await
+            .unwrap()
+            .expect("the account exists");
+        (testutil::session_token(&headers).unwrap(), user)
+    }
+
+    /// A service where Ada has signed up and her one agent runs.
+    async fn desk() -> (Desk, String) {
+        let (state, fakes) = service().await;
+        let (token, user) = signed_up(&state, "ada@example.com", false).await;
+        (desk_for(state, fakes, user).await, token)
+    }
+
+    /// DEC-013, DEC-014: the record of a decision shows what each role
+    /// said, what the system computed and why the agent acted or held. The
+    /// page of the agent and the list lead to it.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_record_shows_what_each_role_said_and_why() {
+        let _turn = testing::TURN.lock().await;
+        let (desk, ada) = desk().await;
+        let (state, db) = (&desk.state, &desk.state.db);
+        let agent = &desk.ready.agent;
+        desk.agree();
+        // What a provider writes is shown as text, whatever it is.
+        desk.role(Role::MarketAnalyst).always(
+            r#"{"stance": "bullish", "confidence": 0.7, "rationale": "Higher <b>lows</b> & <script>alert(1)</script>."}"#,
+        );
+        for role in Role::ALL {
+            desk.priced(role, "2", "10", close() - TimeDelta::hours(1))
+                .await;
+        }
+        desk.run(close(), TimeDelta::seconds(2)).await;
+        let decision = desk.decisions().await.remove(0);
+        let address = format!("/agents/{}/decisions/{}", agent.id, decision.id);
+
+        let (status, headers, page) = get(state, &address, Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert!(
+            page.contains("<h1>Decision of <time>2026-12-22 12:00 UTC</time></h1>"),
+            "{page}"
+        );
+        let back = format!(
+            r#"<a href="/agents/{}/decisions">Decisions of Scalper</a>"#,
+            agent.id
+        );
+        assert!(page.contains(&back), "{page}");
+        assert!(
+            page.contains(r#"<span class="mode paper">Paper</span>"#),
+            "{page}"
+        );
+        assert!(
+            page.contains(r#"<span class="state completed">Decided</span>"#),
+            "{page}"
+        );
+        // What the agent did and why, in a sentence.
+        let why = "<strong>Hold.</strong> The Strategist proposed to open a long position and the \
+                   Risk Reviewer approved it, but the Risk Guard did not pass it.";
+        assert_eq!(count(&page, why), 2, "{page}");
+        assert!(page.contains("<dd>12:00:02 UTC</dd>"), "{page}");
+        assert!(
+            page.contains("<dt>AI cost, estimated</dt>\n        <dd>$0.016</dd>"),
+            "{page}"
+        );
+
+        // Each role: its model, its prompt version, and what it said.
+        assert_eq!(count(&page, r#"<article class="role""#), 4, "{page}");
+        let analyst = section(&page, "market_analyst");
+        assert!(
+            analyst.contains("<h3 id=\"market_analyst\">Market Analyst</h3>"),
+            "{analyst}"
+        );
+        assert!(
+            analyst.contains("gemini-test-1 (test) <small>Gemini</small>"),
+            "{analyst}"
+        );
+        assert!(
+            analyst.contains(
+                r#"<a href="/prompts/spot/1H/market_analyst?version=1">Prompt version 1</a>"#
+            ),
+            "{analyst}"
+        );
+        assert!(
+            analyst.contains("<dt>Stance</dt>\n            <dd>Bullish</dd>"),
+            "{analyst}"
+        );
+        assert!(
+            analyst.contains("<dd>0.7 <small>from 0 to 1</small></dd>"),
+            "{analyst}"
+        );
+        assert!(
+            analyst.contains(
+                r#"<p class="said">Higher &#60;b&#62;lows&#60;/b&#62; &#38; &#60;script&#62;alert(1)&#60;/script&#62;.</p>"#
+            ),
+            "{analyst}"
+        );
+        assert!(!page.contains("<script>alert"), "{page}");
+        assert!(
+            analyst.contains("<summary>The prompt as it was sent</summary>"),
+            "{analyst}"
+        );
+        assert!(
+            analyst.contains("<pre class=\"prompt\"># Market Analyst, Spot 1H\n"),
+            "{analyst}"
+        );
+        let sentiment = section(&page, "sentiment_news_analyst");
+        assert!(
+            sentiment.contains(">Sentiment &#38; News Analyst</h3>"),
+            "{sentiment}"
+        );
+        assert!(sentiment.contains("<dd>Neutral</dd>"), "{sentiment}");
+        assert!(
+            sentiment.contains(r#"<p class="said">Nothing new is reported.</p>"#),
+            "{sentiment}"
+        );
+        let strategist = section(&page, "strategist");
+        assert!(
+            strategist.contains("gpt-test-1 (test) <small>GPT</small>"),
+            "{strategist}"
+        );
+        for told in [
+            "<dt>Proposal</dt>\n            <dd>Open a long position</dd>",
+            "<dt>Entry</dt>\n            <dd>Market</dd>",
+            "<dt>Stop-loss</dt>\n            <dd>49000</dd>",
+            "<dt>Take-profit</dt>\n            <dd>52000</dd>",
+            r#"<p class="said">A pullback to support.</p>"#,
+        ] {
+            assert!(strategist.contains(told), "{told}: {strategist}");
+        }
+        let reviewer = section(&page, "risk_reviewer");
+        assert!(
+            reviewer.contains("<dt>Verdict</dt>\n            <dd>Approve</dd>"),
+            "{reviewer}"
+        );
+        assert!(
+            reviewer.contains("<li>The stop-loss is where the idea fails.</li>"),
+            "{reviewer}"
+        );
+        assert!(!page.contains("No valid answer"), "{page}");
+        assert!(!page.contains("Not asked: the cycle ended"), "{page}");
+
+        // DEC-003: what the system computed, and the Risk Guard's result.
+        let decided = section(&page, "final");
+        for told in [
+            "<dt>Direction</dt>\n          <dd>Long</dd>",
+            "<dt>Entry price</dt>\n          <dd>50001.5</dd>",
+            "<dt>Quantity</dt>\n          <dd>0.01997004</dd>",
+            "<dt>Risk per trade</dt>\n          <dd>2%</dd>",
+            "<dt>Loss at the stop-loss</dt>\n          <dd>20</dd>",
+            "<dt>Leverage</dt>\n          <dd>1x</dd>",
+            r#"<span class="state invalid">Not passed</span>"#,
+            "<p>No order came of this decision.</p>",
+        ] {
+            assert!(decided.contains(told), "{told}: {decided}");
+        }
+        assert_eq!(count(decided, "<li>"), 1, "{decided}");
+
+        // COST-001: every call, with its tokens and its cost.
+        let calls = section(&page, "calls");
+        assert_eq!(count(calls, "<tr>"), 5, "{calls}");
+        assert_eq!(
+            count(calls, r#"<span class="state valid">Answered</span>"#),
+            4,
+            "{calls}"
+        );
+        assert_eq!(
+            count(calls, "<td>input 1000, output 200</td>"),
+            4,
+            "{calls}"
+        );
+        assert_eq!(
+            count(calls, r#"<td class="number">$0.004</td>"#),
+            4,
+            "{calls}"
+        );
+        assert!(calls.contains("<td>claude-test-1 (test)</td>"), "{calls}");
+        assert!(
+            calls.contains("Unknown means that a price was missing"),
+            "{calls}"
+        );
+
+        // DEC-002: the snapshot that it was all decided on.
+        let snapshot = section(&page, "snapshot");
+        for told in [
+            "<dt>Taken</dt>\n          <dd>2026-12-22 12:00:02 UTC</dd>",
+            "<dt>Price</dt>\n          <dd>50001.5</dd>",
+            "<dt>Position</dt>\n          <dd>None</dd>",
+            "<dt>Available</dt>\n          <dd>1000</dd>",
+            "<dt>Fees</dt>\n          <dd>0.1% maker, 0.1% taker</dd>",
+            r#"<th scope="col" class="number">1H</th>"#,
+            r#"<th scope="col" class="number">4H</th>"#,
+            "<summary>120 candles of 1H</summary>",
+            "<summary>60 candles of 4H</summary>",
+        ] {
+            assert!(snapshot.contains(told), "{told}");
+        }
+        assert!(!snapshot.contains("Mark price"));
+        let ema =
+            "<th scope=\"row\">EMA 20</th>\n                <td class=\"number\">49990.5</td>";
+        assert!(snapshot.contains(ema));
+
+        // The page of the agent tells the decision, and leads to it.
+        let (status, _, of_agent) = get(state, &format!("/agents/{}", agent.id), Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed = section(&of_agent, "decisions");
+        let link = format!(r#"<a href="{address}"><time>2026-12-22 12:00 UTC</time></a>"#);
+        assert_eq!(count(listed, &link), 1, "{listed}");
+        assert!(listed.contains("<td>Hold</td>"), "{listed}");
+        assert!(
+            listed.contains("but the Risk Guard did not pass it.</td>"),
+            "{listed}"
+        );
+        let all = format!(
+            r#"<a href="/agents/{}/decisions">All decisions</a>"#,
+            agent.id
+        );
+        assert!(listed.contains(&all), "{listed}");
+        // So does the list.
+        let (status, headers, list) = get(
+            state,
+            &format!("/agents/{}/decisions", agent.id),
+            Some(&ada),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert!(list.contains("<h1>Decisions of Scalper</h1>"), "{list}");
+        assert_eq!(count(&list, &link), 1, "{list}");
+        assert!(list.contains(r#"<td class="number">$0.016</td>"#), "{list}");
+        assert!(!list.contains(r#"<p class="pages">"#), "{list}");
+
+        // DB-005: a record outlives its snapshot and its answers. The page
+        // says what is gone, and keeps what stays: the stances.
+        provider_output::Entity::delete_many()
+            .exec(db)
+            .await
+            .unwrap();
+        snapshot_row::Entity::delete_many().exec(db).await.unwrap();
+        let (status, _, page) = get(state, &address, Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK);
+        let gone = "is no longer kept: a record keeps them for 90 days.";
+        assert_eq!(count(&page, gone), 4, "{page}");
+        assert!(!page.contains("The prompt as it was sent"), "{page}");
+        assert!(
+            section(&page, "strategist").contains("<dd>Bullish</dd>"),
+            "{page}"
+        );
+        assert!(!page.contains("A pullback to support."), "{page}");
+        let none = "This record holds no snapshot. The cycle ended before it made one, or the \
+                    snapshot was removed: a record keeps it for 30 days.";
+        assert!(section(&page, "snapshot").contains(none), "{page}");
+    }
+
+    /// DEC-011, DEC-012, COST-003: a record says how a cycle failed, which
+    /// roles were not asked, and that a cost is not known.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_record_of_a_failed_cycle_says_what_failed() {
+        let _turn = testing::TURN.lock().await;
+        let (desk, ada) = desk().await;
+        let state = &desk.state;
+        let agent = &desk.ready.agent;
+        desk.agree();
+        let sentiment = desk.role(Role::SentimentNewsAnalyst);
+        sentiment.say("I cannot answer that.");
+        sentiment.say(r#"{"stance": "sideways", "confidence": 0.4, "rationale": "Quiet."}"#);
+        desk.run(close(), TimeDelta::seconds(1)).await;
+        // The next close finds a cycle in its way.
+        let blocking = running(&desk, close() + TimeDelta::minutes(59)).await;
+        desk.candle(close() + TimeDelta::hours(1));
+        desk.run(close() + TimeDelta::hours(1), TimeDelta::seconds(1))
+            .await;
+        let decided = desk.decisions().await;
+        assert_eq!(decided.len(), 3);
+        let address =
+            |decision: &decision::Model| format!("/agents/{}/decisions/{}", agent.id, decision.id);
+
+        let (status, _, page) = get(state, &address(&decided[0]), Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(
+            page.contains(r#"<span class="state failed">Failed</span>"#),
+            "{page}"
+        );
+        let why = "<strong>Hold.</strong> The Sentiment &#38; News Analyst gave no answer to \
+                   decide with: its answer was not in the format that its prompt demands. Nothing was \
+                   opened.";
+        assert_eq!(count(&page, why), 2, "{page}");
+        let failed = section(&page, "sentiment_news_analyst");
+        let ended = "No valid answer. Its calls ended: invalid answer, then invalid answer.";
+        assert!(failed.contains(ended), "{failed}");
+        assert!(!failed.contains("<dt>Stance</dt>"), "{failed}");
+        // What it was asked is kept, with what it was told the second time.
+        assert!(
+            failed.contains("Your last answer was not used: the answer is not one JSON object."),
+            "{failed}"
+        );
+        assert!(!failed.contains("sideways"), "{failed}");
+        assert!(
+            section(&page, "market_analyst").contains("<dd>Bullish</dd>"),
+            "{page}"
+        );
+        for unasked in ["strategist", "risk_reviewer"] {
+            let part = section(&page, unasked);
+            assert!(
+                part.contains("Not asked: the cycle ended before its turn."),
+                "{part}"
+            );
+            assert!(!part.contains("Prompt version"), "{part}");
+        }
+        let decided_part = section(&page, "final");
+        assert!(
+            decided_part.contains("<p>Not asked: no plan reached it.</p>"),
+            "{decided_part}"
+        );
+        assert!(
+            !decided_part.contains("What the system computed"),
+            "{decided_part}"
+        );
+        let calls = section(&page, "calls");
+        assert_eq!(
+            count(
+                calls,
+                r#"<span class="state invalid">Invalid answer</span>"#
+            ),
+            2,
+            "{calls}"
+        );
+        assert_eq!(
+            count(calls, r#"<span class="state valid">Answered</span>"#),
+            1,
+            "{calls}"
+        );
+        // No model of the test catalog has a price.
+        assert_eq!(
+            count(calls, r#"<td class="number">Unknown</td>"#),
+            3,
+            "{calls}"
+        );
+        assert!(
+            page.contains("<dt>AI cost, estimated</dt>\n        <dd>Unknown</dd>"),
+            "{page}"
+        );
+        assert!(section(&page, "snapshot").contains("<summary>120 candles of 1H</summary>"));
+
+        // A cycle that runs.
+        let (status, _, page) = get(state, &address(&blocking), Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(
+            page.contains(r#"<span class="state running">Running</span>"#),
+            "{page}"
+        );
+        assert!(
+            page.contains("<strong>Deciding.</strong> The cycle is running."),
+            "{page}"
+        );
+        assert!(page.contains("<dd>Still running</dd>"), "{page}");
+        assert!(page.contains("<dd>Not known yet</dd>"), "{page}");
+
+        // A cycle that was skipped.
+        let (status, _, page) = get(state, &address(&decided[2]), Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(
+            page.contains(r#"<span class="state skipped">Skipped</span>"#),
+            "{page}"
+        );
+        let why = "<strong>No decision.</strong> The cycle before this one was still running, so \
+                   this one was skipped.";
+        assert_eq!(count(&page, why), 2, "{page}");
+        assert_eq!(
+            count(&page, "Not asked: the cycle ended before its turn."),
+            4,
+            "{page}"
+        );
+        assert!(
+            section(&page, "calls").contains("<p>No provider was called.</p>"),
+            "{page}"
+        );
+        assert!(
+            section(&page, "snapshot").contains("This record holds no snapshot."),
+            "{page}"
+        );
+        assert!(page.contains("<dd>$0</dd>"), "{page}");
+
+        // The list tells all three, the newest first.
+        let (_, _, list) = get(
+            state,
+            &format!("/agents/{}/decisions", agent.id),
+            Some(&ada),
+        )
+        .await;
+        let at = |decision: &decision::Model| {
+            let link = format!(r#"<a href="{}">"#, address(decision));
+            list.find(&link).unwrap_or_else(|| panic!("{list}"))
+        };
+        assert!(at(&decided[2]) < at(&decided[1]) && at(&decided[1]) < at(&decided[0]));
+        for status in ["failed\">Failed", "running\">Running", "skipped\">Skipped"] {
+            assert_eq!(count(&list, status), 1, "{status}: {list}");
+        }
+    }
+
+    /// ACC-004, ADM-002: a decision is its owner's. For anyone else it does
+    /// not exist, and nothing tells that it does.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_decision_of_another_user_does_not_exist() {
+        let _turn = testing::TURN.lock().await;
+        let (desk, ada) = desk().await;
+        let state = &desk.state;
+        let agent = &desk.ready.agent;
+        desk.agree();
+        desk.run(close(), TimeDelta::seconds(1)).await;
+        let decision = desk.decisions().await.remove(0);
+        let (grace, grace_account) = signed_up(state, "grace@example.com", false).await;
+        let (admin, _) = signed_up(state, "admin@example.com", true).await;
+        // Another agent of Ada, and an agent of Grace.
+        let second = Submitted {
+            name: "Swing".to_owned(),
+            ..form(state, &desk.ready.team)
+        };
+        let other = agents::create(state, &desk.ready.user, &second, now())
+            .await
+            .unwrap();
+        agents::tests::keys(state, &grace_account, &agents::tests::PROVIDERS).await;
+        let of_grace = agents::create(state, &grace_account, &second, now())
+            .await
+            .unwrap();
+
+        let record = format!("/agents/{}/decisions/{}", agent.id, decision.id);
+        let list = format!("/agents/{}/decisions", agent.id);
+        for page in [&record, &list] {
+            let (status, ..) = get(state, page, Some(&ada)).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            for other in [&grace, &admin] {
+                let (status, _, body) = get(state, page, Some(other)).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{page}");
+                assert!(!body.contains("Scalper"), "{body}");
+            }
+            // Without a session a page leads to the sign-in page.
+            let (status, headers, _) = get(state, page, None).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+            assert_eq!(headers[header::LOCATION], "/sign-in");
+        }
+        // A decision is found under its own agent only.
+        for elsewhere in [other.id, of_grace.id] {
+            let page = format!("/agents/{elsewhere}/decisions/{}", decision.id);
+            for anyone in [&ada, &grace] {
+                let (status, ..) = get(state, &page, Some(anyone)).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{page}");
+            }
+        }
+        // The list of an agent that has decided nothing.
+        let (status, _, empty) = get(
+            state,
+            &format!("/agents/{}/decisions", other.id),
+            Some(&ada),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            empty.contains("<p>The agent has decided nothing yet.</p>"),
+            "{empty}"
+        );
+        let (_, _, of_other) = get(state, &format!("/agents/{}", other.id), Some(&ada)).await;
+        assert!(section(&of_other, "decisions").contains("The agent has decided nothing yet."));
+
+        for missing in [
+            format!("/agents/{}/decisions/999999", agent.id),
+            format!("/agents/{}/decisions/x", agent.id),
+            format!("/agents/{}/decisions/-1", agent.id),
+            format!("/agents/x/decisions/{}", decision.id),
+            "/agents/999999/decisions".to_owned(),
+            "/agents/x/decisions".to_owned(),
+            format!("/agents/{}/decisions?before=x", agent.id),
+            format!("/agents/{}/decisions?before=-3", agent.id),
+        ] {
+            let (status, ..) = get(state, &missing, Some(&ada)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+        }
+        // The pages are read, never sent to.
+        for page in [&record, &list] {
+            let request = testutil::form(page, Some(&ada), &[]);
+            let (status, ..) = testutil::send(state.clone(), request).await;
+            assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{page}");
+        }
+    }
+
+    /// DEC-014: the list holds every decision, a page at a time, and the
+    /// page of the agent the latest ten.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_list_holds_every_decision_a_page_at_a_time() {
+        let _turn = testing::TURN.lock().await;
+        let (desk, ada) = desk().await;
+        let (state, db) = (&desk.state, &desk.state.db);
+        let agent = &desk.ready.agent;
+        set_state(db, agent, agent::State::Paused).await;
+        // One more decision than a page holds, an hour apart.
+        let mut stored = Vec::new();
+        for hour in 0..=PAGE as i64 {
+            let at = close() + TimeDelta::hours(hour);
+            let mut ended: decision::ActiveModel = running(&desk, at).await.into();
+            ended.status = Set(Status::Completed);
+            ended.action = Set(Some(Action::Hold));
+            ended.final_decision =
+                Set(Some(json!({ "action": "hold", "reason": "proposed_hold" })));
+            ended.ai_cost = Set(Some(Decimal::ZERO));
+            ended.finished_at = Set(Some(at));
+            stored.push(ended.update(db).await.unwrap());
+        }
+        let list = format!("/agents/{}/decisions", agent.id);
+        let row = r#"<th scope="row"><a href="/agents/"#;
+        let link = |decision: &decision::Model| format!(r#"<a href="{list}/{}">"#, decision.id);
+
+        let (status, _, first) = get(state, &list, Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(count(&first, row), PAGE as usize, "{first}");
+        assert_eq!(
+            count(&first, "The Strategist proposed to hold."),
+            PAGE as usize
+        );
+        // The newest first. The oldest is on the next page.
+        assert!(first.find(&link(&stored[50])).unwrap() < first.find(&link(&stored[49])).unwrap());
+        assert!(!first.contains(&link(&stored[0])), "{first}");
+        let older = format!(r#"<a href="{list}?before={}">Older</a>"#, stored[1].id);
+        assert_eq!(count(&first, &older), 1, "{first}");
+        assert!(!first.contains(">Latest</a>"), "{first}");
+
+        let (status, _, second) = get(
+            state,
+            &format!("{list}?before={}", stored[1].id),
+            Some(&ada),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(count(&second, row), 1, "{second}");
+        assert!(second.contains(&link(&stored[0])), "{second}");
+        assert!(
+            second.contains(&format!(r#"<a href="{list}">Latest</a>"#)),
+            "{second}"
+        );
+        assert!(!second.contains(">Older</a>"), "{second}");
+
+        // Before the first there is none.
+        let (status, _, none) = get(
+            state,
+            &format!("{list}?before={}", stored[0].id),
+            Some(&ada),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            none.contains("<p>There is no earlier decision.</p>"),
+            "{none}"
+        );
+        assert!(none.contains(">Latest</a>"), "{none}");
+
+        // The page of the agent holds the latest ten.
+        let (_, _, of_agent) = get(state, &format!("/agents/{}", agent.id), Some(&ada)).await;
+        let latest = section(&of_agent, "decisions");
+        assert_eq!(count(latest, row), 10, "{latest}");
+        assert!(latest.contains(&link(&stored[50])), "{latest}");
+        assert!(latest.contains(&link(&stored[41])), "{latest}");
+        assert!(!latest.contains(&link(&stored[40])), "{latest}");
+    }
+}

@@ -102,7 +102,9 @@ pub async fn run(state: AppState, shutdown: CancellationToken, tasks: TaskTracke
             continue;
         }
         for timeframe in closing_at(boundary) {
-            tasks.spawn(agents::on_candle_close(state.clone(), timeframe, boundary));
+            let closed =
+                agents::on_candle_close(state.clone(), timeframe, boundary, shutdown.clone());
+            tasks.spawn(closed);
         }
     }
 }

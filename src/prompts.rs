@@ -53,7 +53,7 @@ pub mod builtin;
 mod frame;
 pub mod output;
 
-pub use frame::{Values, horizon};
+pub use frame::{Context, Values, horizon};
 
 /// The longest instructions that a version holds, in characters.
 pub const LONGEST: usize = 10_000;

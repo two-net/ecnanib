@@ -1,0 +1,213 @@
+{% extends "base.html" %}
+
+{% block title %}Decision of {{ line.close }} · {{ agent_name }} · Ecnanib{% endblock %}
+
+{% block content %}
+    <div class="sheet wide">
+      <p class="back"><a href="/agents/{{ agent_id }}/decisions">Decisions of {{ agent_name }}</a></p>
+      <h1>Decision of <time>{{ line.close }}</time></h1>
+      <p class="badges"><span class="mode {{ mode.slug() }}">{{ mode }}</span> <span class="state {{ line.status.0 }}">{{ line.status.1 }}</span></p>
+      <p class="decided"><strong>{{ line.action }}.</strong> {{ line.why }}</p>
+      <dl>
+        <dt>Candle close</dt>
+        <dd><time>{{ line.close }}</time></dd>
+        <dt>Started</dt>
+        <dd>{{ started }}</dd>
+        <dt>Took</dt>
+        <dd>{% if let Some(took) = took %}{{ took }}{% else %}Still running{% endif %}</dd>
+        <dt>AI cost, estimated</dt>
+        <dd>{% if line.cost.is_empty() %}Not known yet{% else %}{{ line.cost }}{% endif %}</dd>
+      </dl>
+
+      <section aria-labelledby="roles">
+        <h2 id="roles">What each role said</h2>
+        <p>The roles are asked in this order. The Strategist is given both analyses, and the Risk Reviewer everything before it.</p>
+{% for item in roles %}
+        <article class="role" aria-labelledby="{{ item.role.slug() }}">
+          <h3 id="{{ item.role.slug() }}">{{ item.role }}</h3>
+{% if !item.asked %}
+          <p class="hint">Not asked: the cycle ended before its turn.</p>
+{% else %}
+          <p class="by">{% if let Some(model) = item.model %}{{ model.0 }} <small>{{ model.1 }}</small>{% else %}A model that is no longer in the catalog{% endif %}{% if let Some(version) = item.version %} · <a href="{{ version.0 }}">Prompt version {{ version.1 }}</a>{% endif %}</p>
+{% if let Some(failed) = item.failed %}
+          <p class="warning" role="note">No valid answer. Its calls ended: {{ failed }}.</p>
+{% endif %}
+{% if item.stance.is_some() || !item.said.is_empty() %}
+          <dl>
+{% if let Some(stance) = item.stance %}
+            <dt>Stance</dt>
+            <dd>{{ stance }}</dd>
+{% endif %}
+{% if let Some(confidence) = item.confidence %}
+            <dt>Confidence</dt>
+            <dd>{{ confidence }} <small>from 0 to 1</small></dd>
+{% endif %}
+{% for fact in item.said %}
+            <dt>{{ fact.0 }}</dt>
+            <dd>{{ fact.1 }}</dd>
+{% endfor %}
+          </dl>
+{% endif %}
+{% if let Some(rationale) = item.rationale %}
+          <p class="said">{{ rationale }}</p>
+{% endif %}
+{% if !item.reasons.is_empty() %}
+          <ul class="said">
+{% for reason in item.reasons %}
+            <li>{{ reason }}</li>
+{% endfor %}
+          </ul>
+{% endif %}
+{% if item.removed %}
+          <p class="hint">What it was asked and what it answered is no longer kept: a record keeps them for {{ outputs_days }} days.</p>
+{% endif %}
+{% if let Some(prompt) = item.prompt %}
+          <details>
+            <summary>The prompt as it was sent</summary>
+            <pre class="prompt">{{ prompt }}</pre>
+          </details>
+{% endif %}
+{% endif %}
+        </article>
+{% endfor %}
+      </section>
+
+      <section aria-labelledby="final">
+        <h2 id="final">Final decision</h2>
+        <p><strong>{{ line.action }}.</strong> {{ line.why }}</p>
+{% if !plan.is_empty() %}
+        <h3>What the system computed of the proposal</h3>
+        <dl>
+{% for row in plan %}
+          <dt>{{ row.0 }}</dt>
+          <dd>{{ row.1 }}</dd>
+{% endfor %}
+        </dl>
+        <p class="hint">The system computes the size, and no provider does: a position is sized so that its stop-loss loses the agent's risk per trade.</p>
+{% endif %}
+        <h3>Risk Guard</h3>
+{% if let Some(guard) = guard %}
+{% if guard.passed %}
+        <p><span class="state valid">Passed</span></p>
+{% else %}
+        <p><span class="state invalid">Not passed</span></p>
+        <ul class="blockers">
+{% for refusal in guard.refusals %}
+          <li>{{ refusal }}</li>
+{% endfor %}
+        </ul>
+{% endif %}
+{% else %}
+        <p>Not asked: no plan reached it.</p>
+{% endif %}
+        <h3>Orders</h3>
+{% if orders == 0 %}
+        <p>No order came of this decision.</p>
+{% else %}
+        <p>{{ orders }} came of this decision.</p>
+{% endif %}
+      </section>
+
+      <section aria-labelledby="calls">
+        <h2 id="calls">AI calls</h2>
+{% if calls.is_empty() %}
+        <p>No provider was called.</p>
+{% else %}
+        <div class="scroll" role="region" aria-label="AI calls" tabindex="0">
+          <table class="matrix">
+            <thead>
+              <tr>
+                <th scope="col">Role</th>
+                <th scope="col">Model</th>
+                <th scope="col">Called</th>
+                <th scope="col" class="number">Took</th>
+                <th scope="col">Outcome</th>
+                <th scope="col">Tokens</th>
+                <th scope="col" class="number">Cost</th>
+              </tr>
+            </thead>
+            <tbody>
+{% for call in calls %}
+              <tr>
+                <th scope="row">{{ call.role }}</th>
+                <td>{{ call.model }}</td>
+                <td>{{ call.at }}</td>
+                <td class="number">{{ call.took }}</td>
+                <td><span class="state {{ call.outcome.0 }}">{{ call.outcome.1 }}</span></td>
+                <td>{{ call.tokens }}</td>
+                <td class="number">{{ call.cost }}</td>
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <p class="hint">A cost is an estimate, from the tokens that the provider reported and the prices in the model catalog when the call was made. Unknown means that a price was missing, not that the call was free. What a provider bills for a search is not in it.</p>
+{% endif %}
+      </section>
+
+      <section aria-labelledby="snapshot">
+        <h2 id="snapshot">Snapshot</h2>
+{% if let Some(snapshot) = snapshot %}
+        <p>What the agent decided on, as it was when the cycle started. Every role was given all of it.</p>
+        <dl>
+{% for fact in snapshot.facts %}
+          <dt>{{ fact.0 }}</dt>
+          <dd>{{ fact.1 }}</dd>
+{% endfor %}
+        </dl>
+        <h3>Indicators</h3>
+        <div class="scroll" role="region" aria-label="Indicators" tabindex="0">
+          <table class="matrix">
+            <thead>
+              <tr>
+                <th scope="col">Indicator</th>
+                <th scope="col" class="number">{{ snapshot.timeframes.0 }}</th>
+                <th scope="col" class="number">{{ snapshot.timeframes.1 }}</th>
+              </tr>
+            </thead>
+            <tbody>
+{% for indicator in snapshot.indicators %}
+              <tr>
+                <th scope="row">{{ indicator.0 }}</th>
+                <td class="number">{{ indicator.1 }}</td>
+                <td class="number">{{ indicator.2 }}</td>
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <p class="hint">The system computes every indicator from closed candles. A dash stands where the candles were too few.</p>
+{% for candles in snapshot.candles %}
+        <details>
+          <summary>{{ candles.rows.len() }} candles of {{ candles.interval }}</summary>
+          <div class="scroll" role="region" aria-label="Candles of {{ candles.interval }}" tabindex="0">
+            <table class="matrix">
+              <thead>
+                <tr>
+                  <th scope="col">Opened</th>
+                  <th scope="col" class="number">Open</th>
+                  <th scope="col" class="number">High</th>
+                  <th scope="col" class="number">Low</th>
+                  <th scope="col" class="number">Close</th>
+                  <th scope="col" class="number">Volume</th>
+                </tr>
+              </thead>
+              <tbody>
+{% for row in candles.rows %}
+                <tr>
+{% for cell in row %}
+                  <td{% if !loop.first %} class="number"{% endif %}>{{ cell }}</td>
+{% endfor %}
+                </tr>
+{% endfor %}
+              </tbody>
+            </table>
+          </div>
+        </details>
+{% endfor %}
+{% else %}
+        <p>This record holds no snapshot. The cycle ended before it made one, or the snapshot was removed: a record keeps it for {{ snapshot_days }} days.</p>
+{% endif %}
+      </section>
+    </div>
+{% endblock %}

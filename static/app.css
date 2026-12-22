@@ -599,3 +599,75 @@ textarea {
 ul.plain small {
   opacity: 0.7;
 }
+
+/* Decisions. */
+
+/* How a cycle ended. Told by its word, and by its color too. */
+.state.completed {
+  color: var(--ok);
+}
+
+.state.failed {
+  color: var(--danger);
+}
+
+.state.skipped {
+  opacity: 0.7;
+}
+
+/* A list of decisions: the reason takes the room, and nothing else breaks. */
+.decisions th,
+.decisions td {
+  white-space: nowrap;
+}
+
+.decisions tbody th {
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.decisions td.why {
+  min-width: 18rem;
+  white-space: normal;
+}
+
+.pages {
+  display: flex;
+  gap: 1.5rem;
+  margin-top: 1rem;
+}
+
+/* What the agent did and why, before everything else of the record. */
+.decided {
+  max-width: 44rem;
+  font-size: 1.0625rem;
+}
+
+/* One role of a decision record. */
+.role {
+  max-width: 52rem;
+  margin-top: 1.5rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--line);
+}
+
+.role h3,
+.sheet section h3 {
+  margin: 1.25rem 0 0.25rem;
+  font-size: 1rem;
+}
+
+.role h3 {
+  margin-top: 0;
+}
+
+.role .by {
+  margin: 0;
+  opacity: 0.85;
+}
+
+/* What a provider wrote, as it wrote it. */
+.said {
+  max-width: 44rem;
+  overflow-wrap: anywhere;
+}

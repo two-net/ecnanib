@@ -9,9 +9,8 @@
 //! environment (CFG-002).
 //!
 //! The file holds some settings ahead of the code that uses them (CFG-004):
-//! the cycle deadlines are #12's. Of the risk profile, an agent's settings are
-//! held to the limits (issue #9); the Risk Guard that checks orders against
-//! them is #13's.
+//! of the risk profile, an agent's settings are held to the limits (issue
+//! #9); the Risk Guard that checks orders against them is #13's.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -32,6 +31,7 @@ use serde::{Deserialize, Deserializer, de::Error as _};
 use zeroize::Zeroize;
 
 use crate::{
+    exchange::MarketType,
     provider::{ProviderId, Role},
     scheduler::Timeframe,
 };
@@ -286,7 +286,8 @@ pub enum Rotation {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpSettings {
-    /// Limit for one call (DEC-010).
+    /// Limit for one call. A call to a provider within a decision cycle has
+    /// its own: `decision.call_timeout_seconds` (DEC-010).
     #[serde(rename = "timeout_seconds", deserialize_with = "seconds")]
     pub timeout: Duration,
     #[serde(rename = "connect_timeout_seconds", deserialize_with = "seconds")]
@@ -306,6 +307,37 @@ pub struct BinanceSettings {
     pub spot_url: String,
     #[serde(deserialize_with = "base_url")]
     pub futures_url: String,
+    pub fees: FeeSettings,
+}
+
+/// What the exchange charges for an order, by market (DEC-002). An agent is
+/// told these before it decides. What an account really pays is read from
+/// the exchange with the orders (issue #14).
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeeSettings {
+    pub spot: FeeRates,
+    pub futures: FeeRates,
+}
+
+impl FeeSettings {
+    pub fn get(&self, market: MarketType) -> FeeRates {
+        match market {
+            MarketType::Spot => self.spot,
+            MarketType::Futures => self.futures,
+        }
+    }
+}
+
+/// Percentages of an order's value, written as percentages: 0.1 is 0.1%.
+/// Exact, as the file writes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeeRates {
+    /// For an order that rests in the book.
+    pub maker: Decimal,
+    /// For an order that is filled at once.
+    pub taker: Decimal,
 }
 
 #[derive(Debug, Deserialize)]
@@ -351,6 +383,13 @@ pub struct CatalogSettings {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionSettings {
+    /// Limit for one call to a provider within a cycle (DEC-010).
+    #[serde(rename = "call_timeout_seconds", deserialize_with = "seconds")]
+    pub call_timeout: Duration,
+    /// How many times a call that failed is made again before the cycle
+    /// gives up (DEC-011). An invalid answer is asked for once more whatever
+    /// this says (DEC-004).
+    pub call_retries: u8,
     pub deadline_seconds: Deadlines,
 }
 
@@ -606,6 +645,25 @@ impl Settings {
                     format_args!("decision.deadline_seconds.{timeframe}"),
                     "must be shorter than the candle",
                 ));
+            }
+            if self.decision.call_timeout >= deadline {
+                // One call would use the whole cycle (DEC-010).
+                return Err(invalid(
+                    "decision.call_timeout_seconds",
+                    &format!("must be shorter than `decision.deadline_seconds.{timeframe}`"),
+                ));
+            }
+        }
+
+        let fees = &self.exchange.binance.fees;
+        for (market, rates) in [("spot", fees.spot), ("futures", fees.futures)] {
+            for (kind, rate) in [("maker", rates.maker), ("taker", rates.taker)] {
+                if rate < Decimal::ZERO || rate >= Decimal::ONE_HUNDRED {
+                    return Err(invalid(
+                        format_args!("exchange.binance.fees.{market}.{kind}"),
+                        "must be 0 or more and below 100",
+                    ));
+                }
             }
         }
 
@@ -926,6 +984,92 @@ mod tests {
         let deadlines = testutil::settings().decision.deadline_seconds;
         let seconds = Timeframe::ALL.map(|timeframe| deadlines.get(timeframe).as_secs());
         assert_eq!(seconds, [90, 300, 300, 300]);
+    }
+
+    /// DEC-010, DEC-011: one call has a limit of its own, below every
+    /// deadline, and a number of retries.
+    #[test]
+    fn a_provider_call_has_a_limit_and_retries() {
+        let decision = testutil::settings().decision;
+        assert_eq!(decision.call_timeout, Duration::from_secs(40));
+        assert_eq!(decision.call_retries, 1);
+
+        let text = testutil::config_text().replace("call_retries = 1", "call_retries = 0");
+        assert_eq!(Settings::parse(&text).unwrap().decision.call_retries, 0);
+        for wrong in ["-4242", "42.42", "\"4242\"", "4242"] {
+            let error = error_after("call_retries = 1", &format!("call_retries = {wrong}"));
+            assert_names(&error, "decision.call_retries", "42");
+        }
+        let error = error_after("call_retries = 1", "");
+        assert!(
+            error.contains("decision") && error.contains("call_retries"),
+            "{error}"
+        );
+
+        // Not the whole of the shortest cycle, which is the 15m one.
+        for wrong in ["90", "4242"] {
+            let line = format!("call_timeout_seconds = {wrong}");
+            let error = error_after("call_timeout_seconds = 40", &line);
+            assert_names(&error, "decision.call_timeout_seconds", wrong);
+            assert!(error.contains("`decision.deadline_seconds.15m`"), "{error}");
+        }
+        let text = testutil::config_text()
+            .replace("call_timeout_seconds = 40", "call_timeout_seconds = 89");
+        Settings::parse(&text).unwrap();
+        let error = error_after("call_timeout_seconds = 40", "");
+        assert!(
+            error.contains("decision") && error.contains("call_timeout_seconds"),
+            "{error}"
+        );
+    }
+
+    /// DEC-002: the fees an agent is told, by market, as exact percentages.
+    #[test]
+    fn template_holds_the_fees_of_each_market() {
+        let fees = testutil::settings().exchange.binance.fees;
+        let written = |rates: FeeRates| (rates.maker.to_string(), rates.taker.to_string());
+        let pair = |maker: &str, taker: &str| (maker.to_owned(), taker.to_owned());
+        assert_eq!(written(fees.get(MarketType::Spot)), pair("0.1", "0.1"));
+        assert_eq!(written(fees.get(MarketType::Futures)), pair("0.02", "0.05"));
+
+        // An account may pay nothing.
+        let text = testutil::config_text().replace(
+            "spot = { maker = 0.1, taker = 0.1 }",
+            "spot = { maker = 0, taker = 0.075 }",
+        );
+        let fees = Settings::parse(&text).unwrap().exchange.binance.fees;
+        assert_eq!(written(fees.spot), pair("0", "0.075"));
+
+        for (wrong, setting, value) in [
+            (
+                "futures = { maker = -0.25, taker = 0.05 }",
+                "exchange.binance.fees.futures.maker",
+                "0.25",
+            ),
+            (
+                "futures = { maker = 0.02, taker = 142.5 }",
+                "exchange.binance.fees.futures.taker",
+                "142.5",
+            ),
+            (
+                "futures = { maker = 0.02, taker = \"4242\" }",
+                "exchange.binance.fees.futures.taker",
+                "4242",
+            ),
+            (
+                "futures = { maker = 0.02, taker = 0.05, vip = 4242 }",
+                "exchange.binance.fees.futures.vip",
+                "4242",
+            ),
+        ] {
+            let error = error_after("futures = { maker = 0.02, taker = 0.05 }", wrong);
+            assert_names(&error, setting, value);
+        }
+        let error = error_after("futures = { maker = 0.02, taker = 0.05 }", "");
+        assert!(
+            error.contains("fees") && error.contains("futures"),
+            "{error}"
+        );
     }
 
     /// Table 2 of the SRS.
@@ -1388,6 +1532,11 @@ mod tests {
                 "catalog.sync_interval_hours",
             ),
             ("15m = 90", "15m", "decision.deadline_seconds.15m"),
+            (
+                "call_timeout_seconds = 40",
+                "call_timeout_seconds",
+                "decision.call_timeout_seconds",
+            ),
             (
                 "min_scored_decisions = 30",
                 "min_scored_decisions",

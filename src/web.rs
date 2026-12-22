@@ -26,6 +26,7 @@ use crate::{AppState, config::LimitSettings, logging};
 mod account;
 mod agents;
 mod credentials;
+mod decisions;
 mod models;
 mod prompts;
 pub mod session;
@@ -56,6 +57,7 @@ pub fn router(state: AppState) -> Router {
         .merge(account::routes())
         .merge(agents::routes())
         .merge(credentials::routes())
+        .merge(decisions::routes())
         .merge(models::routes())
         .merge(prompts::routes())
         // The layer added last is the outer one: a request that is refused

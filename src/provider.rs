@@ -2,8 +2,8 @@
 //!
 //! Agent logic depends on [`Provider`] and nothing else. Each provider's
 //! protocol, authentication and error conventions stay in its own module.
-//! A model list carries what the catalog holds of a model (CAT-001). Issue
-//! #12 adds decisions to the trait.
+//! A model list carries what the catalog holds of a model (CAT-001), and
+//! [`Provider::ask`] is the one call that a decision makes (DEC-004).
 
 use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
@@ -18,6 +18,7 @@ pub mod claude;
 pub mod gemini;
 pub mod gpt;
 pub mod grok;
+mod responses;
 
 /// In the configuration file and in the database a provider is written as it
 /// is displayed.
@@ -161,6 +162,62 @@ pub enum ProviderError {
     InvalidResponse(String),
 }
 
+/// What one role is asked in a decision cycle.
+///
+/// The prompt and the data travel apart, so that a provider is told which is
+/// which: the prompt as its instructions, the data as the message it answers
+/// (PRM-005, SEC-007).
+#[derive(Debug, Clone, Copy)]
+pub struct Question<'a> {
+    /// The model, by the identifier its provider gives it.
+    pub model: &'a str,
+    /// The rendered prompt: the instructions.
+    pub prompt: &'a str,
+    /// The snapshot and what the roles before said, as JSON.
+    pub data: &'a str,
+    /// Whether the model may search the web with its provider's own tool.
+    pub live_search: bool,
+    /// The limit for the call (DEC-010).
+    pub timeout: Duration,
+}
+
+/// What a model answered, and what the answer used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    /// The text of the answer, as the model wrote it. The caller validates
+    /// it (DEC-004): an adapter does not.
+    pub text: String,
+    /// Token counts by [`token_type`], as the provider reports them
+    /// (COST-001). Input and output are always told. Tokens that a provider
+    /// spends on reasoning are output: that is what they are billed as.
+    pub tokens: Vec<(&'static str, i64)>,
+}
+
+/// The most tokens one answer may take, reasoning included. The answer
+/// itself is a small JSON object; the rest is room for a model that reasons
+/// before it answers.
+const MAX_OUTPUT_TOKENS: u32 = 16_000;
+
+/// The token counts of a call, in the words of [`token_type`]: input and
+/// output always, the cache types only where the provider counted any.
+fn tokens_by_type(
+    input: i64,
+    output: i64,
+    cache_read: i64,
+    cache_write: i64,
+) -> Vec<(&'static str, i64)> {
+    let mut tokens = vec![(token_type::INPUT, input), (token_type::OUTPUT, output)];
+    for (token_type, count) in [
+        (token_type::CACHE_READ, cache_read),
+        (token_type::CACHE_WRITE, cache_write),
+    ] {
+        if count > 0 {
+            tokens.push((token_type, count));
+        }
+    }
+    tokens
+}
+
 /// One adapter serves every user: it holds no credential, and each call gets
 /// the key it needs (KEY-005). An adapter does not retry; the caller decides.
 #[async_trait]
@@ -176,6 +233,10 @@ pub trait Provider: Send + Sync {
     /// error: the catalog takes a model that is missing from it as removed
     /// (CAT-003).
     async fn list_models(&self, key: &Secret) -> Result<Vec<ModelInfo>, ProviderError>;
+
+    /// Asks a model of the provider one question, with the user's `key`,
+    /// and waits for the whole answer or for `question.timeout`.
+    async fn ask(&self, key: &Secret, question: &Question<'_>) -> Result<Reply, ProviderError>;
 }
 
 /// Every provider adapter, by provider. `timeout` is the limit for one call.
@@ -246,7 +307,13 @@ fn status_error(status: StatusCode, from_api: bool) -> ProviderError {
 /// A test double, so that agent logic runs with no external call (MNT-002).
 #[cfg(test)]
 pub mod fake {
-    use std::sync::Mutex;
+    use std::{
+        collections::VecDeque,
+        sync::{
+            Mutex,
+            atomic::{AtomicU64, Ordering},
+        },
+    };
 
     use super::*;
 
@@ -258,11 +325,45 @@ pub mod fake {
         Unreachable,
     }
 
+    /// Why a question got no answer.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Fault {
+        Rejected,
+        Limited,
+        TimedOut,
+        Unreachable,
+    }
+
+    /// A question as the provider received it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Asked {
+        /// Its place among the questions to every test double of the
+        /// process: a later question has a higher number.
+        pub order: u64,
+        pub key: String,
+        pub model: String,
+        pub prompt: String,
+        pub data: String,
+        pub live_search: bool,
+        pub timeout: Duration,
+    }
+
+    /// The tokens of an answer that says nothing of its own.
+    pub const TOKENS: [(&str, i64); 2] = [(token_type::INPUT, 1_000), (token_type::OUTPUT, 200)];
+
+    static ORDER: AtomicU64 = AtomicU64::new(0);
+
     pub struct FakeProvider {
         pub id: ProviderId,
         models: Mutex<Vec<ModelInfo>>,
         answer: Mutex<Answer>,
         asked_with: Mutex<Vec<String>>,
+        /// The answers to the next questions, in order.
+        scripted: Mutex<VecDeque<Result<Reply, Fault>>>,
+        /// The answer to a question once nothing is scripted.
+        standing: Mutex<Option<Result<Reply, Fault>>>,
+        delay: Mutex<Duration>,
+        questions: Mutex<Vec<Asked>>,
     }
 
     impl FakeProvider {
@@ -272,7 +373,48 @@ pub mod fake {
                 models: Mutex::new(models),
                 answer: Mutex::new(Answer::Models),
                 asked_with: Mutex::new(Vec::new()),
+                scripted: Mutex::new(VecDeque::new()),
+                standing: Mutex::new(None),
+                delay: Mutex::new(Duration::ZERO),
+                questions: Mutex::new(Vec::new()),
             }
+        }
+
+        fn reply(text: &str) -> Reply {
+            Reply {
+                text: text.to_owned(),
+                tokens: TOKENS.to_vec(),
+            }
+        }
+
+        /// The answer to the next question that has none yet.
+        pub fn say(&self, text: &str) {
+            self.say_with(Self::reply(text));
+        }
+
+        /// The same, with token counts of the test's choice.
+        pub fn say_with(&self, reply: Reply) {
+            self.scripted.lock().unwrap().push_back(Ok(reply));
+        }
+
+        /// The next question that has no answer yet gets none.
+        pub fn fail(&self, fault: Fault) {
+            self.scripted.lock().unwrap().push_back(Err(fault));
+        }
+
+        /// The answer to every question once nothing else is scripted.
+        pub fn always(&self, text: &str) {
+            *self.standing.lock().unwrap() = Some(Ok(Self::reply(text)));
+        }
+
+        /// How long the provider takes over an answer from now on.
+        pub fn delay(&self, delay: Duration) {
+            *self.delay.lock().unwrap() = delay;
+        }
+
+        /// Every question so far, oldest first.
+        pub fn questions(&self) -> Vec<Asked> {
+            self.questions.lock().unwrap().clone()
         }
 
         /// The models that the provider lists from now on.
@@ -314,6 +456,39 @@ pub mod fake {
                 Answer::Models => Ok(self.models.lock().unwrap().clone()),
                 Answer::Rejected => Err(ProviderError::Auth),
                 Answer::Unreachable => Err(ProviderError::Timeout),
+            }
+        }
+
+        async fn ask(&self, key: &Secret, question: &Question<'_>) -> Result<Reply, ProviderError> {
+            self.questions.lock().unwrap().push(Asked {
+                order: ORDER.fetch_add(1, Ordering::SeqCst),
+                key: key.expose().to_owned(),
+                model: question.model.to_owned(),
+                prompt: question.prompt.to_owned(),
+                data: question.data.to_owned(),
+                live_search: question.live_search,
+                timeout: question.timeout,
+            });
+            // As an adapter does: it gives up at the limit of the call.
+            let delay = *self.delay.lock().unwrap();
+            if delay >= question.timeout {
+                tokio::time::sleep(question.timeout).await;
+                return Err(ProviderError::Timeout);
+            }
+            tokio::time::sleep(delay).await;
+            let scripted = self.scripted.lock().unwrap().pop_front();
+            let answer = scripted.or_else(|| self.standing.lock().unwrap().clone());
+            match answer {
+                Some(Ok(reply)) => Ok(reply),
+                Some(Err(Fault::Rejected)) => Err(ProviderError::Auth),
+                Some(Err(Fault::Limited)) => Err(ProviderError::RateLimited),
+                Some(Err(Fault::TimedOut)) => Err(ProviderError::Timeout),
+                Some(Err(Fault::Unreachable)) => {
+                    Err(ProviderError::Unavailable("HTTP 503".to_owned()))
+                }
+                None => Err(ProviderError::Unavailable(
+                    "the test scripted no answer".to_owned(),
+                )),
             }
         }
     }

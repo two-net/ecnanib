@@ -711,6 +711,23 @@ pub async fn prices_in_force(
     Ok(in_force)
 }
 
+/// The prices of the model `model_id` that are in force at `at`. The cost of
+/// one call is computed from these (COST-002).
+pub async fn prices_of(
+    db: &impl ConnectionTrait,
+    model_id: i64,
+    at: DateTime<Utc>,
+) -> Result<Prices, DbErr> {
+    let told = model_price::Entity::find()
+        .filter(model_price::Column::ProviderModelId.eq(model_id))
+        .filter(model_price::Column::EffectiveFrom.lte(at))
+        .order_by_asc(model_price::Column::EffectiveFrom)
+        .order_by_asc(model_price::Column::Id)
+        .all(db)
+        .await?;
+    Ok(told.into_iter().collect())
+}
+
 /// The last synchronization of every provider, and when each last succeeded
 /// (CAT-006).
 pub async fn last_synchronizations(

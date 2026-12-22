@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+
+{% block title %}Decisions of {{ agent_name }} · Ecnanib{% endblock %}
+
+{% block content %}
+    <div class="sheet wide">
+      <p class="back"><a href="/agents/{{ agent_id }}">{{ agent_name }}</a></p>
+      <h1>Decisions of {{ agent_name }}</h1>
+      <p>The agent decides once at the close of every candle of its timeframe, while it runs. Each decision is kept with what the four roles said and why the agent acted or held.</p>
+{% if lines.is_empty() %}
+{% if latest %}
+      <p>The agent has decided nothing yet.</p>
+{% else %}
+      <p>There is no earlier decision.</p>
+{% endif %}
+{% else %}
+      <div class="scroll" role="region" aria-label="Decisions" tabindex="0">
+        <table class="decisions">
+          <thead>
+            <tr>
+              <th scope="col">Candle close</th>
+              <th scope="col">Status</th>
+              <th scope="col">Decision</th>
+              <th scope="col">Why</th>
+              <th scope="col" class="number">AI cost</th>
+            </tr>
+          </thead>
+          <tbody>
+{% for line in lines %}
+            <tr>
+              <th scope="row"><a href="/agents/{{ agent_id }}/decisions/{{ line.id }}"><time>{{ line.close }}</time></a></th>
+              <td><span class="state {{ line.status.0 }}">{{ line.status.1 }}</span></td>
+              <td>{{ line.action }}</td>
+              <td class="why">{{ line.why }}</td>
+              <td class="number">{{ line.cost }}</td>
+            </tr>
+{% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <p class="hint">An AI cost is an estimate, from the tokens that the providers reported and the prices in the model catalog at the time. What a provider bills for a search is not in it.</p>
+{% endif %}
+{% if !latest || older.is_some() %}
+      <p class="pages">
+{% if !latest %}
+        <a href="/agents/{{ agent_id }}/decisions">Latest</a>
+{% endif %}
+{% if let Some(before) = older %}
+        <a href="/agents/{{ agent_id }}/decisions?before={{ before }}">Older</a>
+{% endif %}
+      </p>
+{% endif %}
+    </div>
+{% endblock %}

@@ -22,11 +22,13 @@ mod catalog;
 mod config;
 mod credentials;
 mod db;
+mod decisions;
 mod exchange;
 mod logging;
 mod notifications;
 mod prompts;
 mod provider;
+mod risk;
 mod scheduler;
 #[cfg(test)]
 mod testutil;
@@ -140,6 +142,12 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
     prompts::apply_builtin(&state.db, Utc::now())
         .await
         .map_err(|error| anyhow!("cannot store the built-in prompts: {error}"))?;
+
+    // Before anything is served: a cycle that the last stop interrupted is
+    // ended as hold, and is not replayed (REL-001).
+    decisions::abandon_running(&state.db, Utc::now())
+        .await
+        .context("cannot end the decision cycles that the last stop interrupted")?;
 
     let address = state.settings.server.listen;
     let listener = TcpListener::bind(address)
@@ -267,13 +275,16 @@ async fn cancel_on_signal(shutdown: CancellationToken) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+    use crate::{exchange::Interval, scheduler::Timeframe};
 
     /// MNT-002: every external system can be replaced by a test double, and
     /// the rest of the application reaches it only through the contract.
     #[tokio::test]
     async fn external_systems_are_replaceable_by_test_doubles() {
-        let state = testutil::state();
+        let (state, fakes) = testutil::state_with_fakes();
 
         let time = state
             .exchange
@@ -281,12 +292,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(time, testutil::exchange_time());
+        // The market data of a decision (DEC-002).
+        let close = decisions::snapshot::tests::close();
+        let market = decisions::snapshot::tests::market(Timeframe::H1, close);
+        fakes.exchange.market(Some(market.clone()));
+        let exchange = state.exchange.as_ref();
+        let candles = exchange
+            .candles(MarketType::Spot, "BTCUSDT", Interval::H1, 3, close)
+            .await
+            .unwrap();
+        assert_eq!(candles.len(), 3);
+        assert_eq!(candles[2].open_time + Interval::H1.length(), close);
+        let price = exchange.price(MarketType::Spot, "BTCUSDT").await.unwrap();
+        assert_eq!(price, market.price);
+        assert_eq!(exchange.funding("BTCUSDT").await.unwrap(), market.funding);
 
         assert_eq!(state.providers.len(), 4);
+        let question = provider::Question {
+            model: "a-model",
+            prompt: "Decide.",
+            data: "{}",
+            live_search: false,
+            timeout: Duration::from_secs(1),
+        };
         for (id, provider) in state.providers.iter() {
             assert_eq!(provider.id(), *id);
             let models = provider.list_models(&testutil::key()).await.unwrap();
             assert_eq!(models[0].id, format!("{id}-fake-1"));
+            // The call of a decision (DEC-006).
+            fakes.providers[id].say(r#"{"stance": "neutral"}"#);
+            let reply = provider.ask(&testutil::key(), &question).await.unwrap();
+            assert_eq!(reply.text, r#"{"stance": "neutral"}"#);
+            assert_eq!(fakes.providers[id].questions()[0].model, "a-model");
         }
     }
 

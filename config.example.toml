@@ -101,6 +101,13 @@ connect_timeout_seconds = 5
 spot_url = "https://api.binance.com"
 futures_url = "https://fapi.binance.com"
 
+# What Binance charges for an order, in percent of the order's value: 0.1 is
+# 0.1%. maker is for an order that rests in the book, taker for one that is
+# filled at once. An agent is told these before it decides.
+[exchange.binance.fees]
+spot = { maker = 0.1, taker = 0.1 }
+futures = { maker = 0.02, taker = 0.05 }
+
 # AI providers. catalog_api_key is the operator's key (secret). It is used to
 # list models and for nothing else. Leave it empty to skip that provider.
 # default_model is the provider's model that a new agent is proposed, by the
@@ -131,6 +138,14 @@ default_model = ""
 # How often the model catalog is synchronized with the providers. It is also
 # synchronized at every start, and by an Administrator on the Models page.
 sync_interval_hours = 24
+
+[decision]
+# Limit for one call to an AI provider within a decision cycle, in seconds. It
+# must be shorter than every deadline below.
+call_timeout_seconds = 40
+# How many times a call that failed (timeout, rate limit, provider
+# unavailable) is made again. After that the cycle ends as hold. 0 for never.
+call_retries = 1
 
 # The deadline of one decision cycle, in seconds, by the agent's timeframe. A
 # cycle that misses its deadline ends as hold. A deadline must be shorter than
