@@ -9,9 +9,10 @@ use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection, Set, prelud
 use serde_json::json;
 
 use super::entity::{
-    agent, ai_call, ai_call_summary, ai_call_token, audit_event, credential, decision,
-    experience_score, lesson, model_price, notification, order, order_fill, prompt_version,
-    provider_model, provider_output, role_assignment, session, snapshot, trade, user,
+    agent, ai_call, ai_call_summary, ai_call_token, audit_event, catalog_sync, credential,
+    decision, experience_score, lesson, model_price, notification, order, order_fill,
+    prompt_version, provider_model, provider_output, role_assignment, session, snapshot, trade,
+    user,
 };
 use crate::{
     config::Settings,
@@ -101,6 +102,7 @@ pub struct Seed {
     pub lesson: lesson::Model,
     pub notification: notification::Model,
     pub audit_event: audit_event::Model,
+    pub catalog_sync: catalog_sync::Model,
 }
 
 /// Stores one row of every table: a user named `name`, everything a user can
@@ -161,8 +163,8 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         model_id: Set(format!("gpt-fake-{name}")),
         display_name: Set("GPT fake".to_owned()),
         status: Set(provider_model::Status::Active),
-        structured_output: Set(true),
-        live_search: Set(false),
+        structured_output: Set(Some(true)),
+        live_search: Set(None),
         context_tokens: Set(Some(400_000)),
         first_seen_at: Set(at),
         last_seen_at: Set(at),
@@ -451,6 +453,17 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
     .await
     .unwrap();
 
+    let catalog_sync = catalog_sync::ActiveModel {
+        provider: Set(ProviderId::Gpt),
+        outcome: Set(catalog_sync::Outcome::Failed),
+        error: Set(Some("The provider did not answer in time.".to_owned())),
+        finished_at: Set(at),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap();
+
     Seed {
         user,
         session,
@@ -473,5 +486,6 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         lesson,
         notification,
         audit_event,
+        catalog_sync,
     }
 }

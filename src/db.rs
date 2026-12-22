@@ -272,6 +272,7 @@ mod tests {
                 "ai_call_tokens",
                 "ai_calls",
                 "audit_events",
+                "catalog_syncs",
                 "credentials",
                 "decisions",
                 "experience_scores",

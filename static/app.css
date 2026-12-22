@@ -118,7 +118,8 @@ label {
   font-weight: 600;
 }
 
-input {
+input,
+select {
   display: block;
   box-sizing: border-box;
   width: 100%;
@@ -214,6 +215,20 @@ form + .hint {
   color: var(--danger);
 }
 
+/* The status of a model, and that no price is known of it. */
+.state.active {
+  color: var(--ok);
+}
+
+.state.deprecated,
+.state.unpriced {
+  color: var(--caution);
+}
+
+.state.removed {
+  color: var(--danger);
+}
+
 /* The addresses that the service's requests come from. */
 .addresses {
   margin: 0.5rem 0 1rem;
@@ -262,4 +277,87 @@ dt {
 dd {
   margin: 0;
   overflow-wrap: anywhere;
+}
+
+/* A page with a table: wider than one with a form. */
+
+.sheet.wide {
+  width: 72rem;
+}
+
+.sheet.wide > p,
+.sheet.wide section > p {
+  max-width: 44rem;
+}
+
+.sheet section dl {
+  margin-top: 0.75rem;
+}
+
+/* A table that is wider than the page scrolls within it. */
+.scroll {
+  margin-top: 1rem;
+  overflow-x: auto;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9375rem;
+}
+
+th,
+td {
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--line);
+  text-align: start;
+  vertical-align: top;
+}
+
+th:first-child,
+td:first-child {
+  padding-inline-start: 0;
+}
+
+thead th {
+  font-weight: 600;
+  white-space: nowrap;
+  opacity: 0.7;
+}
+
+tbody th {
+  min-width: 12rem;
+  font-weight: 600;
+}
+
+tbody th code {
+  display: block;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.8125rem;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+  opacity: 0.75;
+}
+
+.number {
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.prices {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.prices small {
+  opacity: 0.7;
+}
+
+td details {
+  min-width: 14rem;
+  margin-top: 0.5rem;
 }

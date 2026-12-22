@@ -121,7 +121,8 @@ base_url = "https://api.grok.com"
 catalog_api_key = ""
 
 [catalog]
-# How often the model catalog is synchronized with the providers.
+# How often the model catalog is synchronized with the providers. It is also
+# synchronized at every start, and by an Administrator on the Models page.
 sync_interval_hours = 24
 
 # The deadline of one decision cycle, in seconds, by the agent's timeframe. A

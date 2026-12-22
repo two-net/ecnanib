@@ -1,0 +1,1305 @@
+//! The Models page (CAT-001, CAT-005, CAT-006): the catalog of the models
+//! that the four providers offer, for every signed-in user.
+//!
+//! An Administrator finds here what ADM-001 gives them of the catalog: the
+//! outcome of the last synchronization of each provider, a synchronization
+//! on demand (CAT-002), and the prices that no provider tells (CAT-004). A
+//! User is shown none of it, and is refused at both addresses.
+//!
+//! The rules are in [`catalog`].
+
+use std::collections::HashMap;
+
+use askama::Template;
+use axum::{
+    Form, Router,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Redirect, Response},
+    routing::{get, post},
+};
+use chrono::{DateTime, Utc};
+use sea_orm::{DbErr, EntityTrait, QueryOrder, prelude::Decimal};
+use serde::Deserialize;
+
+use super::{
+    page,
+    session::{Administrator, CurrentUser},
+};
+use crate::{
+    AppState,
+    catalog::{self, Outcome, Prices, Refusal, Synchronized},
+    db::entity::{catalog_sync, credential::Service, provider_model, provider_model::Status, user},
+    provider::{ProviderId, token_type},
+};
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/models", get(models_page))
+        .route("/models/synchronize", post(synchronize))
+        .route("/models/{id}/prices", post(set_price))
+}
+
+/// The token types in the order a page shows them, as a person reads them.
+const TOKEN_TYPES: [(&str, &str); 4] = [
+    (token_type::INPUT, "Input"),
+    (token_type::OUTPUT, "Output"),
+    (token_type::CACHE_READ, "Cache read"),
+    (token_type::CACHE_WRITE, "Cache write"),
+];
+
+#[derive(Template)]
+#[template(path = "models.html")]
+struct ModelsPage<'a> {
+    account: Option<&'a str>,
+    notice: Option<String>,
+    error: Option<String>,
+    /// The page is an Administrator's: it has the outcome of each
+    /// synchronization and the forms (CAT-006, ADM-001).
+    administrator: bool,
+    providers: Vec<ProviderView>,
+}
+
+/// One provider on the page, with its part of the catalog.
+struct ProviderView {
+    provider: ProviderId,
+    name: Service,
+    /// When the catalog was last brought in line with the provider, in UTC.
+    synchronized: Option<String>,
+    /// The configuration file holds a catalog key for it.
+    configured: bool,
+    /// The last synchronization, whatever its outcome.
+    last: Option<AttemptView>,
+    /// The models that the provider lists.
+    listed: Vec<ModelView>,
+    /// The models that it no longer lists (CAT-003).
+    removed: Vec<ModelView>,
+}
+
+struct AttemptView {
+    at: String,
+    failed: bool,
+    /// Why it failed.
+    reason: Option<String>,
+}
+
+struct ModelView {
+    id: i64,
+    model_id: String,
+    name: String,
+    /// The status as a class of the style sheet, and as a word.
+    status: (&'static str, &'static str),
+    structured_output: &'static str,
+    live_search: &'static str,
+    context: String,
+    /// The prices in force.
+    prices: Vec<PriceView>,
+    /// CAT-005.
+    unpriced: bool,
+    /// The prices that an Administrator sets: those its provider does not
+    /// tell. Empty on the page of a User.
+    settable: Vec<TokenTypeView>,
+    first_seen: String,
+    last_seen: String,
+}
+
+struct PriceView {
+    label: &'static str,
+    usd: String,
+    since: String,
+}
+
+struct TokenTypeView {
+    slug: &'static str,
+    label: &'static str,
+}
+
+impl ModelView {
+    /// `settable` holds the token types that the model's provider prices by,
+    /// or nothing where no price is set on this page.
+    fn of(model: &provider_model::Model, prices: Option<&Prices>, settable: &[&str]) -> Self {
+        let none = Prices::default();
+        let prices = prices.unwrap_or(&none);
+        let known = |capability: Option<bool>| match capability {
+            Some(true) => "Yes",
+            Some(false) => "No",
+            None => "Not reported",
+        };
+        let in_force = TOKEN_TYPES.iter().filter_map(|(slug, label)| {
+            let price = prices.get(slug)?;
+            Some(PriceView {
+                label,
+                usd: usd(price.usd_per_million),
+                since: day(price.effective_from),
+            })
+        });
+        let settable = TOKEN_TYPES
+            .iter()
+            .filter(|(slug, _)| settable.contains(slug) && !prices.told_by_provider(slug))
+            .map(|(slug, label)| TokenTypeView { slug, label });
+        Self {
+            id: model.id,
+            model_id: model.model_id.clone(),
+            name: model.display_name.clone(),
+            status: match model.status {
+                Status::Active => ("active", "Active"),
+                Status::Deprecated => ("deprecated", "Deprecated"),
+                Status::Removed => ("removed", "Removed"),
+            },
+            structured_output: known(model.structured_output),
+            live_search: known(model.live_search),
+            context: model
+                .context_tokens
+                .map_or_else(|| "Not reported".to_owned(), grouped),
+            prices: in_force.collect(),
+            unpriced: !prices.is_priced(),
+            settable: settable.collect(),
+            first_seen: day(model.first_seen_at),
+            last_seen: day(model.last_seen_at),
+        }
+    }
+}
+
+/// A price in US dollars, with its cents and with every digit beyond them
+/// that it has: 3.00, 1.25, 0.075.
+fn usd(price: Decimal) -> String {
+    let mut price = price.normalize();
+    if price.scale() < 2 {
+        price.rescale(2);
+    }
+    price.to_string()
+}
+
+/// A count with its digits in groups of three: 1,048,576.
+fn grouped(count: i64) -> String {
+    let digits = count.unsigned_abs().to_string();
+    let mut text = String::from(if count < 0 { "-" } else { "" });
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+fn day(at: DateTime<Utc>) -> String {
+    at.format("%Y-%m-%d").to_string()
+}
+
+fn minute(at: DateTime<Utc>) -> String {
+    at.format("%Y-%m-%d %H:%M UTC").to_string()
+}
+
+/// The form of a price. What is missing is refused by the rules, with the
+/// reason.
+#[derive(Deserialize)]
+struct PriceForm {
+    #[serde(default)]
+    token_type: String,
+    #[serde(default)]
+    usd_per_million: String,
+}
+
+/// What an action that was carried out leaves in the address of the page it
+/// returns to.
+#[derive(Deserialize)]
+struct Done {
+    done: Option<String>,
+    added: Option<String>,
+    removed: Option<String>,
+    paused: Option<String>,
+}
+
+impl Done {
+    /// Only what is known is said: nothing of the address reaches the page.
+    fn notice(&self) -> Option<String> {
+        let count = |text: &Option<String>| {
+            let count = text.as_deref().and_then(|count| count.parse::<u64>().ok());
+            count.unwrap_or(0)
+        };
+        match self.done.as_deref()? {
+            "synchronized" => {
+                let mut notice = "The catalog is synchronized.".to_owned();
+                match count(&self.added) {
+                    0 => {}
+                    1 => notice.push_str(" 1 model is new."),
+                    count => notice.push_str(&format!(" {count} models are new.")),
+                }
+                match count(&self.removed) {
+                    0 => {}
+                    1 => notice.push_str(" 1 model is no longer listed, and is marked removed."),
+                    count => notice.push_str(&format!(
+                        " {count} models are no longer listed, and are marked removed."
+                    )),
+                }
+                match count(&self.paused) {
+                    0 => {}
+                    1 => notice.push_str(" 1 running agent is paused."),
+                    count => notice.push_str(&format!(" {count} running agents are paused.")),
+                }
+                Some(notice)
+            }
+            "priced" => Some("The price is set. It is in force from now.".to_owned()),
+            _ => None,
+        }
+    }
+}
+
+/// The catalog, after an action that was carried out (`notice`), one that
+/// was not (`error`), or neither.
+async fn models(
+    state: &AppState,
+    current: &CurrentUser,
+    status: StatusCode,
+    notice: Option<String>,
+    error: Option<String>,
+) -> Response {
+    let read = async {
+        let models = provider_model::Entity::find()
+            .order_by_asc(provider_model::Column::DisplayName)
+            .order_by_asc(provider_model::Column::ModelId)
+            .all(&state.db)
+            .await?;
+        let prices = catalog::prices_in_force(&state.db, Utc::now()).await?;
+        let synchronized = catalog::last_synchronizations(&state.db).await?;
+        Ok::<_, DbErr>((models, prices, synchronized))
+    };
+    let (models, prices, synchronized) = match read.await {
+        Ok(read) => read,
+        Err(error) => {
+            tracing::error!(%error, "reading the catalog");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let administrator = current.user.role == user::Role::Administrator;
+    let view = ModelsPage {
+        account: Some(&current.user.email),
+        notice,
+        error,
+        administrator,
+        providers: provider_views(state, administrator, &models, &prices, synchronized),
+    };
+    page(status, &view)
+}
+
+/// The four providers, each with its part of the catalog. An
+/// `administrator` is also given the prices to set.
+fn provider_views(
+    state: &AppState,
+    administrator: bool,
+    models: &[provider_model::Model],
+    prices: &HashMap<i64, Prices>,
+    mut synchronized: HashMap<ProviderId, Synchronized>,
+) -> Vec<ProviderView> {
+    let view = |provider: ProviderId| {
+        let synchronized = synchronized.remove(&provider).unwrap_or_default();
+        // An Administrator sets a price by the token types that the
+        // provider's adapter prices by.
+        let settable = match state.providers.get(&provider) {
+            Some(adapter) if administrator => adapter.token_types(),
+            _ => &[],
+        };
+        let of_provider = models.iter().filter(|model| model.provider == provider);
+        let (removed, listed): (Vec<_>, Vec<_>) =
+            of_provider.partition(|model| model.status == Status::Removed);
+        let key = &state.settings.providers.get(provider).catalog_api_key;
+        ProviderView {
+            provider,
+            name: Service::from(provider),
+            synchronized: synchronized.succeeded_at.map(minute),
+            configured: !key.is_empty(),
+            last: attempt(&synchronized),
+            listed: views(&listed, prices, settable),
+            // No price is set for a model that no agent can use.
+            removed: views(&removed, prices, &[]),
+        }
+    };
+    ProviderId::ALL.into_iter().map(view).collect()
+}
+
+fn views(
+    models: &[&provider_model::Model],
+    prices: &HashMap<i64, Prices>,
+    settable: &[&str],
+) -> Vec<ModelView> {
+    let view =
+        |model: &&provider_model::Model| ModelView::of(model, prices.get(&model.id), settable);
+    models.iter().map(view).collect()
+}
+
+fn attempt(synchronized: &Synchronized) -> Option<AttemptView> {
+    let last = synchronized.last.as_ref()?;
+    Some(AttemptView {
+        at: minute(last.finished_at),
+        failed: last.outcome == catalog_sync::Outcome::Failed,
+        reason: last.error.clone(),
+    })
+}
+
+async fn models_page(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Query(done): Query<Done>,
+) -> Response {
+    // Only an Administrator does what a notice tells of.
+    let notice = match current.user.role {
+        user::Role::Administrator => done.notice(),
+        user::Role::User => None,
+    };
+    models(&state, &current, StatusCode::OK, notice, None).await
+}
+
+/// CAT-002: a synchronization on demand.
+async fn synchronize(
+    State(state): State<AppState>,
+    Administrator(current): Administrator,
+) -> Response {
+    let outcomes = match catalog::synchronize(&state, Some(current.user.id), Utc::now()).await {
+        Ok(outcomes) => outcomes,
+        Err(error) => {
+            tracing::error!(%error, "synchronizing the catalog");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let (mut asked, mut added, mut removed, mut paused) = (0, 0, 0, 0);
+    let mut failed = Vec::new();
+    for (provider, outcome) in &outcomes {
+        match outcome {
+            Outcome::NotConfigured => {}
+            Outcome::Synchronized(changes) => {
+                asked += 1;
+                added += changes.added;
+                removed += changes.removed;
+                paused += changes.agents_paused;
+            }
+            Outcome::Failed(_) => {
+                asked += 1;
+                failed.push(Service::from(*provider).to_string());
+            }
+        }
+    }
+    // It was carried out, and this is what came of it.
+    let error = if asked == 0 {
+        "No provider has a catalog key in the configuration file, so there is nothing to \
+         synchronize the catalog with."
+            .to_owned()
+    } else if failed.is_empty() {
+        let count = |name: &str, count: u64| match count {
+            0 => String::new(),
+            count => format!("&{name}={count}"),
+        };
+        let (added, removed) = (count("added", added), count("removed", removed));
+        let paused = count("paused", paused);
+        let to = format!("/models?done=synchronized{added}{removed}{paused}");
+        return Redirect::to(&to).into_response();
+    } else {
+        format!(
+            "The catalog is not synchronized with {}. What it holds of {} is as it was. The \
+             reason is below.",
+            catalog::in_words(&failed),
+            if failed.len() == 1 { "it" } else { "them" },
+        )
+    };
+    models(&state, &current, StatusCode::OK, None, Some(error)).await
+}
+
+/// CAT-004: a price that no provider tells.
+async fn set_price(
+    State(state): State<AppState>,
+    Administrator(current): Administrator,
+    Path(id): Path<String>,
+    Form(form): Form<PriceForm>,
+) -> Response {
+    // An address that names no model does not exist.
+    let Ok(id) = id.parse::<i64>() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let set = catalog::set_price(
+        &state,
+        &current.user,
+        id,
+        &form.token_type,
+        &form.usd_per_million,
+        Utc::now(),
+    )
+    .await;
+    match set {
+        Ok(()) => Redirect::to("/models?done=priced").into_response(),
+        Err(catalog::Error::Refused(refusal)) => {
+            let status = match refusal {
+                Refusal::NoModel => StatusCode::NOT_FOUND,
+                Refusal::Unchanged => StatusCode::CONFLICT,
+                _ => StatusCode::UNPROCESSABLE_ENTITY,
+            };
+            let error = format!("{refusal} No price was set.");
+            models(&state, &current, status, None, Some(error)).await
+        }
+        Err(error) => {
+            tracing::error!(%error, "setting the price of a model");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::http::{HeaderMap, header};
+    use chrono::TimeZone;
+    use sea_orm::{ColumnTrait, PaginatorTrait, QueryFilter};
+
+    use super::*;
+    use crate::{
+        config::Settings,
+        db::{
+            entity::{audit_event, model_price},
+            testing,
+        },
+        provider::{ModelInfo, TokenPrice, fake::Answer},
+        testutil::{self, Fakes},
+    };
+
+    use ProviderId::{Claude, Gemini, Gpt, Grok};
+
+    const PASSWORD: &str = "correct horse battery";
+
+    const SYNCHRONIZE: &str = r#"<form method="post" action="/models/synchronize">"#;
+    const UNPRICED: &str = r#"<span class="state unpriced">Unpriced</span>"#;
+
+    /// Only a fixed vocabulary of the address reaches the page.
+    #[test]
+    fn a_notice_says_only_what_is_known() {
+        let notice = |done: Option<&str>, counts: [Option<&str>; 3]| {
+            let text = |part: Option<&str>| part.map(str::to_owned);
+            let [added, removed, paused] = counts;
+            let done = Done {
+                done: text(done),
+                added: text(added),
+                removed: text(removed),
+                paused: text(paused),
+            };
+            done.notice()
+        };
+        assert_eq!(
+            notice(Some("synchronized"), [None; 3]).unwrap(),
+            "The catalog is synchronized."
+        );
+        assert_eq!(
+            notice(Some("synchronized"), [Some("1"), Some("1"), Some("1")]).unwrap(),
+            "The catalog is synchronized. 1 model is new. 1 model is no longer listed, and is \
+             marked removed. 1 running agent is paused."
+        );
+        assert_eq!(
+            notice(Some("synchronized"), [Some("12"), Some("2"), Some("3")]).unwrap(),
+            "The catalog is synchronized. 12 models are new. 2 models are no longer listed, and \
+             are marked removed. 3 running agents are paused."
+        );
+        assert_eq!(
+            notice(Some("priced"), [Some("4"), None, None]).unwrap(),
+            "The price is set. It is in force from now."
+        );
+        // What is not a count is no count.
+        for count in ["0", "", "-1", "many", "<b>2</b>", "2 "] {
+            assert_eq!(
+                notice(Some("synchronized"), [Some(count); 3]).unwrap(),
+                "The catalog is synchronized.",
+                "{count}"
+            );
+        }
+        for done in [None, Some(""), Some("Synchronized"), Some("<script>")] {
+            assert_eq!(notice(done, [Some("2"); 3]), None, "{done:?}");
+        }
+    }
+
+    #[test]
+    fn a_price_is_shown_with_its_cents() {
+        for (price, shown) in [
+            ("3", "3.00"),
+            ("15.0", "15.00"),
+            ("1.25", "1.25"),
+            ("0.1", "0.10"),
+            ("0.075", "0.075"),
+            ("0.000001", "0.000001"),
+            ("2.500000", "2.50"),
+            ("0", "0.00"),
+            ("1000000", "1000000.00"),
+        ] {
+            assert_eq!(usd(price.parse().unwrap()), shown, "{price}");
+        }
+    }
+
+    #[test]
+    fn a_count_is_shown_in_groups_of_three() {
+        for (count, shown) in [
+            (0, "0"),
+            (999, "999"),
+            (1_000, "1,000"),
+            (128_000, "128,000"),
+            (1_048_576, "1,048,576"),
+            (-2_000, "-2,000"),
+        ] {
+            assert_eq!(grouped(count), shown);
+        }
+    }
+
+    fn december(day: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, day, 9, 30, 0).unwrap()
+    }
+
+    /// A model that was first seen on the 1st and last on the 21st, and of
+    /// which the provider's list tells nothing more.
+    fn held(
+        id: i64,
+        provider: ProviderId,
+        model_id: &str,
+        status: Status,
+    ) -> provider_model::Model {
+        provider_model::Model {
+            id,
+            provider,
+            model_id: model_id.to_owned(),
+            display_name: model_id.replace('-', " "),
+            status,
+            structured_output: None,
+            live_search: None,
+            context_tokens: None,
+            first_seen_at: december(1),
+            last_seen_at: december(21),
+        }
+    }
+
+    /// The prices of a model, in force since the 2nd.
+    fn prices(model: i64, source: model_price::Source, prices: &[(&str, &str)]) -> (i64, Prices) {
+        let price = |(token_type, usd): &(&str, &str)| model_price::Model {
+            id: 0,
+            provider_model_id: model,
+            token_type: (*token_type).to_owned(),
+            usd_per_million: usd.parse().unwrap(),
+            source,
+            effective_from: december(2),
+            created_at: december(2),
+        };
+        (model, prices.iter().map(price).collect())
+    }
+
+    /// The page of a catalog, as an Administrator or as a User reads it.
+    /// Claude and Grok have a catalog key, and are synchronized: Claude
+    /// failed at the last attempt.
+    fn rendered(administrator: bool) -> String {
+        let text = testutil::config_with_catalog_keys(&[Claude, Grok]);
+        let state = AppState {
+            settings: Arc::new(Settings::parse(&text).unwrap()),
+            ..testutil::state()
+        };
+        let models = [
+            provider_model::Model {
+                display_name: "Claude <New>".to_owned(),
+                structured_output: Some(true),
+                live_search: Some(false),
+                context_tokens: Some(1_000_000),
+                ..held(1, Claude, "claude-new", Status::Active)
+            },
+            held(2, Claude, "claude-old", Status::Deprecated),
+            provider_model::Model {
+                last_seen_at: december(5),
+                ..held(3, Claude, "claude-gone", Status::Removed)
+            },
+            held(4, Grok, "grok-priced", Status::Active),
+            held(5, Grok, "grok-partly", Status::Active),
+        ];
+        let provider = model_price::Source::Provider;
+        let in_force = HashMap::from([
+            prices(1, model_price::Source::Administrator, &[("input", "3")]),
+            prices(
+                4,
+                provider,
+                &[("output", "2.5"), ("cache_read", "0.2"), ("input", "1.25")],
+            ),
+            prices(5, provider, &[("output", "10")]),
+        ]);
+        let attempt = |outcome, error: Option<&str>| catalog_sync::Model {
+            id: 0,
+            provider: Claude,
+            outcome,
+            error: error.map(str::to_owned),
+            finished_at: december(22),
+        };
+        let synchronized = HashMap::from([
+            (
+                Claude,
+                Synchronized {
+                    last: Some(attempt(
+                        catalog_sync::Outcome::Failed,
+                        Some("Claude did not answer <in> time."),
+                    )),
+                    succeeded_at: Some(december(21)),
+                },
+            ),
+            (
+                Grok,
+                Synchronized {
+                    last: Some(attempt(catalog_sync::Outcome::Succeeded, None)),
+                    succeeded_at: Some(december(22)),
+                },
+            ),
+        ]);
+        let view = ModelsPage {
+            account: Some("ada@example.com"),
+            notice: None,
+            error: None,
+            administrator,
+            providers: provider_views(&state, administrator, &models, &in_force, synchronized),
+        };
+        view.render().unwrap()
+    }
+
+    /// CAT-001, CAT-003 to CAT-006: the page tells every user what the
+    /// catalog holds of each model, and when each provider was last
+    /// synchronized. A User is shown nothing of its administration.
+    #[test]
+    fn a_user_is_shown_the_catalog_and_nothing_of_its_administration() {
+        let page = rendered(false);
+        assert!(page.contains(r#"<a href="/models">Models</a>"#), "{page}");
+
+        // CAT-006: the time of the last synchronization that succeeded.
+        let claude = section(&page, Claude);
+        assert!(claude.contains("<p>Last synchronized: 2026-12-21 09:30 UTC</p>"));
+        let grok = section(&page, Grok);
+        assert!(grok.contains("<p>Last synchronized: 2026-12-22 09:30 UTC</p>"));
+        for provider in [Gemini, Gpt] {
+            let part = section(&page, provider);
+            assert!(part.contains("<p>Not synchronized yet.</p>"), "{part}");
+            assert!(!part.contains("<table>"), "{part}");
+        }
+
+        // CAT-001: what a provider names is text, never markup.
+        let new = row(claude, "claude-new");
+        assert!(new.contains("Claude &#60;New&#62;"), "{new}");
+        assert!(!new.contains("<New>"), "{new}");
+        assert!(new.contains(r#"<span class="state active">Active</span>"#));
+        assert!(new.contains("<td>Yes</td>"), "{new}");
+        assert!(new.contains("<td>No</td>"), "{new}");
+        assert!(
+            new.contains(r#"<td class="number">1,000,000</td>"#),
+            "{new}"
+        );
+        assert!(new.contains("<td>2026-12-01</td>"), "{new}");
+        assert!(new.contains("<td>2026-12-21</td>"), "{new}");
+        // CAT-005: its output has no price.
+        assert!(new.contains("Input <strong>$3.00</strong> <small>from 2026-12-02</small>"));
+        assert_eq!(count(new, UNPRICED), 1, "{new}");
+        // What the list does not tell is not reported.
+        let old = row(claude, "claude-old");
+        assert!(old.contains(r#"<span class="state deprecated">Deprecated</span>"#));
+        assert_eq!(count(old, "<td>Not reported</td>"), 2, "{old}");
+        assert!(old.contains(r#"<td class="number">Not reported</td>"#));
+        assert_eq!(count(old, UNPRICED), 1, "{old}");
+        assert!(!old.contains("<ul"), "{old}");
+
+        // CAT-003: a removed model is still there, apart from the others.
+        assert!(claude.contains("<summary>Removed models (1)</summary>"));
+        let gone = row(claude, "claude-gone");
+        assert!(gone.contains(r#"<span class="state removed">Removed</span>"#));
+        assert!(gone.contains("<td>2026-12-01</td>"), "{gone}");
+        assert!(gone.contains("<td>2026-12-05</td>"), "{gone}");
+        let listed = &claude[..claude.find("Removed models").unwrap()];
+        assert!(!listed.contains("claude-gone"), "{listed}");
+        assert!(!grok.contains("Removed models"), "{grok}");
+
+        // CAT-004: the prices in force, in a fixed order.
+        let priced = row(grok, "grok-priced");
+        let shown: Vec<usize> = [
+            "Input <strong>$1.25</strong>",
+            "Output <strong>$2.50</strong>",
+            "Cache read <strong>$0.20</strong>",
+        ]
+        .iter()
+        .map(|price| priced.find(price).unwrap_or_else(|| panic!("{priced}")))
+        .collect();
+        assert!(shown.is_sorted(), "{priced}");
+        assert!(!priced.contains("Unpriced"), "{priced}");
+        let partly = row(grok, "grok-partly");
+        assert!(
+            partly.contains("Output <strong>$10.00</strong>"),
+            "{partly}"
+        );
+        assert_eq!(count(partly, UNPRICED), 1, "{partly}");
+
+        // Nothing of what an Administrator sees or does.
+        for part in [
+            "<form method=\"post\" action=\"/models",
+            "Synchronize now",
+            "Last attempt",
+            "Outcome",
+            "Failed",
+            "did not answer",
+            "catalog key",
+            "catalog_api_key",
+            "Set a price",
+            "usd_per_million",
+            "<select",
+        ] {
+            assert!(!page.contains(part), "{part}: {page}");
+        }
+        // No key is on the page, of any provider.
+        for provider in ProviderId::ALL {
+            assert!(!page.contains(&testutil::catalog_key(provider)), "{page}");
+        }
+    }
+
+    /// CAT-002, CAT-004, CAT-006, ADM-001: an Administrator is also shown
+    /// how the last synchronization of each provider ended, and the forms.
+    #[test]
+    fn an_administrator_is_shown_the_outcomes_and_the_prices_to_set() {
+        let page = rendered(true);
+        assert_eq!(count(&page, SYNCHRONIZE), 1, "{page}");
+        assert_eq!(count(&page, "Synchronize now"), 1, "{page}");
+
+        // CAT-006: the last attempt, with why it failed. The time of the
+        // last one that succeeded stays.
+        let claude = section(&page, Claude);
+        assert!(claude.contains("<p>Last synchronized: 2026-12-21 09:30 UTC</p>"));
+        assert!(claude.contains("<dd>2026-12-22 09:30 UTC</dd>"), "{claude}");
+        assert!(claude.contains(r#"<span class="state invalid">Failed</span>"#));
+        assert!(claude.contains("<dd>Claude did not answer &#60;in&#62; time.</dd>"));
+        let grok = section(&page, Grok);
+        assert!(grok.contains(r#"<span class="state valid">Succeeded</span>"#));
+        assert!(!grok.contains("Reason"), "{grok}");
+        // CAT-008: a provider without a key is told, and where its key goes.
+        for (provider, configured) in [(Claude, true), (Gemini, false), (Gpt, false), (Grok, true)]
+        {
+            let part = section(&page, provider);
+            let told = part.contains("No catalog key is configured");
+            assert_eq!(told, !configured, "{part}");
+            let setting = format!("<code>providers.{provider}.catalog_api_key</code>");
+            assert_eq!(part.contains(&setting), !configured, "{part}");
+            assert!(!part.contains(&testutil::catalog_key(provider)), "{part}");
+        }
+        assert!(!section(&page, Gemini).contains("Outcome"), "{page}");
+
+        // CAT-004: a form for each price that the provider does not tell,
+        // by what its models are priced by.
+        let options = |row: &str| -> Vec<&str> {
+            ["input", "output", "cache_read", "cache_write"]
+                .into_iter()
+                .filter(|slug| row.contains(&format!(r#"<option value="{slug}">"#)))
+                .collect()
+        };
+        let form = |id: i64| format!(r#"<form method="post" action="/models/{id}/prices">"#);
+        for (model_id, id, settable) in [
+            // One that an Administrator set can be set again.
+            ("claude-new", 1, vec!["input", "output", "cache_read"]),
+            ("claude-old", 2, vec!["input", "output", "cache_read"]),
+            ("grok-partly", 5, vec!["input", "cache_read"]),
+            // Grok tells every price of it.
+            ("grok-priced", 4, vec![]),
+        ] {
+            let row = row(&page, model_id);
+            assert_eq!(options(row), settable, "{row}");
+            assert_eq!(count(row, &form(id)), usize::from(!settable.is_empty()));
+            assert_eq!(count(row, r#"name="usd_per_million""#), count(row, "<form"));
+        }
+        assert!(row(&page, "claude-new").contains(r#"<option value="input">Input</option>"#));
+        // No price is set for a model that is removed.
+        let gone = row(&page, "claude-gone");
+        assert!(!gone.contains("<form"), "{gone}");
+        assert_eq!(count(&page, "<summary>Set a price</summary>"), 3, "{page}");
+        // Every field has a label of its own.
+        for id in [1, 2, 5] {
+            for field in ["type", "usd"] {
+                assert_eq!(count(&page, &format!(r#"<label for="{field}_{id}">"#)), 1);
+                assert_eq!(count(&page, &format!(r#" id="{field}_{id}" "#)), 1);
+            }
+        }
+    }
+
+    // The tests below need the database of `config.toml`:
+    // `cargo test -- --ignored`
+
+    /// A service on an empty database with a catalog key for each of
+    /// `configured`, and its test doubles.
+    async fn service(configured: &[ProviderId]) -> (AppState, Fakes) {
+        let (state, fakes) = testutil::state_with_fakes();
+        let text = testutil::config_with_catalog_keys(configured);
+        let state = AppState {
+            settings: Arc::new(Settings::parse(&text).unwrap()),
+            db: testing::migrated_schema(testing::SCHEMA).await,
+            ..state
+        };
+        (state, fakes)
+    }
+
+    async fn get(
+        state: &AppState,
+        path: &str,
+        token: Option<&str>,
+    ) -> (StatusCode, HeaderMap, String) {
+        testutil::send(state.clone(), testutil::page(path, token)).await
+    }
+
+    async fn post(
+        state: &AppState,
+        path: &str,
+        token: Option<&str>,
+        fields: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, String) {
+        testutil::send(state.clone(), testutil::form(path, token, fields)).await
+    }
+
+    /// Signs up at the page, with the sign-up code if `administrator`.
+    /// Returns the session token and the account.
+    async fn signed_up(
+        state: &AppState,
+        email: &str,
+        administrator: bool,
+    ) -> (String, user::Model) {
+        let code = if administrator {
+            testutil::SIGN_UP_CODE
+        } else {
+            ""
+        };
+        let fields = [
+            ("email", email),
+            ("password", PASSWORD),
+            ("sign_up_code", code),
+        ];
+        let (status, headers, body) = post(state, "/sign-up", None, &fields).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let user = user::Entity::find()
+            .filter(user::Column::Email.eq(email))
+            .one(&state.db)
+            .await
+            .unwrap()
+            .expect("the account exists");
+        let role = if administrator {
+            user::Role::Administrator
+        } else {
+            user::Role::User
+        };
+        assert_eq!(user.role, role);
+        (testutil::session_token(&headers).unwrap(), user)
+    }
+
+    /// Where a response leads.
+    fn location(headers: &HeaderMap) -> &str {
+        headers[header::LOCATION].to_str().unwrap()
+    }
+
+    fn count(page: &str, part: &str) -> usize {
+        page.matches(part).count()
+    }
+
+    /// The part of a page about one provider.
+    fn section(page: &str, provider: ProviderId) -> &str {
+        let start = format!(r#"<section aria-labelledby="{provider}">"#);
+        let from = page.find(&start).unwrap_or_else(|| panic!("{page}"));
+        let length = page[from..].find("</section>").expect("the section ends");
+        &page[from..from + length]
+    }
+
+    /// The row of the table about one model.
+    fn row<'a>(page: &'a str, model_id: &str) -> &'a str {
+        let id = format!(r#"<code translate="no">{model_id}</code>"#);
+        let at = page.find(&id).unwrap_or_else(|| panic!("{page}"));
+        let from = page[..at].rfind("<tr>").expect("the row starts");
+        let length = page[from..].find("</tr>").expect("the row ends");
+        &page[from..from + length]
+    }
+
+    async fn model(state: &AppState, model_id: &str) -> provider_model::Model {
+        provider_model::Entity::find()
+            .filter(provider_model::Column::ModelId.eq(model_id))
+            .one(&state.db)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("{model_id} is not in the catalog"))
+    }
+
+    /// The actions in the audit trail, oldest first.
+    async fn audited(state: &AppState, actor: &user::Model) -> Vec<String> {
+        audit_event::Entity::find()
+            .filter(audit_event::Column::ActorUserId.eq(actor.id))
+            .filter(audit_event::Column::Action.is_in(["catalog_synchronized", "model_price_set"]))
+            .order_by_asc(audit_event::Column::Id)
+            .all(&state.db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|event| event.action)
+            .collect()
+    }
+
+    /// What Grok lists: a model with its prices.
+    fn grok_models() -> Vec<ModelInfo> {
+        let price = |token_type, usd: &str| TokenPrice {
+            token_type,
+            usd_per_million: usd.parse().unwrap(),
+        };
+        vec![ModelInfo {
+            id: "grok-priced".to_owned(),
+            display_name: "Grok Priced".to_owned(),
+            context_tokens: Some(2_000_000),
+            prices: vec![
+                price(token_type::INPUT, "1.25"),
+                price(token_type::CACHE_READ, "0.2"),
+                price(token_type::OUTPUT, "2.5"),
+            ],
+            ..Default::default()
+        }]
+    }
+
+    /// CAT-001, CAT-005, CAT-006: every signed-in user reads the catalog and
+    /// when it was last synchronized. A User is shown nothing of what an
+    /// Administrator does, and can do none of it (ADM-001).
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_user_reads_the_catalog_and_changes_nothing() {
+        let _turn = testing::TURN.lock().await;
+        let (state, fakes) = service(&[Claude, Gemini, Grok]).await;
+        let mut claude_models = vec![
+            ModelInfo {
+                id: "claude-new".to_owned(),
+                display_name: "Claude <New>".to_owned(),
+                structured_output: Some(true),
+                live_search: Some(false),
+                context_tokens: Some(1_000_000),
+                ..Default::default()
+            },
+            ModelInfo {
+                id: "claude-old".to_owned(),
+                display_name: "Claude Old".to_owned(),
+                deprecated: true,
+                ..Default::default()
+            },
+            ModelInfo {
+                id: "claude-gone".to_owned(),
+                display_name: "Claude Gone".to_owned(),
+                ..Default::default()
+            },
+        ];
+        fakes.providers[&Claude].list(claude_models.clone());
+        fakes.providers[&Grok].list(grok_models());
+        fakes.providers[&Gemini].answer(Answer::Rejected);
+        let first = Utc::now() - chrono::TimeDelta::days(40);
+        catalog::synchronize(&state, None, first).await.unwrap();
+        // Since then Claude lists one model less.
+        let second = Utc::now() - chrono::TimeDelta::days(1);
+        claude_models.pop();
+        fakes.providers[&Claude].list(claude_models);
+        catalog::synchronize(&state, None, second).await.unwrap();
+        let (token, _ada) = signed_up(&state, "ada@example.com", false).await;
+        let token = Some(token.as_str());
+
+        let (status, headers, page) = get(&state, "/models", token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert!(page.contains(r#"<a href="/models">Models</a>"#), "{page}");
+
+        // CAT-006: the time of the synchronization, by provider.
+        let at = |at: DateTime<Utc>| format!("Last synchronized: {}", minute(at));
+        let claude = section(&page, Claude);
+        assert!(claude.contains(&at(second)), "{claude}");
+        assert!(section(&page, Grok).contains(&at(second)), "{page}");
+        let never = "Not synchronized yet.";
+        assert!(section(&page, Gemini).contains(never), "{page}");
+        assert!(section(&page, Gpt).contains(never), "{page}");
+
+        // CAT-001: each model with what the catalog holds of it. What a
+        // provider names is text, never markup.
+        let new = row(claude, "claude-new");
+        assert!(new.contains("Claude &#60;New&#62;"), "{new}");
+        assert!(new.contains(r#"<span class="state active">Active</span>"#));
+        assert!(new.contains("<td>Yes</td>"), "{new}");
+        assert!(new.contains("<td>No</td>"), "{new}");
+        assert!(
+            new.contains(r#"<td class="number">1,000,000</td>"#),
+            "{new}"
+        );
+        assert!(new.contains(&format!("<td>{}</td>", day(first))), "{new}");
+        assert!(new.contains(&format!("<td>{}</td>", day(second))), "{new}");
+        // CAT-005: no price is known of it.
+        assert_eq!(count(new, UNPRICED), 1, "{new}");
+        let old = row(claude, "claude-old");
+        assert!(old.contains(r#"<span class="state deprecated">Deprecated</span>"#));
+        assert_eq!(count(old, "<td>Not reported</td>"), 2, "{old}");
+        assert!(old.contains(r#"<td class="number">Not reported</td>"#));
+        // CAT-003: what is no longer listed is still there, apart.
+        assert!(claude.contains("<summary>Removed models (1)</summary>"));
+        let gone = row(claude, "claude-gone");
+        assert!(gone.contains(r#"<span class="state removed">Removed</span>"#));
+        assert!(gone.contains(&format!("<td>{}</td>", day(first))), "{gone}");
+        assert!(!gone.contains(&day(second)), "{gone}");
+        assert!(!section(&page, Grok).contains("Removed models"), "{page}");
+
+        // CAT-004: the prices that Grok tells, and since when.
+        let priced = row(&page, "grok-priced");
+        for price in [
+            "Input <strong>$1.25</strong>",
+            "Output <strong>$2.50</strong>",
+            "Cache read <strong>$0.20</strong>",
+        ] {
+            assert!(priced.contains(price), "{priced}");
+        }
+        assert_eq!(
+            count(priced, &format!("from {}", day(first))),
+            3,
+            "{priced}"
+        );
+        assert!(!priced.contains("Unpriced"), "{priced}");
+        assert_eq!(count(&page, UNPRICED), 2, "{page}");
+
+        // Nothing of what an Administrator sees or does.
+        for part in [
+            SYNCHRONIZE,
+            "Synchronize now",
+            "Outcome",
+            "Failed",
+            "catalog key",
+            "catalog_api_key",
+            "Set a price",
+            "usd_per_million",
+            "/prices",
+        ] {
+            assert!(!page.contains(part), "{part}: {page}");
+        }
+        // Nor a notice of it.
+        let (_, _, page) = get(&state, "/models?done=priced", token).await;
+        assert!(!page.contains("role=\"status\""), "{page}");
+
+        // ADM-001: neither is theirs to do.
+        let asked = fakes.providers[&Claude].asked_with().len();
+        let (status, _, body) = post(&state, "/models/synchronize", token, &[]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, "");
+        assert_eq!(fakes.providers[&Claude].asked_with().len(), asked);
+        let new = model(&state, "claude-new").await;
+        let fields = [("token_type", "input"), ("usd_per_million", "3")];
+        let path = format!("/models/{}/prices", new.id);
+        let (status, _, body) = post(&state, &path, token, &fields).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, "");
+        let prices = model_price::Entity::find()
+            .filter(model_price::Column::ProviderModelId.eq(new.id))
+            .count(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(prices, 0);
+
+        // And to nobody without a session.
+        for path in ["/models/synchronize", path.as_str()] {
+            let (status, headers, _) = post(&state, path, None, &fields).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(location(&headers), "/sign-in", "{path}");
+        }
+    }
+
+    /// CAT-002, CAT-004, CAT-006, ADM-001, ADM-003: an Administrator sees
+    /// how the last synchronization of each provider ended, synchronizes on
+    /// demand and sets the prices that no provider tells.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn an_administrator_synchronizes_the_catalog_and_sets_prices() {
+        let _turn = testing::TURN.lock().await;
+        let (state, fakes) = service(&[Claude, Gemini, Grok]).await;
+        fakes.providers[&Grok].list(grok_models());
+        let (token, admin) = signed_up(&state, "admin@example.com", true).await;
+        let token = Some(token.as_str());
+
+        // Nothing is synchronized yet.
+        let (status, _, page) = get(&state, "/models", token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(count(&page, SYNCHRONIZE), 1, "{page}");
+        assert_eq!(count(&page, "Not synchronized yet."), 4, "{page}");
+        assert!(!page.contains("Outcome"), "{page}");
+        // CAT-008: the provider without a key is named, and where it goes.
+        assert_eq!(count(&page, "No catalog key is configured"), 1, "{page}");
+        let gpt = section(&page, Gpt);
+        assert!(gpt.contains("<code>providers.gpt.catalog_api_key</code>"));
+        // No key is shown, of any provider.
+        for provider in ProviderId::ALL {
+            assert!(!page.contains(&testutil::catalog_key(provider)), "{page}");
+        }
+
+        // CAT-002: on demand.
+        let (status, headers, body) = post(&state, "/models/synchronize", token, &[]).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        assert_eq!(location(&headers), "/models?done=synchronized&added=3");
+        assert_eq!(body, "");
+        let (status, _, page) = get(&state, location(&headers), token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            page.contains(
+                r#"<p class="notice" role="status">The catalog is synchronized. 3 models are new.</p>"#
+            ),
+            "{page}"
+        );
+        for provider in [Claude, Gemini, Grok] {
+            let part = section(&page, provider);
+            assert!(part.contains("Last synchronized: "), "{part}");
+            assert!(
+                part.contains(r#"<span class="state valid">Succeeded</span>"#),
+                "{part}"
+            );
+            assert!(!part.contains("Reason"), "{part}");
+            assert_eq!(fakes.providers[&provider].asked_with().len(), 1);
+        }
+        assert!(section(&page, Gpt).contains("Not synchronized yet."));
+        assert!(fakes.providers[&Gpt].asked_with().is_empty());
+
+        // CAT-004: a form for the prices that the provider does not tell,
+        // by what its models are priced by.
+        let claude = model(&state, "claude-fake-1").await;
+        let path = format!("/models/{}/prices", claude.id);
+        let form = format!(r#"<form method="post" action="{path}">"#);
+        let unpriced = row(&page, "claude-fake-1");
+        assert_eq!(count(unpriced, &form), 1, "{unpriced}");
+        assert_eq!(count(unpriced, UNPRICED), 1, "{unpriced}");
+        for option in [
+            r#"<option value="input">Input</option>"#,
+            r#"<option value="output">Output</option>"#,
+            r#"<option value="cache_read">Cache read</option>"#,
+        ] {
+            assert_eq!(count(unpriced, option), 1, "{unpriced}");
+        }
+        assert!(!unpriced.contains("cache_write"), "{unpriced}");
+        // Grok tells every price of its model: none is set here.
+        let told = row(&page, "grok-priced");
+        assert!(!told.contains("<form"), "{told}");
+        assert_eq!(count(&page, "<summary>Set a price</summary>"), 2, "{page}");
+
+        let input = [("token_type", "input"), ("usd_per_million", "3")];
+        let (status, headers, body) = post(&state, &path, token, &input).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        assert_eq!(location(&headers), "/models?done=priced");
+        let (_, _, page) = get(&state, location(&headers), token).await;
+        assert!(
+            page.contains(
+                r#"<p class="notice" role="status">The price is set. It is in force from now.</p>"#
+            ),
+            "{page}"
+        );
+        let priced = row(&page, "claude-fake-1");
+        assert!(priced.contains("Input <strong>$3.00</strong>"), "{priced}");
+        // CAT-005: unpriced until its output has a price too.
+        assert_eq!(count(priced, UNPRICED), 1, "{priced}");
+        let output = [("token_type", "output"), ("usd_per_million", "15.5")];
+        let (status, _, _) = post(&state, &path, token, &output).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (_, _, page) = get(&state, "/models", token).await;
+        let priced = row(&page, "claude-fake-1");
+        assert!(
+            priced.contains("Output <strong>$15.50</strong>"),
+            "{priced}"
+        );
+        assert!(!priced.contains("Unpriced"), "{priced}");
+        // It can be set again.
+        assert_eq!(count(priced, &form), 1, "{priced}");
+
+        // What is refused says why, and sets nothing.
+        let grok = model(&state, "grok-priced").await;
+        let of_grok = format!("/models/{}/prices", grok.id);
+        let unprocessable = StatusCode::UNPROCESSABLE_ENTITY;
+        for (path, fields, expected, reason) in [
+            (
+                path.as_str(),
+                [("token_type", "input"), ("usd_per_million", "three")],
+                unprocessable,
+                "Enter the price in US dollars for one million tokens",
+            ),
+            (
+                path.as_str(),
+                [("token_type", "cache_write"), ("usd_per_million", "1")],
+                unprocessable,
+                "A Claude model has no price for that kind of token.",
+            ),
+            (
+                path.as_str(),
+                [("token_type", "input"), ("usd_per_million", "3.0")],
+                StatusCode::CONFLICT,
+                "That is the price already.",
+            ),
+            (
+                of_grok.as_str(),
+                [("token_type", "input"), ("usd_per_million", "1")],
+                unprocessable,
+                "Grok tells this price itself.",
+            ),
+            (
+                "/models/0/prices",
+                [("token_type", "input"), ("usd_per_million", "1")],
+                StatusCode::NOT_FOUND,
+                "This model is not in the catalog.",
+            ),
+        ] {
+            let (status, _, page) = post(&state, path, token, &fields).await;
+            assert_eq!(status, expected, "{reason}");
+            assert_eq!(count(&page, r#"<p class="error" role="alert">"#), 1);
+            assert!(page.contains(reason), "{reason}: {page}");
+            assert!(page.contains(" No price was set.</p>"), "{page}");
+            // What was typed is not on the page.
+            assert!(!page.contains("three"), "{page}");
+        }
+        // A form without its fields, and an address that names no model.
+        let (status, _, page) = post(&state, &path, token, &[]).await;
+        assert_eq!(status, unprocessable);
+        assert!(page.contains("Enter the price in US dollars"), "{page}");
+        let (status, _, body) = post(&state, "/models/claude/prices", token, &input).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, "");
+        let prices = model_price::Entity::find().count(&state.db).await.unwrap();
+        assert_eq!(prices, 5);
+
+        // CAT-006: a provider that fails is told with its reason, and the
+        // others are synchronized all the same.
+        fakes.providers[&Claude].answer(Answer::Unreachable);
+        fakes.providers[&Gemini].answer(Answer::Rejected);
+        let (status, _, page) = post(&state, "/models/synchronize", token, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            page.contains(
+                r#"<p class="error" role="alert">The catalog is not synchronized with Claude and Gemini. What it holds of them is as it was. The reason is below.</p>"#
+            ),
+            "{page}"
+        );
+        let claude = section(&page, Claude);
+        assert!(claude.contains(r#"<span class="state invalid">Failed</span>"#));
+        assert!(claude.contains("<dd>Claude did not answer in time.</dd>"));
+        // Its models are as they were, and so are their prices.
+        assert!(row(claude, "claude-fake-1").contains("Input <strong>$3.00</strong>"));
+        let gemini = section(&page, Gemini);
+        assert!(
+            gemini.contains(
+                "<dd>Gemini did not accept the catalog key. Check \
+                 `providers.gemini.catalog_api_key` in the configuration file.</dd>"
+            ),
+            "{gemini}"
+        );
+        let grok = section(&page, Grok);
+        assert!(grok.contains(r#"<span class="state valid">Succeeded</span>"#));
+        assert_eq!(fakes.providers[&Grok].asked_with().len(), 2);
+
+        // With no key for any provider there is nothing to ask.
+        let unconfigured = AppState {
+            settings: Arc::new(testutil::settings()),
+            ..state.clone()
+        };
+        let (status, _, page) = post(&unconfigured, "/models/synchronize", token, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("No provider has a catalog key"), "{page}");
+        assert_eq!(count(&page, "No catalog key is configured"), 4, "{page}");
+
+        // ADM-003: each action is in the audit trail.
+        assert_eq!(
+            audited(&state, &admin).await,
+            [
+                "catalog_synchronized",
+                "model_price_set",
+                "model_price_set",
+                "catalog_synchronized",
+                "catalog_synchronized",
+            ]
+        );
+    }
+}

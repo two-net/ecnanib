@@ -2,13 +2,14 @@
 //!
 //! Agent logic depends on [`Provider`] and nothing else. Each provider's
 //! protocol, authentication and error conventions stay in its own module.
-//! Issue #8 adds catalog details and issue #12 adds decisions to the trait.
+//! A model list carries what the catalog holds of a model (CAT-001). Issue
+//! #12 adds decisions to the trait.
 
 use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use reqwest::StatusCode;
-use sea_orm::{DeriveActiveEnum, EnumIter};
+use sea_orm::{DeriveActiveEnum, EnumIter, prelude::Decimal};
 use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::config::{ProvidersSettings, Secret};
@@ -31,7 +32,7 @@ pub enum ProviderId {
 }
 
 impl ProviderId {
-    #[cfg(test)]
+    /// In the order a page shows them.
     pub const ALL: [Self; 4] = [Self::Claude, Self::Gemini, Self::Gpt, Self::Grok];
 }
 
@@ -57,10 +58,42 @@ pub enum Role {
     RiskReviewer,
 }
 
+/// What a model's tokens are priced by (CAT-004), and what an AI call counts
+/// them by (COST-001). An adapter names the types of its provider with these
+/// words, whatever the provider calls them.
+pub mod token_type {
+    pub const INPUT: &str = "input";
+    pub const OUTPUT: &str = "output";
+    /// Input that the provider read from its cache.
+    pub const CACHE_READ: &str = "cache_read";
+    /// Input that the provider wrote to its cache.
+    pub const CACHE_WRITE: &str = "cache_write";
+}
+
+/// The price of one token type of a model, as its provider tells it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenPrice {
+    /// One of [`token_type`].
+    pub token_type: &'static str,
+    /// US dollars for one million tokens.
+    pub usd_per_million: Decimal,
+}
+
+/// A model as its provider lists it (CAT-001). An adapter passes on what the
+/// list tells and adds nothing of its own: what the list does not tell is
+/// `None`, or empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelInfo {
     pub id: String,
     pub display_name: String,
+    /// The provider says that the model is on its way out.
+    pub deprecated: bool,
+    pub structured_output: Option<bool>,
+    pub live_search: Option<bool>,
+    /// The context size, in tokens.
+    pub context_tokens: Option<i64>,
+    /// Empty where the provider's list tells no price (CAT-004).
+    pub prices: Vec<TokenPrice>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -83,7 +116,14 @@ pub enum ProviderError {
 pub trait Provider: Send + Sync {
     fn id(&self) -> ProviderId;
 
-    /// The models the provider offers to `key`.
+    /// The token types that the provider's models are priced by, each one of
+    /// [`token_type`]. Every provider prices input and output.
+    fn token_types(&self) -> &'static [&'static str];
+
+    /// The models the provider offers to `key` that an agent can decide
+    /// with, as far as the list tells them apart. The whole list, or an
+    /// error: the catalog takes a model that is missing from it as removed
+    /// (CAT-003).
     async fn list_models(&self, key: &Secret) -> Result<Vec<ModelInfo>, ProviderError>;
 }
 
@@ -169,7 +209,7 @@ pub mod fake {
 
     pub struct FakeProvider {
         pub id: ProviderId,
-        pub models: Vec<ModelInfo>,
+        models: Mutex<Vec<ModelInfo>>,
         answer: Mutex<Answer>,
         asked_with: Mutex<Vec<String>>,
     }
@@ -178,10 +218,15 @@ pub mod fake {
         pub fn new(id: ProviderId, models: Vec<ModelInfo>) -> Self {
             Self {
                 id,
-                models,
+                models: Mutex::new(models),
                 answer: Mutex::new(Answer::Models),
                 asked_with: Mutex::new(Vec::new()),
             }
+        }
+
+        /// The models that the provider lists from now on.
+        pub fn list(&self, models: Vec<ModelInfo>) {
+            *self.models.lock().unwrap() = models;
         }
 
         /// What the provider says to a key from now on.
@@ -201,13 +246,21 @@ pub mod fake {
             self.id
         }
 
+        fn token_types(&self) -> &'static [&'static str] {
+            &[
+                token_type::INPUT,
+                token_type::OUTPUT,
+                token_type::CACHE_READ,
+            ]
+        }
+
         async fn list_models(&self, key: &Secret) -> Result<Vec<ModelInfo>, ProviderError> {
             self.asked_with
                 .lock()
                 .unwrap()
                 .push(key.expose().to_owned());
             match *self.answer.lock().unwrap() {
-                Answer::Models => Ok(self.models.clone()),
+                Answer::Models => Ok(self.models.lock().unwrap().clone()),
                 Answer::Rejected => Err(ProviderError::Auth),
                 Answer::Unreachable => Err(ProviderError::Timeout),
             }

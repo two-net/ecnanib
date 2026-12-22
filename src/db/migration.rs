@@ -13,6 +13,7 @@ use sea_orm_migration::{MigrationTrait, MigratorTrait};
 mod m20261222_000001_initial_schema;
 mod m20261222_000002_accounts;
 mod m20261222_000003_credentials;
+mod m20261222_000004_catalog;
 
 pub struct Migrator;
 
@@ -23,6 +24,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261222_000001_initial_schema::Migration),
             Box::new(m20261222_000002_accounts::Migration),
             Box::new(m20261222_000003_credentials::Migration),
+            Box::new(m20261222_000004_catalog::Migration),
         ]
     }
 }

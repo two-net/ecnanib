@@ -38,8 +38,8 @@ use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, QueryTrait, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, QueryTrait, Set, TransactionTrait,
     prelude::{Decimal, Expr},
     sea_query::OnConflict,
 };
@@ -50,7 +50,9 @@ use zeroize::Zeroizing;
 
 use self::cipher::{Binding, CipherError};
 use crate::{
-    AppState, audit,
+    AppState,
+    agents::{self, Pause},
+    audit,
     config::{MasterKey, Secret},
     db::entity::{
         Owned, agent, ai_call,
@@ -58,6 +60,7 @@ use crate::{
         notification, provider_model, role_assignment, user,
     },
     exchange::{ApiKeys, ExchangeError, KeyPermissions, MarketType},
+    notifications::notify,
     provider::{ProviderError, ProviderId},
 };
 
@@ -852,17 +855,13 @@ async fn pause_dependents(
     actor: Option<i64>,
     now: DateTime<Utc>,
 ) -> Result<u64, DbErr> {
-    let running = agent::Entity::update_many()
-        .col_expr(agent::Column::State, Expr::value(agent::State::Paused))
-        .col_expr(agent::Column::UpdatedAt, Expr::value(now))
-        .filter(agent::Entity::OWNER.eq(user_id))
-        .filter(agent::Column::State.eq(agent::State::Running));
+    let of_the_user = Condition::all().add(agent::Entity::OWNER.eq(user_id));
     let dependent = match service.provider() {
         None => {
-            let live = running.filter(agent::Column::Mode.eq(agent::Mode::Live));
+            let live = of_the_user.add(agent::Column::Mode.eq(agent::Mode::Live));
             match cause {
                 Cause::CannotTrade(markets) => {
-                    live.filter(agent::Column::MarketType.is_in(markets.iter().copied()))
+                    live.add(agent::Column::MarketType.is_in(markets.iter().copied()))
                 }
                 Cause::Deleted | Cause::Invalid => live,
             }
@@ -875,64 +874,27 @@ async fn pause_dependents(
                 .filter(role_assignment::Entity::OWNER.eq(user_id))
                 .filter(provider_model::Column::Provider.eq(provider))
                 .into_query();
-            running.filter(agent::Column::Id.in_subquery(with_a_role))
+            of_the_user.add(agent::Column::Id.in_subquery(with_a_role))
         }
     };
-    let paused = dependent.exec_with_returning(db).await?;
-
-    for agent in &paused {
-        let why = match cause {
-            Cause::Deleted => format!("your {service} key was deleted"),
-            Cause::Invalid => format!("your {service} key is no longer valid"),
-            Cause::CannotTrade(_) => {
-                let market = match agent.market_type {
-                    MarketType::Spot => "Spot",
-                    MarketType::Futures => "Futures",
-                };
-                format!("your {service} key may not trade on the {market} market")
-            }
-        };
-        let message = format!("{} is paused: {why}.", agent.name);
-        let event = notification::Event::AgentPaused;
-        notify(db, user_id, Some(agent.id), event, message, now).await?;
-        let details = json!({
-            "user": user_id,
-            "agent": agent.id,
-            "cause": cause.name(),
-            "service": service.slug(),
-        });
-        audit::record(db, actor, "agent_paused", Some(details), now).await?;
-        tracing::info!(
-            user = user_id,
-            agent = agent.id,
-            cause = cause.name(),
-            "agent paused"
-        );
-    }
+    let pause = Pause {
+        cause: cause.name(),
+        about: ("service", json!(service.slug())),
+        actor,
+    };
+    let why = |agent: &agent::Model| match cause {
+        Cause::Deleted => format!("your {service} key was deleted"),
+        Cause::Invalid => format!("your {service} key is no longer valid"),
+        Cause::CannotTrade(_) => {
+            let market = match agent.market_type {
+                MarketType::Spot => "Spot",
+                MarketType::Futures => "Futures",
+            };
+            format!("your {service} key may not trade on the {market} market")
+        }
+    };
+    let paused = agents::pause_running(db, dependent, &pause, why, now).await?;
     Ok(paused.len() as u64)
-}
-
-/// Writes a notification for the user (NTF-001). Issue #18 shows them.
-async fn notify(
-    db: &impl ConnectionTrait,
-    user_id: i64,
-    agent_id: Option<i64>,
-    event: notification::Event,
-    message: String,
-    now: DateTime<Utc>,
-) -> Result<(), DbErr> {
-    notification::ActiveModel {
-        user_id: Set(user_id),
-        agent_id: Set(agent_id),
-        event: Set(event),
-        message: Set(message),
-        read_at: Set(None),
-        created_at: Set(now),
-        ..Default::default()
-    }
-    .insert(db)
-    .await?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1305,8 +1267,8 @@ mod tests {
             model_id: Set(format!("{provider}-test-{}", agent.id)),
             display_name: Set(format!("{provider} test")),
             status: Set(provider_model::Status::Active),
-            structured_output: Set(true),
-            live_search: Set(false),
+            structured_output: Set(Some(true)),
+            live_search: Set(Some(false)),
             context_tokens: Set(None),
             first_seen_at: Set(now()),
             last_seen_at: Set(now()),

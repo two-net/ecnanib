@@ -2,9 +2,10 @@
 
 use async_trait::async_trait;
 use reqwest::StatusCode;
+use sea_orm::prelude::Decimal;
 use serde::Deserialize;
 
-use super::{ModelInfo, Provider, ProviderError, ProviderId, fetch_json};
+use super::{ModelInfo, Provider, ProviderError, ProviderId, TokenPrice, fetch_json, token_type};
 use crate::config::{ProviderSettings, Secret};
 
 pub struct Grok {
@@ -29,6 +30,19 @@ struct ModelList {
 #[derive(Deserialize)]
 struct Model {
     id: String,
+    context_length: Option<i64>,
+    // The prices of text tokens, in US cents for 100 million tokens. A model
+    // that makes pictures has none.
+    prompt_text_token_price: Option<i64>,
+    cached_prompt_text_token_price: Option<i64>,
+    completion_text_token_price: Option<i64>,
+}
+
+/// A price as the API tells it, in US cents for 100 million tokens, as US
+/// dollars for one million. Exact: one of the API's units is a ten-thousandth
+/// of a dollar for a million tokens.
+fn usd_per_million(cents_per_100_million: i64) -> Decimal {
+    Decimal::new(cents_per_100_million, 4)
 }
 
 /// xAI answers a wrong key with 400 and
@@ -43,21 +57,50 @@ impl Provider for Grok {
         ProviderId::Grok
     }
 
+    fn token_types(&self) -> &'static [&'static str] {
+        &[
+            token_type::INPUT,
+            token_type::OUTPUT,
+            token_type::CACHE_READ,
+        ]
+    }
+
+    /// The list tells a model's context size and its prices (CAT-004). It
+    /// tells no stage of life, and nothing of structured output or live
+    /// search. The prices of a longer context are not taken.
     async fn list_models(&self, key: &Secret) -> Result<Vec<ModelInfo>, ProviderError> {
         let request = self
             .http
             .get(format!("{}/v1/models", self.base_url))
             .bearer_auth(key.expose());
         let list: ModelList = fetch_json(request, rejects_key).await?;
-        // The API gives a model no name other than its identifier.
-        Ok(list
-            .data
-            .into_iter()
-            .map(|model| ModelInfo {
+        let models = list.data.into_iter().filter_map(|model| {
+            // A model that answers in text prices the text it answers with.
+            // One that makes pictures or video does not.
+            let output = model.completion_text_token_price?;
+            let told = [
+                (token_type::INPUT, model.prompt_text_token_price),
+                (token_type::CACHE_READ, model.cached_prompt_text_token_price),
+                (token_type::OUTPUT, Some(output)),
+            ];
+            let prices = told.into_iter().filter_map(|(token_type, price)| {
+                // No price is below nothing: such a number is not one.
+                let price = price.filter(|price| *price >= 0)?;
+                Some(TokenPrice {
+                    token_type,
+                    usd_per_million: usd_per_million(price),
+                })
+            });
+            Some(ModelInfo {
+                // The API gives a model no name other than its identifier.
                 display_name: model.id.clone(),
+                context_tokens: model.context_length,
+                prices: prices.collect(),
                 id: model.id,
+                ..Default::default()
             })
-            .collect())
+        });
+        Ok(models.collect())
     }
 }
 
@@ -86,7 +129,18 @@ mod tests {
             "object": "list",
             "data": [{
                 "id": "grok-test-1", "object": "model", "created": 1, "owned_by": "xai",
-                "aliases": ["grok-test"], "context_length": 2000000
+                "aliases": ["grok-test"], "context_length": 2000000,
+                "prompt_text_token_price": 12500, "cached_prompt_text_token_price": 2000,
+                "completion_text_token_price": 25000, "prompt_image_token_price": 0,
+                "prompt_text_token_price_long_context": 25000, "long_context_threshold": 200000
+            }, {
+                "id": "grok-test-2", "object": "model", "created": 2, "owned_by": "xai",
+                "aliases": [], "context_length": null,
+                "prompt_text_token_price": 3, "cached_prompt_text_token_price": null,
+                "completion_text_token_price": 0
+            }, {
+                "id": "grok-imagine-test", "object": "model", "created": 3, "owned_by": "xai",
+                "aliases": [], "context_length": 1024, "image_price": 200000000
             }]
         }))
         .into_response()
@@ -100,17 +154,55 @@ mod tests {
         )
     }
 
+    /// CAT-001, CAT-004: the list tells the context size and the prices. A
+    /// model that makes pictures is not offered.
     #[tokio::test]
-    async fn lists_models() {
+    async fn lists_the_text_models_with_their_prices() {
         let grok = grok(Router::new().route("/v1/models", get(models))).await;
         let models = grok.list_models(&testutil::key()).await.unwrap();
+        let price = |token_type, usd: &str| TokenPrice {
+            token_type,
+            usd_per_million: usd.parse().unwrap(),
+        };
         assert_eq!(
             models,
-            [ModelInfo {
-                id: "grok-test-1".into(),
-                display_name: "grok-test-1".into()
-            }]
+            [
+                ModelInfo {
+                    id: "grok-test-1".into(),
+                    display_name: "grok-test-1".into(),
+                    context_tokens: Some(2_000_000),
+                    prices: vec![
+                        price(token_type::INPUT, "1.25"),
+                        price(token_type::CACHE_READ, "0.2"),
+                        price(token_type::OUTPUT, "2.5"),
+                    ],
+                    ..Default::default()
+                },
+                // A price that is not told is none. One of nothing is told.
+                ModelInfo {
+                    id: "grok-test-2".into(),
+                    display_name: "grok-test-2".into(),
+                    prices: vec![
+                        price(token_type::INPUT, "0.0003"),
+                        price(token_type::OUTPUT, "0"),
+                    ],
+                    ..Default::default()
+                },
+            ]
         );
+        assert_eq!(models[0].structured_output, None);
+        assert_eq!(models[0].live_search, None);
+        assert!(!models[0].deprecated);
+    }
+
+    /// The API tells a price in US cents for 100 million tokens.
+    #[test]
+    fn a_price_is_told_in_cents_for_100_million_tokens() {
+        for (told, usd) in [(12500, "1.25"), (2000, "0.2"), (80000, "8"), (1, "0.0001")] {
+            let expected: Decimal = usd.parse().unwrap();
+            assert_eq!(usd_per_million(told), expected, "{told}");
+        }
+        assert_eq!(usd_per_million(0), Decimal::ZERO);
     }
 
     #[tokio::test]

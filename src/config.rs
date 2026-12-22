@@ -9,8 +9,8 @@
 //! environment (CFG-002).
 //!
 //! The file holds some settings ahead of the code that uses them (CFG-004):
-//! the catalog schedule (issue #8), per-user limits (#9), the initial role
-//! map (#11), cycle deadlines (#12) and the risk profile (#13).
+//! per-user limits (issue #9), the initial role map (#11), cycle deadlines
+//! (#12) and the risk profile (#13).
 
 use std::{
     collections::{BTreeMap, HashSet},

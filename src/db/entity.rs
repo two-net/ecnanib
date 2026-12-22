@@ -23,6 +23,7 @@ pub mod ai_call;
 pub mod ai_call_summary;
 pub mod ai_call_token;
 pub mod audit_event;
+pub mod catalog_sync;
 pub mod credential;
 pub mod decision;
 pub mod experience_score;
@@ -132,7 +133,8 @@ mod tests {
             experience_score,
             lesson,
             notification,
-            audit_event
+            audit_event,
+            catalog_sync
         )
     }
 
@@ -173,7 +175,7 @@ mod tests {
     #[test]
     fn no_table_relates_one_user_to_another() {
         let tables = defined_tables();
-        assert_eq!(tables.len(), 21);
+        assert_eq!(tables.len(), 22);
         for table in &tables {
             let users = references(table).iter().filter(|to| *to == "users").count();
             assert!(users <= 1, "{} refers to {users} users", name_of(table));
@@ -314,6 +316,7 @@ mod tests {
             .register(lesson::Entity)
             .register(notification::Entity)
             .register(audit_event::Entity)
+            .register(catalog_sync::Entity)
             .apply(&defined)
             .await
             .unwrap();
@@ -375,7 +378,8 @@ mod tests {
             experience_score,
             lesson,
             notification,
-            audit_event
+            audit_event,
+            catalog_sync
         );
 
         // Twenty significant digits survive, and the database calculates
@@ -468,6 +472,7 @@ mod tests {
             without_owner,
             [
                 "audit_events",
+                "catalog_syncs",
                 "model_prices",
                 "prompt_versions",
                 "provider_models",
@@ -532,6 +537,7 @@ mod tests {
         // The catalog stays, and so does the audit trail, without its actor.
         assert_eq!(provider_model::Entity::find().count(&db).await.unwrap(), 2);
         assert_eq!(model_price::Entity::find().count(&db).await.unwrap(), 2);
+        assert_eq!(catalog_sync::Entity::find().count(&db).await.unwrap(), 2);
         let prompt = prompt_version::Entity::find_by_id(leaving.prompt_version.id)
             .one(&db)
             .await

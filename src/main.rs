@@ -8,7 +8,6 @@ use chrono::Utc;
 use sea_orm::DatabaseConnection;
 use tokio::net::TcpListener;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use tracing::Instrument;
 
 use crate::{
     config::{HttpSettings, Settings},
@@ -19,11 +18,13 @@ use crate::{
 mod accounts;
 mod agents;
 mod audit;
+mod catalog;
 mod config;
 mod credentials;
 mod db;
 mod exchange;
 mod logging;
+mod notifications;
 mod provider;
 mod scheduler;
 #[cfg(test)]
@@ -154,6 +155,7 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
         tasks.clone(),
     ));
     tasks.spawn(db::retention::run(state.clone(), shutdown.clone()));
+    tasks.spawn(catalog::run(state.clone(), shutdown.clone()));
     tokio::spawn(cancel_on_signal(shutdown.clone()));
     tracing::info!(%address, "listening");
 
@@ -211,8 +213,11 @@ pub fn http_client(settings: &HttpSettings) -> anyhow::Result<reqwest::Client> {
         .context("cannot build the HTTP client")
 }
 
-/// Logs whether each external system answers. Never fatal: an outage at
-/// start-up is handled like an outage at any other time.
+/// Logs whether the exchange answers. Never fatal: an outage at start-up is
+/// handled like an outage at any other time.
+///
+/// The providers are asked for their models when the service starts, by
+/// [`catalog::run`], which logs how each answered.
 async fn check_external_systems(state: AppState) {
     for market in [MarketType::Spot, MarketType::Futures] {
         match state.exchange.server_time(market).await {
@@ -222,25 +227,6 @@ async fn check_external_systems(state: AppState) {
             }
             Err(error) => tracing::warn!(?market, %error, "exchange not reachable"),
         }
-    }
-    for provider in state.providers.values() {
-        let id = provider.id();
-        let key = &state.settings.providers.get(id).catalog_api_key;
-        let check = async {
-            if key.is_empty() {
-                tracing::info!("no catalog key configured; not checked");
-                return;
-            }
-            match provider.list_models(key).await {
-                Ok(models) => tracing::info!(models = models.len(), "provider reachable"),
-                Err(error) => tracing::warn!(%error, "provider not reachable"),
-            }
-        };
-        // Whatever is logged during the call, by the adapter or by a
-        // library, carries the provider (LOG-003).
-        check
-            .instrument(tracing::info_span!("provider_check", provider = %id))
-            .await;
     }
 }
 

@@ -193,6 +193,49 @@ user has to store it again.
 A backup of the database from before the change opens with the old key only.
 Keep the old key for as long as you keep such a backup.
 
+## Models
+
+The catalog holds the models that Claude, Gemini, GPT and Grok offer: for each
+its provider, identifier, name, status, what it supports, its prices, and when
+it was first and last seen. Every signed-in user reads it on the Models page.
+
+- **Synchronized.** The service asks each provider for its models when it
+  starts and then every `catalog.sync_interval_hours`. An Administrator does
+  it at any time on the Models page. Each provider is asked with the
+  operator's `catalog_api_key` for it, which lists models and does nothing
+  else. A provider without a key is not synchronized.
+- **Each provider for itself.** The providers are asked at the same time. One
+  that fails, or lists no model, leaves its part of the catalog as it was and
+  holds up no other. The page shows every user when each provider was last
+  synchronized, and an Administrator how the last attempt ended and why.
+- **Never destructive.** A model that its provider no longer lists is marked
+  removed. Its row and its prices stay. Listed again, it is the same model.
+- **As told.** The catalog holds what a provider's list tells of a model, and
+  shows the rest as not reported. Claude tells whether a model is deprecated,
+  whether it has structured output and web search, and its context size.
+  Gemini tells the context size, GPT whether a model has a shutdown date, and
+  Grok the context size and the prices. Of Gemini only the models that
+  generate content are kept, of Grok only those priced for text, and of GPT
+  all but the operator's fine-tuned models.
+- **Priced.** A price is in US dollars for one million tokens of one type:
+  input, output, cache read or cache write. A price that a provider tells is
+  taken from its list. One that it does not tell is set by an Administrator
+  on the Models page, and is in force from then. A price is never changed: a
+  new one takes its place, and the ones before it stay with their dates. A
+  model without a price for its input or for its output is marked
+  **Unpriced**.
+- **Users are told.** When a model becomes deprecated, a notification is
+  recorded for each user with an agent that uses it. When a model is removed,
+  the running agents that use it are paused as well. They stay paused when
+  the model is listed again: resuming them is the user's to do.
+
+A synchronization that an Administrator asks for, and every price they set,
+is written to the audit trail. So is each agent that a synchronization pauses,
+without an actor: the service pauses it, whoever asked.
+
+In code, `catalog::prices_in_force` gives the prices of every model at a time,
+and `Prices::is_priced` tells whether the cost of a call can be computed.
+
 ## Logging
 
 The service logs with `tracing`. `[logging]` in the configuration file sets
@@ -287,11 +330,14 @@ service's own schema alone, but no instance may be running on the database.
 | `src/web/session.rs` | The session cookie, and the signed-in user of a request |
 | `src/web/account.rs` | Sign-up, sign-in, password reset and account settings pages |
 | `src/web/credentials.rs` | The Credentials page |
+| `src/web/models.rs` | The Models page, with the Administrator's synchronization and prices |
 | `src/accounts.rs`, `src/accounts/` | Account rules: registration, sessions, recovery, lockout, roles and deletion |
 | `src/credentials.rs`, `src/credentials/` | Credential rules: validation, encryption, masking, the agents that depend on a key, and the change of the master key |
+| `src/catalog.rs` | Catalog rules: synchronization with the providers, prices, and the agents that use a model that goes |
 | `src/audit.rs` | The audit trail: who did what, and when |
+| `src/notifications.rs` | What the service tells a user in the interface |
 | `src/scheduler.rs` | The candle clock that starts decision cycles |
-| `src/agents.rs` | Where agents run at each candle close |
+| `src/agents.rs` | Where agents run at each candle close, and how a running agent is paused |
 | `src/exchange.rs`, `src/exchange/` | Exchange contract and the Binance adapter |
 | `src/provider.rs`, `src/provider/` | AI provider contract and the Claude, Gemini, GPT and Grok adapters |
 | `templates/`, `static/` | Pages and assets, compiled into the binary |

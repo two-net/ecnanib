@@ -59,6 +59,27 @@ pub fn settings() -> Settings {
     Settings::parse(&config_text()).unwrap()
 }
 
+/// The operator's key for the model list of `provider`.
+pub fn catalog_key(provider: ProviderId) -> String {
+    format!("catalog-{provider}-0123456789")
+}
+
+/// The same template, with a catalog key for each of `configured`. No other
+/// provider has one.
+pub fn config_with_catalog_keys(configured: &[ProviderId]) -> String {
+    const EMPTY: &str = "catalog_api_key = \"\"";
+    let mut text = config_text();
+    for provider in configured {
+        let section = text
+            .find(&format!("[providers.{provider}]"))
+            .expect("the template has the provider");
+        let at = section + text[section..].find(EMPTY).expect("it has the key");
+        let key = format!("catalog_api_key = \"{}\"", catalog_key(*provider));
+        text.replace_range(at..at + EMPTY.len(), &key);
+    }
+    text
+}
+
 /// The client the application builds, with the template's timeouts.
 pub fn http_client() -> reqwest::Client {
     crate::http_client(&settings().http).unwrap()
@@ -221,6 +242,7 @@ pub fn state_with_fakes() -> (AppState, Fakes) {
             let model = ModelInfo {
                 id: format!("{id}-fake-1"),
                 display_name: format!("{id} fake 1"),
+                ..Default::default()
             };
             (id, Arc::new(FakeProvider::new(id, vec![model])))
         })

@@ -13,6 +13,7 @@
     <nav aria-label="Account">
 {% if let Some(address) = account %}
       <span class="who">{{ address }}</span>
+      <a href="/models">Models</a>
       <a href="/credentials">Credentials</a>
       <a href="/settings">Settings</a>
       <form method="post" action="/sign-out"><button type="submit" class="plain">Sign out</button></form>

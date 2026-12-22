@@ -133,13 +133,6 @@ async fn current_user(parts: &Parts, state: &AppState) -> Result<Option<CurrentU
 /// A signed-in Administrator (ACC-006). A signed-in User is refused.
 ///
 /// Issue #19 puts the administration screens behind this.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no screen is for Administrators only until issue #19"
-    )
-)]
 pub struct Administrator(pub CurrentUser);
 
 impl FromRequestParts<AppState> for Administrator {

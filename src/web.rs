@@ -24,6 +24,7 @@ use crate::{AppState, config::LimitSettings, logging};
 
 mod account;
 mod credentials;
+mod models;
 pub mod session;
 
 /// The response header that tells a request's correlation identifier, so
@@ -51,6 +52,7 @@ pub fn router(state: AppState) -> Router {
         .route("/static/{*path}", get(asset))
         .merge(account::routes())
         .merge(credentials::routes())
+        .merge(models::routes())
         // The layer added last is the outer one: a request that is refused
         // is correlated and logged like any other.
         .layer(middleware::from_fn(refuse_cross_site))
@@ -337,7 +339,21 @@ mod tests {
             assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
             assert_eq!(headers[header::LOCATION], "/sign-in", "{path}");
         }
-        // A visitor's key goes nowhere: no service was asked about it.
+        // The catalog, and what an Administrator does with it (ADM-001).
+        let request = testutil::page("/models", None);
+        let (status, headers, body) = testutil::send(state.clone(), request).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers[header::LOCATION], "/sign-in");
+        assert_eq!(body, "");
+        for path in ["/models/synchronize", "/models/1/prices"] {
+            let fields = [("token_type", "input"), ("usd_per_million", "1")];
+            let request = testutil::form(path, None, &fields);
+            let (status, headers, _) = testutil::send(state.clone(), request).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(headers[header::LOCATION], "/sign-in", "{path}");
+        }
+        // A visitor's key goes nowhere: no service was asked about it. Nor
+        // is a provider asked for its models.
         assert!(fakes.exchange.asked_with().is_empty());
         assert!(
             fakes
