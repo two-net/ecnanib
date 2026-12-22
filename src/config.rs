@@ -14,14 +14,14 @@
 //! (#11), cycle deadlines (#12) and the risk profile (#13).
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fmt,
     fs::File,
     hash::Hash,
     io::Read,
     net::{IpAddr, SocketAddr},
     num::NonZeroU32,
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -155,11 +155,66 @@ pub struct AdministratorSettings {
     pub emails: Vec<String>,
 }
 
+/// What is logged and where (LOG-002).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoggingSettings {
-    #[serde(deserialize_with = "log_level")]
-    pub level: tracing::Level,
+    /// The lowest level of the service's own entries. Libraries are logged
+    /// from info, or from this level if it is higher.
+    pub level: LogLevel,
+    /// Another level for one part, by module path: of the service or of a
+    /// library.
+    pub overrides: BTreeMap<String, LogLevel>,
+    pub console: ConsoleSettings,
+    pub file: FileSettings,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsoleSettings {
+    pub enabled: bool,
+    pub format: LogFormat,
+}
+
+/// Rolling files: one for each day or hour, in UTC.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileSettings {
+    pub enabled: bool,
+    pub format: LogFormat,
+    pub directory: PathBuf,
+    pub rotation: Rotation,
+    /// How many files are kept. Older files are deleted.
+    pub keep_files: NonZeroU32,
+}
+
+/// A level, written in the file as error, warn, info, debug or trace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogLevel(pub tracing::Level);
+
+impl<'de> Deserialize<'de> for LogLevel {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map(Self)
+            .map_err(|_| D::Error::custom("expected error, warn, info, debug or trace"))
+    }
+}
+
+/// How an output writes an entry: a line of text, or a JSON object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    Text,
+    Json,
+}
+
+/// How often the file output starts a new file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Rotation {
+    Daily,
+    Hourly,
 }
 
 /// Outbound calls to the exchange and the providers.
@@ -371,6 +426,30 @@ impl Settings {
         Ok(settings)
     }
 
+    /// Every secret in the file, as the file writes it, for the log redaction
+    /// (LOG-004). A new secret setting is added here.
+    pub fn secrets(&self) -> Vec<String> {
+        let providers = &self.providers;
+        let mut secrets = vec![
+            self.database.password.expose().to_owned(),
+            // Without the padding, so that the key is found with and without it.
+            BASE64_STANDARD
+                .encode(self.security.master_key.expose())
+                .trim_end_matches('=')
+                .to_owned(),
+        ];
+        secrets.extend(
+            [
+                &providers.claude,
+                &providers.gemini,
+                &providers.gpt,
+                &providers.grok,
+            ]
+            .map(|provider| provider.catalog_api_key.expose().to_owned()),
+        );
+        secrets
+    }
+
     /// The rules that the type of a single value cannot express.
     fn validate(&self) -> anyhow::Result<()> {
         filled_and_distinct("server.outbound_ips", &self.server.outbound_ips)?;
@@ -383,6 +462,25 @@ impl Settings {
             ));
         }
         filled_and_distinct("administrators.emails", emails)?;
+
+        let logging = &self.logging;
+        if logging
+            .overrides
+            .keys()
+            .any(|module| module.trim().is_empty())
+        {
+            return Err(invalid("logging.overrides", "a level needs a module path"));
+        }
+        if !logging.console.enabled && !logging.file.enabled {
+            // A failure at start-up must be logged somewhere (DB-003).
+            return Err(invalid(
+                "logging.console.enabled",
+                "at least one output must be enabled: this one or `logging.file`",
+            ));
+        }
+        if logging.file.directory.as_os_str().is_empty() {
+            return Err(invalid("logging.file.directory", "must not be empty"));
+        }
 
         for timeframe in Timeframe::ALL {
             let deadline = self.decision.deadline_seconds.get(timeframe);
@@ -538,8 +636,9 @@ fn is_open_to_others(mode: u32) -> bool {
 /// (CFG-002), so the application does not start while one is set.
 ///
 /// Every other variable a dependency would read is overridden where the
-/// dependency is set up: the database connection, proxies, the runtime's
-/// worker count and log colors.
+/// dependency is set up: the database connection, proxies and the runtime's
+/// worker count. Log colors follow the terminal: the service writes its
+/// entries itself (`logging`), and reads no variable for them.
 const CONFLICTING_ENVIRONMENT: [&str; 8] = [
     // The PostgreSQL driver.
     "PGHOSTADDR",
@@ -585,12 +684,6 @@ fn without_value(message: &str) -> String {
         }
     }
     message.to_owned()
-}
-
-fn log_level<'de, D: Deserializer<'de>>(deserializer: D) -> Result<tracing::Level, D::Error> {
-    String::deserialize(deserializer)?
-        .parse()
-        .map_err(|_| D::Error::custom("expected error, warn, info, debug or trace"))
 }
 
 fn ssl_mode<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PgSslMode, D::Error> {
@@ -666,7 +759,15 @@ mod tests {
         assert_eq!(settings.database.connect_timeout, Duration::from_secs(10));
         assert_eq!(settings.security.master_key.expose(), &testutil::MASTER_KEY);
         assert_eq!(settings.administrators.emails, ["admin@example.com"]);
-        assert_eq!(settings.logging.level, tracing::Level::INFO);
+        assert_eq!(settings.logging.level.0, tracing::Level::INFO);
+        assert!(settings.logging.overrides.is_empty());
+        assert!(settings.logging.console.enabled);
+        assert_eq!(settings.logging.console.format, LogFormat::Text);
+        assert!(settings.logging.file.enabled);
+        assert_eq!(settings.logging.file.format, LogFormat::Json);
+        assert_eq!(settings.logging.file.directory, Path::new("logs"));
+        assert_eq!(settings.logging.file.rotation, Rotation::Daily);
+        assert_eq!(settings.logging.file.keep_files.get(), 30);
         assert_eq!(settings.http.timeout, Duration::from_secs(30));
         assert_eq!(settings.http.connect_timeout, Duration::from_secs(5));
         assert_eq!(
@@ -868,6 +969,113 @@ mod tests {
         assert!(debug.contains("MasterKey(***)"), "{debug}");
         assert!(!debug.contains("change-me"), "{debug}");
         assert!(!debug.contains("7, 7"), "{debug}");
+    }
+
+    /// LOG-002: levels and outputs are settings.
+    #[test]
+    fn logging_levels_are_level_names() {
+        for level in ["error", "warn", "info", "debug", "trace", "INFO"] {
+            let text = testutil::config_text()
+                .replace("level = \"info\"", &format!("level = \"{level}\""));
+            Settings::parse(&text).unwrap();
+        }
+
+        let error = error_after("level = \"info\"", "level = \"hunter2\"");
+        assert_names(&error, "logging.level", "hunter2");
+        let error = error_after("level = \"info\"", "level = 424242");
+        assert_names(&error, "logging.level", "424242");
+
+        // An override is named by its module path.
+        let overrides = "[logging.overrides]";
+        let error = error_after(overrides, "[logging.overrides]\nsqlx = \"hunter2\"");
+        assert_names(&error, "logging.overrides.sqlx", "hunter2");
+        let error = error_after(overrides, "[logging.overrides]\n\"\" = \"debug\"");
+        assert_names(&error, "logging.overrides", "debug");
+        let error = error_after(overrides, "");
+        assert!(
+            error.contains("logging") && error.contains("overrides"),
+            "{error}"
+        );
+
+        let text = testutil::config_text().replace(
+            overrides,
+            "[logging.overrides]\nsqlx = \"warn\"\n\"ecnanib::scheduler\" = \"debug\"",
+        );
+        let logging = Settings::parse(&text).unwrap().logging;
+        assert_eq!(logging.overrides["sqlx"].0, tracing::Level::WARN);
+        assert_eq!(
+            logging.overrides["ecnanib::scheduler"].0,
+            tracing::Level::DEBUG
+        );
+    }
+
+    /// LOG-002: console and rolling-file output, each with its settings.
+    #[test]
+    fn logging_outputs_are_checked() {
+        let error = error_after("format = \"text\"", "format = \"hunter2\"");
+        assert_names(&error, "logging.console.format", "hunter2");
+        let error = error_after("format = \"json\"", "format = \"hunter2\"");
+        assert_names(&error, "logging.file.format", "hunter2");
+        let error = error_after("rotation = \"daily\"", "rotation = \"hunter2\"");
+        assert_names(&error, "logging.file.rotation", "hunter2");
+        let error = error_after("enabled = true", "enabled = \"hunter2\"");
+        assert_names(&error, "logging.console.enabled", "hunter2");
+        let error = error_after("directory = \"logs\"", "directory = \"\"");
+        assert_names(&error, "logging.file.directory", "\"\"");
+        let error = error_after("directory = \"logs\"", "directory = 424242");
+        assert_names(&error, "logging.file.directory", "424242");
+        for wrong in ["0", "-4242", "42.42", "\"4242\""] {
+            let error = error_after("keep_files = 30", &format!("keep_files = {wrong}"));
+            assert_names(&error, "logging.file.keep_files", "42");
+        }
+
+        // Either output may be off, but not both.
+        let text = testutil::config_text();
+        let console_off = text.replacen("enabled = true", "enabled = false", 1);
+        assert!(
+            !Settings::parse(&console_off)
+                .unwrap()
+                .logging
+                .console
+                .enabled
+        );
+        let both_off = text.replace("enabled = true", "enabled = false");
+        let error = Settings::parse(&both_off).unwrap_err().to_string();
+        assert_names(&error, "logging.console.enabled", "false");
+
+        let text = text
+            .replace("rotation = \"daily\"", "rotation = \"hourly\"")
+            .replace("format = \"text\"", "format = \"json\"");
+        let logging = Settings::parse(&text).unwrap().logging;
+        assert_eq!(logging.file.rotation, Rotation::Hourly);
+        assert_eq!(logging.console.format, LogFormat::Json);
+    }
+
+    /// LOG-004: the redaction knows every secret of the file.
+    #[test]
+    fn every_secret_of_the_file_is_listed() {
+        let text = testutil::config_text()
+            .replace("password = \"change-me\"", "password = \"database-secret\"")
+            .replacen(
+                "catalog_api_key = \"\"",
+                "catalog_api_key = \"claude-secret\"",
+                1,
+            );
+        let secrets = Settings::parse(&text).unwrap().secrets();
+        assert!(
+            secrets.contains(&"database-secret".to_owned()),
+            "{secrets:?}"
+        );
+        assert!(secrets.contains(&"claude-secret".to_owned()), "{secrets:?}");
+        // 32 bytes of 7, in base64, as `openssl rand -base64 32` writes a key.
+        let master_key = BASE64_STANDARD.encode(testutil::MASTER_KEY);
+        assert!(master_key.ends_with('='));
+        assert!(
+            secrets.contains(&master_key.trim_end_matches('=').to_owned()),
+            "{secrets:?}"
+        );
+        // One for each secret setting: the password, the key, four providers.
+        assert_eq!(secrets.len(), 6);
     }
 
     #[test]

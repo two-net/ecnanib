@@ -43,9 +43,33 @@ master_key = ""
 # The accounts that hold the Administrator role, by email address.
 emails = []
 
+# What the service logs and where. Credentials, passwords, session tokens and
+# the master key are masked before an entry reaches an output.
 [logging]
-# error, warn, info, debug or trace
+# The lowest level of the service's own entries: error, warn, info, debug or
+# trace. Full prompts and provider outputs are logged at debug only.
+# Libraries are logged from info, or from this level if it is higher.
 level = "info"
+
+# Another level for one part, by module path: of the service
+# ("ecnanib::scheduler") or of a library ("sqlx").
+[logging.overrides]
+
+[logging.console]
+enabled = true
+# text or json
+format = "text"
+
+# One file for each day or hour (UTC), named ecnanib.DATE.log.
+[logging.file]
+enabled = true
+# text or json
+format = "json"
+directory = "logs"
+# daily or hourly
+rotation = "daily"
+# How many files are kept. Older files are deleted.
+keep_files = 30
 
 # Outbound calls. The service makes them only to the exchange and provider
 # addresses below.

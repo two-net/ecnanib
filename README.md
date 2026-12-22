@@ -52,6 +52,49 @@ them. The service does not start while one of these is set: `PGHOSTADDR`,
 `PGOPTIONS`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`, `SSL_CERT_FILE`,
 `SSL_CERT_DIR` or `TOKIO_UNSTABLE_SHARDED_BLOCKING_QUEUE`.
 
+## Logging
+
+The service logs with `tracing`. `[logging]` in the configuration file sets
+what is logged and where.
+
+- **Levels.** `logging.level` is the lowest level of the service's own
+  entries: `error`, `warn`, `info`, `debug` or `trace`. Libraries are logged
+  from `info`, or from `level` if it is higher. `[logging.overrides]` gives one
+  module path another level, such as `sqlx = "debug"`.
+- **Outputs.** The console, and files in `logging.file.directory`. A new file
+  starts each day or hour in UTC, named like `ecnanib.2026-12-22.log`, and
+  only the newest `keep_files` are kept. Each output writes lines of text or
+  JSON objects. The service creates the directory for its own account only.
+- **Properties.** An entry holds its UTC time, level, module and message, then
+  named properties. What an entry is about is in `user`, `agent`, `cycle`,
+  `order`, `provider`, `model` and `correlation_id`. Every request gets a
+  correlation identifier, which its response repeats in `x-correlation-id`.
+- **Secrets.** Credentials, passwords, session tokens and the master key are
+  masked as `***` before an entry reaches an output. A property is masked if
+  its name ends in a word such as `password`, `token` or `key`. Every secret of
+  the configuration file is masked wherever it appears. So are a bearer token,
+  the user part of a URL, and the value of a `name=value` pair with such a
+  name.
+- **Prompts and provider outputs** are logged at `debug` only. At `debug` the
+  files hold them in full, so protect the files like the database.
+
+The same entry as text and as JSON:
+
+```
+2026-12-21T18:53:51.911592Z  WARN ecnanib::web: health check: database unreachable error="Connection Error: Disconnected" correlation_id=7e7fd993-c49c-4440-8187-fcc96bb1c686 method=GET path=/health
+```
+
+```json
+{"time":"2026-12-21T18:53:51.911592Z","level":"WARN","target":"ecnanib::web","message":"health check: database unreachable","error":"Connection Error: Disconnected","correlation_id":"7e7fd993-c49c-4440-8187-fcc96bb1c686","method":"GET","path":"/health"}
+```
+
+In code, say what a piece of work is about once, on its span, and every entry
+written inside carries it:
+
+```rust
+let cycle = tracing::info_span!("cycle", user, agent, cycle, correlation_id = %logging::correlation_id());
+```
+
 ## Database
 
 PostgreSQL is the only place the service keeps data.
@@ -93,6 +136,7 @@ service's own schema alone, but no instance may be running on the database.
 |---|---|
 | `src/main.rs` | Start-up, shutdown and the shared `AppState` |
 | `src/config.rs` | Settings from the configuration file |
+| `src/logging.rs` | Log entries, their outputs and the masking of secrets |
 | `src/db.rs` | Database connection, the single-instance lock and start-up migration |
 | `src/db/entity.rs`, `src/db/entity/` | The data model: one entity for each table |
 | `src/db/migration.rs`, `src/db/migration/` | The migrations that create and change the schema |

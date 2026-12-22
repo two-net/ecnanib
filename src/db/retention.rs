@@ -17,11 +17,13 @@ use sea_orm::{
     prelude::{Decimal, Expr},
 };
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use super::entity::{ai_call, ai_call_summary, ai_call_token, provider_output, snapshot};
 use crate::{
     AppState,
     config::RetentionSettings,
+    logging,
     provider::{ProviderId, Role},
 };
 
@@ -42,17 +44,26 @@ pub async fn run(state: AppState, shutdown: CancellationToken) {
     let settings = &state.settings.retention;
     let interval = Duration::from_secs(u64::from(settings.cleanup_interval_hours.get()) * 60 * 60);
     loop {
-        match sweep(&state.db, settings, Utc::now(), &shutdown).await {
-            Ok(removed) => tracing::info!(
-                snapshots = removed.snapshots,
-                provider_outputs = removed.provider_outputs,
-                ai_calls = removed.ai_calls,
-                "retention sweep finished; expired records removed"
-            ),
-            // Nothing is lost: what this sweep left is still expired at the
-            // next one.
-            Err(error) => tracing::warn!(%error, "retention sweep failed; retrying at the next"),
-        }
+        let one_sweep = async {
+            match sweep(&state.db, settings, Utc::now(), &shutdown).await {
+                Ok(removed) => tracing::info!(
+                    snapshots = removed.snapshots,
+                    provider_outputs = removed.provider_outputs,
+                    ai_calls = removed.ai_calls,
+                    "retention sweep finished; expired records removed"
+                ),
+                // Nothing is lost: what this sweep left is still expired at
+                // the next one.
+                Err(error) => {
+                    tracing::warn!(%error, "retention sweep failed; retrying at the next")
+                }
+            }
+        };
+        // The entries of one sweep share an identifier (LOG-003).
+        let id = logging::correlation_id();
+        one_sweep
+            .instrument(tracing::info_span!("retention_sweep", correlation_id = %id))
+            .await;
         tokio::select! {
             () = shutdown.cancelled() => return,
             () = tokio::time::sleep(interval) => {}

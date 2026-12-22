@@ -1,17 +1,17 @@
 //! Ecnanib: one application that serves the interface, runs the agents and
 //! schedules their decision cycles (ARC-001).
 
-use std::{collections::HashMap, io::IsTerminal, path::Path, process::ExitCode, sync::Arc};
+use std::{collections::HashMap, path::Path, process::ExitCode, sync::Arc};
 
 use anyhow::{Context, bail};
 use chrono::Utc;
 use sea_orm::DatabaseConnection;
 use tokio::net::TcpListener;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use tracing_subscriber::fmt::time::ChronoUtc;
+use tracing::Instrument;
 
 use crate::{
-    config::{HttpSettings, LoggingSettings, Settings},
+    config::{HttpSettings, Settings},
     exchange::{Exchange, MarketType, binance::Binance},
     provider::{Provider, ProviderId},
 };
@@ -20,6 +20,7 @@ mod agents;
 mod config;
 mod db;
 mod exchange;
+mod logging;
 mod provider;
 mod scheduler;
 #[cfg(test)]
@@ -38,14 +39,19 @@ pub struct AppState {
 }
 
 fn main() -> ExitCode {
-    let (path, settings) = match configuration() {
-        Ok(configuration) => configuration,
+    // Until logging is set up, a failure can only be printed.
+    let started = configuration().and_then(|(path, settings)| {
+        let logging = logging::init(&settings.logging, settings.secrets())?;
+        Ok((path, settings, logging))
+    });
+    // Held to the end: dropping it writes out what the file output still holds.
+    let (path, settings, _logging) = match started {
+        Ok(started) => started,
         Err(error) => {
             eprintln!("ecnanib: {error:#}");
             return ExitCode::FAILURE;
         }
     };
-    init_logging(&settings.logging);
     tracing::info!(config = %path, "configuration loaded");
 
     match runtime().and_then(|runtime| runtime.block_on(run(settings))) {
@@ -74,14 +80,6 @@ fn config_path(mut arguments: impl Iterator<Item = String>) -> anyhow::Result<St
         bail!("there is exactly one configuration file; usage: ecnanib [CONFIG_FILE]");
     }
     Ok(path.unwrap_or_else(|| DEFAULT_CONFIG_PATH.to_owned()))
-}
-
-fn init_logging(settings: &LoggingSettings) {
-    tracing_subscriber::fmt()
-        .with_max_level(settings.level)
-        .with_timer(ChronoUtc::rfc_3339())
-        .with_ansi(std::io::stdout().is_terminal())
-        .init();
 }
 
 fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
@@ -213,16 +211,21 @@ async fn check_external_systems(state: AppState) {
     for provider in state.providers.values() {
         let id = provider.id();
         let key = &state.settings.providers.get(id).catalog_api_key;
-        if key.is_empty() {
-            tracing::info!(provider = %id, "no catalog key configured; not checked");
-            continue;
-        }
-        match provider.list_models(key).await {
-            Ok(models) => {
-                tracing::info!(provider = %id, models = models.len(), "provider reachable")
+        let check = async {
+            if key.is_empty() {
+                tracing::info!("no catalog key configured; not checked");
+                return;
             }
-            Err(error) => tracing::warn!(provider = %id, %error, "provider not reachable"),
-        }
+            match provider.list_models(key).await {
+                Ok(models) => tracing::info!(models = models.len(), "provider reachable"),
+                Err(error) => tracing::warn!(%error, "provider not reachable"),
+            }
+        };
+        // Whatever is logged during the call, by the adapter or by a
+        // library, carries the provider (LOG-003).
+        check
+            .instrument(tracing::info_span!("provider_check", provider = %id))
+            .await;
     }
 }
 
