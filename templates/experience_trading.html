@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+
+{% block title %}{% if let Some(agent) = head.agent %}Trading experience of {{ agent.1 }}{% else %}Trading experience{% endif %} · Ecnanib{% endblock %}
+
+{% block content %}
+    <div class="sheet wide">
+{% include "experience_head.html" %}
+{% if let Some(agent) = head.agent %}
+      <p>What the trades of this agent came to, for each model that held a role when they were opened. A trade is counted once it has closed, for the Strategist that proposed it, the Risk Reviewer that approved it and the two analysts whose stances it was entered on. <a href="/experience/trading">The trades of all your agents</a></p>
+{% else %}
+      <p>What the trades of your agents came to, for each model that held a role when they were opened. A trade is counted once it has closed, for the Strategist that proposed it, the Risk Reviewer that approved it and the two analysts whose stances it was entered on. The page of an agent leads to a report of that agent alone.</p>
+{% endif %}
+{% include "experience_filters.html" %}
+{% if tables.is_empty() %}
+{% if head.narrowed %}
+      <p>No trade has closed in {{ head.mode }} mode for this choice. <a href="{{ head.address }}?mode={{ head.mode.slug() }}">Show everything</a></p>
+{% else %}
+      <p>No trade has closed in {{ head.mode }} mode yet. A trade is counted here once its position is closed.</p>
+{% endif %}
+{% endif %}
+{% for table in tables %}
+
+      <section aria-labelledby="{{ table.role.slug() }}">
+        <h2 id="{{ table.role.slug() }}">{{ table.role }}</h2>
+        <p class="hint">{{ table.role.responsibility() }}</p>
+        <div class="scroll" role="region" aria-label="{{ table.role }}" tabindex="0">
+          <table class="experience">
+            <thead>
+              <tr>
+                <th scope="col">Model</th>
+                <th scope="col" class="number">Trades</th>
+{% for column in table.columns %}
+                <th scope="col" class="number">{{ column }}</th>
+{% endfor %}
+              </tr>
+            </thead>
+            <tbody>
+{% for row in table.rows %}
+              <tr>
+                <th scope="row">{{ row.model }} <small>{{ row.provider }}</small></th>
+                <td class="number">{{ row.counted }}</td>
+{% for cell in row.cells %}
+                {% include "experience_cell.html" %}
+{% endfor %}
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+{% endfor %}
+
+      <section aria-labelledby="measured">
+        <h2 id="measured">How this is measured</h2>
+        <p>A trade is attributed when its position opens: to the models that held the four roles in the decision cycle that opened it. Every closed trade counts, whatever closed it. A trade counts by the time that it closed at.</p>
+        <dl>
+          <dt>Trades</dt>
+          <dd>The closed trades that the model held the role for when they were opened.</dd>
+          <dt>Won</dt>
+          <dd>The trades whose net result is above 0, of all of them.</dd>
+          <dt>Net result</dt>
+          <dd>The results of the trades, after their fees and their funding.</dd>
+          <dt>Average win, average loss</dt>
+          <dd>The net result of a trade that won, and of one that lost.</dd>
+          <dt>Profit factor</dt>
+          <dd>What the winning trades made for each unit that the losing ones lost. Above 1, the trades made more than they lost. There is none while no trade has lost.</dd>
+          <dt>Maximum drawdown</dt>
+          <dd>The furthest that the net result fell from its highest point, as the trades closed. It starts at 0.</dd>
+          <dt>Average holding time</dt>
+          <dd>How long a position was held, from its opening to its close.</dd>
+          <dt>After AI cost</dt>
+          <dd>The net result less what the calls to the model cost in the role: its calls in the decision cycles of this choice, whether a trade followed or not, and its post-trade reviews. In US dollars, where every trade is. The cost is an estimate, from the tokens that the provider reported and the prices in the model catalog at the time.</dd>
+        </dl>
+        <p class="hint">A result is an amount of the quote asset of its pair, and amounts of different assets are never added up. These assets count as US dollars, one for one: {{ dollars }}. AI cost is taken off where every trade counted is in one of them. Where a trade is in another asset, the results add up to no amount of US dollars: the AI cost is then shown and not taken off, and a report of one pair takes it off. Under a rate or an average is the sample that it is taken from. One from fewer than {{ min_sample }} is marked as not yet reliable. What is said of AI cost covers the calls that are still kept: {{ calls_days }} days.</p>
+      </section>
+    </div>
+{% endblock %}

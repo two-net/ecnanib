@@ -178,7 +178,7 @@ impl InstanceLock {
 #[cfg(test)]
 mod tests {
     use chrono::{TimeZone, Utc};
-    use sea_orm::{ActiveModelTrait, Set};
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, Set};
     use sea_orm_migration::{
         MigrationName, MigrationTrait, SchemaManager, schema::big_pk_auto, sea_orm::DbErr,
         sea_query::Table,
@@ -384,8 +384,11 @@ mod tests {
             indexed[0].ends_with("WHERE ((outcome IS NULL) AND (stance IS NOT NULL))"),
             "{indexed:?}"
         );
-        let last = applied(&db).await.pop().unwrap();
-        assert_eq!(last, "m20261223_000009_experience");
+        // It is taken back with the migrations that came after it.
+        let all = applied(&db).await;
+        let last = "m20261223_000009_experience".to_owned();
+        let place = all.iter().position(|name| *name == last).unwrap();
+        let from_it_on = u32::try_from(all.len() - place).unwrap();
 
         // An agent whose roles are not told their record.
         let at = Utc.with_ymd_and_hms(2026, 12, 23, 9, 0, 0).unwrap();
@@ -395,10 +398,12 @@ mod tests {
         agent.update(&db).await.unwrap();
         assert_eq!(testing::lines(&db, told).await, ["false"]);
 
-        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        migration::Migrator::down(&db, Some(from_it_on))
+            .await
+            .unwrap();
         assert!(testing::lines(&db, columns).await.is_empty());
         assert!(testing::lines(&db, index).await.is_empty());
-        assert!(!applied(&db).await.contains(&last));
+        assert_eq!(applied(&db).await, all[..place]);
         // The stances that were recorded are as they were.
         let stances = "SELECT stance FROM experience_scores";
         assert_eq!(testing::lines(&db, stances).await, ["bullish"]);
@@ -406,7 +411,7 @@ mod tests {
         migrate(&db).await.unwrap();
         assert_eq!(testing::lines(&db, columns).await, added);
         assert_eq!(testing::lines(&db, index).await.len(), 1);
-        assert_eq!(applied(&db).await.pop(), Some(last));
+        assert_eq!(applied(&db).await, all);
         // What an agent had before the migration: its roles are told.
         assert_eq!(testing::lines(&db, told).await, ["true"]);
         // The application gives every value: the column has no default.
@@ -414,6 +419,93 @@ mod tests {
                        FROM information_schema.columns \
                        WHERE table_schema = current_schema() \
                          AND column_name = 'experience_in_prompts'";
+        assert_eq!(testing::lines(&db, default).await, ["none"]);
+    }
+
+    /// The migration of issue #16 is taken back whole, and applied again.
+    /// An agent that was there before it is told its trades and lessons
+    /// (TXP-005), a trade that was there has no asset recorded (TXP-002),
+    /// and a trade has one lesson (TXP-004).
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_trading_experience_migration_is_reverted_and_applied_again() {
+        let _turn = testing::TURN.lock().await;
+        let db = testing::migrated_schema(testing::SCHEMA).await;
+        let columns = "SELECT format('%s.%s', table_name, column_name) \
+                       FROM information_schema.columns \
+                       WHERE table_schema = current_schema() \
+                         AND column_name IN ('lessons_in_prompts', 'quote_asset') \
+                       ORDER BY 1";
+        let added = ["agents.lessons_in_prompts", "trades.quote_asset"];
+        let index = |name: &str| {
+            format!(
+                "SELECT indexdef FROM pg_indexes \
+                 WHERE schemaname = current_schema() AND indexname = '{name}'"
+            )
+        };
+        let (closed, one_lesson) = (index("idx_trades_closed_at"), index("idx_lessons_trade_id"));
+        let told = "SELECT lessons_in_prompts::text FROM agents";
+        let asset = "SELECT coalesce(quote_asset, 'none') FROM trades";
+        assert_eq!(testing::lines(&db, columns).await, added);
+        // The reviewer finds what closed lately by an index of what closed.
+        let indexed = testing::lines(&db, &closed).await;
+        assert_eq!(indexed.len(), 1, "{indexed:?}");
+        assert!(
+            indexed[0].ends_with("WHERE (closed_at IS NOT NULL)"),
+            "{indexed:?}"
+        );
+        let unique = testing::lines(&db, &one_lesson).await;
+        assert_eq!(unique.len(), 1, "{unique:?}");
+        assert!(unique[0].starts_with("CREATE UNIQUE INDEX"), "{unique:?}");
+        let last = applied(&db).await.pop().unwrap();
+        assert_eq!(last, "m20261223_000010_trading_experience");
+
+        // An agent whose prompts tell no trades, and a trade with its asset
+        // and its lesson.
+        let at = Utc.with_ymd_and_hms(2026, 12, 23, 9, 0, 0).unwrap();
+        let seed = testing::seed(&db, "ada", at).await;
+        let mut agent: agent::ActiveModel = seed.agent.into();
+        agent.lessons_in_prompts = Set(false);
+        agent.update(&db).await.unwrap();
+        assert_eq!(testing::lines(&db, told).await, ["false"]);
+        assert_eq!(testing::lines(&db, asset).await, ["USDT"]);
+        // A second lesson of the trade is refused.
+        let second = "INSERT INTO lessons \
+                          (user_id, agent_id, trade_id, provider_model_id, text, created_at) \
+                      SELECT user_id, agent_id, trade_id, provider_model_id, 'Another.', created_at \
+                      FROM lessons";
+        let refused = db.execute_unprepared(second).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("idx_lessons_trade_id"),
+            "{refused}"
+        );
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(testing::lines(&db, columns).await.is_empty());
+        assert!(testing::lines(&db, &closed).await.is_empty());
+        let plain = testing::lines(&db, &one_lesson).await;
+        assert!(plain[0].starts_with("CREATE INDEX"), "{plain:?}");
+        assert!(!applied(&db).await.contains(&last));
+        // The lesson that was kept is as it was.
+        let lessons = "SELECT text FROM lessons";
+        assert_eq!(
+            testing::lines(&db, lessons).await,
+            ["The stop was too tight for this volatility."]
+        );
+
+        migrate(&db).await.unwrap();
+        assert_eq!(testing::lines(&db, columns).await, added);
+        assert_eq!(testing::lines(&db, &closed).await.len(), 1);
+        assert_eq!(applied(&db).await.pop(), Some(last));
+        // What an agent had before the migration: its prompts tell the
+        // trades. What a trade had: no asset that was recorded.
+        assert_eq!(testing::lines(&db, told).await, ["true"]);
+        assert_eq!(testing::lines(&db, asset).await, ["none"]);
+        // The application gives every value: the column has no default.
+        let default = "SELECT coalesce(column_default, 'none') \
+                       FROM information_schema.columns \
+                       WHERE table_schema = current_schema() \
+                         AND column_name = 'lessons_in_prompts'";
         assert_eq!(testing::lines(&db, default).await, ["none"]);
     }
 

@@ -564,6 +564,9 @@ async fn agent_view(
         None => None,
     };
     let trades = orders::closed_trades(db, agent.id, LAST_TRADES).await?;
+    // TXP-004: what was learned from each.
+    let reviewed = trades.iter().map(|trade| trade.id);
+    let mut lessons = crate::experience::lessons::of_trades(db, reviewed).await?;
     let view = AgentPage {
         account: Some(&current.user.email),
         notice,
@@ -591,7 +594,10 @@ async fn agent_view(
         holds_position,
         position,
         resting: open.iter().map(OrderRow::of).collect(),
-        trades: trades.iter().map(TradeRow::of).collect(),
+        trades: trades
+            .iter()
+            .map(|trade| TradeRow::of(trade, lessons.remove(&trade.id)))
+            .collect(),
         mode_changeable: !archived && changeable.market,
         can_archive: !archived && agent.state.is_at_rest() && !holds_position,
         decisions: decided.iter().map(Line::of).collect(),
@@ -659,6 +665,16 @@ fn shown_settings(agent: &agent::Model) -> Vec<(&'static str, String)> {
         (
             "Record in prompts",
             if agent.experience_in_prompts {
+                "On"
+            } else {
+                "Off"
+            }
+            .to_owned(),
+        ),
+        // TXP-005.
+        (
+            "Trades and lessons in prompts",
+            if agent.lessons_in_prompts {
                 "On"
             } else {
                 "Off"
@@ -1707,6 +1723,7 @@ mod tests {
             ("same_provider", &form.same_provider),
             ("automatic_roles", &form.automatic_roles),
             ("experience_in_prompts", &form.experience_in_prompts),
+            ("lessons_in_prompts", &form.lessons_in_prompts),
         ];
         let ticked = boxes
             .into_iter()
@@ -2537,6 +2554,23 @@ mod tests {
         assert!(desk.fakes.exchange.asked_with().is_empty());
         assert!(desk.fakes.exchange.calls().is_empty());
 
+        // TXP-004: the trade has no lesson yet. Once the Strategist model
+        // has reviewed it, the page shows the lesson with the trade, as
+        // text.
+        assert!(!page.contains(r#"<tr class="lesson">"#), "{page}");
+        let strategist = desk.role(crate::provider::Role::Strategist);
+        strategist.say(r#"{"lesson": "The <stop> was too tight."}"#);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let swept = crate::experience::lessons::sweep(state, Utc::now(), &stop).await;
+        assert_eq!(swept.unwrap().learned, 1);
+        let (_, _, page) = get(state, &path, Some(&ada)).await;
+        assert!(
+            page.contains(
+                r#"<td colspan="10"><strong>Lesson</strong> The &#60;stop&#62; was too tight.</td>"#
+            ),
+            "{page}"
+        );
+
         // Once more: there is nothing left to close.
         let (status, _, _) = post(state, &closes, Some(&ada), &[]).await;
         assert_eq!(status, StatusCode::CONFLICT);
@@ -2579,6 +2613,7 @@ mod tests {
     const SAME_PROVIDER: &str = r#"<input type="checkbox" name="same_provider" value="yes""#;
     const AUTOMATIC_ROLES: &str = r#"<input type="checkbox" name="automatic_roles" value="yes""#;
     const RECORD: &str = r#"<input type="checkbox" name="experience_in_prompts" value="yes""#;
+    const LESSONS: &str = r#"<input type="checkbox" name="lessons_in_prompts" value="yes""#;
 
     /// Whether the page holds the box that `input` begins, and has it
     /// ticked. None if the page holds no such box, or more than one.
@@ -2699,12 +2734,17 @@ mod tests {
         let id = created(&state, &ada, &chosen).await;
         assert!(stored(db, id).await.automatic_roles);
         assert!(stored(db, id).await.experience_in_prompts);
+        assert!(stored(db, id).await.lessons_in_prompts);
 
         // The page of the agent warns of it, and says what is switched on.
         let path = format!("/agents/{id}");
         let (_, _, page) = get(&state, &path, Some(&ada)).await;
         assert!(
             page.contains("<dt>Record in prompts</dt>\n          <dd>On</dd>"),
+            "{page}"
+        );
+        assert!(
+            page.contains("<dt>Trades and lessons in prompts</dt>\n          <dd>On</dd>"),
             "{page}"
         );
         let report =
@@ -2745,6 +2785,7 @@ mod tests {
         assert_eq!(ticked(&page, SAME_PROVIDER), Some(false), "{page}");
         assert_eq!(ticked(&page, AUTOMATIC_ROLES), Some(false), "{page}");
         assert_eq!(ticked(&page, RECORD), Some(true), "{page}");
+        assert_eq!(ticked(&page, LESSONS), Some(true), "{page}");
         assert_eq!(count(&page, &selected(claude)), 1, "{page}");
         assert!(!page.contains("No valid key"), "{page}");
         assert!(!page.contains("You hold no valid key"), "{page}");
@@ -2768,6 +2809,36 @@ mod tests {
         let (_, _, page) = get(&state, &format!("{path}/prompts"), Some(&ada)).await;
         assert!(
             page.contains("The roles of this agent are not told how the stances of their models"),
+            "{page}"
+        );
+        // The trades and the lessons are told still: that is another box.
+        assert!(stored(db, id).await.lessons_in_prompts);
+        assert!(
+            page.contains("are also told the latest closed trades of this agent"),
+            "{page}"
+        );
+
+        // TXP-005: sent without its box, the Strategist and the Risk
+        // Reviewer are no longer told the trades and the lessons.
+        let unlearned = Submitted {
+            lessons_in_prompts: String::new(),
+            ..proposed.clone()
+        };
+        let (status, _, _) = post(&state, &path, Some(&ada), &fields(&unlearned)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(!stored(db, id).await.lessons_in_prompts);
+        assert!(stored(db, id).await.experience_in_prompts);
+        let (_, _, page) = get(&state, &path, Some(&ada)).await;
+        assert!(
+            page.contains("<dt>Trades and lessons in prompts</dt>\n          <dd>Off</dd>"),
+            "{page}"
+        );
+        let (_, _, page) = get(&state, &format!("{path}/edit"), Some(&ada)).await;
+        assert_eq!(ticked(&page, LESSONS), Some(false), "{page}");
+        assert_eq!(ticked(&page, RECORD), Some(true), "{page}");
+        let (_, _, page) = get(&state, &format!("{path}/prompts"), Some(&ada)).await;
+        assert!(
+            page.contains("are not told the trades of this agent or their lessons"),
             "{page}"
         );
     }

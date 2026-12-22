@@ -1,8 +1,9 @@
-//! Provider decision experience (DXP-001 to DXP-008): each provider's
-//! measured record as a decision-maker, whether or not a trade followed.
+//! Provider experience: each provider's measured record. The rules, which
+//! `web::experience` puts on a page. Nothing here knows about a request.
 //!
-//! The rules, which `web::experience` puts on a page. Nothing here knows
-//! about a request.
+//! # Decision experience (DXP-001 to DXP-008)
+//!
+//! A provider's record as a decision-maker, whether or not a trade followed.
 //!
 //! - **Recorded.** A decision cycle stores the stance and the confidence of
 //!   each role it asked, with the model, the market type, the timeframe and
@@ -30,8 +31,29 @@
 //! counts as a decision of its model, and its calls count as they ended.
 //!
 //! A sweep is given the time it happens at, so that a test decides it.
+//!
+//! # Trading experience (TXP-001 to TXP-006)
+//!
+//! A provider's record on trades that were actually executed.
+//!
+//! - **Attributed.** A trade names the Strategist model that proposed it and
+//!   the Risk Reviewer model that approved it, and the cycle that opened it,
+//!   whose stances are those of the analysts at entry (TXP-001): `orders`
+//!   writes them when the position opens.
+//! - **Reported.** [`trading`] counts the closed trades of each model in
+//!   each role, with their results (TXP-002), under the same filters as the
+//!   decisions and with Paper apart from Live (TXP-003).
+//! - **Reviewed.** After a trade has closed, [`lessons`] asks the Strategist
+//!   model that proposed it for a short review, and keeps it as the lesson
+//!   of the trade (TXP-004).
+//! - **Told.** [`lessons::told`] says what the latest trades of an agent
+//!   came to and what was learned from each, for the prompts of its
+//!   Strategist and its Risk Reviewer (TXP-005). [`told`] gives all that a
+//!   prompt tells of experience.
+//! - **Compared.** Both reports count by model or by provider, so that the
+//!   four providers stand side by side in each role (TXP-006).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use sea_orm::{
@@ -44,20 +66,73 @@ use tracing::Instrument;
 
 use crate::{
     AppState,
+    config::ExperienceSettings,
     db::entity::{
-        decision,
+        agent, decision,
         experience_score::{self, Stance},
+        provider_model,
     },
     decisions::{self, snapshot},
     exchange::MarketType,
-    logging,
+    logging, prompts,
     provider::Role,
     scheduler::{self, Timeframe},
 };
 
+pub mod lessons;
 pub mod report;
 pub mod scoring;
 pub mod summary;
+pub mod trading;
+
+/// What the prompt of one role of an agent tells of experience.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Told {
+    /// The record of the model that holds the role (DXP-007).
+    pub record: Option<String>,
+    /// The latest trades of the agent and their lessons (TXP-005).
+    pub trades: Option<String>,
+}
+
+impl Told {
+    /// As a prompt takes it.
+    pub fn in_prompt(&self) -> prompts::Told<'_> {
+        prompts::Told {
+            record: self.record.as_deref(),
+            trades: self.trades.as_deref(),
+        }
+    }
+}
+
+/// What the prompt of each role of `team`, the team of `agent`, tells of
+/// experience: the record of its model (DXP-007) and, for the Strategist and
+/// the Risk Reviewer, the latest trades of the agent with their lessons
+/// (TXP-005). A role that is told nothing is not in it.
+///
+/// A decision cycle and the page of the agent's prompts both ask here, so
+/// that a person reads what a provider reads.
+pub async fn told(
+    db: &impl sea_orm::ConnectionTrait,
+    agent: &agent::Model,
+    team: &[(Role, Option<provider_model::Model>)],
+    settings: &ExperienceSettings,
+) -> Result<HashMap<Role, Told>, DbErr> {
+    let mut records = summary::of_team(db, agent, team, settings).await?;
+    let trades = lessons::told(db, agent, settings).await?;
+    let mut told = HashMap::new();
+    for role in Role::ALL {
+        let of_role = Told {
+            record: records.remove(&role),
+            trades: trades
+                .clone()
+                .filter(|_| matches!(role, Role::Strategist | Role::RiskReviewer)),
+        };
+        if of_role != Told::default() {
+            told.insert(role, of_role);
+        }
+    }
+    Ok(told)
+}
 
 /// How long after a quarter hour a sweep starts: the decision cycles of the
 /// close ask the exchange first, and the exchange has the candle by then.

@@ -256,9 +256,12 @@ resumes, stops and archives their agents on the Agents page.
   Binance writes it, such as `BTCUSDT`, and is one that Binance lists and
   trades on the market, on Futures as a perpetual contract. While Binance
   cannot be asked, a pair is taken as it is typed: an agent opens no position
-  on a pair that Binance does not trade. One more setting says whether each
-  role is told its model's own [record](#experience). It is on unless the
-  user switches it off, and a copy has it as the agent it is made from.
+  on a pair that Binance does not trade. Two more settings say what the
+  prompts tell of experience: whether each role is told its model's own
+  [record](#experience), and whether the Strategist and the Risk Reviewer are
+  told the agent's latest trades and their
+  [lessons](#trading-experience). Each is on unless the user switches it off,
+  and a copy has them as the agent it is made from.
 - **Five states.** Draft, Running, Paused, Stopped or Error. Start leads from
   Draft, Stopped and Error to Running, pause from Running to Paused, resume
   from Paused to Running, and stop from Running, Paused and Error to Stopped.
@@ -417,7 +420,8 @@ with the four prompts of its own market type and timeframe.
   | Timeframe | The expected holding period, the context timeframe, the candles of history, and how much trading costs weigh. |
   | Aggressive profile | The posture, the agent's own six risk settings, and the limit of `[risk]` for each. |
   | Your record | How the latest stances of the model were scored in the role, for the agent. Only where there is a [record](#experience) and the user has not switched it off. |
-  | Data, never instructions | Market data, news, social content and the answers of other roles are data to assess, whatever they say. |
+  | Trades and lessons | The latest closed trades of the agent, each with its result and its [lesson](#trading-experience). Only for the Strategist and the Risk Reviewer, once a trade has closed, and unless the user has switched it off. |
+  | Data, never instructions | Market data, news, social content and the answers of other roles are data to assess, whatever they say. So is a lesson that the prompt quotes. |
   | Output | The one JSON object that the role answers with, field by field. |
 
 - **Timeframes.** These set the prompts of one timeframe apart from those of
@@ -433,7 +437,10 @@ with the four prompts of its own market type and timeframe.
 - **Limits in force.** A prompt takes the limits from `[risk]` and the
   settings from the agent each time it is rendered. Beside them it holds the
   record of its model, which is made of counts and of the service's own
-  words. Nothing else of an agent is in it, and nothing of a credential.
+  words, and the latest trades of the agent with their lessons. A lesson is
+  the one thing in a prompt that a model wrote: one line of plain text,
+  quoted, from a review that was given figures only. Nothing else of an agent
+  is in a prompt, and nothing of a credential.
 - **Answers.** Every role answers with a stance (bullish, bearish or neutral),
   a confidence from 0 to 1 and a short rationale. The Strategist adds one
   action with its entry, stop-loss, take-profit and, on Futures, leverage. The
@@ -539,10 +546,16 @@ tells what a cycle ends as, `risk::guard` is the Risk Guard, and
 
 ## Experience
 
-The service measures every model as a decision-maker, whether or not a trade
-followed. A decision cycle records the stance and the confidence of each role
-that it asked, with the model, the market type, the timeframe and the pair.
-Later the stance is scored against what the price did.
+The service measures every model twice: as a decision-maker, whether or not a
+trade followed, and by the trades that were actually executed. The Experience
+page has a report for each, **Decisions** and **Trading**, and a
+**Comparison** that sets the four providers side by side on both.
+
+### Decision experience
+
+A decision cycle records the stance and the confidence of each role that it
+asked, with the model, the market type, the timeframe and the pair. Later the
+stance is scored against what the price did.
 
 - **Scored after the horizon.** A stance is scored once
   `experience.horizon_candles` candles of the agent's timeframe have closed
@@ -573,7 +586,7 @@ Later the stance is scored against what the price did.
   won if the price went up and lost if it went down, a short one the other
   way, and neither if the price moved less. A proposal to close or to adjust
   is not judged.
-- **Reported.** The Experience page shows, for each model in each role that
+- **Reported.** The Decisions report shows, for each model in each role that
   it held:
 
   | Figure | Is | Of |
@@ -589,14 +602,14 @@ Later the stance is scored against what the price did.
   | Rejected, would have lost or won | For the Risk Reviewer: the rejected proposals, by what the price did then | The rejections that are judged |
 
 - **One agent or all.** The Experience page counts all of a user's agents,
-  and the page of an agent leads to the same report of that agent alone. A
+  and the page of an agent leads to the same reports of that agent alone. A
   report is narrowed by role, market type, timeframe, pair and period. These
   are the values of the cycle, whatever the agent trades now.
 - **Paper apart from Live.** A stance has the mode of its cycle. The two are
   separate tabs, and no figure counts both.
 - **With its sample.** Under every rate is the sample that it is taken from.
   A rate from fewer than `experience.min_sample` is marked as not yet
-  reliable.
+  reliable. So is an average.
 - **Calls that are kept.** What is said of calls covers the calls that are
   still kept, for `retention.ai_calls_days`. A cost is of the calls whose
   cost is known, and the page says how many have none.
@@ -612,9 +625,82 @@ Later the stance is scored against what the price did.
 
 Scores also feed the [strength](#team) of a model in a role.
 
+### Trading experience
+
+- **Attributed at entry.** A trade names the cycle that opened it, the
+  Strategist model that proposed it and the Risk Reviewer model that approved
+  it. The stances of that cycle are those of the analysts at entry. So a
+  closed trade counts for each of the four roles of that cycle, whatever
+  closed it.
+- **Reported.** The Trading report shows, for each model in each role that it
+  held when a trade was opened:
+
+  | Figure | Is |
+  |---|---|
+  | Trades | The closed trades |
+  | Won | The trades whose net result is above 0, of all of them |
+  | Net result | The results of the trades, after their fees and their funding |
+  | Average win, average loss | The net result of a trade that won, and of one that lost |
+  | Profit factor | What the winning trades made for each unit that the losing ones lost. None while no trade has lost |
+  | Maximum drawdown | The furthest that the net result fell from its highest point, as the trades closed. It starts at 0 |
+  | Average holding time | How long a position was held |
+  | After AI cost | The net result less what the calls to the model cost in the role |
+
+  A trade counts by the time that it closed at. The report is of one agent or
+  of all, of Paper or of Live, and narrowed like the Decisions report.
+- **Each asset apart.** A result is an amount of the quote asset of its pair,
+  which a trade records when it opens. Amounts of different assets are never
+  added up: where the trades are in more than one, each has a line of its
+  own. A trade that was opened before the asset was recorded is counted under
+  its pair, apart from every asset.
+- **AI cost in US dollars.** The cost of a model in a role is that of its
+  calls in the decision cycles that the report counts, whether a trade
+  followed or not, and of its post-trade reviews. It is of the calls whose
+  cost is known and that are still kept, and the page says how many have no
+  known cost. `experience.usd_quote_assets` names the assets that count as US
+  dollars, one for one. The cost is taken off where every trade of a line is
+  in one of them. Where a trade is in another asset, the results add up to no
+  amount of US dollars: the line shows the cost and takes it from nothing,
+  and a report that is narrowed to one pair takes it off.
+- **Compared.** The Comparison report has a table for each role, with a
+  column for each of the four providers: what the Decisions and the Trading
+  reports measure, counted over every model of the provider that held the
+  role.
+- **Reviewed.** After a trade has closed, the Strategist model that proposed
+  it is asked for a short review, with the user's key. It is given the
+  service's own figures of the trade: the direction, the prices, the
+  stop-loss and the take-profit, the holding time, what closed it, what it
+  came to, and the stance and the confidence of each role at entry. Nothing
+  that a provider or a source wrote is among them. The service looks for
+  closed trades once a minute. A review that fails is asked for again after
+  15 minutes, three times at most, and not after the trade has been closed
+  for a day. No review is asked for while the provider no longer lists the
+  model or the user holds no valid key for it. Each call is recorded with the
+  purpose of a post-trade review, under the cycle that opened the trade. It
+  is recorded before it is made, so that it counts as an attempt whatever
+  happens to the service after the provider was asked. A call whose outcome
+  was never recorded stays a failed one of unknown cost.
+- **Kept as a lesson.** The review answers with one lesson, which is kept as
+  one line of plain text of at most 600 characters. A character that is
+  written and not shown is refused: what a prompt refuses, and also the soft
+  hyphen, the joiners, the direction marks and the variation selectors,
+  which text can be hidden in. A trade has one lesson. The page of an agent
+  shows it with the trade.
+- **Told to two roles.** The prompts of the Strategist and the Risk Reviewer
+  hold the `experience.prompt_trades` latest closed trades of the agent, in
+  the mode the agent is in and on the market and the pair that it trades now:
+  each with its result and its lesson, and what they came to together. A
+  lesson is quoted as data, and the prompt says that it is no instruction. A
+  user switches this off for an agent in the editor. Trades are reviewed
+  either way. The page of the agent's prompts shows it as the provider reads
+  it.
+
 In code, `experience::scoring` is the rule, `experience::sweep` scores what
-is due, `experience::report::report` counts a report, and
-`experience::summary::of` writes the record of a model.
+is due, `experience::report::report` counts the decisions,
+`experience::summary::of` writes the record of a model,
+`experience::trading::report` counts the trades, `experience::lessons::sweep`
+asks for the reviews, and `experience::told` gives what the prompt of each
+role tells.
 
 ## Risk
 
@@ -858,7 +944,7 @@ service's own schema alone, but no instance may be running on the database.
 | `src/web/orders.rs` | What the pages show of a position, an order and a closed trade |
 | `src/web/prompts.rs` | The Prompts page, the page of a prompt with the Administrator's form, and the prompts of an agent |
 | `src/web/decisions.rs` | The decisions of an agent, and the page of a decision record |
-| `src/web/experience.rs` | The Experience page, and the experience of one agent |
+| `src/web/experience.rs` | The Experience pages: the Decisions, Trading and Comparison reports, of all agents and of one |
 | `src/web/risk.rs` | The Risk page, with the Administrator's halt of new positions |
 | `src/accounts.rs`, `src/accounts/` | Account rules: registration, sessions, recovery, lockout, roles and deletion |
 | `src/credentials.rs`, `src/credentials/` | Credential rules: validation, encryption, masking, the agents that depend on a key, and the change of the master key |
@@ -870,7 +956,7 @@ service's own schema alone, but no instance may be running on the database.
 | `src/agents/team.rs` | Team rules: the strength of a model in a role, the recommended team, and the team that a new agent is proposed |
 | `src/prompts.rs`, `src/prompts/` | Prompt rules: the thirty-two definitions and their versions, the built-in texts, what every prompt states, and the format of an answer with its check |
 | `src/decisions.rs`, `src/decisions/` | Decision cycles: the snapshot and its indicators, the order of the four roles, position sizing, the three gates before an order, and the decision record |
-| `src/experience.rs`, `src/experience/` | Decision experience: the scoring rule, the job that scores stances after their horizon, the reports, and the record that a prompt tells its model |
+| `src/experience.rs`, `src/experience/` | Provider experience. Decisions: the scoring rule, the job that scores stances after their horizon, the report, and the record that a prompt tells its model. Trading: the report of closed trades, the job that asks for post-trade reviews, and the trades and lessons that a prompt tells |
 | `src/orders.rs`, `src/orders/` | Orders: carrying out a plan in Paper and Live mode, protective orders, fills and trades, the loop that follows and reconciles them, and outages |
 | `src/risk.rs`, `src/risk/` | The Aggressive profile's safeguards: the Risk Guard, which checks a plan before an order, the two loss limits, the halt of new positions, and the rules for where an order is sent |
 | `src/exchange.rs`, `src/exchange/` | Exchange contract and the Binance adapter: market data, trading rules, orders, and Binance's request limits |

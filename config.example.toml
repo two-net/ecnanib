@@ -191,8 +191,10 @@ risk_reviewer = "claude"
 # score there. A reassignment is recommended only between models that have one.
 min_scored_decisions = 30
 
-# Decision experience: how the stance of each role in a decision cycle is
-# scored against the price move that followed, and how the record is told.
+# Provider experience. Decision experience: how the stance of each role in a
+# decision cycle is scored against the price move that followed, and how the
+# record is told. Trading experience: what a prompt tells of the latest
+# trades, and which results are set against AI cost.
 [experience]
 # How many candles of the agent's timeframe after a decision its stances are
 # scored: against the close of that candle. 1 to 100.
@@ -208,6 +210,16 @@ min_sample = 30
 # told of its own record in its prompt. A user switches the summary off for an
 # agent in its editor.
 summary_decisions = 50
+# How many of the latest closed trades of an agent the prompts of its
+# Strategist and its Risk Reviewer tell, each with its result and with the
+# lesson of its post-trade review. A user switches them off for an agent in
+# its editor. 1 to 20.
+prompt_trades = 5
+# The quote assets that count as US dollars, one for one. A trade's result is
+# in the quote asset of its pair, and AI cost is in US dollars: the result
+# after AI cost is reported only for trades in one of these assets. Results in
+# different assets are never added up.
+usd_quote_assets = ["USDT", "USDC", "FDUSD"]
 
 # The Aggressive profile. A new agent gets `default`. A user may set an
 # agent's value anywhere up to `max`, or down to `min`. The numbers are taken

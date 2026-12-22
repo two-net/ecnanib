@@ -1,0 +1,1 @@
+<td class="number">{{ cell.figure }}{% for other in cell.others %}<span class="also">{{ other }}</span>{% endfor %}{% if let Some(sample) = cell.sample %}<span class="measured">{{ sample }}</span>{% endif %}{% if let Some(note) = cell.note %}<span class="measured">{{ note }}</span>{% endif %}{% if cell.unreliable %}<span class="unreliable">Not yet reliable</span>{% endif %}</td>

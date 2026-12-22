@@ -187,6 +187,8 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
     tasks.spawn(db::retention::run(state.clone(), shutdown.clone()));
     // Scores the stances whose evaluation horizon has passed (DXP-002).
     tasks.spawn(experience::run(state.clone(), shutdown.clone()));
+    // Asks for the review of every trade that has closed (TXP-004).
+    tasks.spawn(experience::lessons::run(state.clone(), shutdown.clone()));
     tasks.spawn(catalog::run(state.clone(), shutdown.clone()));
     tokio::spawn(cancel_on_signal(shutdown.clone()));
     tracing::info!(%address, "listening");

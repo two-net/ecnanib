@@ -383,7 +383,8 @@ pub fn sellable(quantity: Decimal, listing: &Listing) -> Decimal {
 ///
 /// - The agent holds no position, and an entry of it is done with something
 ///   filled: its position is opened, with the levels that the entry carries
-///   and the models that proposed and approved it (TXP-001).
+///   and the models that proposed and approved it (TXP-001), and the asset
+///   that its amounts are in (TXP-002).
 /// - The exits of its position have sold all that can be sold of it: the
 ///   position is closed, with its exit price, its result before fees and
 ///   funding, its fees and what closed it.
@@ -465,6 +466,7 @@ async fn open(
         };
         let call = ai_call::Entity::find()
             .filter(ai_call::Column::DecisionId.eq(decision))
+            .filter(ai_call::Column::Purpose.eq(ai_call::Purpose::Decision))
             .filter(ai_call::Column::Role.eq(role))
             .filter(ai_call::Column::Outcome.eq(ai_call::Outcome::Succeeded))
             .order_by_desc(ai_call::Column::Id)
@@ -478,6 +480,9 @@ async fn open(
         mode: Set(entry.mode),
         market_type: Set(entry.market_type),
         pair: Set(entry.pair.clone()),
+        // What its result, its fees and its funding are amounts of
+        // (TXP-002).
+        quote_asset: Set(Some(listing.quote_asset.clone())),
         direction: Set(direction),
         entry_decision_id: Set(entry.decision_id),
         strategist_model_id: Set(model_of(Role::Strategist).await?),
@@ -588,7 +593,12 @@ async fn close_when_sold(
         }
     };
     let (direction, pair) = (held.direction, held.pair.clone());
+    // A position that was opened before the asset was recorded.
+    let quote_asset = held.quote_asset.clone();
     let mut row: trade::ActiveModel = held.into();
+    if quote_asset.is_none() {
+        row.quote_asset = Set(Some(listing.quote_asset.clone()));
+    }
     row.exit_price = Set(Some(exit_price));
     row.result = Set(Some(result));
     row.fees = Set(fees);

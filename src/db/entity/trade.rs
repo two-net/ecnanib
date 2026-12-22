@@ -16,6 +16,10 @@ pub struct Model {
     pub mode: super::agent::Mode,
     pub market_type: MarketType,
     pub pair: String,
+    /// The asset that the pair is priced in, such as `USDT`: what the
+    /// result, the fees and the funding are amounts of. Null for a trade
+    /// that was opened before the service recorded it.
+    pub quote_asset: Option<String>,
     pub direction: Direction,
     /// The cycle that opened the position. It links the trade to the
     /// analysts' stances at entry.

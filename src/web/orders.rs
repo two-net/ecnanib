@@ -149,10 +149,13 @@ pub(super) struct TradeRow {
     pub(super) net: String,
     /// What closed it.
     pub(super) why: &'static str,
+    /// What the Strategist model drew from it when it reviewed the trade
+    /// (TXP-004). None while it has no lesson.
+    pub(super) lesson: Option<String>,
 }
 
 impl TradeRow {
-    pub(super) fn of(closed: &trade::Model) -> Self {
+    pub(super) fn of(closed: &trade::Model, lesson: Option<String>) -> Self {
         let amount = |amount: Option<Decimal>| amount.map_or_else(|| "Unknown".to_owned(), written);
         let net = closed
             .result
@@ -174,6 +177,7 @@ impl TradeRow {
             why: closed
                 .exit_reason
                 .map_or("Unknown", trade::ExitReason::name),
+            lesson,
         }
     }
 }
@@ -340,7 +344,8 @@ mod tests {
         closed.exit_reason = Some(ExitReason::StopLoss);
         closed.closed_at = Some(close());
         closed.entry_decision_id = Some(31);
-        let row = TradeRow::of(&closed);
+        let row = TradeRow::of(&closed, Some("The stop was too tight.".to_owned()));
+        assert_eq!(row.lesson.as_deref(), Some("The stop was too tight."));
         assert_eq!(row.closed, "2026-12-22 12:00 UTC");
         assert_eq!(row.decision, Some(31));
         assert_eq!(row.direction, "Short");
@@ -359,7 +364,8 @@ mod tests {
         closed.fees = Decimal::ZERO;
         closed.funding = Decimal::ZERO;
         closed.exit_reason = Some(ExitReason::External);
-        let row = TradeRow::of(&closed);
+        let row = TradeRow::of(&closed, None);
+        assert_eq!(row.lesson, None);
         assert_eq!((row.result.as_str(), row.net.as_str()), ("+12.5", "+12.5"));
         assert_eq!(row.funding, "None");
         assert_eq!(row.why, "Closed outside Ecnanib");

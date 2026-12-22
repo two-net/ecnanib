@@ -1,0 +1,19 @@
+      <nav class="tabs" aria-label="Mode">
+{% for tab in head.tabs %}
+        <a href="{{ tab.address }}"{% if tab.current %} aria-current="page"{% endif %}>{{ tab.mode }}</a>
+{% endfor %}
+      </nav>
+      <p class="badges"><span class="mode {{ head.mode.slug() }}">{{ head.mode }}</span> {% if head.mode == Mode::Paper %}What the agents decided and traded on paper. Live experience is kept and counted apart.{% else %}What the agents decided and traded with real funds. Paper experience is kept and counted apart.{% endif %}</p>
+      <form method="get" action="{{ head.address }}" class="filters">
+        <input type="hidden" name="mode" value="{{ head.mode.slug() }}">
+{% for select in head.selects %}
+        <label>{{ select.label }}
+          <select name="{{ select.name }}">
+{% for choice in select.options %}
+            <option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>
+{% endfor %}
+          </select>
+        </label>
+{% endfor %}
+        <button type="submit">Show</button>
+      </form>

@@ -468,8 +468,10 @@ pub struct TeamSettings {
     pub min_scored_decisions: NonZeroU32,
 }
 
-/// Decision experience (DXP-002, DXP-006, DXP-007): how a stance is scored
-/// against the price move that followed, and how the record is told.
+/// Provider experience. Decision experience (DXP-002, DXP-006, DXP-007): how
+/// a stance is scored against the price move that followed, and how the
+/// record is told. Trading experience (TXP-002, TXP-005): what a prompt tells
+/// of the latest trades, and which results are set against AI cost.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExperienceSettings {
@@ -485,12 +487,28 @@ pub struct ExperienceSettings {
     /// How many of its latest scored stances the summary covers that a model
     /// is told of its own record (DXP-007).
     pub summary_decisions: NonZeroU32,
+    /// How many of the latest closed trades of an agent, each with its
+    /// result and its lesson, the prompts of its Strategist and its Risk
+    /// Reviewer tell (TXP-005).
+    pub prompt_trades: NonZeroU32,
+    /// The quote assets that count as US dollars, one for one, such as
+    /// `USDT`. Only a result in one of them is set against AI cost, which is
+    /// in US dollars (TXP-002).
+    pub usd_quote_assets: Vec<String>,
 }
 
 impl ExperienceSettings {
     /// The longest evaluation horizon, in candles. One request to the
     /// exchange returns the candles of a horizon and those before it.
     pub const LONGEST_HORIZON: u32 = 100;
+
+    /// The most trades that a prompt tells. A prompt is read at every cycle.
+    pub const MOST_PROMPT_TRADES: u32 = 20;
+
+    /// Whether an amount of `asset` is taken as that many US dollars.
+    pub fn counts_as_dollars(&self, asset: &str) -> bool {
+        self.usd_quote_assets.iter().any(|listed| listed == asset)
+    }
 }
 
 /// The Aggressive profile (RSK-003). Percentages are written as percentages:
@@ -762,6 +780,25 @@ impl Settings {
         }
         if experience.min_move_atr < Decimal::ZERO {
             return Err(invalid("experience.min_move_atr", "must be 0 or more"));
+        }
+        if experience.prompt_trades.get() > ExperienceSettings::MOST_PROMPT_TRADES {
+            return Err(invalid(
+                "experience.prompt_trades",
+                &format!("must be at most {}", ExperienceSettings::MOST_PROMPT_TRADES),
+            ));
+        }
+        let dollars = &experience.usd_quote_assets;
+        filled_and_distinct("experience.usd_quote_assets", dollars)?;
+        // An asset as the exchange writes it.
+        let written = |asset: &String| {
+            let shaped = |byte: u8| byte.is_ascii_uppercase() || byte.is_ascii_digit();
+            (1..=20).contains(&asset.len()) && asset.bytes().all(shaped)
+        };
+        if let Some(index) = dollars.iter().position(|asset| !written(asset)) {
+            return Err(invalid(
+                format_args!("experience.usd_quote_assets[{index}]"),
+                "must be an asset as Binance writes it, such as USDT: capital letters and digits",
+            ));
         }
 
         self.risk.validate()?;
@@ -1066,6 +1103,11 @@ mod tests {
         assert_eq!(settings.experience.min_move_atr, "0.5".parse().unwrap());
         assert_eq!(settings.experience.min_sample.get(), 30);
         assert_eq!(settings.experience.summary_decisions.get(), 50);
+        assert_eq!(settings.experience.prompt_trades.get(), 5);
+        assert_eq!(
+            settings.experience.usd_quote_assets,
+            ["USDT", "USDC", "FDUSD"]
+        );
         assert_eq!(settings.limits.agents_per_user.get(), 10);
         assert_eq!(settings.limits.running_agents_per_user.get(), 5);
         assert_eq!(settings.retention.snapshots_days.get(), 30);
@@ -1772,6 +1814,11 @@ mod tests {
                 "experience.summary_decisions",
             ),
             (
+                "prompt_trades = 5",
+                "prompt_trades",
+                "experience.prompt_trades",
+            ),
+            (
                 "agents_per_user = 10",
                 "agents_per_user",
                 "limits.agents_per_user",
@@ -1844,6 +1891,43 @@ mod tests {
         let experience = Settings::parse(&text).unwrap().experience;
         assert_eq!(experience.horizon_candles.get(), 100);
         assert_eq!(experience.min_move_atr, Decimal::ZERO);
+    }
+
+    /// TXP-005: a prompt tells a bounded number of trades. TXP-002: the
+    /// assets that count as US dollars are named, each once, as the exchange
+    /// writes them.
+    #[test]
+    fn the_trades_of_a_prompt_and_the_dollar_assets_are_checked() {
+        let error = error_after("prompt_trades = 5", "prompt_trades = 21");
+        assert_names(&error, "experience.prompt_trades", "21");
+        let error = error_after("prompt_trades = 5", "prompt_trades = 0");
+        assert_names(&error, "experience.prompt_trades", "= 0");
+        let text = testutil::config_text().replace("prompt_trades = 5", "prompt_trades = 20");
+        let experience = Settings::parse(&text).unwrap().experience;
+        assert_eq!(experience.prompt_trades.get(), 20);
+
+        let line = "usd_quote_assets = [\"USDT\", \"USDC\", \"FDUSD\"]";
+        let error = error_after(line, "usd_quote_assets = []");
+        assert_names(&error, "experience.usd_quote_assets", "[]");
+        let error = error_after(line, "usd_quote_assets = [\"USDT\", \"USDC\", \"USDT\"]");
+        assert_names(&error, "experience.usd_quote_assets[2]", "USDT");
+        for written in ["usdt", "US DT", "", "USD-T", "ABCDEFGHIJKLMNOPQRSTU"] {
+            let to = format!("usd_quote_assets = [\"USDC\", \"{written}\"]");
+            let error = error_after(line, &to);
+            assert!(
+                error.contains("`experience.usd_quote_assets[1]`"),
+                "{written}: {error}"
+            );
+            assert!(written.is_empty() || !error.contains(&format!("\"{written}\"")));
+        }
+
+        let text = testutil::config_text().replace(line, "usd_quote_assets = [\"USD1\"]");
+        let experience = Settings::parse(&text).unwrap().experience;
+        assert!(experience.counts_as_dollars("USD1"));
+        assert!(!experience.counts_as_dollars("USDT"));
+        assert!(!experience.counts_as_dollars("usd1"));
+        assert!(testutil::settings().experience.counts_as_dollars("FDUSD"));
+        assert!(!testutil::settings().experience.counts_as_dollars("BTC"));
     }
 
     #[test]

@@ -4,6 +4,9 @@
 //! of one user, in one mode, for one agent or for all of them, and for the
 //! market type, the timeframe, the pair and the period that a [`Filter`]
 //! names (DXP-005). A cycle counts by the candle close that it decided at.
+//! Asked [`By::Provider`], it gives one line for each provider in each role
+//! instead, whatever models of the provider held it: the four providers are
+//! compared so (TXP-006).
 //!
 //! | Reported | Is | Of |
 //! |---|---|---|
@@ -35,7 +38,7 @@ use std::{collections::HashMap, num::NonZeroU32};
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, JoinType, QueryFilter,
-    QueryOrder, QuerySelect, RelationDef, Select,
+    QueryOrder, QuerySelect, QueryTrait, RelationDef, Select,
     prelude::{Decimal, Expr},
     sea_query::{ExprTrait, Func},
 };
@@ -47,7 +50,7 @@ use crate::{
         ai_call,
         decision::{self, Action, Status},
         experience_score::{self, Outcome, Stance, WouldHave},
-        provider_model,
+        provider_model, trade,
     },
     exchange::MarketType,
     provider::{ProviderId, Role},
@@ -65,7 +68,8 @@ pub struct Filter {
     pub market: Option<MarketType>,
     pub timeframe: Option<Timeframe>,
     pub pair: Option<String>,
-    /// The cycles that decided at a candle close from this time on.
+    /// The cycles that decided at a candle close from this time on. Of
+    /// trades, those that closed from this time on.
     pub since: Option<DateTime<Utc>>,
 }
 
@@ -83,14 +87,13 @@ impl Filter {
         }
     }
 
-    /// The stances of the user `user_id` that are counted, each with the
-    /// decision of its cycle.
-    fn stances(&self, user_id: i64) -> Select<experience_score::Entity> {
+    /// The stances of the user `user_id` that are counted, whenever they
+    /// were given.
+    fn of_any_time(&self, user_id: i64) -> Select<experience_score::Entity> {
         use experience_score::Column as Score;
 
-        let mut stances = experience_score::Entity::owned_by(user_id)
-            .inner_join(decision::Entity)
-            .filter(Score::Mode.eq(self.mode));
+        let mut stances =
+            experience_score::Entity::owned_by(user_id).filter(Score::Mode.eq(self.mode));
         if let Some(agent) = self.agent {
             stances = stances.filter(Score::AgentId.eq(agent));
         }
@@ -106,11 +109,163 @@ impl Filter {
         if let Some(pair) = &self.pair {
             stances = stances.filter(Score::Pair.eq(pair.as_str()));
         }
+        stances
+    }
+
+    /// The stances of the user `user_id` that are counted, each with the
+    /// decision of its cycle.
+    pub(super) fn stances(&self, user_id: i64) -> Select<experience_score::Entity> {
+        let mut stances = self.of_any_time(user_id).inner_join(decision::Entity);
         if let Some(since) = self.since {
             stances = stances.filter(decision::Column::CandleCloseAt.gte(since));
         }
         stances
     }
+
+    /// The stances at entry of the closed trades of the user `user_id` that
+    /// are counted, each with its trade (TXP-001): a trade counts for each
+    /// role of the cycle that opened it, and by the time that it closed at.
+    pub(super) fn entries(&self, user_id: i64) -> Select<experience_score::Entity> {
+        let entered_by: RelationDef = experience_score::Entity::belongs_to(trade::Entity)
+            .from(experience_score::Column::DecisionId)
+            .to(trade::Column::EntryDecisionId)
+            .into();
+        let mut entries = self
+            .of_any_time(user_id)
+            .join(JoinType::InnerJoin, entered_by)
+            .filter(trade::Column::UserId.eq(user_id))
+            .filter(trade::Column::Mode.eq(self.mode))
+            .filter(trade::Column::ClosedAt.is_not_null())
+            .filter(trade::Column::Result.is_not_null());
+        if let Some(since) = self.since {
+            entries = entries.filter(trade::Column::ClosedAt.gte(since));
+        }
+        entries
+    }
+
+    /// The stances of the cycles that opened those trades, each once.
+    pub(super) fn entered(&self, user_id: i64) -> Select<experience_score::Entity> {
+        let mut opened = trade::Entity::find()
+            .select_only()
+            .column(trade::Column::EntryDecisionId)
+            .filter(trade::Column::UserId.eq(user_id))
+            .filter(trade::Column::Mode.eq(self.mode))
+            .filter(trade::Column::EntryDecisionId.is_not_null())
+            .filter(trade::Column::ClosedAt.is_not_null())
+            .filter(trade::Column::Result.is_not_null());
+        if let Some(since) = self.since {
+            opened = opened.filter(trade::Column::ClosedAt.gte(since));
+        }
+        self.of_any_time(user_id)
+            .filter(experience_score::Column::DecisionId.in_subquery(opened.into_query()))
+    }
+}
+
+/// What a report has a line for in each role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    /// Each model that held the role.
+    Model,
+    /// Each provider that held it, whatever models of the provider did
+    /// (TXP-006).
+    Provider,
+}
+
+impl By {
+    /// `counted`, grouped as the report is: by role, by provider and, of
+    /// models, by model. The columns `role`, `provider` and
+    /// `provider_model_id` say which group a row is of.
+    pub(super) fn grouped(
+        self,
+        counted: Select<experience_score::Entity>,
+    ) -> Select<experience_score::Entity> {
+        use experience_score::Column as Score;
+
+        let of_stance = |column| Expr::col((experience_score::Entity, column));
+        let grouped = counted
+            .column(Score::Role)
+            .column(Score::Provider)
+            .group_by(of_stance(Score::Role))
+            .group_by(of_stance(Score::Provider));
+        match self {
+            Self::Model => grouped
+                .column(Score::ProviderModelId)
+                .group_by(of_stance(Score::ProviderModelId)),
+            // No model in particular.
+            Self::Provider => grouped.column_as(Expr::cust("0::bigint"), "provider_model_id"),
+        }
+    }
+}
+
+/// Which group of a report a row is of: see [`By::grouped`].
+pub(super) type Key = (Role, ProviderId, i64);
+
+/// What a line of a report is of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Subject {
+    Model(Box<provider_model::Model>),
+    Provider(ProviderId),
+}
+
+impl Subject {
+    pub fn provider(&self) -> ProviderId {
+        match self {
+            Self::Model(model) => model.provider,
+            Self::Provider(provider) => *provider,
+        }
+    }
+
+    /// The model, where the line is of one.
+    pub fn model(&self) -> Option<&provider_model::Model> {
+        match self {
+            Self::Model(model) => Some(model),
+            Self::Provider(_) => None,
+        }
+    }
+
+    /// Where the line stands among those of its role: in the order of the
+    /// providers, and then of the names of their models.
+    fn place(&self) -> (Option<usize>, String, i64) {
+        let provider = self.provider();
+        let among = ProviderId::ALL.iter().position(|other| *other == provider);
+        match self.model() {
+            Some(model) => (among, model.display_name.clone(), model.id),
+            None => (among, String::new(), 0),
+        }
+    }
+}
+
+/// The subjects of the groups that `keys` name, as a report by `by` has
+/// them. A model that is no longer stored has none.
+pub(super) async fn subjects(
+    db: &impl ConnectionTrait,
+    by: By,
+    keys: impl IntoIterator<Item = Key>,
+) -> Result<HashMap<Key, Subject>, DbErr> {
+    let keys: Vec<Key> = keys.into_iter().collect();
+    if by == By::Provider {
+        let of_provider = |key: &Key| (*key, Subject::Provider(key.1));
+        return Ok(keys.iter().map(of_provider).collect());
+    }
+    let models: HashMap<i64, provider_model::Model> = provider_model::Entity::find()
+        .filter(provider_model::Column::Id.is_in(keys.iter().map(|key| key.2)))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|model| (model.id, model))
+        .collect();
+    let of_model = |key: &Key| {
+        let model = models.get(&key.2)?.clone();
+        Some((*key, Subject::Model(Box::new(model))))
+    };
+    Ok(keys.iter().filter_map(of_model).collect())
+}
+
+/// Where a line of `role` and `subject` stands in a report: in the order of
+/// the roles, and then of the subjects.
+pub(super) fn place(role: Role, subject: &Subject) -> impl Ord + use<> {
+    let among = Role::ALL.iter().position(|other| *other == role);
+    (among, subject.place())
 }
 
 /// A rate with its sample (DXP-006): `part` of `of`.
@@ -170,11 +325,12 @@ impl Cost {
     }
 }
 
-/// What is measured of one model in one role (DXP-003, DXP-004).
+/// What is measured of one model in one role (DXP-003, DXP-004), or of one
+/// provider in it (TXP-006).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {
     pub role: Role,
-    pub model: provider_model::Model,
+    pub subject: Subject,
     /// The cycles in which the model was asked in the role.
     pub decisions: u64,
     /// The stances that were scored as correct, of those that are scored.
@@ -200,6 +356,7 @@ pub struct Line {
 #[derive(FromQueryResult)]
 struct StanceGroup {
     role: Role,
+    provider: ProviderId,
     provider_model_id: i64,
     decisions: i64,
     scored: i64,
@@ -215,16 +372,69 @@ struct StanceGroup {
 
 /// The calls of one model in one role, counted.
 #[derive(FromQueryResult)]
-struct CallGroup {
+pub(super) struct CallGroup {
     role: Role,
+    provider: ProviderId,
     provider_model_id: i64,
-    calls: i64,
+    pub(super) calls: i64,
     failed: i64,
     timed_out: i64,
     median_ms: Option<i32>,
-    cost: Option<Decimal>,
-    priced: i64,
+    /// What the calls cost whose cost is known. None if that of none is.
+    pub(super) cost: Option<Decimal>,
+    /// The calls whose cost is known.
+    pub(super) priced: i64,
     decisions: i64,
+}
+
+/// The calls of `purpose` that were made for `stances`, counted for each
+/// group of a report by `by`.
+///
+/// The calls of a role in a cycle are those of its stance there: the stance
+/// tells the market, the timeframe, the pair and the mode that the cycle ran
+/// in, whatever the agent is set to now.
+pub(super) async fn calls(
+    db: &impl ConnectionTrait,
+    user_id: i64,
+    stances: Select<experience_score::Entity>,
+    purpose: ai_call::Purpose,
+    by: By,
+) -> Result<HashMap<Key, CallGroup>, DbErr> {
+    use experience_score::Column as Score;
+
+    let made_for: RelationDef = experience_score::Entity::belongs_to(ai_call::Entity)
+        .from((Score::DecisionId, Score::Role))
+        .to((ai_call::Column::DecisionId, ai_call::Column::Role))
+        .into();
+    let ended = |outcomes: &[ai_call::Outcome]| {
+        count_where(ai_call::Column::Outcome.is_in(outcomes.iter().copied()))
+    };
+    // A response time that a call took: of an even number, the lower of the
+    // two in the middle. Exact, as every figure is.
+    let median =
+        Expr::cust(r#"percentile_disc(0.5) WITHIN GROUP (ORDER BY "ai_calls"."response_ms")"#);
+    let cycle = Expr::col((ai_call::Entity, ai_call::Column::DecisionId));
+    let in_cycles = Expr::expr(Func::count_distinct(cycle));
+    let counted = stances
+        .join(JoinType::InnerJoin, made_for)
+        .filter(ai_call::Column::UserId.eq(user_id))
+        .filter(ai_call::Column::Purpose.eq(purpose))
+        .select_only()
+        .column_as(ai_call::Column::Id.count(), "calls")
+        .column_as(
+            ended(&[ai_call::Outcome::Failed, ai_call::Outcome::InvalidOutput]),
+            "failed",
+        )
+        .column_as(ended(&[ai_call::Outcome::TimedOut]), "timed_out")
+        .column_as(median, "median_ms")
+        .column_as(ai_call::Column::Cost.sum(), "cost")
+        .column_as(ai_call::Column::Cost.count(), "priced")
+        .column_as(in_cycles, "decisions");
+    let groups: Vec<CallGroup> = by.grouped(counted).into_model().all(db).await?;
+    Ok(groups
+        .into_iter()
+        .map(|group| ((group.role, group.provider, group.provider_model_id), group))
+        .collect())
 }
 
 /// How many rows of a group `condition` holds for. PostgreSQL adds whole
@@ -235,22 +445,20 @@ fn count_where(condition: Expr) -> Expr {
         .cast_as("bigint")
 }
 
-fn count(counted: i64) -> u64 {
+pub(super) fn count(counted: i64) -> u64 {
     counted.unsigned_abs()
 }
 
 /// What is measured of the models that decided for the user `user_id`, as
-/// `filter` counts it: a line for each role and model, in the order of the
-/// roles and then of the providers.
+/// `filter` counts it: a line for each role and model, or for each role and
+/// provider, in the order of the roles and then of the providers.
 pub async fn report(
     db: &impl ConnectionTrait,
     user_id: i64,
     filter: &Filter,
+    by: By,
 ) -> Result<Vec<Line>, DbErr> {
     use experience_score::Column as Score;
-
-    let role = || Expr::col((experience_score::Entity, Score::Role));
-    let model = || Expr::col((experience_score::Entity, Score::ProviderModelId));
 
     let decided = Score::Outcome.is_in([Outcome::Correct, Outcome::Incorrect]);
     let stated = Expr::case(
@@ -273,11 +481,9 @@ pub async fn report(
     let agreed = went_with(Stance::Bullish, Action::OpenLong)
         .or(went_with(Stance::Bearish, Action::OpenShort))
         .or(went_with(Stance::Neutral, Action::Hold));
-    let stances: Vec<StanceGroup> = filter
+    let counted = filter
         .stances(user_id)
         .select_only()
-        .column(Score::Role)
-        .column(Score::ProviderModelId)
         .column_as(Score::Id.count(), "decisions")
         // Counting a column counts the rows in which it is not null.
         .column_as(Score::Outcome.count(), "scored")
@@ -294,91 +500,27 @@ pub async fn report(
         .column_as(
             count_where(Score::RejectedWouldHave.eq(WouldHave::Won)),
             "won",
-        )
-        .group_by(role())
-        .group_by(model())
-        .into_model()
-        .all(db)
-        .await?;
+        );
+    let stances: Vec<StanceGroup> = by.grouped(counted).into_model().all(db).await?;
+    let key = |group: &StanceGroup| (group.role, group.provider, group.provider_model_id);
 
-    // The calls of a role in a cycle are those of its stance there: the
-    // stance tells the market, the timeframe, the pair and the mode that
-    // the cycle ran in, whatever the agent is set to now.
-    let made_for: RelationDef = experience_score::Entity::belongs_to(ai_call::Entity)
-        .from((Score::DecisionId, Score::Role))
-        .to((ai_call::Column::DecisionId, ai_call::Column::Role))
-        .into();
-    let ended = |outcomes: &[ai_call::Outcome]| {
-        count_where(ai_call::Column::Outcome.is_in(outcomes.iter().copied()))
-    };
-    // A response time that a call took: of an even number, the lower of the
-    // two in the middle. Exact, as every figure is.
-    let median =
-        Expr::cust(r#"percentile_disc(0.5) WITHIN GROUP (ORDER BY "ai_calls"."response_ms")"#);
-    let cycle = Expr::col((ai_call::Entity, ai_call::Column::DecisionId));
-    let in_cycles = Expr::expr(Func::count_distinct(cycle));
-    let calls: Vec<CallGroup> = filter
-        .stances(user_id)
-        .join(JoinType::InnerJoin, made_for)
-        .filter(ai_call::Column::UserId.eq(user_id))
-        .filter(ai_call::Column::Purpose.eq(ai_call::Purpose::Decision))
-        .select_only()
-        .column(Score::Role)
-        .column(Score::ProviderModelId)
-        .column_as(ai_call::Column::Id.count(), "calls")
-        .column_as(
-            ended(&[ai_call::Outcome::Failed, ai_call::Outcome::InvalidOutput]),
-            "failed",
-        )
-        .column_as(ended(&[ai_call::Outcome::TimedOut]), "timed_out")
-        .column_as(median, "median_ms")
-        .column_as(ai_call::Column::Cost.sum(), "cost")
-        .column_as(ai_call::Column::Cost.count(), "priced")
-        .column_as(in_cycles, "decisions")
-        .group_by(role())
-        .group_by(model())
-        .into_model()
-        .all(db)
-        .await?;
-    let mut calls: HashMap<(Role, i64), CallGroup> = calls
-        .into_iter()
-        .map(|group| ((group.role, group.provider_model_id), group))
-        .collect();
-
-    let ids = stances.iter().map(|group| group.provider_model_id);
-    let models: HashMap<i64, provider_model::Model> = provider_model::Entity::find()
-        .filter(provider_model::Column::Id.is_in(ids))
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|model| (model.id, model))
-        .collect();
+    let decision = ai_call::Purpose::Decision;
+    let mut calls = calls(db, user_id, filter.stances(user_id), decision, by).await?;
+    let mut subjects = subjects(db, by, stances.iter().map(key)).await?;
 
     let mut lines: Vec<Line> = stances
         .into_iter()
         .filter_map(|group| {
-            let model = models.get(&group.provider_model_id)?.clone();
-            let called = calls.remove(&(group.role, group.provider_model_id));
-            Some(line(group, model, called))
+            let key = key(&group);
+            let subject = subjects.remove(&key)?;
+            Some(line(group, subject, calls.remove(&key)))
         })
         .collect();
-    let place = |line: &Line| {
-        let role = Role::ALL.iter().position(|role| *role == line.role);
-        let provider = ProviderId::ALL
-            .iter()
-            .position(|provider| *provider == line.model.provider);
-        (
-            role,
-            provider,
-            line.model.display_name.clone(),
-            line.model.id,
-        )
-    };
-    lines.sort_by_key(place);
+    lines.sort_by_key(|line| place(line.role, &line.subject));
     Ok(lines)
 }
 
-fn line(stances: StanceGroup, model: provider_model::Model, calls: Option<CallGroup>) -> Line {
+fn line(stances: StanceGroup, subject: Subject, calls: Option<CallGroup>) -> Line {
     let decided = count(stances.decided);
     let right = Rate {
         part: count(stances.correct),
@@ -399,7 +541,7 @@ fn line(stances: StanceGroup, model: provider_model::Model, calls: Option<CallGr
     };
     Line {
         role: stances.role,
-        model,
+        subject,
         decisions: count(stances.decisions),
         correct: Rate {
             part: count(stances.correct),
@@ -873,7 +1015,7 @@ pub mod tests {
     fn of(lines: &[Line]) -> Vec<(Role, ProviderId)> {
         lines
             .iter()
-            .map(|line| (line.role, line.model.provider))
+            .map(|line| (line.role, line.subject.provider()))
             .collect()
     }
 
@@ -890,8 +1032,9 @@ pub mod tests {
             agent: Some(seeded.agent.id),
             ..Filter::of(Mode::Paper)
         };
-        let lines = report(db, seeded.ada.id, &filter).await.unwrap();
+        let lines = report(db, seeded.ada.id, &filter, By::Model).await.unwrap();
         assert_eq!(lines.len(), 3, "{lines:?}");
+        let of_model = |model: &provider_model::Model| Subject::Model(Box::new(model.clone()));
 
         // A model whose calls are no longer kept: its stances are, and
         // nothing is said of its calls.
@@ -904,7 +1047,7 @@ pub mod tests {
             lines[0],
             Line {
                 role: Role::MarketAnalyst,
-                model: gemini.clone(),
+                subject: of_model(gemini),
                 decisions: 1,
                 correct: rate(1, 1),
                 calibration: Some(whole),
@@ -920,8 +1063,8 @@ pub mod tests {
 
         let strategist = &lines[1];
         assert_eq!(
-            (strategist.role, &strategist.model),
-            (Role::Strategist, gpt)
+            (strategist.role, &strategist.subject),
+            (Role::Strategist, &of_model(gpt))
         );
         // Seven cycles asked it: one of them got no answer.
         assert_eq!(strategist.decisions, 7);
@@ -961,8 +1104,8 @@ pub mod tests {
 
         let reviewer = &lines[2];
         assert_eq!(
-            (reviewer.role, &reviewer.model),
-            (Role::RiskReviewer, claude)
+            (reviewer.role, &reviewer.subject),
+            (Role::RiskReviewer, &of_model(claude))
         );
         assert_eq!(reviewer.decisions, 5);
         assert_eq!(reviewer.correct, rate(3, 4));
@@ -998,7 +1141,8 @@ pub mod tests {
         let db = &seeded.state.db;
         let ada = seeded.ada.id;
         let paper = Filter::of(Mode::Paper);
-        let counted = async |user: i64, filter: Filter| report(db, user, &filter).await.unwrap();
+        let counted =
+            async |user: i64, filter: Filter| report(db, user, &filter, By::Model).await.unwrap();
         // The decisions of the one line that a filter leaves.
         let strategist = async |filter: Filter| {
             let lines = counted(ada, filter).await;

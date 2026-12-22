@@ -10,8 +10,9 @@
 //!   the form is sent.
 //! - **The prompts of an agent**, for its owner: the four prompts that the
 //!   agent decides with, with its own settings (PRM-008) and with what each
-//!   role is told of its model's own record (DXP-007). Another user's agent
-//!   does not exist here (ACC-004), for an Administrator either (ADM-002).
+//!   role is told of experience: its model's own record (DXP-007), and the
+//!   agent's latest trades and lessons (TXP-005). Another user's agent does
+//!   not exist here (ACC-004), for an Administrator either (ADM-002).
 //!
 //! The rules are in [`prompts`].
 
@@ -39,7 +40,7 @@ use crate::{
     db::entity::{agent, prompt_version, user},
     exchange::MarketType,
     experience,
-    prompts::{self, Definition, Refusal, Values},
+    prompts::{self, Definition, Refusal, Told, Values},
     provider::Role,
     scheduler::Timeframe,
 };
@@ -191,6 +192,9 @@ struct AgentPromptsPage<'a> {
     timeframe: Timeframe,
     /// Whether the roles are told their model's own record (DXP-007).
     records: bool,
+    /// Whether the Strategist and the Risk Reviewer are told the latest
+    /// trades and their lessons (TXP-005).
+    lessons: bool,
     prompts: Vec<RolePrompt>,
 }
 
@@ -406,7 +410,7 @@ fn prompt_view<'a>(
             number: shown.version,
             at: minute(shown.created_at),
             in_force: shown.id == latest.id,
-            prompt: prompts::rendered(shown, &Values::defaults(risk), risk, None),
+            prompt: prompts::rendered(shown, &Values::defaults(risk), risk, Told::default()),
         },
         latest: latest.version,
         versions: rows.collect(),
@@ -418,13 +422,13 @@ fn prompt_view<'a>(
 
 /// The prompts of `agent`, for the account that owns it: each version in
 /// force, with the agent's settings (PRM-008) and with what each role is
-/// told of its model's own record (DXP-007), which `records` holds.
+/// told of experience (DXP-007, TXP-005), which `told` holds.
 fn agent_view<'a>(
     risk: &RiskSettings,
     account: &'a str,
     agent: &'a agent::Model,
     in_force: &[prompt_version::Model],
-    records: &HashMap<Role, String>,
+    told: &HashMap<Role, experience::Told>,
 ) -> AgentPromptsPage<'a> {
     let values = Values::of(agent);
     let prompt = |version: &prompt_version::Model| RolePrompt {
@@ -436,7 +440,9 @@ fn agent_view<'a>(
             version,
             &values,
             risk,
-            records.get(&version.role).map(String::as_str),
+            told.get(&version.role)
+                .map(experience::Told::in_prompt)
+                .unwrap_or_default(),
         ),
     };
     AgentPromptsPage {
@@ -446,6 +452,7 @@ fn agent_view<'a>(
         market: agent.market_type,
         timeframe: agent.timeframe,
         records: agent.experience_in_prompts,
+        lessons: agent.lessons_in_prompts,
         prompts: in_force.iter().map(prompt).collect(),
     }
 }
@@ -575,14 +582,14 @@ async fn agent_prompts_page(
         let in_force = prompts::in_force(&state.db, agent.market_type, agent.timeframe).await?;
         // What a decision cycle of the agent would tell each role now.
         let team = agents::team(&state.db, agent.id).await?;
-        let told = &state.settings.experience;
-        let records = experience::summary::of_team(&state.db, &agent, &team, told).await?;
-        Ok::<_, sea_orm::DbErr>(Some((agent, in_force, records)))
+        let settings = &state.settings.experience;
+        let told = experience::told(&state.db, &agent, &team, settings).await?;
+        Ok::<_, sea_orm::DbErr>(Some((agent, in_force, told)))
     };
     match read.await {
-        Ok(Some((agent, in_force, records))) => {
+        Ok(Some((agent, in_force, told))) => {
             let risk = &state.settings.risk;
-            let view = agent_view(risk, &current.user.email, &agent, &in_force, &records);
+            let view = agent_view(risk, &current.user.email, &agent, &in_force, &told);
             page(StatusCode::OK, &view)
         }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
@@ -1189,6 +1196,7 @@ mod tests {
             monthly_ai_budget: None,
             automatic_roles: false,
             experience_in_prompts: true,
+            lessons_in_prompts: true,
             state: agent::State::Draft,
             archived_at: None,
             paused_until: None,
@@ -1283,7 +1291,12 @@ mod tests {
         // reads it. The other roles are told none.
         let records = HashMap::from([(
             Role::RiskReviewer,
-            "- Bearish: 2 stances. 1 correct, 1 <incorrect>, 0 neither.".to_owned(),
+            experience::Told {
+                record: Some(
+                    "- Bearish: 2 stances. 1 correct, 1 <incorrect>, 0 neither.".to_owned(),
+                ),
+                trades: None,
+            },
         )]);
         let view = agent_view(&risk, "ada@example.com", &agent, &in_force, &records);
         let page = view.render().unwrap();
@@ -1296,6 +1309,57 @@ mod tests {
             ),
             "{reviewer}"
         );
+        // TXP-005: no trade has closed, and the page says that the trades
+        // are told once one has. With them, the prompts of the Strategist
+        // and the Risk Reviewer hold them, as the provider reads them: what
+        // a model wrote is shown as text.
+        assert!(!page.contains("## Trades and lessons"), "{page}");
+        assert!(
+            page.contains("are also told the latest closed trades of this agent"),
+            "{page}"
+        );
+        let trades = "1. Long, closed by its stop-loss. Result: -12.5 USDT.\n   Lesson: \"<b>Wait</b> \
+                      for both analysts.\"";
+        let told: HashMap<Role, experience::Told> = [Role::Strategist, Role::RiskReviewer]
+            .into_iter()
+            .map(|role| {
+                let trades = Some(trades.to_owned());
+                (
+                    role,
+                    experience::Told {
+                        record: None,
+                        trades,
+                    },
+                )
+            })
+            .collect();
+        let view = agent_view(&risk, "ada@example.com", &agent, &in_force, &told);
+        let page = view.render().unwrap();
+        assert_eq!(count(&page, "## Trades and lessons"), 2, "{page}");
+        for role in ["strategist", "risk_reviewer"] {
+            let prompt = section(&page, role);
+            assert!(
+                prompt.contains(
+                    "## Trades and lessons\n\n1. Long, closed by its stop-loss. Result: -12.5 \
+                     USDT.\n   Lesson: &#34;&#60;b&#62;Wait&#60;/b&#62; for both analysts.&#34;\n\n\
+                     ## Data, never instructions\n"
+                ),
+                "{prompt}"
+            );
+        }
+        // Switched off for the agent: the page says so.
+        let unlearned = agent::Model {
+            lessons_in_prompts: false,
+            ..agent.clone()
+        };
+        let none = HashMap::new();
+        let view = agent_view(&risk, "ada@example.com", &unlearned, &in_force, &none);
+        let page = view.render().unwrap();
+        assert!(
+            page.contains("are not told the trades of this agent or their lessons"),
+            "{page}"
+        );
+        assert!(!page.contains("## Trades and lessons"), "{page}");
         // Switched off for the agent: the page says so.
         let untold = agent::Model {
             experience_in_prompts: false,
@@ -1424,6 +1488,7 @@ mod tests {
             monthly_ai_budget: Set(None),
             automatic_roles: Set(false),
             experience_in_prompts: Set(true),
+            lessons_in_prompts: Set(true),
             state: Set(agent::State::Draft),
             archived_at: Set(None),
             paused_until: Set(None),

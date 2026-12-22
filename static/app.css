@@ -722,6 +722,48 @@ ul.plain small {
   opacity: 0.75;
 }
 
+/* The same figure of the trades in a further asset: a line of its own. */
+.experience .also {
+  display: block;
+  white-space: normal;
+}
+
+/* The four providers side by side: what is measured in the first column,
+   and what a group of rows is of above it. The four columns are as wide as
+   each other, whatever they hold, so that none stands apart. */
+.compared {
+  table-layout: fixed;
+}
+
+.compared thead th:first-child {
+  width: 24%;
+}
+
+.compared td {
+  white-space: normal;
+}
+
+.compared tbody th {
+  font-weight: 400;
+}
+
+.compared .group th {
+  padding-top: 1rem;
+  font-weight: 650;
+}
+
+/* What was learned from a trade, under the row of the trade. */
+.lesson td {
+  max-width: 44rem;
+  padding-top: 0;
+  white-space: normal;
+  font-size: 0.875rem;
+}
+
+.lesson strong {
+  margin-inline-end: 0.35rem;
+}
+
 /* A rate from a sample below the minimum: told by its words, and by its
    color too. */
 .unreliable {

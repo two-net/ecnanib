@@ -130,11 +130,16 @@
                 <td class="number">{{ trade.net }}</td>
                 <td>{{ trade.why }}</td>
               </tr>
+{% if let Some(lesson) = trade.lesson %}
+              <tr class="lesson">
+                <td colspan="10"><strong>Lesson</strong> {{ lesson }}</td>
+              </tr>
+{% endif %}
 {% endfor %}
             </tbody>
           </table>
         </div>
-        <p class="hint">A result is in the quote asset of the pair, before fees and funding. A trade leads to the decision that opened it.</p>
+        <p class="hint">A result is in the quote asset of the pair, before fees and funding. A trade leads to the decision that opened it. A lesson is what the Strategist model wrote when it reviewed the trade after it had closed.</p>
 {% endif %}
       </section>
 
@@ -182,7 +187,7 @@
 {% endif %}
         <p class="hint">Strength is the share of a model's scored stances and closed trades in the role that turned out well, in your own {{ mode }} experience. A model is measured once {{ min_scored }} of its decisions in the role are scored. Automatic role assignment is {% if automatic %}on: a recommended team is applied without your confirmation{% else %}off: a recommended team is applied only when you confirm it{% endif %}.</p>
         <p><a href="/agents/{{ id }}/prompts">Read what each role is told</a></p>
-        <p><a href="/agents/{{ id }}/experience">Provider experience of this agent</a></p>
+        <p><a href="/agents/{{ id }}/experience">Provider experience of this agent</a>, with what its <a href="/agents/{{ id }}/experience/trading">trades</a> came to for each model and a <a href="/agents/{{ id }}/experience/comparison">comparison</a> of the providers.</p>
       </section>
 {% if archived.is_none() %}
 

@@ -13,6 +13,11 @@
 {% else %}
       <p>The roles of this agent are not told how the stances of their models were scored. You switch that on in the <a href="/agents/{{ id }}/edit">editor</a>.</p>
 {% endif %}
+{% if lessons %}
+      <p>The Strategist and the Risk Reviewer are also told the latest closed trades of this agent, each with its result and its lesson, under "Trades and lessons", once a trade has closed. You switch that off in the <a href="/agents/{{ id }}/edit">editor</a>.</p>
+{% else %}
+      <p>The Strategist and the Risk Reviewer are not told the trades of this agent or their lessons. You switch that on in the <a href="/agents/{{ id }}/edit">editor</a>.</p>
+{% endif %}
 {% if prompts.is_empty() %}
       <p class="warning" role="note">No prompt is stored for {{ market }} {{ timeframe }}.</p>
 {% else %}

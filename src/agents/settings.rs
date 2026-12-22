@@ -130,7 +130,7 @@ pub struct Submitted {
     pub sentiment_news_analyst: String,
     pub strategist: String,
     pub risk_reviewer: String,
-    // Three boxes. One that is not ticked sends nothing.
+    // Four boxes. One that is not ticked sends nothing.
     /// The explicit choice to let one provider hold more than one role
     /// (TEAM-008).
     pub same_provider: String,
@@ -138,6 +138,9 @@ pub struct Submitted {
     pub automatic_roles: String,
     /// Each role is told its model's own record (DXP-007).
     pub experience_in_prompts: String,
+    /// The Strategist and the Risk Reviewer are told the latest trades of
+    /// the agent and their lessons (TXP-005).
+    pub lessons_in_prompts: String,
 }
 
 /// What a ticked box sends.
@@ -146,10 +149,11 @@ const TICKED: &str = "yes";
 impl Submitted {
     /// What the form of a new agent holds before anything is typed: the
     /// defaults of the Aggressive profile (RSK-003). The name, the pair, the
-    /// capital and the models are the user's to give. One box is ticked:
-    /// the roles are told their record unless the user switches that off
-    /// (DXP-007). Automatic role assignment is off unless the user switches
-    /// it on (TEAM-007).
+    /// capital and the models are the user's to give. Two boxes are ticked:
+    /// the roles are told their record (DXP-007), and the Strategist and the
+    /// Risk Reviewer the latest trades and lessons (TXP-005), unless the
+    /// user switches that off. Automatic role assignment is off unless the
+    /// user switches it on (TEAM-007).
     pub fn new(risk: &RiskSettings) -> Self {
         Self {
             market_type: MarketType::Spot.slug().to_owned(),
@@ -161,6 +165,7 @@ impl Submitted {
             min_reward_to_risk: risk.min_reward_to_risk.default.to_string(),
             min_confidence: risk.min_confidence.default.to_string(),
             experience_in_prompts: TICKED.to_owned(),
+            lessons_in_prompts: TICKED.to_owned(),
             ..Default::default()
         }
     }
@@ -189,6 +194,7 @@ impl Submitted {
             same_provider: ticked(same_provider),
             automatic_roles: ticked(agent.automatic_roles),
             experience_in_prompts: ticked(agent.experience_in_prompts),
+            lessons_in_prompts: ticked(agent.lessons_in_prompts),
             ..Default::default()
         };
         for (role, model) in models {
@@ -252,6 +258,9 @@ pub struct Settings {
     /// Whether the prompt of each role tells its model's own record
     /// (DXP-007).
     pub experience_in_prompts: bool,
+    /// Whether the prompts of the Strategist and the Risk Reviewer tell the
+    /// latest trades of the agent and their lessons (TXP-005).
+    pub lessons_in_prompts: bool,
 }
 
 impl Settings {
@@ -273,6 +282,7 @@ impl Settings {
         row.monthly_ai_budget = Set(self.monthly_ai_budget);
         row.automatic_roles = Set(self.automatic_roles);
         row.experience_in_prompts = Set(self.experience_in_prompts);
+        row.lessons_in_prompts = Set(self.lessons_in_prompts);
     }
 }
 
@@ -347,6 +357,7 @@ pub fn validate(submitted: &Submitted, risk: &RiskSettings) -> Result<Settings, 
         same_provider: is_ticked(&submitted.same_provider),
         automatic_roles: is_ticked(&submitted.automatic_roles),
         experience_in_prompts: is_ticked(&submitted.experience_in_prompts),
+        lessons_in_prompts: is_ticked(&submitted.lessons_in_prompts),
     })
 }
 
@@ -489,8 +500,9 @@ pub mod tests {
             assert_eq!(empty, "");
         }
         // DXP-007: the roles are told their record unless the user switches
-        // that off.
+        // that off. TXP-005: so are the latest trades and lessons.
         assert_eq!(proposed.experience_in_prompts, "yes");
+        assert_eq!(proposed.lessons_in_prompts, "yes");
 
         // Other defaults in the file, other proposals: none is fixed here.
         let text = testutil::config_text().replace(
@@ -526,6 +538,7 @@ pub mod tests {
             same_provider: "yes".to_owned(),
             automatic_roles: String::new(),
             experience_in_prompts: String::new(),
+            lessons_in_prompts: String::new(),
         };
         let settings = validate(&submitted, &risk).unwrap();
         assert_eq!(settings.name, "Swing trader");
@@ -571,6 +584,15 @@ pub mod tests {
         // sends nothing.
         assert!(proposed.experience_in_prompts);
         assert!(!settings.experience_in_prompts);
+        // TXP-005: the same for the trades and the lessons, apart from it.
+        assert!(proposed.lessons_in_prompts);
+        assert!(!settings.lessons_in_prompts);
+        let lessons = Submitted {
+            lessons_in_prompts: "yes".to_owned(),
+            ..submitted.clone()
+        };
+        let settings = validate(&lessons, &risk).unwrap();
+        assert!(settings.lessons_in_prompts && !settings.experience_in_prompts);
 
         // Every timeframe is selectable (AGT-003).
         for timeframe in Timeframe::ALL {

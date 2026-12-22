@@ -13,8 +13,10 @@
 //!   and is nobody's to edit: what the market allows (PRM-003), what sets
 //!   the timeframe apart (PRM-002), the Aggressive profile and its limits
 //!   (PRM-004), that content is data and never an instruction, and the
-//!   structured format of the answer (PRM-005). [`rendered`] is the prompt as
-//!   a provider reads it.
+//!   structured format of the answer (PRM-005). For an agent it also tells
+//!   what was measured: the record of the model (DXP-007), and the latest
+//!   trades with their lessons (TXP-005). [`rendered`] is the prompt as a
+//!   provider reads it.
 //! - **Versioned.** A version is never changed. An Administrator publishes
 //!   the next one with [`publish`] (PRM-007, ADM-001), and the action is
 //!   written to the audit trail (ADM-003). The latest version is the one in
@@ -53,7 +55,7 @@ pub mod builtin;
 mod frame;
 pub mod output;
 
-pub use frame::{Context, Values, horizon};
+pub use frame::{Context, Told, Values, horizon};
 
 /// The longest instructions that a version holds, in characters.
 pub const LONGEST: usize = 10_000;
@@ -191,18 +193,19 @@ pub fn checked(text: &str) -> Result<String, Refusal> {
 /// in the frame of its definition (PRM-002 to PRM-005).
 ///
 /// `values` are the settings of the agent that it is for, and `risk` holds
-/// the limits of the service. `record` is what the model that holds the role
-/// is told of its own decision experience (DXP-007): none where the prompt
-/// is for no agent, the model has no record, or the user switched it off.
-/// The request that carries the prompt carries the snapshot as data, apart
-/// from it.
+/// the limits of the service. `told` is what the prompt tells of experience:
+/// the record of the model that holds the role (DXP-007), and the latest
+/// trades of the agent with their lessons (TXP-005). It tells nothing where
+/// the prompt is for no agent, there is nothing to tell, or the user
+/// switched it off. The request that carries the prompt carries the snapshot
+/// as data, apart from it.
 pub fn rendered(
     version: &prompt_version::Model,
     values: &Values,
     risk: &RiskSettings,
-    record: Option<&str>,
+    told: Told<'_>,
 ) -> String {
-    frame::render(Definition::of(version), &version.text, values, risk, record)
+    frame::render(Definition::of(version), &version.text, values, risk, told)
 }
 
 /// Stores the built-in text as version 1 of every definition that has no
@@ -477,7 +480,7 @@ pub mod tests {
                 created_at: now(),
             };
             assert_eq!(Definition::of(&version), definition);
-            let prompt = rendered(&version, &values, &risk, None);
+            let prompt = rendered(&version, &values, &risk, Told::default());
             let Definition {
                 market,
                 timeframe,

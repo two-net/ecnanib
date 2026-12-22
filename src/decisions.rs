@@ -74,8 +74,10 @@ use std::{
 
 use chrono::{DateTime, TimeDelta, Utc};
 use sea_orm::{
-    ActiveEnum, ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr,
-    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    ActiveEnum, ActiveModelTrait,
+    ActiveValue::Unchanged,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
     prelude::{Decimal, Expr},
 };
 use serde_json::{Map, Value, json};
@@ -847,6 +849,7 @@ async fn finish(
         .select_only()
         .column(ai_call::Column::Cost)
         .filter(ai_call::Column::DecisionId.eq(id))
+        .filter(ai_call::Column::Purpose.eq(ai_call::Purpose::Decision))
         .into_tuple()
         .all(db)
         .await?;
@@ -1100,10 +1103,11 @@ impl Cycle {
         let db = &self.state.db;
         let agent = &self.agent;
         let team = agents::team(db, agent.id).await?;
-        // DXP-007: what each role is told of its model's own record, unless
-        // the user switched that off for the agent.
-        let told = &self.state.settings.experience;
-        let records = experience::summary::of_team(db, agent, &team, told).await?;
+        // DXP-007, TXP-005: what each role is told of its model's own record
+        // and of the agent's latest trades and lessons, unless the user
+        // switched that off for the agent.
+        let settings = &self.state.settings.experience;
+        let told = experience::told(db, agent, &team, settings).await?;
         let versions = prompts::in_force(db, agent.market_type, agent.timeframe).await?;
         let keys = credential::Entity::owned_by(agent.user_id).all(db).await?;
         let values = prompts::Values::of(agent);
@@ -1127,10 +1131,11 @@ impl Cycle {
             let Some(credential) = keys.iter().find(valid) else {
                 return lacks("key");
             };
-            let record = records.get(&role).map(String::as_str);
+            let told = told.get(&role).map(experience::Told::in_prompt);
+            let risk = &self.state.settings.risk;
             seats.push(Seat {
                 role,
-                prompt: prompts::rendered(version, &values, &self.state.settings.risk, record),
+                prompt: prompts::rendered(version, &values, risk, told.unwrap_or_default()),
                 // The provider's own search, unless the catalog knows that
                 // the model has none.
                 live_search: role == Role::SentimentNewsAnalyst && model.live_search != Some(false),
@@ -1354,9 +1359,7 @@ impl Cycle {
         }
     }
 
-    /// Records one call (COST-001): its outcome, its time, the tokens that
-    /// the provider reported and the unit prices in force when it was made
-    /// (COST-002).
+    /// Records one call of the cycle (COST-001).
     async fn record_call(
         &self,
         seat: &Seat,
@@ -1365,38 +1368,137 @@ impl Cycle {
         took: Duration,
         tokens: &[(&'static str, i64)],
     ) -> Result<(), DbErr> {
-        let agent = &self.agent;
-        let transaction = self.state.db.begin().await?;
-        let prices = catalog::prices_of(&transaction, seat.model.id, called_at).await?;
-        let call = ai_call::ActiveModel {
-            user_id: Set(agent.user_id),
-            agent_id: Set(Some(agent.id)),
-            decision_id: Set(Some(self.decision.id)),
-            purpose: Set(ai_call::Purpose::Decision),
-            role: Set(Some(seat.role)),
-            provider: Set(seat.model.provider),
-            provider_model_id: Set(Some(seat.model.id)),
-            cost: Set(cost_of(&prices, tokens)),
-            outcome: Set(outcome),
-            called_at: Set(called_at),
-            response_ms: Set(i32::try_from(took.as_millis()).unwrap_or(i32::MAX)),
-            ..Default::default()
-        }
-        .insert(&transaction)
-        .await?;
-        for (token_type, count) in tokens {
-            ai_call_token::ActiveModel {
-                ai_call_id: Set(call.id),
-                token_type: Set((*token_type).to_owned()),
-                user_id: Set(agent.user_id),
-                tokens: Set(*count),
-                unit_price: Set(prices.get(token_type).map(|price| price.usd_per_million)),
-            }
-            .insert(&transaction)
-            .await?;
-        }
-        transaction.commit().await
+        let made = MadeCall {
+            agent: &self.agent,
+            decision_id: self.decision.id,
+            purpose: ai_call::Purpose::Decision,
+            role: seat.role,
+            model: &seat.model,
+            outcome,
+            called_at,
+            took,
+            tokens,
+        };
+        record_call(&self.state.db, &made).await
     }
+}
+
+/// One call to a model for an agent, as it is recorded (COST-001).
+pub struct MadeCall<'a> {
+    pub agent: &'a agent::Model,
+    /// The cycle that the call belongs to: the one that made it, or the one
+    /// that opened the trade which the call reviews.
+    pub decision_id: i64,
+    pub purpose: ai_call::Purpose,
+    pub role: Role,
+    pub model: &'a provider_model::Model,
+    pub outcome: ai_call::Outcome,
+    pub called_at: DateTime<Utc>,
+    /// How long the provider took to answer, or to fail.
+    pub took: Duration,
+    /// By token type, as the provider reported them. None for a call that
+    /// got no answer.
+    pub tokens: &'a [(&'static str, i64)],
+}
+
+/// Records one call (COST-001): its outcome, its time, the tokens that the
+/// provider reported and the unit prices in force when it was made
+/// (COST-002). A decision cycle records here, and a post-trade review with
+/// [`start_call`] and [`finish_call`], so that every call is costed by one
+/// rule.
+pub async fn record_call(db: &DatabaseConnection, made: &MadeCall<'_>) -> Result<(), DbErr> {
+    let transaction = db.begin().await?;
+    let prices = catalog::prices_of(&transaction, made.model.id, made.called_at).await?;
+    let call = ai_call::ActiveModel {
+        cost: Set(cost_of(&prices, made.tokens)),
+        ..row_of(made)
+    }
+    .insert(&transaction)
+    .await?;
+    record_tokens(&transaction, call.id, made, &prices).await?;
+    transaction.commit().await
+}
+
+/// Records a call before it is made, and returns its id for
+/// [`finish_call`]. Until then the record has the outcome of `made`, no
+/// tokens, and a cost that is not known (COST-003).
+///
+/// This is for a call that is made again by what the records say: it counts
+/// as made from here on, whatever becomes of the service, or of the
+/// database, before its outcome is recorded.
+pub async fn start_call(db: &DatabaseConnection, made: &MadeCall<'_>) -> Result<i64, DbErr> {
+    let call = ai_call::ActiveModel {
+        cost: Set(None),
+        ..row_of(made)
+    };
+    Ok(call.insert(db).await?.id)
+}
+
+/// Records what came of the call `id`, which [`start_call`] recorded: its
+/// outcome, how long it took, its tokens and its cost, as [`record_call`]
+/// does.
+pub async fn finish_call(
+    db: &DatabaseConnection,
+    id: i64,
+    made: &MadeCall<'_>,
+) -> Result<(), DbErr> {
+    let transaction = db.begin().await?;
+    let prices = catalog::prices_of(&transaction, made.model.id, made.called_at).await?;
+    ai_call::ActiveModel {
+        id: Unchanged(id),
+        cost: Set(cost_of(&prices, made.tokens)),
+        outcome: Set(made.outcome),
+        response_ms: Set(milliseconds(made.took)),
+        ..Default::default()
+    }
+    .update(&transaction)
+    .await?;
+    record_tokens(&transaction, id, made, &prices).await?;
+    transaction.commit().await
+}
+
+/// The record of `made`, but its cost.
+fn row_of(made: &MadeCall<'_>) -> ai_call::ActiveModel {
+    let (agent, model) = (made.agent, made.model);
+    ai_call::ActiveModel {
+        user_id: Set(agent.user_id),
+        agent_id: Set(Some(agent.id)),
+        decision_id: Set(Some(made.decision_id)),
+        purpose: Set(made.purpose),
+        role: Set(Some(made.role)),
+        provider: Set(model.provider),
+        provider_model_id: Set(Some(model.id)),
+        outcome: Set(made.outcome),
+        called_at: Set(made.called_at),
+        response_ms: Set(milliseconds(made.took)),
+        ..Default::default()
+    }
+}
+
+/// The tokens of the call `id`, each type with its unit price at `prices`.
+async fn record_tokens(
+    transaction: &DatabaseTransaction,
+    id: i64,
+    made: &MadeCall<'_>,
+    prices: &catalog::Prices,
+) -> Result<(), DbErr> {
+    for (token_type, count) in made.tokens {
+        ai_call_token::ActiveModel {
+            ai_call_id: Set(id),
+            token_type: Set((*token_type).to_owned()),
+            user_id: Set(made.agent.user_id),
+            tokens: Set(*count),
+            unit_price: Set(prices.get(token_type).map(|price| price.usd_per_million)),
+        }
+        .insert(transaction)
+        .await?;
+    }
+    Ok(())
+}
+
+/// How long a call took, as it is recorded.
+fn milliseconds(took: Duration) -> i32 {
+    i32::try_from(took.as_millis()).unwrap_or(i32::MAX)
 }
 
 /// What a call that used `tokens` costs at `prices`, in US dollars. None is
@@ -1683,8 +1785,12 @@ pub async fn record(
         .order_by_asc(provider_output::Column::Id)
         .all(db)
         .await?;
+    // The calls that the cycle made. The review of a trade that it opened
+    // is recorded under the cycle too, and is no part of its decision
+    // (TXP-004).
     let calls = ai_call::Entity::find()
         .filter(ai_call::Column::DecisionId.eq(decision.id))
+        .filter(ai_call::Column::Purpose.eq(ai_call::Purpose::Decision))
         .order_by_asc(ai_call::Column::CalledAt)
         .order_by_asc(ai_call::Column::Id)
         .all(db)

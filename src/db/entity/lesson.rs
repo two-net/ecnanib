@@ -10,6 +10,8 @@ pub struct Model {
     pub id: i64,
     pub user_id: i64,
     pub agent_id: i64,
+    /// A trade has one lesson.
+    #[sea_orm(unique)]
     pub trade_id: i64,
     /// The model that wrote the review.
     pub provider_model_id: i64,

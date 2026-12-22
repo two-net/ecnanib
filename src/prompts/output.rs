@@ -309,7 +309,7 @@ pub fn section(role: Role, market: MarketType) -> String {
 
 /// The longest reply that is looked at, in bytes. A valid answer is a
 /// fraction of it.
-const LONGEST_REPLY: usize = 64 * 1024;
+pub(crate) const LONGEST_REPLY: usize = 64 * 1024;
 
 /// The most digits of a price before its decimal point, and after it.
 const PRICE_DIGITS: (usize, u32) = (12, 12);
@@ -405,7 +405,7 @@ pub fn checked(role: Role, market: MarketType, reply: &str) -> Result<Answer, In
 }
 
 /// The first JSON object in `text`, whatever is around it.
-fn first_object(text: &str) -> Option<Map<String, Value>> {
+pub(crate) fn first_object(text: &str) -> Option<Map<String, Value>> {
     text.match_indices('{').find_map(|(at, _)| {
         let mut values = serde_json::Deserializer::from_str(&text[at..]).into_iter::<Value>();
         match values.next() {
