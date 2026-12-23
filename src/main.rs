@@ -26,6 +26,7 @@ mod db;
 mod decisions;
 mod exchange;
 mod experience;
+mod health;
 mod logging;
 mod notifications;
 mod orders;
@@ -48,6 +49,9 @@ pub struct AppState {
     pub providers: Arc<HashMap<ProviderId, Arc<dyn Provider>>>,
     /// What the orders of every agent share (EXC-007, EXC-012).
     pub orders: Arc<orders::Trading>,
+    /// What the background jobs have done since the service started
+    /// (ADM-001).
+    pub work: Arc<health::Work>,
 }
 
 fn main() -> ExitCode {
@@ -129,6 +133,7 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
         settings: Arc::new(settings),
         db,
         orders: Arc::default(),
+        work: Arc::new(health::Work::new(Utc::now())),
     };
 
     // Before anything is served: an account whose address is no longer

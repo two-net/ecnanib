@@ -155,6 +155,8 @@ fn refused(error: accounts::Error) -> Result<(StatusCode, String), Response> {
         accounts::Error::Refused(refusal) => {
             let status = match refusal {
                 Refusal::Locked(_) => StatusCode::TOO_MANY_REQUESTS,
+                // ADM-001: the right password, and no way in.
+                Refusal::Suspended(_) => StatusCode::FORBIDDEN,
                 _ => StatusCode::UNPROCESSABLE_ENTITY,
             };
             Ok((status, refusal.to_string()))
@@ -207,10 +209,7 @@ async fn sign_up(State(state): State<AppState>, Form(form): Form<SignUpForm>) ->
     match registered.map_err(refused) {
         Ok((signed_in, recovery_code)) => {
             // A new account has been told nothing yet.
-            let account = Account {
-                email: &signed_in.user.email,
-                unread: 0,
-            };
+            let account = Account::of(&signed_in.user, 0);
             let shown = recovery_code_page(
                 account,
                 "Your account is ready, and you are signed in.",
@@ -295,10 +294,7 @@ async fn reset(State(state): State<AppState>, Form(form): Form<ResetForm>) -> Re
                 tracing::warn!(%error, "counting the unread notifications after a reset");
                 0
             });
-            let account = Account {
-                email: &user.email,
-                unread,
-            };
+            let account = Account::of(user, unread);
             let shown = recovery_code_page(
                 account,
                 "Your password is changed, and you are signed in. Every other sign-in has ended. \

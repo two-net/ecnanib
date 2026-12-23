@@ -74,6 +74,7 @@ use crate::{
     },
     decisions::{self, snapshot},
     exchange::MarketType,
+    health::Job,
     logging, prompts,
     provider::Role,
     scheduler::{self, Timeframe},
@@ -190,8 +191,13 @@ pub async fn run(state: AppState, shutdown: CancellationToken) {
                 ),
                 // Nothing is lost: what this sweep left is still due at the
                 // next one.
-                Err(error) => tracing::warn!(%error, "scoring sweep failed; retrying at the next"),
+                Err(error) => {
+                    state.work.failed(Job::Scoring, Utc::now());
+                    tracing::warn!(%error, "scoring sweep failed; retrying at the next");
+                    return;
+                }
             }
+            state.work.done(Job::Scoring, Utc::now());
         };
         // The entries of one sweep share an identifier (LOG-003).
         let id = logging::correlation_id();

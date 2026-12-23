@@ -620,6 +620,7 @@ mod tests {
     const ADA: Account<'static> = Account {
         email: "ada@example.com",
         unread: 0,
+        administrator: false,
     };
 
     const STRATEGIST: Definition = Definition {

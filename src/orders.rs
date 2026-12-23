@@ -76,9 +76,12 @@ use tokio::{sync::OwnedMutexGuard, task::JoinSet, time::MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    AppState, agents, audit, credentials,
+    AppState,
+    accounts::suspension,
+    agents, audit, credentials,
     db::entity::{Owned, agent, order, trade},
     exchange::{Exchange, ExchangeError, Listing, MarketType},
+    health::Job,
     risk::Plan,
 };
 
@@ -432,10 +435,20 @@ pub async fn pass(
     now: DateTime<Utc>,
     shutdown: &CancellationToken,
 ) {
-    let agents = match due(state, thorough, paper).await {
-        Ok(agents) => agents,
+    // A thorough pass is one of both jobs.
+    let jobs = [Some(Job::Orders), thorough.then_some(Job::Reconciliation)];
+    let read = async {
+        let agents = due(state, thorough, paper).await?;
+        let suspended = suspension::suspended(&state.db).await?;
+        Ok::<_, DbErr>((agents, suspended))
+    };
+    let (agents, suspended) = match read.await {
+        Ok(read) => read,
         Err(error) => {
             tracing::error!(%error, "reading the agents whose orders are followed");
+            for job in jobs.into_iter().flatten() {
+                state.work.failed(job, Utc::now());
+            }
             return;
         }
     };
@@ -445,13 +458,20 @@ pub async fn pass(
         }
         let mut attended = JoinSet::new();
         for agent in some {
-            attended.spawn(attend(state.clone(), agent.clone(), thorough, now));
+            let suspended = suspended.contains(&agent.user_id);
+            let attending = attend(state.clone(), agent.clone(), thorough, suspended, now);
+            attended.spawn(attending);
         }
         while let Some(done) = attended.join_next().await {
             if let Err(error) = done {
                 tracing::error!(%error, "following the orders of an agent broke off");
             }
         }
+    }
+    // What went wrong for one agent is in the log, and in what the agent's
+    // user was told.
+    for job in jobs.into_iter().flatten() {
+        state.work.done(job, Utc::now());
     }
 }
 
@@ -503,8 +523,15 @@ async fn due(state: &AppState, thorough: bool, paper: bool) -> Result<Vec<agent:
     Ok(agents.into_iter().filter(wanted).collect())
 }
 
-/// Follows the orders of one agent, or reconciles it.
-async fn attend(state: AppState, agent: agent::Model, thorough: bool, now: DateTime<Utc>) {
+/// Follows the orders of one agent, or reconciles it. `suspended` says that
+/// its account is suspended.
+async fn attend(
+    state: AppState,
+    agent: agent::Model,
+    thorough: bool,
+    suspended: bool,
+    now: DateTime<Utc>,
+) {
     let trading = &state.orders;
     let (user, id, market) = (agent.user_id, agent.id, agent.market_type);
     let exchange = state.exchange.as_ref();
@@ -518,10 +545,21 @@ async fn attend(state: AppState, agent: agent::Model, thorough: bool, now: DateT
     let _turn = trading.turn(agent.id).await;
     let work = async |desk: &desk::Desk<'_>| {
         if thorough {
-            return reconcile::reconcile(desk, now).await.map(|_| ());
+            reconcile::reconcile(desk, now).await?;
+        } else {
+            let followed = desk.follow(now).await?;
+            reconcile::report(desk, &followed.differences, now).await?;
         }
-        let followed = desk.follow(now).await?;
-        reconcile::report(desk, &followed.differences, now).await?;
+        // ADM-001: nothing opens for a suspended account. Its agents are
+        // paused, so no cycle of theirs cancels a limit entry that still
+        // rests: it is cancelled here. What it has filled stays, as a
+        // position under its protective orders.
+        if suspended {
+            desk.cancel_entries(now).await?;
+        }
+        if thorough {
+            return Ok(());
+        }
         desk.watch(false, now).await
     };
     match desk::at_desk(&state, &agent, &listing, now, work).await {
@@ -2029,5 +2067,89 @@ mod tests {
         );
         let (_, message) = floor.notified().await.pop().unwrap();
         assert!(message.ends_with("Closed by you."), "{message}");
+    }
+
+    /// ADM-001: nothing opens for a suspended account. A limit entry of it
+    /// that still rests is cancelled at the next pass, whether the pass
+    /// follows or reconciles, and the price that reaches it later opens no
+    /// position.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_resting_entry_of_a_suspended_account_is_cancelled() {
+        let _turn = testing::TURN.lock().await;
+        for (mode, thorough) in [(agent::Mode::Paper, false), (agent::Mode::Live, true)] {
+            let floor = floor(MarketType::Futures, mode).await;
+            let start = floor.start;
+            let at = |minutes: i64| start + TimeDelta::minutes(minutes);
+            let states = async || {
+                let orders = floor.orders().await.into_iter();
+                orders
+                    .map(|order| (order.kind, order.state))
+                    .collect::<Vec<_>>()
+            };
+            let pass = async |now| {
+                if thorough {
+                    floor.reconcile(now).await;
+                } else {
+                    floor.follow(now).await;
+                }
+            };
+            let short = open(Direction::Short, Some("50500"), ("51000", "49000"), "0.02");
+            let carried_out = floor.carry_out(&short, start + seconds(2)).await;
+            assert_eq!(carried_out, Outcome::Done, "{mode:?}");
+            // It rests while the account is active.
+            pass(start + seconds(5)).await;
+            assert_eq!(states().await, [(Kind::Limit, State::New)], "{mode:?}");
+
+            let admin = testing::account(floor.db(), "grace", start).await;
+            let id = floor.user.id;
+            let suspended = suspension::suspend(&floor.state, &admin, id, "", start + seconds(10));
+            assert_eq!(suspended.await.unwrap().agents_paused, 1, "{mode:?}");
+            assert_eq!(states().await, [(Kind::Limit, State::New)], "{mode:?}");
+            pass(start + seconds(15)).await;
+            assert_eq!(states().await, [(Kind::Limit, State::Canceled)], "{mode:?}");
+            if mode == agent::Mode::Live {
+                assert!(floor.fakes.exchange.resting().is_empty());
+            }
+
+            // The price reaches it afterwards.
+            floor.minutes(vec![
+                minute(at(1), ["50000", "50499.9", "49900", "50400"]),
+                minute(at(2), ["50400", "50600", "50300", "50550"]),
+            ]);
+            pass(at(3) + seconds(5)).await;
+            assert_eq!(floor.position().await, None, "{mode:?}");
+            assert_eq!(states().await, [(Kind::Limit, State::Canceled)], "{mode:?}");
+        }
+    }
+
+    /// Service health is told of every pass: of order following, and of
+    /// reconciliation too when the pass reconciles.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_pass_is_told_to_service_health() {
+        let _turn = testing::TURN.lock().await;
+        let floor = floor(MarketType::Futures, agent::Mode::Paper).await;
+        let work = &floor.state.work;
+        let none = crate::health::Passes {
+            last: None,
+            failed_at: None,
+        };
+        assert_eq!(work.of(Job::Orders), none);
+        assert_eq!(work.of(Job::Reconciliation), none);
+
+        floor.follow(floor.start + seconds(5)).await;
+        let followed = work.of(Job::Orders);
+        assert!(matches!(followed.last, Some((_, false))), "{followed:?}");
+        assert_eq!(followed.failed_at, None);
+        assert_eq!(work.of(Job::Reconciliation), none);
+
+        floor.reconcile(floor.start + seconds(10)).await;
+        let reconciled = work.of(Job::Reconciliation);
+        assert!(
+            matches!(reconciled.last, Some((_, false))),
+            "{reconciled:?}"
+        );
+        assert!(work.of(Job::Orders).last >= followed.last);
     }
 }

@@ -29,7 +29,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use reqwest::{StatusCode, header::HeaderMap};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-use crate::exchange::ExchangeError;
+use crate::exchange::{ExchangeError, RequestStanding};
 
 /// How many requests are on their way to one host at a time.
 const AT_ONCE: usize = 8;
@@ -190,6 +190,20 @@ impl Usage {
     pub fn banned_until(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         self.banned_until.filter(|until| now < *until)
     }
+
+    /// How the host stands at `now`, as it was counted so far. Reading it
+    /// counts nothing.
+    pub fn standing(&self, now: DateTime<Utc>) -> RequestStanding {
+        // Binance counts by the minute of the clock: what a minute that has
+        // passed was used for is not used of this one.
+        let this_minute = now.timestamp().div_euclid(60) == self.minute;
+        RequestStanding {
+            limit: self.limit,
+            used: if this_minute { self.used } else { 0 },
+            paused_until: self.paused_until.filter(|until| now < *until),
+            banned_until: self.banned_until(now),
+        }
+    }
 }
 
 /// The gate before one host.
@@ -246,6 +260,12 @@ impl Gate {
         }
         let permit = self.on_their_way.acquire().await;
         Ok(permit.expect("the gate is never closed"))
+    }
+
+    /// How the host stands at `now` (EXC-009), for whoever watches the
+    /// service.
+    pub fn standing(&self, now: DateTime<Utc>) -> RequestStanding {
+        self.usage.lock().unwrap().standing(now)
     }
 
     /// The weight that the host is taken to allow in a minute.
@@ -401,6 +421,49 @@ mod tests {
         usage.observe(at(0), 418, None, None);
         assert_eq!(usage.admit(at(119), Class::Read, 1), Admission::Banned);
         assert_eq!(usage.admit(at(120), Class::Read, 1), Admission::Go);
+    }
+
+    /// ADM-001: how a host stands is read without counting anything: what
+    /// is used of this minute, and a pause or a ban while it lasts.
+    #[test]
+    fn the_standing_is_what_was_counted() {
+        let mut usage = Usage::new(1200);
+        let fresh = RequestStanding {
+            limit: 1200,
+            used: 0,
+            paused_until: None,
+            banned_until: None,
+        };
+        assert_eq!(usage.standing(at(0)), fresh);
+        usage.learn(2400);
+        assert_eq!(usage.admit(at(10), Class::Read, 20), Admission::Go);
+        usage.observe(at(11), 200, Some(340), None);
+        let used = RequestStanding {
+            limit: 2400,
+            used: 340,
+            ..fresh
+        };
+        assert_eq!(usage.standing(at(59)), used);
+        // Reading changed nothing, and the next minute starts empty.
+        assert_eq!(usage.standing(at(59)), used);
+        let next_minute = RequestStanding { used: 0, ..used };
+        assert_eq!(usage.standing(at(60)), next_minute);
+        assert_eq!(usage.standing(at(59)), used);
+
+        // A pause and a ban are told while they last.
+        usage.observe(at(70), 429, Some(2401), Some(TimeDelta::seconds(37)));
+        let paused = RequestStanding {
+            used: 2401,
+            paused_until: Some(at(107)),
+            ..used
+        };
+        assert_eq!(usage.standing(at(106)), paused);
+        assert_eq!(usage.standing(at(107)).paused_until, None);
+        usage.observe(at(130), 418, None, Some(TimeDelta::seconds(600)));
+        let banned = usage.standing(at(729));
+        assert_eq!(banned.banned_until, Some(at(730)));
+        assert_eq!(banned.used, 0);
+        assert_eq!(usage.standing(at(730)).banned_until, None);
     }
 
     /// A request that would wait long is not sent, and one during a ban

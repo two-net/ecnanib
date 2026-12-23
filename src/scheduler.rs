@@ -11,7 +11,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use sea_orm::{DeriveActiveEnum, EnumIter};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use crate::{AppState, agents};
+use crate::{AppState, agents, health::Job};
 
 /// In the database a timeframe is written as it is displayed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumIter, DeriveActiveEnum)]
@@ -96,17 +96,32 @@ pub async fn run(state: AppState, shutdown: CancellationToken, tasks: TaskTracke
             return;
         }
         after = boundary;
-        let now = Utc::now();
-        if is_missed(boundary, now) {
-            tracing::warn!(%boundary, %now, "candle close missed; skipped, not replayed");
-            continue;
-        }
-        for timeframe in closing_at(boundary) {
-            let closed =
-                agents::on_candle_close(state.clone(), timeframe, boundary, shutdown.clone());
-            tasks.spawn(closed);
-        }
+        at_close(&state, boundary, Utc::now(), &shutdown, &tasks);
     }
+}
+
+/// What the clock does at the candle close `boundary`, which it came to at
+/// `now`: it starts the work of every timeframe that closes then, on
+/// `tasks`, and tells service health. A close that it came to too late is
+/// skipped, and is a pass that failed.
+fn at_close(
+    state: &AppState,
+    boundary: DateTime<Utc>,
+    now: DateTime<Utc>,
+    shutdown: &CancellationToken,
+    tasks: &TaskTracker,
+) {
+    if is_missed(boundary, now) {
+        state.work.failed(Job::CandleClock, now);
+        tracing::warn!(%boundary, %now, "candle close missed; skipped, not replayed");
+        return;
+    }
+    for timeframe in closing_at(boundary) {
+        let closed = agents::on_candle_close(state.clone(), timeframe, boundary, shutdown.clone());
+        tasks.spawn(closed);
+    }
+    // How the cycles end is on record, each with its decision.
+    state.work.done(Job::CandleClock, now);
 }
 
 /// Waits for the wall clock to reach `deadline`. Returns `false` if shutdown
@@ -177,5 +192,34 @@ mod tests {
         shutdown.cancel();
         assert!(!sleep_until(Utc::now() + TimeDelta::hours(1), &shutdown).await);
         assert!(sleep_until(Utc::now() - TimeDelta::seconds(1), &shutdown).await);
+    }
+
+    /// Service health is told of every candle close: that its work was
+    /// started, or that the clock came to it too late.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_clock_tells_service_health_of_a_close() {
+        use crate::{agents::tests::service, db::testing};
+
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let (shutdown, tasks) = (CancellationToken::new(), TaskTracker::new());
+        let told = || state.work.of(Job::CandleClock);
+        assert_eq!(told().last, None);
+
+        // In time: the work of the timeframes that close is started.
+        let close = at(12, 15, 0);
+        at_close(&state, close, at(12, 15, 1), &shutdown, &tasks);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(told().last, Some((at(12, 15, 1), false)));
+        assert_eq!(told().failed_at, None);
+
+        // Too late: nothing is started.
+        let late = at(12, 30, 0) + LATE_TOLERANCE + TimeDelta::seconds(1);
+        at_close(&state, at(12, 30, 0), late, &shutdown, &tasks);
+        tasks.close();
+        tasks.wait().await;
+        assert_eq!(told().last, Some((late, true)));
+        assert_eq!(told().failed_at, Some(late));
     }
 }

@@ -17,6 +17,10 @@
 //!   user to raise the budget, and has no lesson if that comes after
 //!   [`REVIEWED_WITHIN`]. After a review the agent is held to its budgets,
 //!   as after a call of a cycle.
+//! - **Not for a suspended account.** While an Administrator has the account
+//!   of the trade suspended (ADM-001), no review is asked for. The trade is
+//!   reviewed once the account is active again, and has no lesson if that
+//!   comes after [`REVIEWED_WITHIN`].
 //! - **When.** [`sweep`] looks for closed trades without a lesson once a
 //!   minute. A review that fails is asked for again after [`RETRY_AFTER`],
 //!   [`ATTEMPTS`] times at most, and no longer once the trade has been
@@ -84,8 +88,10 @@ use crate::{
         credential::{self, Service, ValidationState},
         experience_score, lesson, provider_model,
         trade::{self, Direction, ExitReason},
+        user,
     },
     decisions::{self, MadeCall},
+    health::Job,
     logging,
     prompts::{self, output},
     provider::{ProviderError, Question, Reply, Role},
@@ -93,7 +99,7 @@ use crate::{
 };
 
 /// How long the service waits between two looks for trades to review.
-const EVERY: TimeDelta = TimeDelta::minutes(1);
+pub const EVERY: TimeDelta = TimeDelta::minutes(1);
 
 /// How many times the review of a trade is asked for at most.
 pub const ATTEMPTS: u64 = 3;
@@ -137,8 +143,13 @@ pub async fn run(state: AppState, shutdown: CancellationToken) {
                 ),
                 // A trade without a lesson is still due at the next sweep,
                 // and a call that was made is on record as an attempt.
-                Err(error) => tracing::warn!(%error, "review sweep failed; retrying at the next"),
+                Err(error) => {
+                    state.work.failed(Job::Reviews, Utc::now());
+                    tracing::warn!(%error, "review sweep failed; retrying at the next");
+                    return;
+                }
             }
+            state.work.done(Job::Reviews, Utc::now());
         };
         // The entries of one sweep share an identifier (LOG-003).
         let id = logging::correlation_id();
@@ -171,6 +182,11 @@ pub async fn sweep(
         .select_only()
         .column(lesson::Column::TradeId)
         .into_query();
+    let suspended = user::Entity::find()
+        .select_only()
+        .column(user::Column::Id)
+        .filter(user::Column::SuspendedAt.is_not_null())
+        .into_query();
     let due = trade::Entity::find()
         .filter(trade::Column::ClosedAt.gt(now - REVIEWED_WITHIN))
         .filter(trade::Column::ClosedAt.lte(now))
@@ -178,6 +194,8 @@ pub async fn sweep(
         .filter(trade::Column::EntryDecisionId.is_not_null())
         .filter(trade::Column::StrategistModelId.is_not_null())
         .filter(trade::Column::Id.not_in_subquery(reviewed))
+        // ADM-001: no model is asked with the key of a suspended account.
+        .filter(trade::Column::UserId.not_in_subquery(suspended))
         .order_by_asc(trade::Column::ClosedAt)
         .order_by_asc(trade::Column::Id)
         .all(db)
@@ -337,6 +355,18 @@ async fn review(
         took,
         tokens,
     };
+    // ADM-001: no model is asked with the key of a suspended account. The
+    // sweep leaves such a trade out. This is for an account that was
+    // suspended since the sweep listed its trade.
+    let suspended_at: Option<Option<DateTime<Utc>>> = user::Entity::find_by_id(trade.user_id)
+        .select_only()
+        .column(user::Column::SuspendedAt)
+        .into_tuple()
+        .one(db)
+        .await?;
+    if suspended_at.flatten().is_some() {
+        return Ok(Reviewed::Waits);
+    }
     // The attempt first: it counts from here on, whatever follows.
     let unanswered = made(ai_call::Outcome::Failed, Duration::ZERO, &[]);
     let call = decisions::start_call(db, &unanswered).await?;
@@ -1462,6 +1492,99 @@ mod tests {
             "{}",
             told[0].message
         );
+    }
+
+    /// ADM-001: no review is asked for with the key of a suspended account.
+    /// The trade is reviewed once the account is active again.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_review_waits_while_the_account_is_suspended() {
+        use crate::accounts::suspension;
+
+        let _turn = testing::TURN.lock().await;
+        let (desk, trade) = traded().await;
+        let db = &desk.state.db;
+        let strategist = desk.role(Role::Strategist);
+        let asked_before = strategist.questions().len();
+        let admin = testing::account(db, "grace", close()).await;
+        let suspended_at = close() + minutes(30);
+        suspension::suspend(&desk.state, &admin, trade.user_id, "", suspended_at)
+            .await
+            .unwrap();
+
+        strategist.say(LESSON);
+        assert_eq!(swept(&desk, minutes(1)).await, NOTHING);
+        assert_eq!(swept(&desk, minutes(20)).await, NOTHING);
+        assert_eq!(strategist.questions().len(), asked_before);
+        assert!(reviews(db).await.is_empty());
+        assert!(lessons(db).await.is_empty());
+
+        let reactivated_at = close() + minutes(51);
+        suspension::reactivate(&desk.state, &admin, trade.user_id, reactivated_at)
+            .await
+            .unwrap();
+        let learned = Swept {
+            learned: 1,
+            ..NOTHING
+        };
+        assert_eq!(swept(&desk, minutes(21)).await, learned);
+        assert_eq!(strategist.questions().len(), asked_before + 1);
+        assert_eq!(lessons(db).await.len(), 1);
+    }
+
+    /// ADM-001: a sweep that is under way when an account is suspended asks
+    /// for no further review with its key. The review that was with the
+    /// provider by then is kept.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_sweep_under_way_asks_no_more_for_a_suspended_account() {
+        use sea_orm::ActiveModelTrait;
+
+        use crate::accounts::suspension;
+
+        let _turn = testing::TURN.lock().await;
+        let (desk, trade) = traded().await;
+        let db = &desk.state.db;
+        let strategist = desk.role(Role::Strategist);
+        // A second closed trade of the same account.
+        let mut second: trade::ActiveModel = trade.clone().into();
+        second.id = sea_orm::NotSet;
+        second.insert(db).await.unwrap();
+        let admin = testing::account(db, "grace", close()).await;
+        let asked_before = strategist.questions().len();
+        strategist.say(LESSON);
+        strategist.say(LESSON);
+        strategist.delay(Duration::from_millis(1500));
+
+        let state = desk.state.clone();
+        let sweeping = tokio::spawn(async move {
+            let now = close() + minutes(31);
+            sweep(&state, now, &CancellationToken::new()).await
+        });
+        // The first review is with the provider. The account is suspended.
+        for _ in 0..200 {
+            if strategist.questions().len() > asked_before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(strategist.questions().len(), asked_before + 1);
+        let suspended_at = close() + minutes(31);
+        suspension::suspend(&desk.state, &admin, trade.user_id, "", suspended_at)
+            .await
+            .unwrap();
+
+        let swept = sweeping.await.unwrap().unwrap();
+        let one = Swept {
+            learned: 1,
+            waiting: 1,
+            ..NOTHING
+        };
+        assert_eq!(swept, one);
+        assert_eq!(strategist.questions().len(), asked_before + 1);
+        let lessons = lessons(db).await;
+        assert_eq!(lessons.len(), 1);
+        assert_eq!(lessons[0].trade_id, trade.id);
     }
 
     /// TXP-005: the Strategist and the Risk Reviewer of an agent are told

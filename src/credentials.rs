@@ -946,7 +946,7 @@ async fn pause_dependents(
     };
     let pause = Pause {
         cause: cause.name(),
-        about: ("service", json!(service.slug())),
+        about: Some(("service", json!(service.slug()))),
         actor,
     };
     let why = |agent: &agent::Model| match cause {

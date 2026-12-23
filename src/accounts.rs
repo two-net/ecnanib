@@ -4,6 +4,9 @@
 //! code, the lockout, the Administrator role and deletion. `web::account`
 //! puts them on pages. Nothing here knows about a request.
 //!
+//! [`suspension`] holds what an Administrator does with the accounts of
+//! others (ADM-001): nobody signs in to a suspended account.
+//!
 //! The service sends no email, so nothing here depends on one:
 //!
 //! - A forgotten password is reset with the recovery code that the user was
@@ -21,8 +24,9 @@
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, TimeDelta, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, ExprTrait, QueryFilter,
-    QuerySelect, Set, SqlErr, TransactionTrait, prelude::Expr,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait,
+    ExprTrait, QueryFilter, QuerySelect, Set, SqlErr, TransactionTrait, prelude::Expr,
+    sea_query::LockType,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -34,12 +38,13 @@ use crate::{
 };
 
 pub mod password;
+pub mod suspension;
 
 /// The longest address that is accepted.
-const LONGEST_EMAIL: usize = 254;
+pub const LONGEST_EMAIL: usize = 254;
 
 /// Why a request of the user was not carried out. The text is for the user.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
     #[error("Enter an email address.")]
     Email,
@@ -63,6 +68,19 @@ pub enum Refusal {
     AdministratorCode,
     #[error("Too many failed attempts. Try again in {}.", minutes(*.0))]
     Locked(i64),
+    /// An Administrator has suspended the account (ADM-001), with this
+    /// reason if one was given. Told only to who gave the account's
+    /// password or its recovery code.
+    #[error("This account is suspended.{}", reason(.0))]
+    Suspended(Option<String>),
+}
+
+/// Why an account is suspended, as it follows the sentence that says so.
+fn reason(reason: &Option<String>) -> String {
+    match reason {
+        Some(reason) => format!(" Reason: {reason}"),
+        None => String::new(),
+    }
 }
 
 fn minutes(count: i64) -> String {
@@ -130,6 +148,8 @@ pub async fn register(
         recovery_code_hash: Set(Some(recovery_code_hash)),
         failed_attempts: Set(0),
         locked_until: Set(None),
+        suspended_at: Set(None),
+        suspension_reason: Set(None),
         deleted_at: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
@@ -183,8 +203,13 @@ pub async fn sign_in(
         now,
     )
     .await?;
-    audit::record(&state.db, Some(user.id), "sign_in", None, now).await?;
-    let token = open_session(state, &state.db, user.id, now).await?;
+    // Many may sign in to an account at the same time: none changes it.
+    let wrong = Refusal::SignIn;
+    let held = signing_in(state, &user, LockType::Share, wrong, "sign_in_refused", now);
+    let (transaction, user) = held.await?;
+    audit::record(&transaction, Some(user.id), "sign_in", None, now).await?;
+    let token = open_session(state, &transaction, user.id, now).await?;
+    transaction.commit().await?;
     Ok(SignedIn { user, token })
 }
 
@@ -200,9 +225,11 @@ pub async fn signed_in(
         .find_also_related(user::Entity)
         .one(&state.db)
         .await?;
+    // A session of a suspended account is no sign-in (ADM-001): suspending
+    // ends them all, and this holds for one that was opened at that moment.
     Ok(found
         .and_then(|(_, user)| user)
-        .filter(|user| user.deleted_at.is_none()))
+        .filter(|user| user.deleted_at.is_none() && user.suspended_at.is_none()))
 }
 
 /// Ends the session `token` of `user` (ACC-002).
@@ -283,10 +310,17 @@ pub async fn recover(
     let right = user.recovery_code_hash.as_ref() == Some(&recovery_code_digest(recovery_code));
     let wrong = Refusal::RecoveryCode;
     attempt(state, &user, right, wrong, "recovery_code_refused", now).await?;
+    // A reset signs in. The code stays as it is, for when the account is
+    // reactivated.
+    let refused = "password_reset_refused";
+    not_suspended(state, &user, refused, now).await?;
 
     let password_hash = password::hash(new_password).await?;
     let (recovery_code, recovery_code_hash) = new_recovery_code()?;
-    let transaction = state.db.begin().await?;
+    // The account as it is by now: it may have been suspended since.
+    let wrong = Refusal::RecoveryCode;
+    let held = signing_in(state, &user, LockType::NoKeyUpdate, wrong, refused, now);
+    let (transaction, user) = held.await?;
     let mut account: user::ActiveModel = user.into();
     account.password_hash = Set(password_hash);
     account.recovery_code_hash = Set(Some(recovery_code_hash));
@@ -509,6 +543,72 @@ async fn check_password(
     locked(user, now)?;
     let right = password::verify(password, &user.password_hash).await?;
     attempt(state, user, right, wrong, failure, now).await
+}
+
+/// Refuses what would sign in to an account that an Administrator has
+/// suspended (ADM-001), and writes the attempt to the audit trail as
+/// `refused`.
+///
+/// It comes after the password or the recovery code was found right: so
+/// only the holder of the account learns that it is suspended, and why.
+async fn not_suspended(
+    state: &AppState,
+    user: &user::Model,
+    refused: &'static str,
+    now: DateTime<Utc>,
+) -> Result<(), Error> {
+    if user.suspended_at.is_none() {
+        return Ok(());
+    }
+    Err(suspended(state, user, refused, now).await?)
+}
+
+/// Records that the suspended account `user` was refused, as the event
+/// `refused`, and returns the refusal.
+async fn suspended(
+    state: &AppState,
+    user: &user::Model,
+    refused: &'static str,
+    now: DateTime<Utc>,
+) -> Result<Error, Error> {
+    let details = json!({ "cause": "suspended" });
+    audit::record(&state.db, Some(user.id), refused, Some(details), now).await?;
+    Ok(Refusal::Suspended(user.suspension_reason.clone()).into())
+}
+
+/// Begins the transaction that signs in to the account of `user`, whose
+/// secret was right, and holds the account as it is now until it ends.
+///
+/// ADM-001: a suspension holds the account too. It waits for this
+/// transaction, and ends the session that it opened, or this one waits for
+/// it, and finds the account suspended. So nothing signs in to an account at
+/// the moment it is suspended, though the account was read before.
+///
+/// An account that was deleted since is refused as `wrong`, like one that
+/// there is none of.
+async fn signing_in(
+    state: &AppState,
+    user: &user::Model,
+    hold: LockType,
+    wrong: Refusal,
+    refused: &'static str,
+    now: DateTime<Utc>,
+) -> Result<(DatabaseTransaction, user::Model), Error> {
+    let transaction = state.db.begin().await?;
+    let held = user::Entity::find_by_id(user.id)
+        .filter(user::Column::DeletedAt.is_null())
+        .lock(hold)
+        .one(&transaction)
+        .await?;
+    let Some(held) = held else {
+        return Err(wrong.into());
+    };
+    if held.suspended_at.is_some() {
+        // The refusal is recorded whatever becomes of this transaction.
+        transaction.rollback().await?;
+        return Err(suspended(state, &held, refused, now).await?);
+    }
+    Ok((transaction, held))
 }
 
 /// Whether the account accepts an attempt at `now` (SEC-004).

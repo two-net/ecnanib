@@ -1,0 +1,113 @@
+{% extends "base.html" %}
+
+{% block title %}Accounts · Administration · Ecnanib{% endblock %}
+
+{% block content %}
+    <div class="sheet wide">
+      <p class="back"><a href="/administration">Administration</a></p>
+      <h1>Accounts</h1>
+{% if let Some(notice) = notice %}
+      <p class="notice" role="status">{{ notice }}</p>
+{% endif %}
+{% if let Some(error) = error %}
+      <p class="error" role="alert">{{ error }}</p>
+{% endif %}
+      <p>{{ counts }} Nobody signs in to a suspended account: its sessions end, and the service pauses its running agents. Its open positions stay under their protective orders and are followed as before. When you reactivate it, its holder signs in again, and resumes the agents.</p>
+      <p>You are shown how many agents an account has, and nothing else of them. You see no credential, and you change neither.</p>
+      <nav class="tabs" aria-label="Accounts">
+{% for tab in tabs %}
+        <a href="{{ tab.address }}"{% if tab.current %} aria-current="page"{% endif %}>{{ tab.label }}</a>
+{% endfor %}
+      </nav>
+      <form method="get" action="/administration/accounts" class="search" role="search">
+{% if only_suspended %}
+        <input type="hidden" name="show" value="suspended">
+{% endif %}
+        <label for="q">Address holds</label>
+        <div class="actions inline">
+          <input id="q" name="q" type="search" value="{{ searched }}" maxlength="{{ longest_address }}" autocomplete="off">
+          <button type="submit" class="small">Search</button>
+{% if !searched.is_empty() %}
+          <a href="{{ unsearched }}">Clear</a>
+{% endif %}
+        </div>
+      </form>
+{% if lines.is_empty() %}
+{% if !latest %}
+      <p>There is no earlier account.</p>
+{% else if !searched.is_empty() %}
+      <p>No account{% if only_suspended %} that is suspended{% endif %} has an address that holds this.</p>
+{% else if only_suspended %}
+      <p>No account is suspended.</p>
+{% else %}
+      <p>There is no account.</p>
+{% endif %}
+{% else %}
+      <div class="scroll" role="region" aria-label="Accounts" tabindex="0">
+        <table class="accounts">
+          <thead>
+            <tr>
+              <th scope="col">Address</th>
+              <th scope="col">Role</th>
+              <th scope="col">Registered</th>
+              <th scope="col">State</th>
+              <th scope="col">Agents</th>
+              <th scope="col">Action</th>
+            </tr>
+          </thead>
+          <tbody>
+{% for line in lines %}
+            <tr>
+              <th scope="row">{{ line.email }}{% if line.own %} <small>You</small>{% endif %}</th>
+              <td>{{ line.role }}</td>
+              <td>{{ line.registered }}</td>
+{% if let Some(suspended) = line.suspended %}
+              <td class="why"><span class="state suspended">Suspended</span> since {{ suspended.0 }}{% if let Some(reason) = suspended.1 %}<small>Reason: {{ reason }}</small>{% endif %}</td>
+{% else if let Some(until) = line.locked %}
+              <td class="why"><span class="state locked">Locked</span> until {{ until }}<small>Too many failed attempts.</small></td>
+{% else %}
+              <td class="why"><span class="state active">Active</span></td>
+{% endif %}
+              <td>{{ line.agents }}</td>
+              <td class="act">
+{% if line.suspended.is_some() %}
+                <form method="post" action="/administration/accounts/{{ line.id }}/reactivate">
+{% for field in fields %}
+                  <input type="hidden" name="{{ field.0 }}" value="{{ field.1 }}">
+{% endfor %}
+                  <button type="submit" class="small">Reactivate</button>
+                </form>
+{% else if line.may_suspend %}
+                <details{% if line.typed.is_some() %} open{% endif %}>
+                  <summary>Suspend</summary>
+                  <form method="post" action="/administration/accounts/{{ line.id }}/suspend">
+{% for field in fields %}
+                    <input type="hidden" name="{{ field.0 }}" value="{{ field.1 }}">
+{% endfor %}
+                    <label for="reason_{{ line.id }}">Reason, for the holder of the account</label>
+                    <input id="reason_{{ line.id }}" name="reason" type="text" value="{% if let Some(typed) = line.typed %}{{ typed }}{% endif %}" maxlength="{{ longest_reason }}" autocomplete="off" aria-describedby="reason_hint_{{ line.id }}">
+                    <p class="hint" id="reason_hint_{{ line.id }}">Optional. The holder reads it when they sign in.</p>
+                    <button type="submit" class="small destructive">Suspend {{ line.email }}</button>
+                  </form>
+                </details>
+{% endif %}
+              </td>
+            </tr>
+{% endfor %}
+          </tbody>
+        </table>
+      </div>
+{% endif %}
+{% if !latest || older.is_some() %}
+      <p class="pages">
+{% if !latest %}
+        <a href="{{ first }}">Latest</a>
+{% endif %}
+{% if let Some(older) = older %}
+        <a href="{{ older }}">Older</a>
+{% endif %}
+      </p>
+{% endif %}
+      <p class="hint">The account of an Administrator is not suspended here: whoever operates the service takes its address off the list of Administrators in the configuration file first. A deleted account is not listed.</p>
+    </div>
+{% endblock %}

@@ -50,6 +50,11 @@
 //! `experience::lessons` after each post-trade review: all with
 //! [`apply_ai_budgets`].
 //!
+//! An account that an Administrator suspends runs nothing (ADM-001): the
+//! service pauses its running agents with [`pause_for_suspension`], and
+//! starts and resumes none while it is suspended. They stay paused when the
+//! account is reactivated.
+//!
 //! Only the service puts an agent in **Error**, with [`enter_error`]: when
 //! its position has no stop-loss on the exchange and cannot be closed either
 //! (RSK-004). Its user is told, and stops the agent or starts it again.
@@ -140,6 +145,10 @@ const NEXT_UTC_DAY: &str = "next_utc_day";
 /// The cause of the pause of an agent that has used up an AI budget
 /// (COST-006).
 const AI_BUDGET: &str = "ai_budget";
+
+/// The cause of the pause of an agent whose account an Administrator has
+/// suspended (ADM-001).
+const ACCOUNT_SUSPENDED: &str = "account_suspended";
 
 /// Called by the scheduler when a candle of `timeframe` closes. Returns when
 /// what the close started has ended.
@@ -739,12 +748,18 @@ pub async fn act(
     now: DateTime<Utc>,
 ) -> Result<agent::Model, Error> {
     let transaction = state.db.begin().await?;
-    hold_account(&transaction, user.id).await?;
+    let account = hold_account(&transaction, user.id).await?;
     let agent = hold_agent(&transaction, user.id, agent_id).await?;
     let Some(next) = action.from(agent.state) else {
         return Err(Refusal::NotFrom(action, agent.state).into());
     };
     if next == State::Running {
+        // ADM-001: nothing of a suspended account runs. Its sessions have
+        // ended, so this is a request that was under way when it was
+        // suspended, and it is answered as one without an account.
+        if account.suspended_at.is_some() {
+            return Err(Refusal::NoAccount.into());
+        }
         let blockers = blockers(&transaction, &state.settings, &agent, now).await?;
         if !blockers.is_empty() {
             return Err(Refusal::Blocked(blockers).into());
@@ -821,6 +836,35 @@ pub async fn stop_for_deletion(
 ) -> Result<u64, DbErr> {
     let not_stopped = [State::Running, State::Paused, State::Error, State::Draft];
     stop_each(db, user_id, &not_stopped, "account_deleted", actor, now).await
+}
+
+/// Pauses every running agent of the account `user_id`, which an
+/// Administrator has suspended (ADM-001). Returns how many it paused.
+///
+/// The service pauses them, whoever suspended the account: an Administrator
+/// does not change a user's agents (ADM-002), so nobody is the actor. Each
+/// pause is recorded and told to the user like any other (AGT-004, NTF-001).
+/// A position stays as it is, under its protective orders. The agents stay
+/// paused when the account is reactivated: resuming them is the user's to
+/// do.
+///
+/// The caller holds the account.
+pub async fn pause_for_suspension(
+    db: &impl ConnectionTrait,
+    user_id: i64,
+    now: DateTime<Utc>,
+) -> Result<u64, DbErr> {
+    let pause = Pause {
+        cause: ACCOUNT_SUSPENDED,
+        about: None,
+        actor: None,
+    };
+    let of_the_user = Condition::all().add(agent::Entity::OWNER.eq(user_id));
+    let why = |_: &agent::Model| {
+        "your account was suspended. It runs again when you resume it".to_owned()
+    };
+    let paused = pause_running(db, of_the_user, &pause, why, now).await?;
+    Ok(paused.len() as u64)
 }
 
 /// Archives the agent `agent_id` of `user` (AGT-001). An archived agent
@@ -1284,8 +1328,9 @@ pub struct Pause {
     /// The name of the cause.
     pub cause: &'static str,
     /// What the cause is about, by name: the service of a credential, or a
-    /// model. An identifier, never an address or a secret.
-    pub about: (&'static str, Value),
+    /// model. An identifier, never an address or a secret. None where the
+    /// cause says it all.
+    pub about: Option<(&'static str, Value)>,
     /// The user whose action it follows from, or nobody for the service
     /// itself.
     pub actor: Option<i64>,
@@ -1309,7 +1354,7 @@ pub async fn pause_running(
     let change = Change {
         action: Action::Pause,
         cause: pause.cause,
-        about: Some(pause.about.clone()),
+        about: pause.about.clone(),
         actor: pause.actor,
         until: None,
     };
@@ -1581,7 +1626,13 @@ async fn resume_when_due(
     now: DateTime<Utc>,
 ) -> Result<bool, Error> {
     let transaction = state.db.begin().await?;
-    hold_account(&transaction, user_id).await?;
+    let account = hold_account(&transaction, user_id).await?;
+    // ADM-001: nothing of a suspended account runs. The agent is looked at
+    // again at every candle close of its timeframe, and is resumed at the
+    // first one after its account is reactivated.
+    if account.suspended_at.is_some() {
+        return Ok(false);
+    }
     let agent = hold_agent(&transaction, user_id, agent_id).await?;
     let due = agent.paused_until.is_some_and(|until| until <= now);
     if agent.state != State::Paused || !due {

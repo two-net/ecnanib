@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use sea_orm::{
-    DatabaseConnection, SqlxPostgresConnector,
+    ConnectionTrait, DatabaseConnection, DbErr, SqlxPostgresConnector,
     sqlx::{
         self, Connection, PgConnection,
         postgres::{PgConnectOptions, PgPoolOptions},
@@ -94,6 +94,13 @@ async fn connect_with(
 /// does not know was migrated by a newer build, and is refused.
 pub async fn migrate(db: &DatabaseConnection) -> anyhow::Result<()> {
     migrate_with::<migration::Migrator>(db).await
+}
+
+/// The migration that was applied last: it names the schema that the
+/// database has. None for a database that no migration was applied to.
+pub async fn last_migration(db: &impl ConnectionTrait) -> Result<Option<String>, DbErr> {
+    let applied = migration::Migrator::get_applied_migrations_read_only(db).await?;
+    Ok(applied.last().map(|applied| applied.name().to_owned()))
 }
 
 async fn migrate_with<M: MigratorTrait>(db: &DatabaseConnection) -> anyhow::Result<()> {
@@ -649,6 +656,81 @@ mod tests {
         assert_eq!(testing::lines(&db, indexes).await, indexed);
         assert_eq!(applied(&db).await, all);
         assert_eq!(testing::lines(&db, unread).await, told);
+    }
+
+    /// The migration of issue #19 is taken back whole, and applied again.
+    /// An account tells since when it is suspended, and why (ADM-001). The
+    /// suspended accounts are read by an index of them alone, and the
+    /// decision cycles of the last day by an index of when they started.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_administration_migration_is_reverted_and_applied_again() {
+        let _turn = testing::TURN.lock().await;
+        let db = testing::migrated_schema(testing::SCHEMA).await;
+        let columns = "SELECT format('%s.%s %s', table_name, column_name, data_type) \
+                       FROM information_schema.columns \
+                       WHERE table_schema = current_schema() \
+                         AND table_name = 'users' AND column_name LIKE 'suspen%' \
+                       ORDER BY 1";
+        let added = [
+            "users.suspended_at timestamp with time zone",
+            "users.suspension_reason text",
+        ];
+        assert_eq!(testing::lines(&db, columns).await, added);
+        let indexes = "SELECT indexdef FROM pg_indexes \
+                       WHERE schemaname = current_schema() \
+                         AND indexname IN ('idx_users_suspended', 'idx_decisions_started_at') \
+                       ORDER BY indexname";
+        let indexed = testing::lines(&db, indexes).await;
+        assert_eq!(indexed.len(), 2, "{indexed:?}");
+        assert!(
+            indexed[0].starts_with("CREATE INDEX idx_decisions_started_at ")
+                && indexed[0].ends_with("(started_at)"),
+            "{indexed:?}"
+        );
+        assert!(
+            indexed[1].starts_with("CREATE INDEX idx_users_suspended ")
+                && indexed[1].ends_with("(id) WHERE (suspended_at IS NOT NULL)"),
+            "{indexed:?}"
+        );
+        // It is taken back with the migrations that came after it.
+        let all = applied(&db).await;
+        let last = "m20261223_000013_administration".to_owned();
+        assert_eq!(last_migration(&db).await.unwrap(), all.last().cloned());
+        let place = all.iter().position(|name| *name == last).unwrap();
+        let from_it_on = u32::try_from(all.len() - place).unwrap();
+
+        // An account that is suspended, and one that is not.
+        let at = Utc.with_ymd_and_hms(2026, 12, 23, 9, 0, 0).unwrap();
+        let seed = testing::seed(&db, "ada", at).await;
+        testing::account(&db, "linus", at).await;
+        let mut suspended: entity::user::ActiveModel = seed.user.into();
+        suspended.suspended_at = Set(Some(at));
+        suspended.suspension_reason = Set(Some("Payment is overdue.".to_owned()));
+        suspended.update(&db).await.unwrap();
+        let reasons = "SELECT coalesce(suspension_reason, 'none') FROM users ORDER BY id";
+        let told = ["Payment is overdue.", "none"];
+        assert_eq!(testing::lines(&db, reasons).await, told);
+
+        migration::Migrator::down(&db, Some(from_it_on))
+            .await
+            .unwrap();
+        assert!(testing::lines(&db, columns).await.is_empty());
+        assert!(testing::lines(&db, indexes).await.is_empty());
+        assert!(!applied(&db).await.contains(&last));
+        assert_ne!(last_migration(&db).await.unwrap(), Some(last));
+        // The accounts are as they were, but for what the migration added.
+        let accounts = "SELECT email FROM users ORDER BY id";
+        let both = ["ada@example.com", "linus@example.com"];
+        assert_eq!(testing::lines(&db, accounts).await, both);
+
+        migrate(&db).await.unwrap();
+        assert_eq!(testing::lines(&db, columns).await, added);
+        assert_eq!(testing::lines(&db, indexes).await, indexed);
+        assert_eq!(applied(&db).await, all);
+        // No account is suspended by the migration.
+        assert_eq!(testing::lines(&db, reasons).await, ["none", "none"]);
+        assert_eq!(testing::lines(&db, accounts).await, both);
     }
 
     /// DB-003: a migration that fails is reported and leaves nothing behind,

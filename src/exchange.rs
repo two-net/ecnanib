@@ -331,6 +331,22 @@ impl ExchangeError {
     }
 }
 
+/// How the service stands with the request limit of the host of a market
+/// (EXC-009), as it has counted it itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestStanding {
+    /// The weight that the exchange allows in a minute.
+    pub limit: u32,
+    /// The weight that is used of the current minute.
+    pub used: u32,
+    /// Until when nothing is sent, after a breach of the limit. None unless
+    /// that is so now.
+    pub paused_until: Option<DateTime<Utc>>,
+    /// Until when the exchange has the address banned. None unless that is
+    /// so now.
+    pub banned_until: Option<DateTime<Utc>>,
+}
+
 /// What the service asks of the exchange. Nothing here moves funds out of
 /// an account or between accounts (RSK-009).
 #[async_trait]
@@ -379,6 +395,11 @@ pub trait Exchange: Send + Sync {
     /// under maintenance, and an error while it cannot be asked (EXC-012).
     /// Public.
     async fn open(&self, market: MarketType) -> Result<bool, ExchangeError>;
+
+    /// How the service stands with the request limit of the host of
+    /// `market` at `now` (EXC-009). It is what was counted so far: nothing
+    /// is sent to the exchange, and nothing is counted by asking.
+    fn request_standing(&self, market: MarketType, now: DateTime<Utc>) -> RequestStanding;
 
     /// What `keys` are allowed to do, on both markets. The request is
     /// authenticated and changes nothing (KEY-006).
@@ -454,7 +475,13 @@ pub trait Exchange: Send + Sync {
 /// until the test fills or cancels them.
 #[cfg(test)]
 pub mod fake {
-    use std::{collections::HashMap, sync::Mutex};
+    use std::{
+        collections::HashMap,
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
     use super::*;
 
@@ -547,6 +574,7 @@ pub mod fake {
         listed: Listed,
         closed: Vec<MarketType>,
         unreachable: bool,
+        requests: HashMap<MarketType, RequestStanding>,
         one_way: bool,
         arranged: Vec<Arranged>,
         orders: Vec<Held>,
@@ -569,6 +597,9 @@ pub mod fake {
         /// `None` while the market data cannot be read.
         market: Mutex<Option<Market>>,
         market_reads: Mutex<Vec<String>>,
+        /// How often the time was read or a market was probed: the two
+        /// calls that leave no other record.
+        probes: AtomicUsize,
         book: Mutex<Book>,
     }
 
@@ -580,10 +611,12 @@ pub mod fake {
                 asked_with: Mutex::new(Vec::new()),
                 market: Mutex::new(None),
                 market_reads: Mutex::new(Vec::new()),
+                probes: AtomicUsize::new(0),
                 book: Mutex::new(Book {
                     listed: Listed::Every,
                     closed: Vec::new(),
                     unreachable: false,
+                    requests: HashMap::new(),
                     one_way: true,
                     arranged: Vec::new(),
                     orders: Vec::new(),
@@ -609,6 +642,15 @@ pub mod fake {
         pub fn price_is(&self, price: Decimal) {
             let mut market = self.market.lock().unwrap();
             market.as_mut().expect("the market data is set").price = price;
+        }
+
+        /// How often the exchange was asked anything at all so far, with a
+        /// key or without.
+        pub fn asked(&self) -> usize {
+            self.probes.load(Ordering::Relaxed)
+                + self.market_reads.lock().unwrap().len()
+                + self.asked_with.lock().unwrap().len()
+                + self.calls().len()
         }
 
         /// Every read of market data so far, oldest first: what was read,
@@ -664,6 +706,13 @@ pub mod fake {
         /// on.
         pub fn reachable(&self, reachable: bool) {
             self.book.lock().unwrap().unreachable = !reachable;
+        }
+
+        /// How the service stands with the request limit of `market` from
+        /// now on.
+        pub fn requests_are(&self, market: MarketType, standing: RequestStanding) {
+            let requests = &mut self.book.lock().unwrap().requests;
+            requests.insert(market, standing);
         }
 
         /// Whether every Futures account is in one-way position mode from
@@ -951,6 +1000,7 @@ pub mod fake {
     #[async_trait]
     impl Exchange for FakeExchange {
         async fn server_time(&self, _market: MarketType) -> Result<DateTime<Utc>, ExchangeError> {
+            self.probes.fetch_add(1, Ordering::Relaxed);
             Ok(self.time)
         }
 
@@ -1024,11 +1074,24 @@ pub mod fake {
         }
 
         async fn open(&self, market: MarketType) -> Result<bool, ExchangeError> {
+            self.probes.fetch_add(1, Ordering::Relaxed);
             let book = self.book.lock().unwrap();
             if book.unreachable {
                 return Err(ExchangeError::Unavailable("HTTP 503".to_owned()));
             }
             Ok(!book.closed.contains(&market))
+        }
+
+        fn request_standing(&self, market: MarketType, _now: DateTime<Utc>) -> RequestStanding {
+            // Nothing is used of a limit of 1200, unless a test says so.
+            let unused = RequestStanding {
+                limit: 1200,
+                used: 0,
+                paused_until: None,
+                banned_until: None,
+            };
+            let book = self.book.lock().unwrap();
+            book.requests.get(&market).copied().unwrap_or(unused)
         }
 
         async fn one_way_mode(&self, keys: &ApiKeys) -> Result<bool, ExchangeError> {

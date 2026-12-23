@@ -310,7 +310,7 @@ pub async fn report(
     .await?;
     let pause = Pause {
         cause: CAUSE,
-        about: ("differences", json!(slugs)),
+        about: Some(("differences", json!(slugs))),
         actor: None,
     };
     let this = Condition::all().add(agent::Column::Id.eq(agent.id));

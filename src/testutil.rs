@@ -23,6 +23,7 @@ use crate::{
     config::{ProviderSettings, Secret, Settings},
     db::entity::user,
     exchange::fake::FakeExchange,
+    health,
     provider::{ModelInfo, Provider, ProviderId, fake::FakeProvider},
     web::session::Account,
 };
@@ -212,6 +213,8 @@ pub fn user(id: i64) -> user::Model {
         recovery_code_hash: None,
         failed_attempts: 0,
         locked_until: None,
+        suspended_at: None,
+        suspension_reason: None,
         deleted_at: None,
         created_at: exchange_time(),
         updated_at: exchange_time(),
@@ -221,7 +224,11 @@ pub fn user(id: i64) -> user::Model {
 /// What the header of a page shows of the signed-in user with the address
 /// `email`, who has no notification unread.
 pub fn account(email: &str) -> Account<'_> {
-    Account { email, unread: 0 }
+    Account {
+        email,
+        unread: 0,
+        administrator: false,
+    }
 }
 
 pub fn exchange_time() -> DateTime<Utc> {
@@ -233,6 +240,15 @@ pub fn exchange_time() -> DateTime<Utc> {
 pub struct Fakes {
     pub exchange: Arc<FakeExchange>,
     pub providers: HashMap<ProviderId, Arc<FakeProvider>>,
+}
+
+impl Fakes {
+    /// How often the exchange and the providers were asked anything at all
+    /// so far, with a key or without.
+    pub fn asked(&self) -> usize {
+        let of = |fake: &Arc<FakeProvider>| fake.asked_with().len() + fake.questions().len();
+        self.exchange.asked() + self.providers.values().map(of).sum::<usize>()
+    }
 }
 
 /// Application state with test doubles for every external system and no
@@ -265,6 +281,7 @@ pub fn state_with_fakes() -> (AppState, Fakes) {
         exchange: exchange.clone(),
         providers: Arc::new(providers),
         orders: Arc::default(),
+        work: Arc::new(health::Work::new(exchange_time())),
     };
     let fakes = Fakes {
         exchange,

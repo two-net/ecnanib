@@ -22,6 +22,7 @@ mod m20261223_000009_experience;
 mod m20261223_000010_trading_experience;
 mod m20261223_000011_cost_tracking;
 mod m20261223_000012_notifications;
+mod m20261223_000013_administration;
 
 pub struct Migrator;
 
@@ -41,6 +42,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261223_000010_trading_experience::Migration),
             Box::new(m20261223_000011_cost_tracking::Migration),
             Box::new(m20261223_000012_notifications::Migration),
+            Box::new(m20261223_000013_administration::Migration),
         ]
     }
 }

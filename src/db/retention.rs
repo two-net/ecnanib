@@ -31,6 +31,7 @@ use super::entity::{
 use crate::{
     AppState,
     config::RetentionSettings,
+    health::Job,
     logging,
     provider::{ProviderId, Role},
 };
@@ -67,9 +68,12 @@ pub async fn run(state: AppState, shutdown: CancellationToken) {
                 // Nothing is lost: what this sweep left is still expired at
                 // the next one.
                 Err(error) => {
-                    tracing::warn!(%error, "retention sweep failed; retrying at the next")
+                    state.work.failed(Job::Retention, Utc::now());
+                    tracing::warn!(%error, "retention sweep failed; retrying at the next");
+                    return;
                 }
             }
+            state.work.done(Job::Retention, Utc::now());
         };
         // The entries of one sweep share an identifier (LOG-003).
         let id = logging::correlation_id();

@@ -24,6 +24,7 @@ use self::session::{Account, CurrentUser};
 use crate::{AppState, config::LimitSettings, logging};
 
 mod account;
+mod administration;
 mod agents;
 mod costs;
 mod credentials;
@@ -61,6 +62,7 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/static/{*path}", get(asset))
         .merge(account::routes())
+        .merge(administration::routes())
         .merge(agents::routes())
         .merge(costs::routes())
         .merge(credentials::routes())
@@ -451,6 +453,28 @@ mod tests {
         }
         for path in ["/notifications/1/read", "/notifications/read-all"] {
             let request = testutil::form(path, None, &[("through", "1")]);
+            let (status, headers, _) = testutil::send(state.clone(), request).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(headers[header::LOCATION], "/sign-in", "{path}");
+        }
+        // The Administration screen, and what is done with an account
+        // there (ADM-001).
+        for path in [
+            "/administration",
+            "/administration/accounts",
+            "/administration/accounts?show=suspended&q=ada",
+        ] {
+            let request = testutil::page(path, None);
+            let (status, headers, body) = testutil::send(state.clone(), request).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(headers[header::LOCATION], "/sign-in", "{path}");
+            assert_eq!(body, "", "{path}");
+        }
+        for path in [
+            "/administration/accounts/1/suspend",
+            "/administration/accounts/1/reactivate",
+        ] {
+            let request = testutil::form(path, None, &[("reason", "Mine.")]);
             let (status, headers, _) = testutil::send(state.clone(), request).await;
             assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
             assert_eq!(headers[header::LOCATION], "/sign-in", "{path}");

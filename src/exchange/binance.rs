@@ -36,7 +36,7 @@ use self::limits::{Class, Gate};
 use super::{
     ApiKeys, Candle, Exchange, ExchangeError, Fill, Funding, FundingEvent, Holding, Interval,
     KeyPermissions, Listing, MarketType, NewOrder, OrderRef, OrderState, Protected, Protection,
-    TradingRules,
+    RequestStanding, TradingRules,
 };
 use crate::{
     config::{BinanceSettings, Secret},
@@ -728,6 +728,11 @@ impl Exchange for Binance {
             // The Futures host tells of none: it answers or it does not.
             MarketType::Futures => self.server_time(market).await.map(|_| true),
         }
+    }
+
+    fn request_standing(&self, market: MarketType, now: DateTime<Utc>) -> RequestStanding {
+        let (_, gate) = self.host(market);
+        gate.standing(now)
     }
 
     async fn key_permissions(&self, keys: &ApiKeys) -> Result<KeyPermissions, ExchangeError> {

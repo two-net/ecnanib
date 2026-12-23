@@ -28,6 +28,13 @@ pub struct Model {
     pub failed_attempts: i32,
     /// Until when the account accepts no attempt (SEC-004).
     pub locked_until: Option<DateTimeUtc>,
+    /// Since when an Administrator has the account suspended (ADM-001). Null
+    /// for an account that is not.
+    pub suspended_at: Option<DateTimeUtc>,
+    /// Why, in one line, as the Administrator gave it. The holder of the
+    /// account reads it at sign-in.
+    #[sea_orm(column_type = "Text", nullable)]
+    pub suspension_reason: Option<String>,
     /// When the user deleted the account (ACC-007). The retention job removes
     /// the row, and what it owns, once its period has passed.
     pub deleted_at: Option<DateTimeUtc>,

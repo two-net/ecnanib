@@ -1,0 +1,140 @@
+{% extends "base.html" %}
+
+{% block title %}Administration · Ecnanib{% endblock %}
+
+{% block content %}
+    <div class="sheet wide">
+      <h1>Administration</h1>
+      <p>What an Administrator does for the whole service, and how the service is doing. You do not see a user's credentials, you do not trade for a user, and you do not change a user's agents. What you change here and on the pages below is written to the audit trail.</p>
+
+      <section aria-labelledby="functions">
+        <h2 id="functions">Functions</h2>
+        <div class="scroll" role="region" aria-label="Functions" tabindex="0">
+          <table class="functions">
+            <thead>
+              <tr>
+                <th scope="col">Function</th>
+                <th scope="col">Now</th>
+                <th scope="col">Where</th>
+              </tr>
+            </thead>
+            <tbody>
+{% for function in functions %}
+              <tr>
+                <th scope="row">{{ function.name }}<small>{{ function.does }}</small></th>
+                <td>{{ function.stands }}</td>
+                <td><a href="{{ function.address }}">{{ function.link }}</a></td>
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section aria-labelledby="health">
+        <h2 id="health">Service health</h2>
+        <p>As it was at {{ health.at }}. It is read from what the service has recorded itself: opening this page asks nothing of Binance or of a provider. Load the page again to read it anew.</p>
+
+        <h3 id="external">External systems</h3>
+        <p>Database: {{ health.database }}</p>
+        <div class="scroll" role="region" aria-label="Binance" tabindex="0">
+          <table class="health">
+            <thead>
+              <tr>
+                <th scope="col">Exchange</th>
+                <th scope="col">State</th>
+                <th scope="col" class="number">Request weight, this minute</th>
+                <th scope="col">Last asked</th>
+              </tr>
+            </thead>
+            <tbody>
+{% for market in health.markets %}
+              <tr>
+                <th scope="row">{{ market.name }}</th>
+                <td class="why"><span class="state {{ market.state.class }}">{{ market.state.word }}</span>{% if let Some(detail) = market.detail %} {{ detail }}{% endif %}</td>
+                <td class="number">{{ market.requests }}{% if let Some(held) = market.held %}<br><span class="state {{ held.told.class }}">{{ held.told.word }}</span> until {{ held.until }}{% endif %}</td>
+                <td>{{ market.asked }}</td>
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <p class="hint">A market is down while Binance says that it is under maintenance, or after it could not be asked three times in a row. No agent opens a position on a market that is down. Requests are slowed down after Binance signals a breach of its limit, and none is sent while it has the address banned.</p>
+        <div class="scroll" role="region" aria-label="AI providers" tabindex="0">
+          <table class="health">
+            <thead>
+              <tr>
+                <th scope="col">AI provider</th>
+                <th scope="col">Catalog key</th>
+                <th scope="col">Last synchronization</th>
+                <th scope="col">Outcome</th>
+                <th scope="col">Last success</th>
+              </tr>
+            </thead>
+            <tbody>
+{% for provider in health.providers %}
+              <tr>
+                <th scope="row">{{ provider.name }}</th>
+                <td>{% if provider.configured %}Configured{% else %}<span class="state waiting">Not configured</span>{% endif %}</td>
+{% if let Some(last) = provider.last %}
+                <td>{{ last.at }}</td>
+                <td class="why"><span class="state {{ last.ended.class }}">{{ last.ended.word }}</span>{% if let Some(reason) = last.reason %} {{ reason }}{% endif %}</td>
+{% else %}
+                <td>Not yet</td>
+                <td></td>
+{% endif %}
+                <td>{% if let Some(at) = provider.succeeded %}{{ at }}{% else %}Never{% endif %}</td>
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <p class="hint">The catalog of a provider is read with the key of the configuration file. A provider without one is not synchronized. A user's calls to a provider are made with the user's own key, and are counted below.</p>
+
+        <h3 id="background">Background work</h3>
+        <p>What the service does by itself, since it started. A job that has finished no pass for more than twice its interval is <strong>Late</strong>: it may have stopped, and the log tells why. A pass <strong>failed</strong> when it broke off as a whole: the database could not be read or written, the clock came to a candle close too late, or the catalog of a provider could not be read. What goes wrong for one agent or one trade fails no pass, and is in the log.</p>
+        <div class="scroll" role="region" aria-label="Background work" tabindex="0">
+          <table class="functions health">
+            <thead>
+              <tr>
+                <th scope="col">Job</th>
+                <th scope="col">Every</th>
+                <th scope="col">Last pass</th>
+                <th scope="col">State</th>
+                <th scope="col">Last failure</th>
+              </tr>
+            </thead>
+            <tbody>
+{% for job in health.jobs %}
+              <tr>
+                <th scope="row">{{ job.name }}<small>{{ job.does }}</small></th>
+                <td>{{ job.every }}</td>
+                <td>{{ job.last }}</td>
+                <td><span class="state {{ job.state.class }}">{{ job.state.word }}</span></td>
+                <td>{% if let Some(failed) = job.failed %}{{ failed }}{% else %}None{% endif %}</td>
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+
+        <h3 id="activity">Activity</h3>
+        <p>Counts over every user. No user and no agent is named here.</p>
+        <dl>
+{% for count in health.activity %}
+          <dt>{{ count.0 }}</dt>
+          <dd>{{ count.1 }}{% if let Some(note) = count.2 %} <small>{{ note }}</small>{% endif %}</dd>
+{% endfor %}
+        </dl>
+        <p class="hint">A decision cycle is skipped when its agent cannot decide at a candle close, and fails when it breaks off. The AI calls are those for decisions and for post-trade reviews, with the users' keys.</p>
+
+        <h3 id="service">The service</h3>
+        <dl>
+{% for fact in health.itself %}
+          <dt>{{ fact.0 }}</dt>
+          <dd>{{ fact.1 }}</dd>
+{% endfor %}
+        </dl>
+      </section>
+    </div>
+{% endblock %}

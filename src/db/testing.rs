@@ -119,6 +119,8 @@ pub async fn account(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> 
         recovery_code_hash: Set(Some(vec![0, 159, 146, 150, 255])),
         failed_attempts: Set(0),
         locked_until: Set(None),
+        suspended_at: Set(None),
+        suspension_reason: Set(None),
         deleted_at: Set(None),
         created_at: Set(at),
         updated_at: Set(at),

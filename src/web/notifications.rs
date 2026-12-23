@@ -359,6 +359,7 @@ mod tests {
         Account {
             email: "ada@example.com",
             unread,
+            administrator: false,
         }
     }
 

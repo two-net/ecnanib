@@ -1,0 +1,2080 @@
+//! The Administration screen (ADM-001 to ADM-003): what an Administrator
+//! does, from one place.
+//!
+//! - **Administration** (`/administration`) names each function of ADM-001,
+//!   tells in a line how it stands, and leads to the page where it is done:
+//!   the accounts here, the prompt versions on Prompts, the catalog and its
+//!   prices on Models, and the halt of new positions on Risk. Below them it
+//!   shows service health.
+//! - **Accounts** (`/administration/accounts`) lists the accounts, a page
+//!   at a time: all of them, the suspended ones, or those of an address. An
+//!   Administrator suspends an account there and reactivates it.
+//!
+//! Every address here is an Administrator's: a User is refused at each, and
+//! a visitor is sent to sign in.
+//!
+//! These are the only pages that take the identifier of an account from an
+//! address, because here an Administrator acts on the accounts of others.
+//! What they are shown of one is the line of [`suspension::Listed`]: nothing
+//! of a credential, and of its agents how many there are (ADM-002). Service
+//! health names no user and no agent.
+//!
+//! The rules are in [`suspension`] and [`health`].
+
+use askama::Template;
+use axum::{
+    Form, Router,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Redirect, Response},
+    routing::{get, post},
+};
+use chrono::{DateTime, TimeDelta, Utc};
+use sea_orm::{ColumnTrait, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder};
+use serde::Deserialize;
+
+use super::{
+    decisions::identifier,
+    minute, page,
+    session::{Account, Administrator, CurrentUser},
+};
+use crate::{
+    AppState,
+    accounts::{
+        LONGEST_EMAIL,
+        suspension::{self, Counts, Error, LONGEST_REASON, Listed, Refusal},
+    },
+    catalog,
+    db::entity::{catalog_sync, credential::Service, prompt_version, provider_model, user},
+    health::{self, Standing},
+    notifications::PAGE,
+    orders::outage::Down,
+};
+
+const ADMINISTRATION: &str = "/administration";
+const ACCOUNTS: &str = "/administration/accounts";
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route(ADMINISTRATION, get(administration_page))
+        .route(ACCOUNTS, get(accounts_page))
+        .route("/administration/accounts/{id}/suspend", post(suspend))
+        .route("/administration/accounts/{id}/reactivate", post(reactivate))
+}
+
+/// "1 account", "5 accounts".
+fn counted(count: u64, what: &str) -> String {
+    match count {
+        1 => format!("1 {what}"),
+        count => format!("{count} {what}s"),
+    }
+}
+
+/// A length of time in words, in two units at most: "5 s", "1 min 30 s",
+/// "15 min", "2 h 5 min", "3 d 4 h".
+fn span(length: TimeDelta) -> String {
+    const UNITS: [(i64, &str); 4] = [(86_400, "d"), (3_600, "h"), (60, "min"), (1, "s")];
+    let seconds = length.num_seconds().max(0);
+    let Some(first) = UNITS.iter().position(|(size, _)| seconds >= *size) else {
+        return "0 s".to_owned();
+    };
+    let (size, unit) = UNITS[first];
+    let mut words = format!("{} {unit}", seconds / size);
+    if let Some((smaller, unit)) = UNITS.get(first + 1) {
+        let rest = seconds % size / smaller;
+        if rest > 0 {
+            words.push_str(&format!(" {rest} {unit}"));
+        }
+    }
+    words
+}
+
+/// A time to the minute, and how long before `now` it was.
+fn when(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    format!("{}, {} ago", minute(at), span(now - at))
+}
+
+// Administration: the functions of ADM-001, and service health.
+
+#[derive(Template)]
+#[template(path = "administration.html")]
+struct AdministrationPage<'a> {
+    account: Option<Account<'a>>,
+    functions: Vec<Function>,
+    health: HealthView,
+}
+
+/// A function of ADM-001, as the page leads to it.
+struct Function {
+    name: &'static str,
+    /// How it stands, in a line.
+    stands: String,
+    /// The page where it is done, and what the link says.
+    address: &'static str,
+    link: &'static str,
+    does: &'static str,
+}
+
+/// Service health, as the page shows it.
+struct HealthView {
+    /// When it was read.
+    at: String,
+    database: String,
+    markets: Vec<MarketView>,
+    providers: Vec<ProviderView>,
+    jobs: Vec<JobView>,
+    /// The counts over all users: what is counted, how many, and what of
+    /// them is worth a note.
+    activity: Vec<(&'static str, String, Option<String>)>,
+    /// What the page tells of the service itself.
+    itself: Vec<(&'static str, String)>,
+}
+
+/// A word that tells how something stands, with the class that colors it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Told {
+    class: &'static str,
+    word: &'static str,
+}
+
+const fn told(class: &'static str, word: &'static str) -> Told {
+    Told { class, word }
+}
+
+struct MarketView {
+    name: String,
+    state: Told,
+    /// What else is known of it.
+    detail: Option<String>,
+    /// How much of the request limit of the minute is used.
+    requests: String,
+    /// That requests are held back, and until when.
+    held: Option<Held>,
+    /// When it was last asked whether it is open.
+    asked: String,
+}
+
+struct Held {
+    told: Told,
+    until: String,
+}
+
+struct ProviderView {
+    name: Service,
+    /// Whether the configuration file holds a key to read its catalog with.
+    configured: bool,
+    last: Option<Attempt>,
+    /// When the catalog was last brought in line with the provider.
+    succeeded: Option<String>,
+}
+
+/// The last synchronization of a provider: when, how it ended, and why it
+/// failed.
+struct Attempt {
+    at: String,
+    ended: Told,
+    reason: Option<String>,
+}
+
+struct JobView {
+    name: &'static str,
+    does: &'static str,
+    every: String,
+    last: String,
+    state: Told,
+    /// When a pass last failed, if one has since the service started.
+    failed: Option<String>,
+}
+
+impl HealthView {
+    fn of(report: &health::Report) -> Self {
+        let now = report.at;
+        let market = |market: &health::Market| {
+            let standing = &market.standing;
+            let (state, detail) = match standing.down {
+                Some((Down::Maintenance, since)) => (
+                    told("down", "Down"),
+                    Some(format!("Under maintenance since {}.", minute(since))),
+                ),
+                Some((Down::Unreachable, since)) => (
+                    told("down", "Down"),
+                    Some(format!("Not reachable since {}.", minute(since))),
+                ),
+                None if standing.probed_at.is_none() => (told("waiting", "Not asked yet"), None),
+                None if standing.failures > 0 => {
+                    let unanswered = match standing.failures {
+                        1 => "The last probe got no answer.".to_owned(),
+                        failures => format!("The last {failures} probes got no answer."),
+                    };
+                    (told("ok", "Open"), Some(unanswered))
+                }
+                None => (told("ok", "Open"), None),
+            };
+            let requests = &market.requests;
+            let held = match (requests.banned_until, requests.paused_until) {
+                (Some(until), _) => Some((told("down", "Banned"), until)),
+                (None, Some(until)) => Some((told("late", "Slowed down"), until)),
+                (None, None) => None,
+            };
+            let held = held.map(|(told, until)| Held {
+                told,
+                until: minute(until),
+            });
+            MarketView {
+                name: format!("Binance {}", market.market),
+                state,
+                detail,
+                requests: format!("{} of {}", requests.used, requests.limit),
+                held,
+                asked: standing
+                    .probed_at
+                    .map_or_else(|| "Not yet".to_owned(), |at| when(at, now)),
+            }
+        };
+        let provider = |provider: &health::Provider| {
+            let last = provider.synchronized.last.as_ref().map(|last| {
+                let ended = match last.outcome {
+                    catalog_sync::Outcome::Succeeded => told("ok", "Succeeded"),
+                    catalog_sync::Outcome::Failed => told("failed", "Failed"),
+                };
+                Attempt {
+                    at: minute(last.finished_at),
+                    ended,
+                    reason: last.error.clone(),
+                }
+            });
+            ProviderView {
+                name: Service::from(provider.provider),
+                configured: provider.configured,
+                last,
+                succeeded: provider.synchronized.succeeded_at.map(minute),
+            }
+        };
+        let job = |job: &health::Background| JobView {
+            name: job.job.name(),
+            does: job.job.does(),
+            every: span(job.every),
+            last: match job.passes.last {
+                Some((at, _)) => when(at, now),
+                None => "Not yet".to_owned(),
+            },
+            state: match job.standing {
+                Standing::NotYet => told("waiting", "Not yet"),
+                Standing::Fine => told("ok", "OK"),
+                Standing::Failed => told("failed", "Failed"),
+                Standing::Late => told("late", "Late"),
+            },
+            failed: job.passes.failed_at.map(|at| when(at, now)),
+        };
+
+        let activity = &report.activity;
+        let live = |live: u64| (live > 0).then(|| format!("{live} Live"));
+        let cycles = &activity.cycles;
+        let calls = &activity.calls;
+        let suspended = activity.accounts.suspended;
+        let counts = vec![
+            (
+                "Accounts",
+                activity.accounts.accounts.to_string(),
+                (suspended > 0).then(|| format!("{suspended} suspended")),
+            ),
+            (
+                "Running agents",
+                activity.agents_running.to_string(),
+                live(activity.agents_running_live),
+            ),
+            (
+                "Agents in Error",
+                activity.agents_in_error.to_string(),
+                None,
+            ),
+            (
+                "Open positions",
+                activity.positions_open.to_string(),
+                live(activity.positions_open_live),
+            ),
+            (
+                "Decision cycles, last 24 h",
+                (cycles.completed + cycles.skipped + cycles.failed + cycles.running).to_string(),
+                Some(format!(
+                    "{} completed, {} skipped, {} failed, {} running",
+                    cycles.completed, cycles.skipped, cycles.failed, cycles.running
+                )),
+            ),
+            (
+                "AI calls, last 24 h",
+                (calls.succeeded + calls.invalid_output + calls.timed_out + calls.failed)
+                    .to_string(),
+                Some(format!(
+                    "{} succeeded, {} with invalid output, {} timed out, {} failed",
+                    calls.succeeded, calls.invalid_output, calls.timed_out, calls.failed
+                )),
+            ),
+        ];
+
+        let itself = &report.itself;
+        let schema = itself.migration.clone();
+        let halted = match &itself.halt {
+            Some(halt) => format!("Halted since {}", minute(halt.changed_at)),
+            None => "Open".to_owned(),
+        };
+        Self {
+            at: minute(now),
+            database: format!("Answered in {} ms.", report.database.as_millis()),
+            markets: report.markets.iter().map(market).collect(),
+            providers: report.providers.iter().map(provider).collect(),
+            jobs: report.background.iter().map(job).collect(),
+            activity: counts,
+            itself: vec![
+                ("Version", itself.version.to_owned()),
+                ("Running since", when(itself.started_at, now)),
+                (
+                    "Database schema",
+                    schema.unwrap_or_else(|| "None".to_owned()),
+                ),
+                ("New positions", halted),
+            ],
+        }
+    }
+}
+
+/// The functions of ADM-001 that have a page, each with how it stands.
+async fn functions(state: &AppState, report: &health::Report) -> Result<Vec<Function>, DbErr> {
+    let db = &state.db;
+    let Counts {
+        accounts,
+        suspended,
+    } = report.activity.accounts;
+
+    // A prompt is what one role is told on one market and timeframe. Its
+    // first version is built in, and every later one was published.
+    let prompts = prompt_version::Entity::find()
+        .filter(prompt_version::Column::Version.eq(1))
+        .count(db)
+        .await?;
+    let published = prompt_version::Entity::find().filter(prompt_version::Column::Version.gt(1));
+    let versions = published.clone().count(db).await?;
+    let last = published
+        .order_by_desc(prompt_version::Column::CreatedAt)
+        .one(db)
+        .await?;
+    let prompts = match last {
+        Some(last) => format!(
+            "{}, {} published. The last on {}.",
+            counted(prompts, "prompt"),
+            counted(versions, "version"),
+            minute(last.created_at)
+        ),
+        None => format!(
+            "{}, each as it is built in. No version has been published.",
+            counted(prompts, "prompt")
+        ),
+    };
+
+    let listed = provider_model::Entity::find()
+        .filter(provider_model::Column::Status.ne(provider_model::Status::Removed))
+        .all(db)
+        .await?;
+    let prices = catalog::prices_in_force(db, report.at).await?;
+    let priced = |model: &&provider_model::Model| {
+        let prices = prices.get(&model.id);
+        prices.is_some_and(catalog::Prices::is_priced)
+    };
+    let unpriced = listed.len() - listed.iter().filter(priced).count();
+    let models = format!(
+        "{} listed, {} without a price.",
+        counted(listed.len() as u64, "model"),
+        unpriced
+    );
+
+    let positions = match &report.itself.halt {
+        Some(halt) => format!(
+            "New positions are halted since {}.",
+            minute(halt.changed_at)
+        ),
+        None => "Agents open new positions.".to_owned(),
+    };
+
+    Ok(vec![
+        Function {
+            name: "User accounts",
+            stands: format!("{}, {suspended} suspended.", counted(accounts, "account")),
+            address: ACCOUNTS,
+            link: "View accounts",
+            does: "View the accounts, suspend one and reactivate it.",
+        },
+        Function {
+            name: "Prompt versions",
+            stands: prompts,
+            address: "/prompts",
+            link: "Manage prompts",
+            does: "Read what each role is told, and publish a new version of it.",
+        },
+        Function {
+            name: "Model catalog and pricing",
+            stands: models,
+            address: "/models",
+            link: "Manage models",
+            does: "Synchronize the catalog with the providers, and set the price of a model \
+                   that its provider tells none for.",
+        },
+        Function {
+            name: "New positions",
+            stands: positions,
+            address: "/risk",
+            link: "Halt or resume",
+            does: "Halt the opening of new positions for the whole service, and resume it.",
+        },
+    ])
+}
+
+async fn administration_page(
+    State(state): State<AppState>,
+    Administrator(current): Administrator,
+) -> Response {
+    let read = async {
+        let report = health::report(&state, Utc::now()).await?;
+        let functions = functions(&state, &report).await?;
+        Ok::<_, DbErr>((functions, report))
+    };
+    let (functions, report) = match read.await {
+        Ok(read) => read,
+        Err(error) => {
+            tracing::error!(%error, "reading how the service is doing");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let view = AdministrationPage {
+        account: Some(current.account()),
+        functions,
+        health: HealthView::of(&report),
+    };
+    page(StatusCode::OK, &view)
+}
+
+// Accounts.
+
+/// Which accounts a list holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Show {
+    All,
+    Suspended,
+}
+
+/// The list that an address names: which accounts, of which address, and
+/// which page of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct View {
+    show: Show,
+    /// What the address of an account holds. Empty: every account.
+    address: String,
+    /// The account that the page starts before. None: the latest.
+    before: Option<i64>,
+}
+
+/// `text` as the value of a field in an address.
+fn encoded(text: &str) -> String {
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(char::from(byte));
+            }
+            byte => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+impl View {
+    /// What a form holds that leads back to the list.
+    fn fields(&self) -> Vec<(&'static str, String)> {
+        let show = match self.show {
+            Show::All => None,
+            Show::Suspended => Some(("show", "suspended".to_owned())),
+        };
+        let address = Some(("q", self.address.clone())).filter(|_| !self.address.is_empty());
+        let before = self.before.map(|before| ("before", before.to_string()));
+        show.into_iter().chain(address).chain(before).collect()
+    }
+
+    /// The address of the list, which also says `more`: words of this
+    /// module, and numbers.
+    fn address_with(&self, more: &[(&'static str, String)]) -> String {
+        let mut address = ACCOUNTS.to_owned();
+        let mut join = '?';
+        for (name, value) in self.fields().iter().chain(more) {
+            address.push_str(&format!("{join}{name}={}", encoded(value)));
+            join = '&';
+        }
+        address
+    }
+
+    fn address(&self) -> String {
+        self.address_with(&[])
+    }
+}
+
+/// What the address of the list says, and a form that was sent from it.
+#[derive(Deserialize)]
+struct Asked {
+    show: Option<String>,
+    q: Option<String>,
+    before: Option<String>,
+    /// In the form that suspends an account.
+    #[serde(default)]
+    reason: String,
+}
+
+impl Asked {
+    /// The list that is asked for. One that this module does not write
+    /// names none.
+    fn view(&self) -> Option<View> {
+        let show = match self.show.as_deref() {
+            None => Show::All,
+            Some("suspended") => Show::Suspended,
+            Some(_) => return None,
+        };
+        let before = match self.before.as_deref() {
+            None => None,
+            Some(before) => Some(identifier(before)?),
+        };
+        // An address is stored trimmed and in lower case, and none is
+        // longer than this.
+        let address = self.q.as_deref().unwrap_or_default().trim().to_lowercase();
+        if address.len() > LONGEST_EMAIL {
+            return None;
+        }
+        Some(View {
+            show,
+            address,
+            before,
+        })
+    }
+}
+
+/// What an action that was carried out leaves in the address of the page it
+/// returns to.
+#[derive(Deserialize)]
+struct Done {
+    done: Option<String>,
+    /// How many agents the suspension paused.
+    paused: Option<String>,
+}
+
+impl Done {
+    /// Only what is known is said: nothing of the address reaches the page
+    /// but a number.
+    fn notice(&self) -> Option<String> {
+        match self.done.as_deref()? {
+            "suspended" => {
+                let paused = self.paused.as_deref().and_then(identifier).unwrap_or(0);
+                let agents = match paused {
+                    0 => "None of its agents ran.".to_owned(),
+                    1 => "Its 1 running agent is paused.".to_owned(),
+                    paused => format!("Its {paused} running agents are paused."),
+                };
+                Some(format!(
+                    "The account is suspended: nobody signs in to it. {agents} Its open \
+                     positions stay under their protective orders."
+                ))
+            }
+            "reactivated" => Some(
+                "The account is active again. Its agents stay paused until its holder resumes \
+                 them."
+                    .to_owned(),
+            ),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Template)]
+#[template(path = "administration_accounts.html")]
+struct AccountsPage<'a> {
+    account: Option<Account<'a>>,
+    notice: Option<String>,
+    error: Option<String>,
+    tabs: [Tab; 2],
+    /// Whether the list holds the suspended ones only.
+    only_suspended: bool,
+    /// What the address of an account is searched for.
+    searched: String,
+    /// The address of the list without the search.
+    unsearched: String,
+    /// How many accounts there are, in words.
+    counts: String,
+    lines: Vec<Line>,
+    /// Whether the page holds the latest of its list.
+    latest: bool,
+    /// The address of the list from its start.
+    first: String,
+    /// The address of the page of older ones, if there are any.
+    older: Option<String>,
+    /// What a form says of the list, so that it leads back to this page.
+    fields: Vec<(&'static str, String)>,
+    longest_reason: usize,
+    longest_address: usize,
+}
+
+/// One of the two lists, as the page offers it.
+struct Tab {
+    label: &'static str,
+    address: String,
+    current: bool,
+}
+
+/// An account as the list tells it (ADM-001, ADM-002).
+struct Line {
+    id: i64,
+    email: String,
+    role: &'static str,
+    registered: String,
+    /// The account of the Administrator who reads the page.
+    own: bool,
+    /// Since when it is suspended, and why.
+    suspended: Option<(String, Option<String>)>,
+    /// Until when it accepts no attempt (SEC-004), while that lasts.
+    locked: Option<String>,
+    agents: String,
+    /// Whether the page offers to suspend it.
+    may_suspend: bool,
+    /// The reason as it was typed for this account, and refused.
+    typed: Option<String>,
+}
+
+impl Line {
+    fn of(
+        listed: &Listed,
+        reader: i64,
+        refused: Option<&(i64, String)>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        let suspended = listed
+            .suspended_at
+            .map(|since| (minute(since), listed.suspension_reason.clone()));
+        let agents = match (listed.agents, listed.running) {
+            (0, _) => "None".to_owned(),
+            (agents, 0) => agents.to_string(),
+            (agents, running) => format!("{agents}, {running} running"),
+        };
+        let typed = refused.filter(|(id, _)| *id == listed.id);
+        Self {
+            id: listed.id,
+            email: listed.email.clone(),
+            role: match listed.role {
+                user::Role::User => "User",
+                user::Role::Administrator => "Administrator",
+            },
+            registered: minute(listed.created_at),
+            own: listed.id == reader,
+            may_suspend: suspended.is_none() && listed.role == user::Role::User,
+            suspended,
+            locked: listed.locked_until.filter(|until| *until > now).map(minute),
+            agents,
+            typed: typed.map(|(_, typed)| typed.clone()),
+        }
+    }
+}
+
+/// What the page of the list is given besides the list.
+#[derive(Default)]
+struct Said {
+    status: Option<StatusCode>,
+    notice: Option<String>,
+    error: Option<String>,
+    /// The account whose suspension was refused, and the reason as typed.
+    refused: Option<(i64, String)>,
+}
+
+/// The page of the list `view`, for the Administrator `current`.
+async fn accounts_view(
+    state: &AppState,
+    current: &CurrentUser,
+    view: &View,
+    said: Said,
+) -> Response {
+    let only_suspended = view.show == Show::Suspended;
+    let read = async {
+        // One more than a page holds tells whether another follows.
+        let found = suspension::list(
+            &state.db,
+            only_suspended,
+            &view.address,
+            view.before,
+            PAGE + 1,
+        )
+        .await?;
+        let counts = suspension::counts(&state.db).await?;
+        Ok::<_, DbErr>((found, counts))
+    };
+    let (mut found, counts) = match read.await {
+        Ok(read) => read,
+        Err(error) => {
+            tracing::error!(%error, "reading the accounts");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let more = found.len() as u64 > PAGE;
+    found.truncate(PAGE as usize);
+
+    let now = Utc::now();
+    let reader = current.user.id;
+    let line = |listed: &Listed| Line::of(listed, reader, said.refused.as_ref(), now);
+    let tab = |label, show| Tab {
+        label,
+        address: View {
+            show,
+            before: None,
+            ..view.clone()
+        }
+        .address(),
+        current: view.show == show,
+    };
+    let from_the_start = View {
+        before: None,
+        ..view.clone()
+    };
+    let older = found.last().filter(|_| more).map(|last| View {
+        before: Some(last.id),
+        ..view.clone()
+    });
+    let unsearched = View {
+        address: String::new(),
+        before: None,
+        ..view.clone()
+    };
+    let page_view = AccountsPage {
+        account: Some(current.account()),
+        notice: said.notice,
+        error: said.error,
+        tabs: [tab("All", Show::All), tab("Suspended", Show::Suspended)],
+        only_suspended,
+        searched: view.address.clone(),
+        unsearched: unsearched.address(),
+        counts: format!(
+            "{}, {} suspended.",
+            counted(counts.accounts, "account"),
+            counts.suspended
+        ),
+        lines: found.iter().map(line).collect(),
+        latest: view.before.is_none(),
+        first: from_the_start.address(),
+        older: older.map(|older| older.address()),
+        fields: view.fields(),
+        longest_reason: LONGEST_REASON,
+        longest_address: LONGEST_EMAIL,
+    };
+    page(said.status.unwrap_or(StatusCode::OK), &page_view)
+}
+
+async fn accounts_page(
+    State(state): State<AppState>,
+    Administrator(current): Administrator,
+    Query(asked): Query<Asked>,
+    Query(done): Query<Done>,
+) -> Response {
+    let Some(view) = asked.view() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let said = Said {
+        notice: done.notice(),
+        ..Said::default()
+    };
+    accounts_view(&state, &current, &view, said).await
+}
+
+/// How a suspension or a reactivation of the account `id` that was asked
+/// for ended. One that was carried out leads back to the list with `done`.
+async fn changed(
+    state: &AppState,
+    current: &CurrentUser,
+    view: &View,
+    id: i64,
+    result: Result<Vec<(&'static str, String)>, Error>,
+    typed: String,
+) -> Response {
+    match result {
+        Ok(done) => Redirect::to(&view.address_with(&done)).into_response(),
+        Err(Error::Refused(refusal)) => {
+            let status = match refusal {
+                Refusal::NoAccount => StatusCode::NOT_FOUND,
+                Refusal::Administrator | Refusal::AlreadySuspended | Refusal::NotSuspended => {
+                    StatusCode::CONFLICT
+                }
+                Refusal::TooLong | Refusal::NotText => StatusCode::UNPROCESSABLE_ENTITY,
+            };
+            let said = Said {
+                status: Some(status),
+                notice: None,
+                error: Some(refusal.to_string()),
+                refused: Some((id, typed)),
+            };
+            accounts_view(state, current, view, said).await
+        }
+        Err(error) => {
+            tracing::error!(%error, "changing the suspension of an account");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// The account that the address names, and the list that the form was sent
+/// from.
+fn addressed(id: &str, asked: &Asked) -> Result<(i64, View), StatusCode> {
+    // An address that holds no number names no account.
+    let id = identifier(id).ok_or(StatusCode::NOT_FOUND)?;
+    let view = asked.view().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    Ok((id, view))
+}
+
+/// ADM-001: suspends an account.
+async fn suspend(
+    State(state): State<AppState>,
+    Administrator(current): Administrator,
+    Path(id): Path<String>,
+    Form(asked): Form<Asked>,
+) -> Response {
+    let (id, view) = match addressed(&id, &asked) {
+        Ok(addressed) => addressed,
+        Err(status) => return status.into_response(),
+    };
+    let suspended = suspension::suspend(&state, &current.user, id, &asked.reason, Utc::now());
+    let done = suspended.await.map(|suspended| {
+        vec![
+            ("done", "suspended".to_owned()),
+            ("paused", suspended.agents_paused.to_string()),
+        ]
+    });
+    changed(&state, &current, &view, id, done, asked.reason).await
+}
+
+/// ADM-001: reactivates a suspended account.
+async fn reactivate(
+    State(state): State<AppState>,
+    Administrator(current): Administrator,
+    Path(id): Path<String>,
+    Form(asked): Form<Asked>,
+) -> Response {
+    let (id, view) = match addressed(&id, &asked) {
+        Ok(addressed) => addressed,
+        Err(status) => return status.into_response(),
+    };
+    let reactivated = suspension::reactivate(&state, &current.user, id, Utc::now());
+    let done = reactivated
+        .await
+        .map(|_| vec![("done", "reactivated".to_owned())]);
+    changed(&state, &current, &view, id, done, String::new()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use axum::http::{HeaderMap, header};
+    use chrono::TimeZone;
+    use sea_orm::{ActiveModelTrait, Set};
+
+    use super::*;
+    use crate::{
+        agents::{
+            self, Action,
+            tests::{PROVIDERS, catalog, form as agent_form, keys, service},
+        },
+        catalog::Synchronized,
+        db::{
+            entity::{agent, audit_event, halt},
+            testing,
+        },
+        exchange::{MarketType, RequestStanding},
+        health::{Activity, Background, Calls, Cycles, Itself, Job, Market, Passes, Provider},
+        orders::outage,
+        provider::ProviderId,
+        testutil,
+    };
+
+    const PASSWORD: &str = "correct horse battery";
+    const SUSPEND: &str = r#"<form method="post" action="/administration/accounts/7/suspend">"#;
+    const REACTIVATE: &str =
+        r#"<form method="post" action="/administration/accounts/7/reactivate">"#;
+    const LINK: &str = r#"<a href="/administration">Administration</a>"#;
+
+    fn count(page: &str, part: &str) -> usize {
+        page.matches(part).count()
+    }
+
+    fn now() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 22, 12, 0, 0).unwrap()
+    }
+
+    /// So many seconds before [`now`].
+    fn ago(seconds: i64) -> DateTime<Utc> {
+        now() - TimeDelta::seconds(seconds)
+    }
+
+    fn administrator() -> Account<'static> {
+        Account {
+            administrator: true,
+            ..testutil::account("grace@example.com")
+        }
+    }
+
+    /// Only a fixed vocabulary of the address reaches the page.
+    #[test]
+    fn a_notice_says_only_what_is_known() {
+        let notice = |done: Option<&str>, paused: Option<&str>| {
+            let done = Done {
+                done: done.map(str::to_owned),
+                paused: paused.map(str::to_owned),
+            };
+            done.notice()
+        };
+        let suspended = "The account is suspended: nobody signs in to it.";
+        let positions = "Its open positions stay under their protective orders.";
+        assert_eq!(
+            notice(Some("suspended"), Some("2")).unwrap(),
+            format!("{suspended} Its 2 running agents are paused. {positions}")
+        );
+        assert_eq!(
+            notice(Some("suspended"), Some("1")).unwrap(),
+            format!("{suspended} Its 1 running agent is paused. {positions}")
+        );
+        // What is not a count is no count.
+        for paused in [None, Some("0"), Some(""), Some("-1"), Some("<b>2</b>")] {
+            assert_eq!(
+                notice(Some("suspended"), paused).unwrap(),
+                format!("{suspended} None of its agents ran. {positions}"),
+                "{paused:?}"
+            );
+        }
+        assert_eq!(
+            notice(Some("reactivated"), Some("3")).unwrap(),
+            "The account is active again. Its agents stay paused until its holder resumes them."
+        );
+        for done in [None, Some(""), Some("Suspended"), Some("<script>")] {
+            assert_eq!(notice(done, Some("1")), None, "{done:?}");
+        }
+    }
+
+    #[test]
+    fn a_length_of_time_is_told_in_two_units() {
+        for (seconds, words) in [
+            (-5, "0 s"),
+            (0, "0 s"),
+            (5, "5 s"),
+            (60, "1 min"),
+            (90, "1 min 30 s"),
+            (900, "15 min"),
+            (3_600, "1 h"),
+            (7_500, "2 h 5 min"),
+            (86_400, "1 d"),
+            (273_600 + 59, "3 d 4 h"),
+        ] {
+            assert_eq!(span(TimeDelta::seconds(seconds)), words);
+        }
+        assert_eq!(counted(1, "account"), "1 account");
+        assert_eq!(counted(0, "account"), "0 accounts");
+        assert_eq!(when(ago(8), now()), "2026-12-22 11:59 UTC, 8 s ago");
+    }
+
+    /// The list that an address names, and the address that leads back to
+    /// it. What is searched for is written so that it stays one field.
+    #[test]
+    fn the_address_of_a_list_is_read_and_written() {
+        let asked = |show: Option<&str>, q: Option<&str>, before: Option<&str>| {
+            let asked = Asked {
+                show: show.map(str::to_owned),
+                q: q.map(str::to_owned),
+                before: before.map(str::to_owned),
+                reason: String::new(),
+            };
+            asked.view()
+        };
+        let all = asked(None, None, None).unwrap();
+        assert_eq!((all.show, all.before), (Show::All, None));
+        assert_eq!(all.address(), "/administration/accounts");
+        assert_eq!(all.fields(), []);
+        // An empty search is none.
+        assert_eq!(asked(None, Some("  "), None).unwrap(), all);
+
+        let searched = asked(
+            Some("suspended"),
+            Some(" Ada+b&c=d@Example.com "),
+            Some("41"),
+        );
+        let searched = searched.unwrap();
+        assert_eq!(searched.show, Show::Suspended);
+        assert_eq!(searched.address, "ada+b&c=d@example.com");
+        assert_eq!(searched.before, Some(41));
+        assert_eq!(
+            searched.address(),
+            "/administration/accounts?show=suspended&q=ada%2Bb%26c%3Dd%40example.com&before=41"
+        );
+        let done = [("done", "suspended".to_owned()), ("paused", "2".to_owned())];
+        assert_eq!(
+            all.address_with(&done),
+            "/administration/accounts?done=suspended&paused=2"
+        );
+        assert_eq!(encoded("a-b_c.d~e é%"), "a-b_c.d~e%20%C3%A9%25");
+
+        // What this module does not write names no list.
+        assert_eq!(asked(Some("all"), None, None), None);
+        assert_eq!(asked(Some("Suspended"), None, None), None);
+        assert_eq!(asked(None, None, Some("")), None);
+        assert_eq!(asked(None, None, Some("-1")), None);
+        assert_eq!(asked(None, None, Some("1 OR 1=1")), None);
+        let longest = "a".repeat(LONGEST_EMAIL);
+        assert!(asked(None, Some(&longest), None).is_some());
+        assert_eq!(asked(None, Some(&format!("{longest}a")), None), None);
+    }
+
+    fn listed(id: i64, email: &str) -> Listed {
+        Listed {
+            id,
+            email: email.to_owned(),
+            role: user::Role::User,
+            created_at: ago(86_400),
+            locked_until: None,
+            suspended_at: None,
+            suspension_reason: None,
+            agents: 0,
+            running: 0,
+        }
+    }
+
+    fn accounts(view: &View, found: &[Listed], more: bool, said: Said) -> String {
+        let line = |listed: &Listed| Line::of(listed, 1, said.refused.as_ref(), now());
+        let tab = |label, show| Tab {
+            label,
+            address: View {
+                show,
+                before: None,
+                ..view.clone()
+            }
+            .address(),
+            current: view.show == show,
+        };
+        let older = found.last().filter(|_| more).map(|last| View {
+            before: Some(last.id),
+            ..view.clone()
+        });
+        let page = AccountsPage {
+            account: Some(administrator()),
+            notice: said.notice.clone(),
+            error: said.error.clone(),
+            tabs: [tab("All", Show::All), tab("Suspended", Show::Suspended)],
+            only_suspended: view.show == Show::Suspended,
+            searched: view.address.clone(),
+            unsearched: ACCOUNTS.to_owned(),
+            counts: "3 accounts, 1 suspended.".to_owned(),
+            lines: found.iter().map(line).collect(),
+            latest: view.before.is_none(),
+            first: ACCOUNTS.to_owned(),
+            older: older.map(|older| older.address()),
+            fields: view.fields(),
+            longest_reason: LONGEST_REASON,
+            longest_address: LONGEST_EMAIL,
+        };
+        page.render().unwrap()
+    }
+
+    fn every_account() -> View {
+        View {
+            show: Show::All,
+            address: String::new(),
+            before: None,
+        }
+    }
+
+    /// The part of `page` that is the line of the account `email`.
+    fn row<'a>(page: &'a str, email: &str) -> &'a str {
+        let start = page
+            .find(&format!("<th scope=\"row\">{email}"))
+            .unwrap_or_else(|| panic!("{email} is listed: {page}"));
+        let end = page[start..].find("</tr>").expect("the line ends");
+        &page[start..start + end]
+    }
+
+    /// ADM-001, ADM-002: the list tells of each account who it is, how it
+    /// stands and how many agents it has, and offers what may be done with
+    /// it: to suspend a User, to reactivate a suspended account, and nothing
+    /// for an Administrator.
+    #[test]
+    fn the_list_offers_what_may_be_done_with_an_account() {
+        let active = Listed {
+            agents: 3,
+            running: 1,
+            ..listed(7, "ada@example.com")
+        };
+        let suspended = Listed {
+            suspended_at: Some(ago(3_600)),
+            suspension_reason: Some("Payment is <overdue>.".to_owned()),
+            agents: 2,
+            // A lock that still lasts is not told of a suspended account.
+            locked_until: Some(now() + TimeDelta::minutes(5)),
+            ..listed(8, "linus@example.com")
+        };
+        let locked = Listed {
+            locked_until: Some(now() + TimeDelta::minutes(5)),
+            ..listed(9, "<b>@example.com")
+        };
+        let unlocked = Listed {
+            locked_until: Some(ago(60)),
+            ..listed(10, "kay@example.com")
+        };
+        let own = Listed {
+            role: user::Role::Administrator,
+            ..listed(1, "grace@example.com")
+        };
+        let found = [active, suspended, locked, unlocked, own];
+        let page = accounts(&every_account(), &found, false, Said::default());
+        assert!(page.contains("<h1>Accounts</h1>"), "{page}");
+        assert!(page.contains("3 accounts, 1 suspended."), "{page}");
+        assert!(page.contains(LINK), "{page}");
+
+        let ada = row(&page, "ada@example.com");
+        assert!(ada.contains("<td>User</td>"), "{ada}");
+        assert!(ada.contains("<td>2026-12-21 12:00 UTC</td>"), "{ada}");
+        assert!(
+            ada.contains(r#"<span class="state active">Active</span>"#),
+            "{ada}"
+        );
+        assert!(ada.contains("<td>3, 1 running</td>"), "{ada}");
+        assert_eq!((count(ada, SUSPEND), count(ada, REACTIVATE)), (1, 0));
+        assert!(ada.contains("<details>"), "{ada}");
+        assert!(ada.contains(r#"<label for="reason_7">"#), "{ada}");
+        assert!(
+            ada.contains(r#"name="reason" type="text" value="""#),
+            "{ada}"
+        );
+        assert!(ada.contains(r#"maxlength="300""#), "{ada}");
+        assert!(ada.contains("Suspend ada@example.com</button>"), "{ada}");
+
+        let linus = row(&page, "linus@example.com");
+        assert!(
+            linus.contains(
+                r#"<span class="state suspended">Suspended</span> since 2026-12-22 11:00 UTC"#
+            ),
+            "{linus}"
+        );
+        assert!(
+            linus.contains("Reason: Payment is &#60;overdue&#62;."),
+            "{linus}"
+        );
+        assert!(!linus.contains("Locked"), "{linus}");
+        assert!(linus.contains("<td>2</td>"), "{linus}");
+        let reactivate = r#"<form method="post" action="/administration/accounts/8/reactivate">"#;
+        assert_eq!(count(linus, reactivate), 1, "{linus}");
+        assert_eq!(count(linus, "/suspend"), 0, "{linus}");
+
+        // An address is text, whatever it holds.
+        let odd = row(&page, "&#60;b&#62;@example.com");
+        assert!(
+            odd.contains(r#"<span class="state locked">Locked</span> until 2026-12-22 12:05 UTC"#),
+            "{odd}"
+        );
+        assert!(odd.contains("<td>None</td>"), "{odd}");
+        assert_eq!(count(odd, "/accounts/9/suspend"), 1, "{odd}");
+        // A lock that has ended is none.
+        let kay = row(&page, "kay@example.com");
+        assert!(kay.contains("Active"), "{kay}");
+
+        // An Administrator, and the one who reads the page.
+        let grace = row(&page, "grace@example.com");
+        assert!(grace.contains("<small>You</small>"), "{grace}");
+        assert!(grace.contains("<td>Administrator</td>"), "{grace}");
+        assert_eq!(count(grace, "<form"), 0, "{grace}");
+        assert_eq!(count(&page, "<small>You</small>"), 1, "{page}");
+
+        // Nothing here is a credential or tells of an agent.
+        for word in ["password", "api_key", "Scalper", "BTCUSDT"] {
+            assert!(!page.contains(word), "{word}: {page}");
+        }
+        // The latest of the list, and no more follow.
+        assert_eq!(count(&page, r#"<p class="pages">"#), 0, "{page}");
+        assert_eq!(count(&page, r#"aria-current="page""#), 1, "{page}");
+        assert!(
+            page.contains(r#"<a href="/administration/accounts" aria-current="page">All</a>"#),
+            "{page}"
+        );
+    }
+
+    /// The forms of a list lead back to it, and a reason that was refused is
+    /// given back in the form of its account.
+    #[test]
+    fn a_form_leads_back_to_its_list() {
+        let view = View {
+            show: Show::Suspended,
+            address: "a&b\"@example".to_owned(),
+            before: Some(41),
+        };
+        let suspended = Listed {
+            suspended_at: Some(ago(60)),
+            ..listed(7, "ada@example.com")
+        };
+        let page = accounts(&view, &[suspended], true, Said::default());
+        let ada = row(&page, "ada@example.com");
+        for field in [
+            r#"<input type="hidden" name="show" value="suspended">"#,
+            r#"<input type="hidden" name="q" value="a&#38;b&#34;@example">"#,
+            r#"<input type="hidden" name="before" value="41">"#,
+        ] {
+            assert_eq!(count(ada, field), 1, "{field}: {ada}");
+        }
+        // The search keeps the list that it is of, and can be cleared.
+        assert!(
+            page.contains(r#"<input type="hidden" name="show" value="suspended">"#),
+            "{page}"
+        );
+        assert!(
+            page.contains(r#"name="q" type="search" value="a&#38;b&#34;@example""#),
+            "{page}"
+        );
+        assert!(page.contains(r#"maxlength="254""#), "{page}");
+        assert!(
+            page.contains(r#"<a href="/administration/accounts">Clear</a>"#),
+            "{page}"
+        );
+        // Both tabs keep the search, and neither the page.
+        let tab = "/administration/accounts?show=suspended&#38;q=a%26b%22%40example";
+        assert!(
+            page.contains(&format!(
+                r#"<a href="{tab}" aria-current="page">Suspended</a>"#
+            )),
+            "{page}"
+        );
+        assert!(
+            page.contains(r#"<a href="/administration/accounts?q=a%26b%22%40example">All</a>"#),
+            "{page}"
+        );
+        // An earlier page, with older ones to follow.
+        assert!(
+            page.contains(r#"<a href="/administration/accounts">Latest</a>"#),
+            "{page}"
+        );
+        assert!(
+            page.contains(&format!(r#"<a href="{tab}&#38;before=7">Older</a>"#)),
+            "{page}"
+        );
+
+        // A reason that was refused, for one account of two.
+        let found = [listed(7, "ada@example.com"), listed(8, "kay@example.com")];
+        let said = Said {
+            status: None,
+            notice: None,
+            error: Some(Refusal::TooLong.to_string()),
+            refused: Some((7, "Too <long>".to_owned())),
+        };
+        let page = accounts(&every_account(), &found, false, said);
+        assert!(page.contains(r#"role="alert""#), "{page}");
+        let ada = row(&page, "ada@example.com");
+        assert!(ada.contains("<details open>"), "{ada}");
+        assert!(ada.contains(r#"value="Too &#60;long&#62;""#), "{ada}");
+        let kay = row(&page, "kay@example.com");
+        assert!(kay.contains("<details>"), "{kay}");
+        assert!(kay.contains(r#"type="text" value="""#), "{kay}");
+
+        // A list that holds nothing says which.
+        let none = |view: &View| accounts(view, &[], false, Said::default());
+        assert!(none(&every_account()).contains("There is no account."));
+        let only_suspended = View {
+            show: Show::Suspended,
+            ..every_account()
+        };
+        assert!(none(&only_suspended).contains("No account is suspended."));
+        let searched = View {
+            address: "zed".to_owned(),
+            ..only_suspended.clone()
+        };
+        assert!(
+            none(&searched)
+                .contains("No account that is suspended has an address that holds this.")
+        );
+        let earlier = View {
+            before: Some(3),
+            ..every_account()
+        };
+        assert!(none(&earlier).contains("There is no earlier account."));
+    }
+
+    /// A report of a service with trouble: Spot under maintenance, Futures
+    /// banned, a provider whose synchronization failed, a job that is late.
+    fn report() -> health::Report {
+        let market = |market, standing, requests| Market {
+            market,
+            standing,
+            requests,
+        };
+        let unused = RequestStanding {
+            limit: 2400,
+            used: 340,
+            paused_until: None,
+            banned_until: None,
+        };
+        let maintenance = outage::Standing {
+            down: Some((Down::Maintenance, ago(600))),
+            failures: 0,
+            probed_at: Some(ago(8)),
+        };
+        let banned = RequestStanding {
+            used: 2400,
+            banned_until: Some(now() + TimeDelta::minutes(10)),
+            ..unused
+        };
+        let unanswered = outage::Standing {
+            down: None,
+            failures: 2,
+            probed_at: Some(ago(8)),
+        };
+        let provider = |provider, configured, last: Option<(bool, &str)>| Provider {
+            provider,
+            configured,
+            synchronized: Synchronized {
+                last: last.map(|(failed, error)| catalog_sync::Model {
+                    id: 1,
+                    provider,
+                    outcome: if failed {
+                        catalog_sync::Outcome::Failed
+                    } else {
+                        catalog_sync::Outcome::Succeeded
+                    },
+                    error: failed.then(|| error.to_owned()),
+                    finished_at: ago(3_600),
+                }),
+                succeeded_at: last.filter(|(failed, _)| !failed).map(|_| ago(3_600)),
+            },
+        };
+        let job = |job, last: Option<(i64, bool)>, standing| Background {
+            job,
+            every: TimeDelta::seconds(300),
+            passes: Passes {
+                last: last.map(|(seconds, failed)| (ago(seconds), failed)),
+                failed_at: last.filter(|(_, failed)| *failed).map(|(at, _)| ago(at)),
+            },
+            standing,
+        };
+        health::Report {
+            at: now(),
+            database: Duration::from_millis(3),
+            markets: [
+                market(MarketType::Spot, maintenance, unused),
+                market(MarketType::Futures, unanswered, banned),
+            ],
+            providers: vec![
+                provider(ProviderId::Claude, true, Some((false, ""))),
+                provider(
+                    ProviderId::Gpt,
+                    true,
+                    Some((true, "The key was <refused>.")),
+                ),
+                provider(ProviderId::Grok, false, None),
+            ],
+            background: vec![
+                job(Job::Orders, Some((4, false)), Standing::Fine),
+                job(Job::Reconciliation, Some((900, false)), Standing::Late),
+                job(Job::Catalog, Some((3_600, true)), Standing::Failed),
+                job(Job::Retention, None, Standing::NotYet),
+            ],
+            activity: Activity {
+                accounts: Counts {
+                    accounts: 12,
+                    suspended: 1,
+                },
+                agents_running: 5,
+                agents_running_live: 2,
+                agents_in_error: 0,
+                positions_open: 3,
+                positions_open_live: 0,
+                cycles: Cycles {
+                    completed: 90,
+                    skipped: 4,
+                    failed: 2,
+                    running: 1,
+                },
+                calls: Calls {
+                    succeeded: 380,
+                    invalid_output: 2,
+                    timed_out: 1,
+                    failed: 0,
+                },
+            },
+            itself: Itself {
+                version: "0.1.0",
+                started_at: ago(90_000),
+                migration: Some("m20261223_000013_administration".to_owned()),
+                halt: Some(halt::Model {
+                    id: 1,
+                    halted: true,
+                    actor_user_id: Some(1),
+                    reason: Some("Binance is under maintenance.".to_owned()),
+                    changed_at: ago(600),
+                }),
+            },
+        }
+    }
+
+    fn hub(report: &health::Report) -> String {
+        let functions = vec![Function {
+            name: "User accounts",
+            stands: "12 accounts, 1 suspended.".to_owned(),
+            address: ACCOUNTS,
+            link: "View accounts",
+            does: "View the accounts, suspend one and reactivate it.",
+        }];
+        let page = AdministrationPage {
+            account: Some(administrator()),
+            functions,
+            health: HealthView::of(report),
+        };
+        page.render().unwrap()
+    }
+
+    /// ADM-001: service health tells of the external systems, of the
+    /// background work, of the activity of all users, and of the service
+    /// itself.
+    #[test]
+    fn the_page_shows_service_health() {
+        let page = hub(&report());
+        assert!(page.contains("<h1>Administration</h1>"), "{page}");
+        assert!(
+            page.contains(r#"<a href="/administration/accounts">View accounts</a>"#),
+            "{page}"
+        );
+        assert!(page.contains("12 accounts, 1 suspended."), "{page}");
+        assert!(
+            page.contains("As it was at 2026-12-22 12:00 UTC."),
+            "{page}"
+        );
+        for part in ["external", "background", "activity", "service"] {
+            assert_eq!(count(&page, &format!(r#"<h3 id="{part}">"#)), 1, "{part}");
+        }
+        assert!(page.contains("Database: Answered in 3 ms."), "{page}");
+
+        // EXC-012, EXC-009: each market, and its request limit.
+        let spot = row(&page, "Binance Spot");
+        assert!(
+            spot.contains(
+                r#"<span class="state down">Down</span> Under maintenance since 2026-12-22 11:50 UTC."#
+            ),
+            "{spot}"
+        );
+        assert!(
+            spot.contains(r#"<td class="number">340 of 2400</td>"#),
+            "{spot}"
+        );
+        assert!(
+            spot.contains("<td>2026-12-22 11:59 UTC, 8 s ago</td>"),
+            "{spot}"
+        );
+        let futures = row(&page, "Binance Futures");
+        assert!(
+            futures
+                .contains(r#"<span class="state ok">Open</span> The last 2 probes got no answer."#),
+            "{futures}"
+        );
+        assert!(
+            futures.contains(
+                r#"2400 of 2400<br><span class="state down">Banned</span> until 2026-12-22 12:10 UTC"#
+            ),
+            "{futures}"
+        );
+
+        // CAT-006: each provider, and its last synchronization.
+        let claude = row(&page, "Claude");
+        assert!(claude.contains("<td>Configured</td>"), "{claude}");
+        assert!(
+            claude.contains(r#"<span class="state ok">Succeeded</span></td>"#),
+            "{claude}"
+        );
+        assert!(claude.ends_with("<td>2026-12-22 11:00 UTC</td>\n              "));
+        let gpt = row(&page, "GPT");
+        assert!(
+            gpt.contains(
+                r#"<span class="state failed">Failed</span> The key was &#60;refused&#62;.</td>"#
+            ),
+            "{gpt}"
+        );
+        assert!(gpt.contains("<td>Never</td>"), "{gpt}");
+        let grok = row(&page, "Grok");
+        assert!(
+            grok.contains(r#"<span class="state waiting">Not configured</span>"#),
+            "{grok}"
+        );
+        assert!(grok.contains("<td>Not yet</td>"), "{grok}");
+
+        // Each job: how often, its last pass, and how it stands.
+        let orders = row(&page, "Order following");
+        assert!(orders.contains("<td>5 min</td>"), "{orders}");
+        assert!(
+            orders.contains("<td>2026-12-22 11:59 UTC, 4 s ago</td>"),
+            "{orders}"
+        );
+        assert!(
+            orders.contains(r#"<span class="state ok">OK</span>"#),
+            "{orders}"
+        );
+        assert!(orders.contains("<td>None</td>"), "{orders}");
+        let reconciliation = row(&page, "Reconciliation");
+        assert!(
+            reconciliation.contains(r#"<span class="state late">Late</span>"#),
+            "{reconciliation}"
+        );
+        let catalog = row(&page, "Catalog synchronization");
+        assert!(
+            catalog.contains(r#"<span class="state failed">Failed</span>"#),
+            "{catalog}"
+        );
+        assert!(
+            catalog.contains("<td>2026-12-22 11:00 UTC, 1 h ago</td>\n              "),
+            "{catalog}"
+        );
+        let retention = row(&page, "Retention");
+        assert!(retention.contains("<td>Not yet</td>"), "{retention}");
+        assert!(
+            retention.contains(r#"<span class="state waiting">Not yet</span>"#),
+            "{retention}"
+        );
+
+        // Counts over all users.
+        for (label, value) in [
+            ("Accounts", "12 <small>1 suspended</small>"),
+            ("Running agents", "5 <small>2 Live</small>"),
+            ("Agents in Error", "0"),
+            ("Open positions", "3"),
+            (
+                "Decision cycles, last 24 h",
+                "97 <small>90 completed, 4 skipped, 2 failed, 1 running</small>",
+            ),
+            (
+                "AI calls, last 24 h",
+                "383 <small>380 succeeded, 2 with invalid output, 1 timed out, 0 failed</small>",
+            ),
+            ("Version", "0.1.0"),
+            ("Running since", "2026-12-21 11:00 UTC, 1 d 1 h ago"),
+            ("Database schema", "m20261223_000013_administration"),
+            ("New positions", "Halted since 2026-12-22 11:50 UTC"),
+        ] {
+            let told = format!("<dt>{label}</dt>\n          <dd>{value}</dd>");
+            assert!(page.contains(&told), "{label}: {page}");
+        }
+        // Who halted, and why, is on the Risk page.
+        assert!(!page.contains("Binance is under maintenance."), "{page}");
+
+        // A service without trouble.
+        let mut calm = report();
+        calm.markets[0].standing = outage::Standing::default();
+        calm.markets[1].standing.failures = 1;
+        calm.markets[1].requests.banned_until = None;
+        calm.markets[1].requests.paused_until = Some(now() + TimeDelta::seconds(30));
+        calm.itself.halt = None;
+        calm.itself.migration = None;
+        let page = hub(&calm);
+        let spot = row(&page, "Binance Spot");
+        assert!(
+            spot.contains(r#"<span class="state waiting">Not asked yet</span></td>"#),
+            "{spot}"
+        );
+        assert!(spot.contains("<td>Not yet</td>"), "{spot}");
+        let futures = row(&page, "Binance Futures");
+        assert!(
+            futures.contains("The last probe got no answer."),
+            "{futures}"
+        );
+        assert!(
+            futures.contains(
+                r#"<span class="state late">Slowed down</span> until 2026-12-22 12:00 UTC"#
+            ),
+            "{futures}"
+        );
+        assert!(page.contains("<dd>Open</dd>"), "{page}");
+        assert!(page.contains("<dd>None</dd>"), "{page}");
+    }
+
+    /// ADM-001: the header leads an Administrator to the screen, and nobody
+    /// else.
+    #[test]
+    fn the_header_leads_an_administrator_to_the_screen() {
+        let page = |account: Option<Account<'static>>| {
+            let page = AdministrationPage {
+                account,
+                functions: Vec::new(),
+                health: HealthView::of(&report()),
+            };
+            page.render().unwrap()
+        };
+        assert_eq!(count(&page(Some(administrator())), LINK), 1);
+        assert_eq!(
+            count(&page(Some(testutil::account("ada@example.com"))), LINK),
+            0
+        );
+        assert_eq!(count(&page(None), LINK), 0);
+    }
+
+    // The tests below need the database of `config.toml`:
+    // `cargo test -- --ignored`
+
+    async fn get(
+        state: &AppState,
+        path: &str,
+        token: Option<&str>,
+    ) -> (StatusCode, HeaderMap, String) {
+        testutil::send(state.clone(), testutil::page(path, token)).await
+    }
+
+    async fn post(
+        state: &AppState,
+        path: &str,
+        token: Option<&str>,
+        fields: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, String) {
+        testutil::send(state.clone(), testutil::form(path, token, fields)).await
+    }
+
+    /// Signs up at the page, with the sign-up code if `administrator`.
+    /// Returns the session token and the account.
+    async fn signed_up(
+        state: &AppState,
+        email: &str,
+        administrator: bool,
+    ) -> (String, user::Model) {
+        let code = if administrator {
+            testutil::SIGN_UP_CODE
+        } else {
+            ""
+        };
+        let fields = [
+            ("email", email),
+            ("password", PASSWORD),
+            ("sign_up_code", code),
+        ];
+        let (status, headers, body) = post(state, "/sign-up", None, &fields).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let user = user::Entity::find()
+            .filter(user::Column::Email.eq(email))
+            .one(&state.db)
+            .await
+            .unwrap()
+            .expect("the account exists");
+        (testutil::session_token(&headers).unwrap(), user)
+    }
+
+    async fn reload(state: &AppState, id: i64) -> user::Model {
+        let user = user::Entity::find_by_id(id).one(&state.db).await.unwrap();
+        user.expect("the account exists")
+    }
+
+    /// What the audit trail holds of accounts that were suspended or
+    /// reactivated, and of agents that were paused: the action and its
+    /// actor.
+    async fn audited(state: &AppState) -> Vec<(String, Option<i64>)> {
+        let of_these = ["account_suspended", "account_reactivated", "agent_paused"];
+        audit_event::Entity::find()
+            .filter(audit_event::Column::Action.is_in(of_these))
+            .order_by_asc(audit_event::Column::Id)
+            .all(&state.db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|event| (event.action, event.actor_user_id))
+            .collect()
+    }
+
+    /// ADM-001: the Administration screen is an Administrator's. A visitor
+    /// is sent to sign in, and a User is refused at every address of it and
+    /// is not led there.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_screen_is_an_administrators() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let (admin_token, grace) = signed_up(&state, "admin@example.com", true).await;
+        let (token, ada) = signed_up(&state, "ada@example.com", false).await;
+        let token = Some(token.as_str());
+        // An account that an Administrator could suspend, and one that an
+        // Administrator could reactivate.
+        let (_, kay) = signed_up(&state, "kay@example.com", false).await;
+        let (_, linus) = signed_up(&state, "linus@example.com", false).await;
+        let suspended = suspension::suspend(&state, &grace, linus.id, "", Utc::now());
+        let linus = suspended.await.unwrap().account;
+        let events = audited(&state).await;
+        let suspend = format!("/administration/accounts/{}/suspend", kay.id);
+        let reactivate = format!("/administration/accounts/{}/reactivate", linus.id);
+
+        for path in ["/administration", ACCOUNTS] {
+            let (status, headers, _) = get(&state, path, None).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(headers[header::LOCATION], "/sign-in", "{path}");
+            let (status, _, body) = get(&state, path, token).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+            assert_eq!(body, "", "{path}");
+        }
+        for path in [&suspend, &reactivate] {
+            let (status, ..) = post(&state, path, None, &[]).await;
+            assert_ne!(status, StatusCode::OK, "{path}");
+            let (status, _, body) = post(&state, path, token, &[("reason", "Mine.")]).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+            assert_eq!(body, "", "{path}");
+        }
+        assert_eq!(reload(&state, kay.id).await, kay);
+        assert_eq!(reload(&state, linus.id).await, linus);
+        assert!(linus.suspended_at.is_some());
+        assert_eq!(reload(&state, ada.id).await, ada);
+        assert_eq!(audited(&state).await, events);
+        // Both are what an Administrator does.
+        let admin = Some(admin_token.as_str());
+        let (status, ..) = post(&state, &suspend, admin, &[]).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (status, ..) = post(&state, &reactivate, admin, &[]).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+
+        // The header leads an Administrator there, and not a User.
+        let (_, _, page) = get(&state, "/agents", token).await;
+        assert_eq!(count(&page, LINK), 0, "{page}");
+        let (_, _, page) = get(&state, "/agents", Some(&admin_token)).await;
+        assert_eq!(count(&page, LINK), 1, "{page}");
+    }
+
+    /// ADM-001: the screen names every function of ADM-001, tells how each
+    /// stands and where it is done, and shows service health.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_screen_holds_the_functions_of_an_administrator() {
+        let _turn = testing::TURN.lock().await;
+        let (state, fakes) = service().await;
+        crate::prompts::apply_builtin(&state.db, Utc::now())
+            .await
+            .unwrap();
+        let (token, _grace) = signed_up(&state, "admin@example.com", true).await;
+        let token = Some(token.as_str());
+        signed_up(&state, "ada@example.com", false).await;
+        catalog(&state.db).await;
+        let asked = fakes.asked();
+
+        let (status, headers, page) = get(&state, "/administration", token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(count(&page, LINK), 1, "{page}");
+        for (name, stands, link) in [
+            (
+                "User accounts",
+                "2 accounts, 0 suspended.",
+                r#"<a href="/administration/accounts">View accounts</a>"#,
+            ),
+            (
+                "Prompt versions",
+                "each as it is built in. No version has been published.",
+                r#"<a href="/prompts">Manage prompts</a>"#,
+            ),
+            (
+                "Model catalog and pricing",
+                "4 models listed, 4 without a price.",
+                r#"<a href="/models">Manage models</a>"#,
+            ),
+            (
+                "New positions",
+                "Agents open new positions.",
+                r#"<a href="/risk">Halt or resume</a>"#,
+            ),
+        ] {
+            let function = row(&page, name);
+            assert!(function.contains(stands), "{name}: {function}");
+            assert!(function.contains(link), "{name}: {function}");
+        }
+        for part in ["external", "background", "activity", "service"] {
+            assert_eq!(count(&page, &format!(r#"<h3 id="{part}">"#)), 1, "{part}");
+        }
+        assert!(
+            page.contains("<dt>Accounts</dt>\n          <dd>2</dd>"),
+            "{page}"
+        );
+        assert!(
+            page.contains("<dd>m20261223_000013_administration</dd>"),
+            "{page}"
+        );
+        assert!(page.contains("<dt>New positions</dt>\n          <dd>Open</dd>"));
+        for provider in ["Claude", "Gemini", "GPT", "Grok"] {
+            assert!(row(&page, provider).contains("Not yet"), "{provider}");
+        }
+        for job in Job::ALL {
+            assert!(row(&page, job.name()).contains("Not yet"), "{}", job.name());
+        }
+        // Reading it asked nothing of Binance, and of no provider.
+        assert_eq!(fakes.asked(), asked);
+
+        // What an Administrator did since shows in its line.
+        let (status, ..) = post(&state, "/risk/halt", token, &[("reason", "")]).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (_, _, page) = get(&state, "/administration", token).await;
+        let positions = row(&page, "New positions");
+        assert!(
+            positions.contains("New positions are halted since "),
+            "{positions}"
+        );
+        assert!(page.contains("<dd>Halted since "), "{page}");
+    }
+
+    /// ADM-001 to ADM-003: an Administrator suspends an account at the page
+    /// and reactivates it. The account's holder is signed out and told why
+    /// at sign-in, its agent is paused by the service, and both actions are
+    /// in the audit trail.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn an_administrator_suspends_and_reactivates_at_the_page() {
+        let _turn = testing::TURN.lock().await;
+        let (state, fakes) = service().await;
+        let (token, grace) = signed_up(&state, "admin@example.com", true).await;
+        let token = Some(token.as_str());
+        let (ada_token, ada) = signed_up(&state, "ada@example.com", false).await;
+        // Ada has an agent that runs on paper.
+        let team = catalog(&state.db).await;
+        keys(&state, &ada, &PROVIDERS).await;
+        let submitted = agent_form(&state, &team);
+        let agent = agents::create(&state, &ada, &submitted, Utc::now())
+            .await
+            .unwrap();
+        agents::act(&state, &ada, agent.id, Action::Start, Utc::now())
+            .await
+            .unwrap();
+        let asked = fakes.asked();
+        let suspend = format!("/administration/accounts/{}/suspend", ada.id);
+        let reactivate = format!("/administration/accounts/{}/reactivate", ada.id);
+
+        let (status, _, page) = get(&state, ACCOUNTS, token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("2 accounts, 0 suspended."), "{page}");
+        let line = row(&page, "ada@example.com");
+        assert!(line.contains("<td>1, 1 running</td>"), "{line}");
+        assert_eq!(count(line, &suspend), 1, "{line}");
+        assert_eq!(count(row(&page, "admin@example.com"), "<form"), 0);
+        // Nothing of the agent or of a key is on the page.
+        for word in [agent.name.as_str(), agent.pair.as_str(), "sk-", "••"] {
+            assert!(!page.contains(word), "{word}: {page}");
+        }
+
+        // What is refused, and changes nothing: a reason that is too long,
+        // an Administrator's account, an account that there is none of, and
+        // an address or a list that names none.
+        let long = "x".repeat(LONGEST_REASON + 1);
+        let (status, _, page) = post(&state, &suspend, token, &[("reason", &long)]).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            page.contains("The reason is too long: 300 characters at most."),
+            "{page}"
+        );
+        let line = row(&page, "ada@example.com");
+        assert!(line.contains("<details open>"), "{line}");
+        assert!(line.contains(&format!(r#"value="{long}""#)), "{line}");
+        let own = format!("/administration/accounts/{}/suspend", grace.id);
+        let (status, _, page) = post(&state, &own, token, &[]).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            page.contains("The account of an Administrator is not suspended."),
+            "{page}"
+        );
+        let unknown = format!("/administration/accounts/{}/suspend", ada.id + 100);
+        let (status, _, page) = post(&state, &unknown, token, &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(page.contains("There is no such account."), "{page}");
+        let (status, _, page) = post(&state, &reactivate, token, &[]).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(page.contains("The account is not suspended."), "{page}");
+        let (status, ..) = post(&state, "/administration/accounts/ada/suspend", token, &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, ..) = post(&state, &suspend, token, &[("show", "everything")]).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let (status, ..) = get(&state, "/administration/accounts?show=everything", token).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, ..) = get(&state, "/administration/accounts?before=x", token).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(reload(&state, ada.id).await, ada);
+        assert_eq!(reload(&state, grace.id).await, grace);
+        assert_eq!(audited(&state).await, []);
+        let (status, ..) = get(&state, "/agents", Some(&ada_token)).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Suspended, from the list of a search, which the answer leads
+        // back to.
+        let fields = [("reason", " Payment is\noverdue. "), ("q", "ADA")];
+        let (status, headers, _) = post(&state, &suspend, token, &fields).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let back = "/administration/accounts?q=ada&done=suspended&paused=1";
+        assert_eq!(headers[header::LOCATION], back);
+        let (status, _, page) = get(&state, back, token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            page.contains(
+                "The account is suspended: nobody signs in to it. Its 1 running agent is paused."
+            ),
+            "{page}"
+        );
+        assert!(page.contains("2 accounts, 1 suspended."), "{page}");
+        assert!(!page.contains("admin@example.com</th>"), "{page}");
+        let line = row(&page, "ada@example.com");
+        assert!(
+            line.contains(r#"<span class="state suspended">Suspended</span> since "#),
+            "{line}"
+        );
+        assert!(line.contains("Reason: Payment is overdue."), "{line}");
+        assert!(line.contains("<td>1</td>"), "{line}");
+        assert_eq!((count(line, &reactivate), count(line, &suspend)), (1, 0));
+        assert!(
+            line.contains(r#"<input type="hidden" name="q" value="ada">"#),
+            "{line}"
+        );
+        let stored = reload(&state, ada.id).await;
+        assert!(stored.suspended_at.is_some());
+        assert_eq!(
+            stored.suspension_reason.as_deref(),
+            Some("Payment is overdue.")
+        );
+        // ADM-002, ADM-003: the service paused the agent, and the
+        // Administrator suspended the account. Binance was asked nothing.
+        let paused = agent::Entity::find_by_id(agent.id)
+            .one(&state.db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(paused.state, agent::State::Paused);
+        let recorded = [
+            ("agent_paused".to_owned(), None),
+            ("account_suspended".to_owned(), Some(grace.id)),
+        ];
+        assert_eq!(audited(&state).await, recorded);
+        assert_eq!(fakes.asked(), asked);
+        // The list of the suspended ones holds it, and the other does too.
+        let suspended_only = "/administration/accounts?show=suspended";
+        let (_, _, page) = get(&state, suspended_only, token).await;
+        assert!(page.contains("ada@example.com</th>"), "{page}");
+        assert!(!page.contains("admin@example.com</th>"), "{page}");
+        let (status, _, page) = post(&state, &suspend, token, &[]).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(page.contains("The account is suspended already."), "{page}");
+
+        // The holder is signed out, and is told why by the sign-in page,
+        // once the password is right.
+        let (status, headers, _) = get(&state, "/agents", Some(&ada_token)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers[header::LOCATION], "/sign-in");
+        let fields = [("email", "ada@example.com"), ("password", PASSWORD)];
+        let (status, headers, page) = post(&state, "/sign-in", None, &fields).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(testutil::session_token(&headers).is_none());
+        assert!(
+            page.contains("This account is suspended. Reason: Payment is overdue."),
+            "{page}"
+        );
+        let fields = [("email", "ada@example.com"), ("password", "wrong horse")];
+        let (status, _, page) = post(&state, "/sign-in", None, &fields).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!page.contains("suspended"), "{page}");
+        assert!(!page.contains("overdue"), "{page}");
+
+        // Reactivated, from the list of the suspended ones.
+        let fields = [("show", "suspended")];
+        let (status, headers, _) = post(&state, &reactivate, token, &fields).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let back = "/administration/accounts?show=suspended&done=reactivated";
+        assert_eq!(headers[header::LOCATION], back);
+        let (_, _, page) = get(&state, back, token).await;
+        assert!(page.contains("The account is active again."), "{page}");
+        assert!(page.contains("No account is suspended."), "{page}");
+        let stored = reload(&state, ada.id).await;
+        assert_eq!(
+            (stored.suspended_at, &stored.suspension_reason),
+            (None, &None)
+        );
+        let recorded = [
+            ("agent_paused".to_owned(), None),
+            ("account_suspended".to_owned(), Some(grace.id)),
+            ("account_reactivated".to_owned(), Some(grace.id)),
+        ];
+        assert_eq!(audited(&state).await, recorded);
+
+        // The holder signs in again, finds the agent paused and why, and
+        // resumes it.
+        let (status, ..) = get(&state, "/agents", Some(&ada_token)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let fields = [("email", "ada@example.com"), ("password", PASSWORD)];
+        let (status, headers, _) = post(&state, "/sign-in", None, &fields).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let ada_token = testutil::session_token(&headers).unwrap();
+        let ada_token = Some(ada_token.as_str());
+        let (_, _, page) = get(&state, &format!("/agents/{}", agent.id), ada_token).await;
+        assert!(
+            page.contains("Paused: your account was suspended. It runs again when you resume it"),
+            "{page}"
+        );
+        let (_, _, page) = get(&state, "/notifications", ada_token).await;
+        assert!(
+            page.contains("is paused: your account was suspended."),
+            "{page}"
+        );
+        let resume = format!("/agents/{}/resume", agent.id);
+        let (status, ..) = post(&state, &resume, ada_token, &[]).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let running = agent::Entity::find_by_id(agent.id)
+            .one(&state.db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(running.state, agent::State::Running);
+    }
+
+    /// ADM-001: the accounts are listed a page at a time, the newest first.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_accounts_are_listed_by_page() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let (token, _grace) = signed_up(&state, "admin@example.com", true).await;
+        let token = Some(token.as_str());
+        let mut last = None;
+        for number in 1..=PAGE + 1 {
+            let name = format!("user-{number:02}");
+            last = Some(testing::account(&state.db, &name, now()).await);
+        }
+        let newest = last.expect("accounts were stored");
+        // One of them was deleted since.
+        let gone = testing::account(&state.db, "gone", now()).await;
+        let mut deleted: user::ActiveModel = gone.into();
+        deleted.email = Set("deleted-99".to_owned());
+        deleted.deleted_at = Set(Some(now()));
+        deleted.update(&state.db).await.unwrap();
+
+        let (_, _, page) = get(&state, ACCOUNTS, token).await;
+        assert!(page.contains("52 accounts, 0 suspended."), "{page}");
+        assert_eq!(count(&page, "<th scope=\"row\">"), PAGE as usize, "{page}");
+        assert!(page.contains("user-51@example.com</th>"), "{page}");
+        assert!(page.contains("user-02@example.com</th>"), "{page}");
+        assert!(!page.contains("user-01@example.com</th>"), "{page}");
+        assert!(!page.contains("deleted-99"), "{page}");
+        assert!(!page.contains(">Latest</a>"), "{page}");
+        let oldest_shown = newest.id - (PAGE as i64 - 1);
+        let older = format!("/administration/accounts?before={oldest_shown}");
+        assert!(
+            page.contains(&format!(r#"<a href="{older}">Older</a>"#)),
+            "{page}"
+        );
+
+        let (status, _, page) = get(&state, &older, token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(count(&page, "<th scope=\"row\">"), 2, "{page}");
+        assert!(page.contains("user-01@example.com</th>"), "{page}");
+        assert!(page.contains("admin@example.com <small>You</small></th>"));
+        assert!(
+            page.contains(r#"<a href="/administration/accounts">Latest</a>"#),
+            "{page}"
+        );
+        assert!(!page.contains(">Older</a>"), "{page}");
+
+        // By what the address holds.
+        let (_, _, page) = get(&state, "/administration/accounts?q=USER-1", token).await;
+        assert_eq!(count(&page, "<th scope=\"row\">"), 10, "{page}");
+        assert!(page.contains(r#"type="search" value="user-1""#), "{page}");
+        let (_, _, page) = get(&state, "/administration/accounts?q=nobody", token).await;
+        assert!(
+            page.contains("No account has an address that holds this."),
+            "{page}"
+        );
+    }
+}

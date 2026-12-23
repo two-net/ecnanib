@@ -19,6 +19,9 @@
       <a href="/models">Models</a>
       <a href="/prompts">Prompts</a>
       <a href="/risk">Risk</a>
+{% if account.administrator %}
+      <a href="/administration">Administration</a>
+{% endif %}
       <a href="/credentials">Credentials</a>
       <a href="/settings">Settings</a>
       <form method="post" action="/sign-out"><button type="submit" class="plain">Sign out</button></form>

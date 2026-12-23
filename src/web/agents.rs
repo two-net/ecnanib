@@ -778,6 +778,10 @@ fn told(event: &audit_event::Model) -> Option<Told> {
             };
             format!(": it used up {budget}. It runs again when you resume it")
         }
+        // ADM-001.
+        (Some("account_suspended"), _) => {
+            ": your account was suspended. It runs again when you resume it".to_owned()
+        }
         // EXC-006.
         (Some("hedge_mode"), _) => {
             ": your Binance Futures account is in hedge mode, not in one-way mode".to_owned()
@@ -1703,6 +1707,11 @@ mod tests {
                 format!("Paused: it used up {named}. It runs again when you resume it")
             );
         }
+        // ADM-001: its account was suspended.
+        assert_eq!(
+            said("agent_paused", by("account_suspended")),
+            "Paused: your account was suspended. It runs again when you resume it"
+        );
         let anew = json!({ "agent": 3, "cause": "user", "drawdown": "measured_anew" });
         assert_eq!(
             said("agent_started", anew),

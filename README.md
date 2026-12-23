@@ -108,12 +108,16 @@ The rest:
   sessions are destroyed. What it still owns is removed once
   `retention.deleted_accounts_days` have passed. The audit trail keeps its
   events, without the account.
+- **Suspension.** An Administrator suspends an account, and reactivates it:
+  see [Administration](#administration). Nobody signs in to a suspended
+  account, and none of its agents runs.
 - **Other sites.** A form that the page of another site makes the browser
   send is refused.
 
 In code, a handler takes the signed-in user as `CurrentUser` and reads what
-the user owns through it. No page takes a user's identifier from its address
-or from a form, so a request reaches the rows of its own user and no others:
+the user owns through it. No page of a user takes a user's identifier from
+its address or from a form, so a request reaches the rows of its own user
+and no others:
 
 ```rust
 async fn agents(State(state): State<AppState>, current: CurrentUser) -> Response {
@@ -122,7 +126,9 @@ async fn agents(State(state): State<AppState>, current: CurrentUser) -> Response
 }
 ```
 
-What is for Administrators only takes `Administrator` in its place.
+What is for Administrators only takes `Administrator` in its place. The
+Administrator's list of accounts is the one place where an address names an
+account, because there an Administrator acts on the accounts of others.
 
 ## Credentials
 
@@ -282,6 +288,10 @@ resumes, stops and archives their agents on the Agents page.
 - **Paused by its AI budget.** An agent that has used up its daily or its
   monthly AI budget is paused, and its user resumes it once the budget has
   room: see [AI cost](#ai-cost).
+- **Paused by a suspension.** When an Administrator suspends the account,
+  the service pauses its running agents, and starts and resumes none while
+  it is suspended. They stay paused when the account is reactivated, until
+  their user resumes them: see [Administration](#administration).
 - **Paper first.** A new agent, and a copy of one, trades on paper. Switching
   it to Live takes an explicit confirmation on a page of its own, which shows
   the risk disclosure. Before a user's first Live activation it also takes
@@ -689,9 +699,9 @@ Scores also feed the [strength](#team) of a model in a role.
   for a day. No review is asked for while the provider no longer lists the
   model or the user holds no valid key for it, and none while an
   [AI budget](#ai-cost) of the agent is used up: a review counts against the
-  budgets, and the one that uses a budget up pauses the agent. Each call is
-  recorded with the
-  purpose of a post-trade review, under the cycle that opened the trade. It
+  budgets, and the one that uses a budget up pauses the agent. None is asked
+  for with the key of a suspended account either. Each call is recorded with
+  the purpose of a post-trade review, under the cycle that opened the trade. It
   is recorded before it is made, so that it counts as an attempt whatever
   happens to the service after the provider was asked. A call whose outcome
   was never recorded stays a failed one of unknown cost.
@@ -954,6 +964,113 @@ In code, `notifications::notify` writes a notification,
 carries to every page, and `notifications::mark_read` and
 `notifications::mark_all_read` change the read state.
 
+## Administration
+
+An Administrator operates the service from the Administration page, which
+the header of every page leads them to. A User is refused at every address
+of it.
+
+The page names what an Administrator does, tells in a line how each stands,
+and leads to where it is done:
+
+| Function | Where |
+|---|---|
+| View the accounts, suspend one and reactivate it | Administration, under Accounts |
+| Publish a new version of a prompt | [Prompts](#prompts) |
+| Synchronize the catalog, and set a price | [Models](#models) |
+| Halt new positions for the whole service, and resume them | [Risk](#risk) |
+| View service health | Administration |
+
+- **Accounts.** The list holds every account that is not deleted, the newest
+  first and 50 to a page: all of them, the suspended ones alone, or those
+  whose address holds what is searched for. A line tells the address, the
+  role, when the account was registered, whether it is active, suspended or
+  locked after failed attempts, and how many agents it has and how many of
+  them run.
+- **Suspending an account.** At once, its sessions end, and the service
+  pauses its running agents. From then on nobody signs in to it, nothing
+  starts or resumes an agent of it, the resume after a daily loss limit
+  included, and no post-trade review is asked for with its keys. Everything
+  it owns stays as it is. A position stays open under its protective orders,
+  and the service goes on following it and keeping its stop-loss in place.
+  The account's holder cannot close it or delete the account until the
+  account is reactivated.
+- **What is under way at that moment.** A sign-in or a password reset that
+  is being made waits for the suspension and is refused by it. A limit entry
+  that still rests is cancelled at the next pass of order following, within
+  seconds: what it had filled by then stays, as a position under its
+  protective orders. A decision cycle that is running ends within its
+  deadline, as one does whose agent is paused while it runs: the roles that
+  it had not asked yet are still asked, and it opens nothing unless its
+  order was on its way already. A review that is with its provider is kept,
+  and no further one is asked for.
+- **The reason.** An Administrator may give one line of at most 300
+  characters. The account's holder reads it on the sign-in page, after the
+  right password: who does not know the password is told what anybody is.
+  The same holds for a password reset with the recovery code, which is not
+  used up. Administrators read the reason in the list.
+- **Reactivating an account.** Its holder signs in again. Its agents stay
+  paused until the holder resumes them, and each tells in its history and in
+  a notification why it was paused. An agent that its daily loss limit had
+  paused is resumed by the service at the next candle close, once its day
+  has passed.
+- **Only a User's account.** The account of an Administrator is not
+  suspended, so nobody suspends their own. Whoever operates the service
+  takes its address off `administrators.emails` first, and restarts.
+- **What an Administrator does not do.** No page shows an Administrator a
+  user's credentials, and of a user's agents the list tells how many there
+  are and nothing else. No action of an Administrator trades for a user or
+  changes an agent's settings. The agents of a suspended account are paused
+  by the service, as when a key or a model goes: the audit trail names
+  nobody as the actor of those pauses, and the Administrator as the actor of
+  the suspension.
+- **The audit trail.** Every action of an Administrator that changes
+  something is written to it with its actor and its time:
+  `account_suspended`, `account_reactivated`, `prompt_version_published`,
+  `catalog_synchronized`, `model_price_set`, `new_positions_halted` and
+  `new_positions_resumed`. An event holds identifiers and counts, never an
+  address, a reason or a secret. Reading a page is no action.
+
+**Service health** is on the same page, in four parts. The SRS names it
+without saying what it shows:
+
+- **External systems.** How long the database took to answer. For Binance
+  Spot and Futures: whether the market is open, or why it is down and since
+  when, how much of the request weight of the minute is used, and until when
+  requests are slowed down or the address is banned. For each AI provider:
+  whether a catalog key is configured, and when its catalog was last
+  synchronized and how that ended.
+- **Background work.** For each job that the service runs by itself: how
+  often it is due, when it last finished a pass, whether that pass failed,
+  and when one last failed. The jobs are the candle clock, order following,
+  reconciliation, experience scoring, post-trade reviews, catalog
+  synchronization and retention. A job that has finished no pass for more
+  than twice its interval and a minute is shown as late: that is how a job
+  that has stopped shows, and one that takes long shows the same. A pass
+  failed when it broke off as a whole: the database could not be read or
+  written, the clock came to a candle close too late, or the catalog of a
+  provider could not be read. What goes wrong for one agent or one trade
+  fails no pass, and is in the log. This is kept in memory, and starts anew
+  with the service.
+- **Activity.** Counts over every user: accounts and suspended ones, running
+  agents and those in Live mode, agents in Error, open positions and those in
+  Live mode, and the decision cycles and AI calls of the last 24 hours by how
+  they ended. The AI calls are those for decisions and post-trade reviews. No
+  user and no agent is named.
+- **The service itself.** Its version, since when it runs, the migration
+  that its database schema is at, and whether new positions are halted.
+
+Health is read from the database and from what the service's own loops have
+recorded. Opening the page sends nothing to Binance or to a provider, and
+shows the state as it was then: pages do not update by themselves yet.
+`GET /health` stays what a load balancer asks, without a session: whether
+the database answers.
+
+In code, `accounts::suspension` suspends, reactivates and lists,
+`agents::pause_for_suspension` pauses the agents of a suspended account,
+`health::Work` is where each job tells of a pass, and `health::report` reads
+what the page shows.
+
 ## Logging
 
 The service logs with `tracing`. `[logging]` in the configuration file sets
@@ -1057,11 +1174,13 @@ service's own schema alone, but no instance may be running on the database.
 | `src/web/experience.rs` | The Experience pages: the Decisions, Trading and Comparison reports, of all agents and of one |
 | `src/web/costs.rs` | The AI cost page of an agent, and the export of cost records |
 | `src/web/risk.rs` | The Risk page, with the Administrator's halt of new positions |
-| `src/accounts.rs`, `src/accounts/` | Account rules: registration, sessions, recovery, lockout, roles and deletion |
+| `src/web/administration.rs` | The Administration page with service health, and the Administrator's list of accounts |
+| `src/accounts.rs`, `src/accounts/` | Account rules: registration, sessions, recovery, lockout, roles and deletion, and an Administrator's suspension of an account |
 | `src/credentials.rs`, `src/credentials/` | Credential rules: validation, encryption, masking, the agents that depend on a key, and the change of the master key |
 | `src/catalog.rs` | Catalog rules: synchronization with the providers, prices, and the agents that use a model that goes |
 | `src/audit.rs` | The audit trail: who did what, and when |
 | `src/notifications.rs` | What the service tells a user in the interface, and whether the user has read it |
+| `src/health.rs` | Service health: what each background job last did, and the report that an Administrator reads |
 | `src/scheduler.rs` | The candle clock that starts decision cycles |
 | `src/agents.rs`, `src/agents/` | Agent rules: settings and their limits, the five states and what changes them, what an agent needs to run, Live activation, the pause by an AI budget, and where agents run at each candle close |
 | `src/agents/team.rs` | Team rules: the strength of a model in a role, the recommended team, and the team that a new agent is proposed |

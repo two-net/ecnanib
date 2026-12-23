@@ -901,3 +901,107 @@ ul.plain small {
 .notifications .actions {
   margin-top: 0.5rem;
 }
+
+/* Administration. */
+
+/* How an account, a market or a job stands. Told by its word, and by its
+   color too. */
+.state.ok {
+  color: var(--ok);
+}
+
+.state.down,
+.state.suspended {
+  color: var(--danger);
+}
+
+.state.late,
+.state.locked {
+  color: var(--caution);
+}
+
+.state.waiting {
+  opacity: 0.7;
+}
+
+/* What a line is about, under its name. */
+.functions tbody th small,
+.accounts td small {
+  display: block;
+  max-width: 28rem;
+  font-size: 0.8125rem;
+  font-weight: 400;
+  opacity: 0.75;
+}
+
+.accounts tbody th {
+  overflow-wrap: anywhere;
+}
+
+/* A role, a time and a count do not break. The state, which tells since
+   when and why, and the form take the room. */
+.accounts td {
+  white-space: nowrap;
+}
+
+.accounts td.why,
+.accounts td.act {
+  min-width: 12rem;
+  white-space: normal;
+}
+
+.accounts td.why small {
+  overflow-wrap: anywhere;
+}
+
+/* Service health: a time, a length of time and a state do not break. What
+   tells why takes the room. */
+.health td {
+  white-space: nowrap;
+}
+
+.health td.why {
+  min-width: 12rem;
+  white-space: normal;
+}
+
+.accounts tbody th small {
+  font-weight: 400;
+  opacity: 0.7;
+}
+
+.accounts td form {
+  margin: 0;
+}
+
+.accounts td button {
+  margin-top: 0;
+}
+
+.accounts td details {
+  margin-top: 0;
+}
+
+.accounts td details button {
+  margin-top: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+/* The search of a list: its field and its button on one line. */
+.search {
+  max-width: 32rem;
+  margin-bottom: 1rem;
+}
+
+.search label {
+  margin-top: 0;
+}
+
+.search .actions {
+  flex-wrap: nowrap;
+  margin-top: 0.25rem;
+}
+
+.search input {
+  margin-top: 0;
+}

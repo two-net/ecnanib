@@ -81,11 +81,24 @@ pub struct CurrentUser {
 }
 
 /// What the header of every page shows of the signed-in user: who they are,
-/// and how many of their notifications are unread (NTF-001).
+/// how many of their notifications are unread (NTF-001), and for an
+/// Administrator the way to the Administration screen (ADM-001).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Account<'a> {
     pub email: &'a str,
     pub unread: u64,
+    pub administrator: bool,
+}
+
+impl<'a> Account<'a> {
+    /// `user` as the header shows them, with `unread` notifications.
+    pub fn of(user: &'a user::Model, unread: u64) -> Self {
+        Self {
+            email: &user.email,
+            unread,
+            administrator: user.role == user::Role::Administrator,
+        }
+    }
 }
 
 impl CurrentUser {
@@ -95,10 +108,7 @@ impl CurrentUser {
 
     /// The user as the header of a page shows them.
     pub fn account(&self) -> Account<'_> {
-        Account {
-            email: &self.user.email,
-            unread: self.unread,
-        }
+        Account::of(&self.user, self.unread)
     }
 
     /// The rows of `E` that this user owns. A row of another user is not
@@ -174,7 +184,8 @@ async fn current_user(parts: &Parts, state: &AppState) -> Result<Option<CurrentU
 
 /// A signed-in Administrator (ACC-006). A signed-in User is refused.
 ///
-/// Issue #19 puts the administration screens behind this.
+/// The Administration screen is behind this, and so is every action of
+/// ADM-001 on the pages that every user reads.
 pub struct Administrator(pub CurrentUser);
 
 impl FromRequestParts<AppState> for Administrator {
@@ -266,6 +277,7 @@ mod tests {
         let shown = Account {
             email: "user-7@example.com",
             unread: 3,
+            administrator: false,
         };
         assert_eq!(current.account(), shown);
         let sql = |query: sea_orm::sea_query::SelectStatement| {

@@ -58,6 +58,7 @@ use crate::{
         agent, catalog_sync, credential::Service, model_price, notification, provider_model,
         provider_model::Status, role_assignment, user,
     },
+    health::Job,
     logging,
     notifications::notify,
     provider::{ModelInfo, ProviderError, ProviderId, token_type},
@@ -202,13 +203,7 @@ pub async fn run(state: AppState, shutdown: CancellationToken) {
     loop {
         // The entries of one synchronization share an identifier (LOG-003).
         let id = logging::correlation_id();
-        let one_run = async {
-            // Without an actor nothing is written to the audit trail, so
-            // nothing fails here: each provider reports its own outcome.
-            if let Err(error) = synchronize(&state, None, Utc::now()).await {
-                tracing::warn!(%error, "catalog synchronization failed; retrying at the next");
-            }
-        };
+        let one_run = scheduled(&state);
         tokio::select! {
             () = shutdown.cancelled() => return,
             () = one_run.instrument(tracing::info_span!("catalog_sync", correlation_id = %id)) => {}
@@ -217,6 +212,30 @@ pub async fn run(state: AppState, shutdown: CancellationToken) {
             () = shutdown.cancelled() => return,
             () = tokio::time::sleep(interval) => {}
         }
+    }
+}
+
+/// One synchronization of the schedule. Service health is told how it
+/// ended: it failed if the catalog of a provider could not be read. Why is
+/// on record for each provider, with the catalog (CAT-006).
+async fn scheduled(state: &AppState) {
+    // Without an actor nothing is written to the audit trail, so nothing
+    // fails here: each provider reports its own outcome.
+    let failed = match synchronize(state, None, Utc::now()).await {
+        Ok(outcomes) => {
+            let failed =
+                |(_, outcome): &(ProviderId, Outcome)| matches!(outcome, Outcome::Failed(_));
+            outcomes.iter().any(failed)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "catalog synchronization failed; retrying at the next");
+            true
+        }
+    };
+    if failed {
+        state.work.failed(Job::Catalog, Utc::now());
+    } else {
+        state.work.done(Job::Catalog, Utc::now());
     }
 }
 
@@ -661,7 +680,7 @@ async fn tell_users(
             }
             let pause = Pause {
                 cause: "model_removed",
-                about: ("model", json!(model.id)),
+                about: Some(("model", json!(model.id))),
                 actor: None,
             };
             let these = Condition::all().add(agent::Column::Id.is_in(ids));
@@ -1450,6 +1469,37 @@ mod tests {
             (now(), much_later())
         );
         assert_eq!(price_history(db, &back).await, prices);
+    }
+
+    /// Service health is told how a synchronization of the schedule ended:
+    /// it failed if the catalog of a provider could not be read, and a
+    /// provider without a catalog key is none that failed.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_schedule_tells_service_health_how_it_ended() {
+        let _turn = testing::TURN.lock().await;
+        let (state, fakes) = service(&[Claude, Gemini]).await;
+        let told = || state.work.of(Job::Catalog);
+        assert_eq!(told().last, None);
+
+        scheduled(&state).await;
+        let done = told();
+        assert!(matches!(done.last, Some((_, false))), "{done:?}");
+        assert_eq!(done.failed_at, None);
+
+        fakes.providers[&Gemini].answer(Answer::Unreachable);
+        scheduled(&state).await;
+        let failed = told();
+        assert!(matches!(failed.last, Some((_, true))), "{failed:?}");
+        assert_eq!(failed.failed_at, failed.last.map(|(at, _)| at));
+
+        // The next one that succeeds is one that did not fail. When one
+        // last failed stays on record.
+        fakes.providers[&Gemini].answer(Answer::Models);
+        scheduled(&state).await;
+        let again = told();
+        assert!(matches!(again.last, Some((_, false))), "{again:?}");
+        assert_eq!(again.failed_at, failed.failed_at);
     }
 
     /// CAT-006: a provider that fails leaves its part of the catalog as it

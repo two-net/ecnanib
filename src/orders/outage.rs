@@ -12,6 +12,9 @@
 //! the exchange answers. Every user with a running agent or an open
 //! position on the market is notified when it goes down and when it is
 //! back, once each.
+//!
+//! [`Markets::standing`] tells an Administrator how each market stands
+//! (ADM-001): open, or down, why and since when, and when it was last asked.
 
 use std::{sync::Mutex, time::Duration};
 
@@ -40,17 +43,31 @@ pub enum Turn {
     CameBack,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-struct Watch {
-    failures: u32,
-    down: bool,
+/// Why a market is down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Down {
+    /// The exchange says that it is under maintenance.
+    Maintenance,
+    /// The exchange could not be asked, [`FAILURES`] times in a row.
+    Unreachable,
+}
+
+/// How a market stands, as the probes found it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Standing {
+    /// Why the market is down, and since when. None while it is open.
+    pub down: Option<(Down, DateTime<Utc>)>,
+    /// How many probes in a row got no answer.
+    pub failures: u32,
+    /// When the market was last asked. None before the first probe.
+    pub probed_at: Option<DateTime<Utc>>,
 }
 
 /// Whether each market is open, as the probes found it. Every market is
 /// open until a probe finds otherwise.
 #[derive(Debug, Default)]
 pub struct Markets {
-    watched: Mutex<[Watch; 2]>,
+    watched: Mutex<[Standing; 2]>,
 }
 
 impl Markets {
@@ -63,33 +80,51 @@ impl Markets {
 
     /// Whether `market` is open, as far as the probes know.
     pub fn is_open(&self, market: MarketType) -> bool {
-        let watched = self.watched.lock().unwrap_or_else(|held| held.into_inner());
-        !watched[Self::index(market)].down
+        self.standing(market).down.is_none()
     }
 
-    /// Takes in `answer`, what the exchange said when it was asked whether
-    /// `market` is open, and returns what that changes.
-    pub fn probed(&self, market: MarketType, answer: &Result<bool, ExchangeError>) -> Option<Turn> {
+    /// How `market` stands, as far as the probes know.
+    pub fn standing(&self, market: MarketType) -> Standing {
+        let watched = self.watched.lock().unwrap_or_else(|held| held.into_inner());
+        watched[Self::index(market)]
+    }
+
+    /// Takes in `answer`, what the exchange said at `now` when it was asked
+    /// whether `market` is open, and returns what that changes.
+    pub fn probed(
+        &self,
+        market: MarketType,
+        answer: &Result<bool, ExchangeError>,
+        now: DateTime<Utc>,
+    ) -> Option<Turn> {
         let mut watched = self.watched.lock().unwrap_or_else(|held| held.into_inner());
         let watch = &mut watched[Self::index(market)];
+        watch.probed_at = Some(now);
+        // A market that is down already has been since then, whatever it
+        // is down for now.
+        let since = watch.down.map_or(now, |(_, since)| since);
         let down = match answer {
             Ok(true) => {
                 watch.failures = 0;
-                false
+                None
             }
             // Under maintenance, as the exchange says itself.
             Ok(false) => {
                 watch.failures = 0;
-                true
+                Some((Down::Maintenance, since))
             }
             Err(_) => {
                 watch.failures = watch.failures.saturating_add(1);
-                watch.down || watch.failures >= FAILURES
+                let unreachable = watch.failures >= FAILURES;
+                // What it was down for holds until the exchange answers.
+                watch
+                    .down
+                    .or(unreachable.then_some((Down::Unreachable, since)))
             }
         };
         let turn = match (watch.down, down) {
-            (false, true) => Some(Turn::WentDown),
-            (true, false) => Some(Turn::CameBack),
+            (None, Some(_)) => Some(Turn::WentDown),
+            (Some(_), None) => Some(Turn::CameBack),
             _ => None,
         };
         watch.down = down;
@@ -102,7 +137,7 @@ impl Markets {
 pub async fn probe(state: &AppState, now: DateTime<Utc>) {
     for market in MARKETS {
         let answer = state.exchange.open(market).await;
-        let Some(turn) = state.orders.markets().probed(market, &answer) else {
+        let Some(turn) = state.orders.markets().probed(market, &answer, now) else {
             continue;
         };
         match turn {
@@ -184,10 +219,18 @@ async fn notify(
 
 #[cfg(test)]
 mod tests {
+    use chrono::{TimeDelta, TimeZone};
+
     use super::*;
 
     fn unreachable() -> Result<bool, ExchangeError> {
         Err(ExchangeError::Timeout)
+    }
+
+    /// So many probes after the first.
+    fn at(probes: i64) -> DateTime<Utc> {
+        let first = Utc.with_ymd_and_hms(2026, 12, 22, 12, 0, 0).unwrap();
+        first + TimeDelta::seconds(15 * probes)
     }
 
     /// EXC-012: a market that cannot be asked is down after three failures
@@ -198,24 +241,47 @@ mod tests {
         let markets = Markets::default();
         let spot = MarketType::Spot;
         assert!(markets.is_open(spot));
-        assert_eq!(markets.probed(spot, &unreachable()), None);
-        assert_eq!(markets.probed(spot, &unreachable()), None);
+        // Nothing is known before the first probe.
+        assert_eq!(markets.standing(spot), Standing::default());
+        assert_eq!(markets.probed(spot, &unreachable(), at(0)), None);
+        assert_eq!(markets.probed(spot, &unreachable(), at(1)), None);
         assert!(markets.is_open(spot));
+        let failing = Standing {
+            down: None,
+            failures: 2,
+            probed_at: Some(at(1)),
+        };
+        assert_eq!(markets.standing(spot), failing);
         // An answer between them: the count starts again.
-        assert_eq!(markets.probed(spot, &Ok(true)), None);
-        assert_eq!(markets.probed(spot, &unreachable()), None);
-        assert_eq!(markets.probed(spot, &unreachable()), None);
-        assert_eq!(markets.probed(spot, &unreachable()), Some(Turn::WentDown));
+        assert_eq!(markets.probed(spot, &Ok(true), at(2)), None);
+        assert_eq!(markets.probed(spot, &unreachable(), at(3)), None);
+        assert_eq!(markets.probed(spot, &unreachable(), at(4)), None);
+        let went_down = markets.probed(spot, &unreachable(), at(5));
+        assert_eq!(went_down, Some(Turn::WentDown));
         assert!(!markets.is_open(spot));
-        // Told once.
-        assert_eq!(markets.probed(spot, &unreachable()), None);
+        // Told once. It is down since the probe that found it so.
+        assert_eq!(markets.probed(spot, &unreachable(), at(6)), None);
         assert!(!markets.is_open(spot));
+        let down = Standing {
+            down: Some((Down::Unreachable, at(5))),
+            failures: 4,
+            probed_at: Some(at(6)),
+        };
+        assert_eq!(markets.standing(spot), down);
         // The other market is its own.
         assert!(markets.is_open(MarketType::Futures));
+        assert_eq!(markets.standing(MarketType::Futures), Standing::default());
 
-        assert_eq!(markets.probed(spot, &Ok(true)), Some(Turn::CameBack));
+        let came_back = markets.probed(spot, &Ok(true), at(7));
+        assert_eq!(came_back, Some(Turn::CameBack));
         assert!(markets.is_open(spot));
-        assert_eq!(markets.probed(spot, &Ok(true)), None);
+        assert_eq!(markets.probed(spot, &Ok(true), at(8)), None);
+        let open = Standing {
+            down: None,
+            failures: 0,
+            probed_at: Some(at(8)),
+        };
+        assert_eq!(markets.standing(spot), open);
     }
 
     /// EXC-012: a maintenance that the exchange announces closes the market
@@ -224,14 +290,43 @@ mod tests {
     fn a_maintenance_closes_a_market_at_once() {
         let markets = Markets::default();
         let futures = MarketType::Futures;
-        assert_eq!(markets.probed(futures, &Ok(false)), Some(Turn::WentDown));
+        let went_down = markets.probed(futures, &Ok(false), at(0));
+        assert_eq!(went_down, Some(Turn::WentDown));
         assert!(!markets.is_open(futures));
-        assert_eq!(markets.probed(futures, &Ok(false)), None);
-        // It stays down while it cannot be asked.
-        assert_eq!(markets.probed(futures, &unreachable()), None);
+        assert_eq!(markets.probed(futures, &Ok(false), at(1)), None);
+        // It stays down while it cannot be asked, for what it was down for
+        // and since then.
+        for probe in 2..6 {
+            assert_eq!(markets.probed(futures, &unreachable(), at(probe)), None);
+        }
         assert!(!markets.is_open(futures));
-        assert_eq!(markets.probed(futures, &Ok(true)), Some(Turn::CameBack));
+        let down = Standing {
+            down: Some((Down::Maintenance, at(0))),
+            failures: 4,
+            probed_at: Some(at(5)),
+        };
+        assert_eq!(markets.standing(futures), down);
+        let came_back = markets.probed(futures, &Ok(true), at(6));
+        assert_eq!(came_back, Some(Turn::CameBack));
         assert!(markets.is_open(futures));
+    }
+
+    /// A market that could not be asked, and then answers that it is under
+    /// maintenance, has been down since it could not be asked.
+    #[test]
+    fn a_market_is_down_since_it_first_was() {
+        let markets = Markets::default();
+        let spot = MarketType::Spot;
+        for probe in 0..3 {
+            markets.probed(spot, &unreachable(), at(probe));
+        }
+        assert_eq!(markets.probed(spot, &Ok(false), at(3)), None);
+        let down = Standing {
+            down: Some((Down::Maintenance, at(2))),
+            failures: 0,
+            probed_at: Some(at(3)),
+        };
+        assert_eq!(markets.standing(spot), down);
     }
 
     /// EXC-012, NTF-001: the user is told what it means for their agents
