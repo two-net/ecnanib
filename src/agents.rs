@@ -1362,7 +1362,8 @@ pub async fn pause_running(
     for agent in &paused {
         let message = format!("{} is paused: {}.", agent.name, why(agent));
         let event = notification::Event::AgentPaused;
-        notifications::notify(db, agent.user_id, Some(agent.id), event, message, now).await?;
+        let about = Some((agent.id, agent.mode));
+        notifications::notify(db, agent.user_id, about, event, message, now).await?;
     }
     Ok(paused)
 }
@@ -1407,15 +1408,8 @@ pub async fn enter_error(
     audit::record(&transaction, None, "agent_error", Some(details), now).await?;
     let message = format!("{} is in error: {why}.", agent.name);
     let event = notification::Event::AgentError;
-    notifications::notify(
-        &transaction,
-        agent.user_id,
-        Some(agent.id),
-        event,
-        message,
-        now,
-    )
-    .await?;
+    let about = Some((agent.id, agent.mode));
+    notifications::notify(&transaction, agent.user_id, about, event, message, now).await?;
     transaction.commit().await?;
     tracing::error!(
         user = agent.user_id,
@@ -1564,7 +1558,8 @@ pub async fn apply_loss_limits(
     };
     change_state(&transaction, this, agent.state, &change, now).await?;
     let event = notification::Event::RiskLimit;
-    notifications::notify(&transaction, user_id, Some(agent.id), event, message, now).await?;
+    let about = Some((agent.id, agent.mode));
+    notifications::notify(&transaction, user_id, about, event, message, now).await?;
     transaction.commit().await?;
     Ok(Some(reached))
 }
@@ -1659,7 +1654,7 @@ async fn resume_when_due(
         Blocker::DailyLoss { until } => Some(*until),
         _ => None,
     });
-    let (name, id) = (agent.name.clone(), agent.id);
+    let (name, about) = (agent.name.clone(), Some((agent.id, agent.mode)));
     let mut row: agent::ActiveModel = agent.into();
     row.paused_until = Set(again);
     row.updated_at = Set(now);
@@ -1673,7 +1668,7 @@ async fn resume_when_due(
         message.push_str(&blocker.to_string());
     }
     let event = notification::Event::AgentPaused;
-    notifications::notify(&transaction, user_id, Some(id), event, message, now).await?;
+    notifications::notify(&transaction, user_id, about, event, message, now).await?;
     transaction.commit().await?;
     Ok(false)
 }
@@ -1806,7 +1801,8 @@ pub async fn apply_ai_budgets(
             midnight(until.unwrap_or(first.until)),
             not_counted(unpriced.max().unwrap_or(0)),
         );
-        notifications::notify(&transaction, user_id, Some(agent.id), event, message, now).await?;
+        let about = Some((agent.id, agent.mode));
+        notifications::notify(&transaction, user_id, about, event, message, now).await?;
     }
 
     // Told once in the period of a budget. The pause told of a budget that
@@ -1838,7 +1834,8 @@ pub async fn apply_ai_budgets(
             budget.percent(),
             not_counted(budget.spent.unpriced_calls),
         );
-        notifications::notify(&transaction, user_id, Some(agent.id), event, message, now).await?;
+        let about = Some((agent.id, agent.mode));
+        notifications::notify(&transaction, user_id, about, event, message, now).await?;
     }
     if any_told {
         told.exec(&transaction).await?;

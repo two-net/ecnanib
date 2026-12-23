@@ -37,7 +37,7 @@ use super::{
 use crate::{
     AppState, agents,
     config::RiskSettings,
-    db::entity::{agent, prompt_version, user},
+    db::entity::{agent, agent::Mode, prompt_version, user},
     exchange::MarketType,
     experience,
     prompts::{self, Definition, Refusal, Told, Values},
@@ -188,6 +188,8 @@ struct AgentPromptsPage<'a> {
     account: Option<Account<'a>>,
     id: i64,
     name: &'a str,
+    /// The mode that the agent is in (UI-004).
+    mode: Mode,
     market: MarketType,
     timeframe: Timeframe,
     /// Whether the roles are told their model's own record (DXP-007).
@@ -449,6 +451,7 @@ fn agent_view<'a>(
         account: Some(account),
         id: agent.id,
         name: &agent.name,
+        mode: agent.mode,
         market: agent.market_type,
         timeframe: agent.timeframe,
         records: agent.experience_in_prompts,
@@ -621,6 +624,7 @@ mod tests {
         email: "ada@example.com",
         unread: 0,
         administrator: false,
+        utc: false,
     };
 
     const STRATEGIST: Definition = Definition {
@@ -1001,7 +1005,7 @@ mod tests {
         // Only an Administrator does what the notice tells of.
         let page = view.unwrap().after_publishing().render().unwrap();
         assert!(!page.contains("Version 3 is published"), "{page}");
-        assert!(!page.contains(r#"role="status""#), "{page}");
+        assert!(!page.contains(r#"class="notice""#), "{page}");
     }
 
     /// PRM-006: an earlier version is still read, and is told from the one
@@ -1561,7 +1565,7 @@ mod tests {
         for asked in ["?done=published", "?from=built-in", "?from=1"] {
             let (status, _, page) = get(&state, &format!("{PAGE}{asked}"), token).await;
             assert_eq!(status, StatusCode::OK, "{asked}");
-            assert!(!page.contains(r#"role="status""#), "{page}");
+            assert!(!page.contains(r#"class="notice""#), "{page}");
             assert!(!page.contains("<textarea"), "{page}");
         }
 

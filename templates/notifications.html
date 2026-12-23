@@ -11,6 +11,7 @@
         <a href="{{ tab.address }}"{% if tab.current %} aria-current="page"{% endif %}>{{ tab.label }}</a>
 {% endfor %}
       </nav>
+      <div data-live="notifications">
 {% if let Some(unread) = unread %}
       <div class="actions unread-count">
         <span>{{ unread }}</span>
@@ -37,7 +38,7 @@
       <ul class="notifications">
 {% for line in lines %}
         <li{% if line.unread %} class="unread"{% endif %}>
-          <div class="about"><time>{{ line.at }}</time> <span class="kind">{{ line.kind }}</span>{% if line.unread %} <span class="state unread">Unread</span>{% endif %}</div>
+          <div class="about"><time>{{ line.at }}</time> <span class="kind">{{ line.kind }}</span>{% if let Some(mode) = line.mode %} <span class="mode {{ mode.slug() }}">{{ mode }}</span>{% endif %}{% if line.unread %} <span class="state unread">Unread</span>{% endif %}</div>
           <p>{{ line.message }}</p>
 {% if line.unread || line.link.is_some() %}
           <div class="actions inline">
@@ -68,5 +69,6 @@
 {% endif %}
       </p>
 {% endif %}
+      </div>
     </div>
 {% endblock %}

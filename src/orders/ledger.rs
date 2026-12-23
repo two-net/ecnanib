@@ -517,7 +517,9 @@ async fn open(
         entry_price.normalize(),
     );
     let event = notification::Event::PositionOpened;
-    notifications::notify(db, agent.user_id, Some(agent.id), event, message, now).await?;
+    // UI-004: the mode of the position, which is the agent's while it holds one.
+    let about = Some((agent.id, opened.mode));
+    notifications::notify(db, agent.user_id, about, event, message, now).await?;
     tracing::info!(
         user = agent.user_id,
         agent = agent.id,
@@ -617,7 +619,8 @@ async fn close_when_sold(
         exit_reason.name(),
     );
     let event = notification::Event::PositionClosed;
-    notifications::notify(db, agent.user_id, Some(agent.id), event, message, now).await?;
+    let about = Some((agent.id, closed.mode));
+    notifications::notify(db, agent.user_id, about, event, message, now).await?;
     tracing::info!(
         user = agent.user_id,
         agent = agent.id,

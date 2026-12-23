@@ -252,7 +252,7 @@ and `Prices::is_priced` tells whether the cost of a call can be computed.
 
 An agent trades one pair on one market, and decides at the close of every
 candle of its timeframe. A user creates, edits, duplicates, starts, pauses,
-resumes, stops and archives their agents on the Agents page.
+resumes, stops and archives their agents on the Dashboard, at `/agents`.
 
 - **Settings.** A name, the market (Spot or Futures), one pair, a timeframe
   (15m, 1H, 4H or 1D), the allocated capital, the risk settings, an optional
@@ -945,13 +945,16 @@ event changes.
   Binance going down and coming back. What a user does themselves is no
   notification: its page says it.
 - **On every page.** The header of every page links to the Notifications
-  page, with the number of unread notifications while there are any. A
-  notification shows from the next page that the user loads: pages do not
-  update by themselves yet.
+  page, with the number of unread notifications while there are any. On a
+  page that is [kept current](#interface) the number changes by itself, and
+  so does the list of the Notifications page. On another page a notification
+  shows from the next page that the user loads.
 - **The list.** The Notifications page holds every notification of the
   account, the newest first and 50 to a page, or the unread ones alone. Each
   tells when it was written, what it is about, and leads to where the user
-  acts on it: the agent, the Credentials page or the Models page.
+  acts on it: the agent, the Credentials page or the Models page. One that
+  is about an agent tells the mode that the agent was in, Paper or Live, or
+  for a position the mode of the position.
 - **Read and unread.** A notification is unread until its user marks it as
   read: that one, or all of them. Opening the page marks nothing. "Mark all
   as read" marks what the page showed, so a notification that was written
@@ -1061,8 +1064,9 @@ without saying what it shows:
   that its database schema is at, and whether new positions are halted.
 
 Health is read from the database and from what the service's own loops have
-recorded. Opening the page sends nothing to Binance or to a provider, and
-shows the state as it was then: pages do not update by themselves yet.
+recorded. Opening the page sends nothing to Binance or to a provider. The
+page is read anew every few seconds while it is open: see
+[Interface](#interface).
 `GET /health` stays what a load balancer asks, without a session: whether
 the database answers.
 
@@ -1070,6 +1074,81 @@ In code, `accounts::suspension` suspends, reactivates and lists,
 `agents::pause_for_suspension` pauses the agents of a suspended account,
 `health::Work` is where each job tells of a pass, and `health::report` reads
 what the page shows.
+
+## Interface
+
+The interface is a web application of pages that the server renders. It is
+used in a current desktop or mobile browser, and every page carries the
+product name.
+
+The header of every page leads to the screens:
+
+| Screen | Address | Shows |
+|---|---|---|
+| Sign-up and sign-in | `/sign-up`, `/sign-in` | The two forms. Both lead to the Dashboard. |
+| Dashboard | `/agents` | The agents, each with its state, its mode, its trading result and its AI cost |
+| Agent editor | `/agents/new`, `/agents/{id}/edit` | The settings of an agent, and the model of each role |
+| Agent detail | `/agents/{id}` | The team at work, the open position, the last trades, the latest decisions, the AI cost, the experience and the history |
+| Credentials | `/credentials` | The stored keys, masked |
+| Models | `/models` | The catalog, with prices |
+| Provider experience | `/experience` | The Decisions, Trading and Comparison reports |
+| Notifications | `/notifications` | What the service told the user |
+| Settings | `/settings` | How times are shown, and the account. A theme and a motion setting are not offered yet. |
+| Administration | `/administration` | An Administrator's functions, and service health |
+
+- **Dashboard.** A trading result is what the closed trades of an agent came
+  to, after their fees and their funding: an amount of each quote asset, with
+  the number of trades. It is told for Paper and for Live apart.
+- **Team at work.** The page of an agent shows the latest decision cycle
+  that asked a model, and each of the four roles in the order they are
+  asked: its model, and whether it waits, works, has answered, gave no valid
+  answer or was not asked. A role that has answered shows its stance, its
+  confidence, and the Strategist's proposal or the Risk Reviewer's verdict.
+  A cycle records each role as the role finishes, so the section fills in
+  while the cycle runs.
+- **Narrow screens.** Below 48rem the links of the header are one row that
+  scrolls sideways. Each agent of the Dashboard is a card, and so is each
+  role of the team at work. Every other wide table scrolls sideways within
+  the page. The page itself does not.
+- **Live updates.** A page that shows what changes by itself is kept current
+  while it is open: the Dashboard, the page of an agent, its decisions, a
+  decision record, its AI cost, Notifications and Administration. Every 5
+  seconds, while the page is visible, the browser asks for the page again
+  and puts in the parts that changed. A table stays scrolled where it was.
+  A part in which the user fills in a field or has marked text is left
+  until they are done. The other pages show what was known when they were
+  loaded.
+  - A page that has not changed is answered with `304` and no content. The
+    page is still read from the database to tell.
+  - When the service does not answer three times in a row, the page says
+    below that it is not updating, and asks every 30 seconds until an answer
+    comes.
+  - When the session has ended, the page is loaded again and leads to the
+    sign-in page.
+- **Times.** The server stores and writes every time in UTC. The browser
+  shows it in its own time zone, named beside it, and the time in UTC is the
+  tooltip. Under Display in Settings a user has times shown in UTC. What a
+  model wrote and what a prompt holds are never rewritten. A day of an AI
+  budget, of a loss limit and of a cost is a UTC day, however times are
+  shown.
+- **Paper and Live.** The mode is a badge of a word, a color and a shape:
+  Paper in a dashed outline, Live filled in the color of a warning and in
+  capitals. It stands wherever an agent, a position, a trade, a decision, a
+  result or a notification about an agent is shown. A trade, a decision and
+  a result tell the mode that they were made in, which need not be the mode
+  that the agent is in now.
+- **Without the script.** `static/app.js` does the three things above that
+  happen in the browser, and nothing else does: there is no library and no
+  build step. A browser that does not run it shows every page whole, with
+  times in UTC, and shows a change when the page is loaded again.
+
+In code, a template marks a part to keep current with `data-live` and a name
+that is unique on its page. `data-live-src` names the address to ask again
+where that is not the address of the page. `web::unchanged` answers `304`.
+The server writes a time in one of three shapes, those of `web::minute`,
+`web::second` and `agents::midnight`, and the script rewrites exactly these:
+a shape that it does not know stays in UTC. `decisions::consulted` reads the
+team at work, and `experience::trading::of_agents` the trading results.
 
 ## Logging
 
@@ -1161,16 +1240,16 @@ service's own schema alone, but no instance may be running on the database.
 | `src/db/entity.rs`, `src/db/entity/` | The data model: one entity for each table |
 | `src/db/migration.rs`, `src/db/migration/` | The migrations that create and change the schema |
 | `src/db/retention.rs` | The job that removes records past their retention period |
-| `src/web.rs` | Web interface routes, and the refusal of requests from other sites |
+| `src/web.rs` | Web interface routes, the refusal of requests from other sites, the answer to a page that has not changed, and how a page writes a time |
 | `src/web/session.rs` | The session cookie, the signed-in user of a request, and what the header of every page shows of them |
-| `src/web/account.rs` | Sign-up, sign-in, password reset and account settings pages |
+| `src/web/account.rs` | Sign-up, sign-in, password reset and the Settings page: how times are shown, and the account |
 | `src/web/credentials.rs` | The Credentials page |
 | `src/web/models.rs` | The Models page, with the Administrator's synchronization and prices |
-| `src/web/notifications.rs` | The Notifications page: the list, and what marks a notification as read |
-| `src/web/agents.rs` | The agent pages: the dashboard, the editor, the page of an agent with its position, and the switch to Live |
+| `src/web/notifications.rs` | The Notifications page: the list, the mode of each agent's notification, and what marks a notification as read |
+| `src/web/agents.rs` | The agent pages: the Dashboard with trading results, the editor, the page of an agent with its team at work and its position, and the switch to Live |
 | `src/web/orders.rs` | What the pages show of a position, an order and a closed trade |
 | `src/web/prompts.rs` | The Prompts page, the page of a prompt with the Administrator's form, and the prompts of an agent |
-| `src/web/decisions.rs` | The decisions of an agent, and the page of a decision record |
+| `src/web/decisions.rs` | The decisions of an agent, the page of a decision record, and the team at work as the page of an agent shows it |
 | `src/web/experience.rs` | The Experience pages: the Decisions, Trading and Comparison reports, of all agents and of one |
 | `src/web/costs.rs` | The AI cost page of an agent, and the export of cost records |
 | `src/web/risk.rs` | The Risk page, with the Administrator's halt of new positions |
@@ -1192,7 +1271,8 @@ service's own schema alone, but no instance may be running on the database.
 | `src/risk.rs`, `src/risk/` | The Aggressive profile's safeguards: the Risk Guard, which checks a plan before an order, the two loss limits, the halt of new positions, and the rules for where an order is sent |
 | `src/exchange.rs`, `src/exchange/` | Exchange contract and the Binance adapter: market data, trading rules, orders, and Binance's request limits |
 | `src/provider.rs`, `src/provider/` | AI provider contract and the Claude, Gemini, GPT and Grok adapters |
-| `templates/`, `static/` | Pages and assets, compiled into the binary |
+| `templates/` | Pages, compiled into the binary |
+| `static/app.css`, `static/app.js` | The styles, and the one script: local times, live updates and the current screen in the header. Compiled into the binary |
 
 Agent logic uses the exchange and the providers only through the two contracts.
 A provider's protocol and quirks stay inside its adapter.

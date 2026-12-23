@@ -14,24 +14,27 @@ use sea_orm::{
     QueryFilter, QueryOrder, QuerySelect, Set, prelude::Expr, sea_query::Func,
 };
 
-use crate::db::entity::{Owned, notification};
+use crate::db::entity::{Owned, agent::Mode, notification};
 
 /// How many notifications a page of the list holds.
 pub const PAGE: u64 = 50;
 
-/// Writes a notification for the user `user_id`, unread. `agent_id` is the
-/// agent that the event concerns, if it concerns one.
+/// Writes a notification for the user `user_id`, unread. `agent` is the
+/// agent that the event concerns, if it concerns one, with the mode that it
+/// was in when the event happened: the list tells Paper and Live apart
+/// (UI-004).
 pub async fn notify(
     db: &impl ConnectionTrait,
     user_id: i64,
-    agent_id: Option<i64>,
+    agent: Option<(i64, Mode)>,
     event: notification::Event,
     message: String,
     now: DateTime<Utc>,
 ) -> Result<(), DbErr> {
     notification::ActiveModel {
         user_id: Set(user_id),
-        agent_id: Set(agent_id),
+        agent_id: Set(agent.map(|(id, _)| id)),
+        mode: Set(agent.map(|(_, mode)| mode)),
         event: Set(event),
         message: Set(message),
         read_at: Set(None),
@@ -226,6 +229,52 @@ pub mod tests {
         assert_eq!(unread(&db, ada).await.unwrap(), 0);
         // Read, they are all still in the list.
         assert_eq!(listed(&db, ada, false, None, 10).await, newest_first);
+    }
+
+    /// UI-004: a notification about an agent keeps the mode that it was
+    /// written in, whatever mode the agent is switched to afterwards. One
+    /// that is about no agent has none.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_notification_keeps_the_mode_of_its_agent() {
+        use crate::db::entity::agent::Mode;
+
+        let _turn = testing::TURN.lock().await;
+        let db = testing::migrated_schema(testing::SCHEMA).await;
+        let at = testutil::exchange_time();
+        let seed = testing::seed(&db, "ada", at).await;
+        let (user, agent) = (seed.user.id, seed.agent.id);
+        // What the seed wrote is of the mode of its agent.
+        let seeded = list(&db, user, false, None, 10).await.unwrap();
+        assert!(!seeded.is_empty());
+        for told in &seeded {
+            assert_eq!(told.mode, Some(seed.agent.mode), "{told:?}");
+        }
+
+        let event = notification::Event::PositionClosed;
+        for (about, text) in [
+            (Some((agent, Mode::Paper)), "On paper."),
+            (Some((agent, Mode::Live)), "With real funds."),
+            (None, "About no agent."),
+        ] {
+            notify(&db, user, about, event, text.to_owned(), at)
+                .await
+                .unwrap();
+        }
+        let newest = list(&db, user, false, None, 3).await.unwrap();
+        let kept: Vec<(Option<i64>, Option<Mode>, &str)> = newest
+            .iter()
+            .rev()
+            .map(|told| (told.agent_id, told.mode, told.message.as_str()))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                (Some(agent), Some(Mode::Paper), "On paper."),
+                (Some(agent), Some(Mode::Live), "With real funds."),
+                (None, None, "About no agent."),
+            ]
+        );
     }
 
     /// ACC-004, SEC-003: a user counts, lists and marks only their own

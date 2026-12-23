@@ -208,6 +208,7 @@ pub fn user(id: i64) -> user::Model {
         role: user::Role::User,
         theme: user::Theme::System,
         motion: user::Motion::System,
+        times: user::Times::Local,
         terms_accepted_at: None,
         risk_acknowledged_at: None,
         recovery_code_hash: None,
@@ -228,6 +229,7 @@ pub fn account(email: &str) -> Account<'_> {
         email,
         unread: 0,
         administrator: false,
+        utc: false,
     }
 }
 

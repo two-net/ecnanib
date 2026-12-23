@@ -1,17 +1,18 @@
 {% extends "base.html" %}
 
-{% block title %}Agents · Ecnanib{% endblock %}
+{% block title %}Dashboard · Ecnanib{% endblock %}
 
 {% block content %}
-    <div class="sheet wide">
-      <h1>Agents</h1>
+    <div class="sheet wide" data-live-src="/agents">
+      <h1>Dashboard</h1>
 {% if let Some(notice) = notice %}
       <p class="notice" role="status">{{ notice }}</p>
 {% endif %}
 {% if let Some(error) = error %}
       <p class="error" role="alert">{{ error }}</p>
 {% endif %}
-      <p>An agent trades one pair on one market, and decides at the close of every candle of its timeframe. A new agent trades on paper. It trades with real funds only after you switch it to Live.</p>
+      <p>Your agents, each with its state, its mode, what its trades came to and what its AI calls cost. An agent trades one pair on one market, and decides at the close of every candle of its timeframe. A new agent trades on paper. It trades with real funds only after you switch it to Live.</p>
+      <div data-live="agents">
 {% if halted %}
       <p class="warning" role="note"><strong>New positions are halted</strong> for the whole service. Your agents open none, and go on managing the positions they hold. The <a href="/risk">Risk page</a> tells more.</p>
 {% endif %}
@@ -41,34 +42,46 @@
       <p>You have no agent yet.</p>
 {% else %}
       <div class="scroll" role="region" aria-label="Your agents" tabindex="0">
-        <table class="agents">
-          <thead>
-            <tr>
-              <th scope="col">Agent</th>
-              <th scope="col">Mode</th>
-              <th scope="col">State</th>
-              <th scope="col">Market</th>
-              <th scope="col">Pair</th>
-              <th scope="col">Timeframe</th>
+        <table class="agents cards" role="table">
+          <thead role="rowgroup">
+            <tr role="row">
+              <th scope="col" role="columnheader">Agent</th>
+              <th scope="col" role="columnheader">Mode</th>
+              <th scope="col" role="columnheader">State</th>
+              <th scope="col" role="columnheader">Market</th>
+              <th scope="col" role="columnheader">Pair</th>
+              <th scope="col" role="columnheader">Timeframe</th>
+              <th scope="col" role="columnheader">Trading result</th>
 {% for period in periods %}
-              <th scope="col" class="number">AI cost, {{ period|lower }}</th>
+              <th scope="col" role="columnheader" class="number">AI cost, {{ period|lower }}</th>
 {% endfor %}
-              <th scope="col">Actions</th>
+              <th scope="col" role="columnheader">Actions</th>
             </tr>
           </thead>
-          <tbody>
+          <tbody role="rowgroup">
 {% for agent in agents %}
-            <tr>
-              <th scope="row"><a href="/agents/{{ agent.id }}">{{ agent.name }}</a></th>
-              <td><span class="mode {{ agent.mode.slug() }}">{{ agent.mode }}</span></td>
-              <td><span class="state {{ agent.state.slug() }}">{{ agent.state }}</span></td>
-              <td>{{ agent.market }}</td>
-              <td translate="no">{{ agent.pair }}</td>
-              <td>{{ agent.timeframe }}</td>
-{% for cell in agent.cost %}
-              <td class="number"><a href="/agents/{{ agent.id }}/cost">{{ cell.figure }}</a>{% for note in cell.notes %}<span class="measured">{{ note }}</span>{% endfor %}</td>
+            <tr role="row" data-mode="{{ agent.mode.slug() }}">
+              <th scope="row" role="rowheader"><a href="/agents/{{ agent.id }}">{{ agent.name }}</a></th>
+              <td role="cell" data-label="Mode"><span class="mode {{ agent.mode.slug() }}">{{ agent.mode }}</span></td>
+              <td role="cell" data-label="State"><span class="state {{ agent.state.slug() }}">{{ agent.state }}</span></td>
+              <td role="cell" data-label="Market">{{ agent.market }}</td>
+              <td role="cell" data-label="Pair" translate="no">{{ agent.pair }}</td>
+              <td role="cell" data-label="Timeframe">{{ agent.timeframe }}</td>
+              <td role="cell" data-label="Trading result">
+{% if agent.results.is_empty() %}
+                No closed trade
+{% else %}
+                <ul class="results" role="list">
+{% for came in agent.results %}
+                  <li><span class="mode {{ came.mode.slug() }}">{{ came.mode }}</span> {% for amount in came.amounts %}<span class="figure">{{ amount }}</span>{% if !loop.last %}, {% endif %}{% endfor %}<span class="measured">{{ came.trades }}</span></li>
 {% endfor %}
-              <td>
+                </ul>
+{% endif %}
+              </td>
+{% for cell in agent.cost %}
+              <td role="cell" class="number" data-label="AI cost, {{ periods[loop.index0]|lower }}"><a href="/agents/{{ agent.id }}/cost">{{ cell.figure }}</a>{% for note in cell.notes %}<span class="measured">{{ note }}</span>{% endfor %}</td>
+{% endfor %}
+              <td role="cell" data-label="Actions">
                 <div class="actions inline">
 {% for action in agent.actions %}
                   <form method="post" action="/agents/{{ agent.id }}/{{ action.slug() }}">
@@ -82,6 +95,7 @@
           </tbody>
         </table>
       </div>
+      <p class="hint">A trading result is what the closed trades of an agent came to, after their fees and their funding, in the quote asset of the pair. Paper and Live are counted apart, and never added up.</p>
       <p class="hint">An AI cost is an estimate in US dollars, from the tokens that the provider reported and the prices in the model catalog when the call was made. Your provider's own invoice is authoritative. Unknown means that a price was missing, not that the calls were free. A day is a UTC day. <a href="/cost/export" download>Export the records of your AI calls</a> as a CSV file.</p>
 {% endif %}
 {% if !archived.is_empty() %}
@@ -96,5 +110,6 @@
         </ul>
       </section>
 {% endif %}
+      </div>
     </div>
 {% endblock %}

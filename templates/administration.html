@@ -7,7 +7,7 @@
       <h1>Administration</h1>
       <p>What an Administrator does for the whole service, and how the service is doing. You do not see a user's credentials, you do not trade for a user, and you do not change a user's agents. What you change here and on the pages below is written to the audit trail.</p>
 
-      <section aria-labelledby="functions">
+      <section aria-labelledby="functions" data-live="functions">
         <h2 id="functions">Functions</h2>
         <div class="scroll" role="region" aria-label="Functions" tabindex="0">
           <table class="functions">
@@ -31,9 +31,9 @@
         </div>
       </section>
 
-      <section aria-labelledby="health">
+      <section aria-labelledby="health" data-live="health">
         <h2 id="health">Service health</h2>
-        <p>As it was at {{ health.at }}. It is read from what the service has recorded itself: opening this page asks nothing of Binance or of a provider. Load the page again to read it anew.</p>
+        <p>As it was at {{ health.at }}. It is read from what the service has recorded itself: opening this page asks nothing of Binance or of a provider. It is read anew every few seconds while this page is open.</p>
 
         <h3 id="external">External systems</h3>
         <p>Database: {{ health.database }}</p>

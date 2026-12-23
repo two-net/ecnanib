@@ -3,12 +3,25 @@
 //!
 //! The browser is the only client, and a page needs nothing that the user
 //! would have to install (SVC-001).
+//!
+//! A page is whole as the server writes it, and `static/app.js` adds two
+//! things to it in the browser:
+//!
+//! - **Live regions (UI-002).** An element with `data-live` is kept current:
+//!   the script asks for the open page again every few seconds and puts in
+//!   the regions that changed. [`unchanged`] answers a page that has not
+//!   changed with nothing.
+//! - **Local times (UI-003).** A page writes every time in UTC, in one of
+//!   the shapes of [`minute`], [`second`] and [`crate::agents::midnight`].
+//!   The script rewrites them in the time zone of the browser, unless the
+//!   account asks for UTC. A new shape needs the script to know it.
 
 use std::time::Instant;
 
 use askama::Template;
 use axum::{
     Json, Router,
+    body::Body,
     extract::{Path, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
@@ -18,6 +31,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use rust_embed::Embed;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tracing::Instrument;
 
 use self::session::{Account, CurrentUser};
@@ -72,6 +86,9 @@ pub fn router(state: AppState) -> Router {
         .merge(notifications::routes())
         .merge(prompts::routes())
         .merge(risk::routes())
+        // Next to the pages: only what a page answers is told apart from
+        // what the script was given last.
+        .layer(middleware::from_fn(unchanged))
         // The layer added last is the outer one: a request that is refused
         // is correlated and logged like any other.
         .layer(middleware::from_fn(refuse_cross_site))
@@ -90,9 +107,71 @@ fn page(status: StatusCode, template: &impl Template) -> Response {
     }
 }
 
-/// A time as a page tells it: to the minute, in UTC.
+/// A time as a page tells it: to the minute, in UTC. `static/app.js`
+/// rewrites it in the time zone of the browser (UI-003).
 fn minute(at: DateTime<Utc>) -> String {
     at.format("%Y-%m-%d %H:%M UTC").to_string()
+}
+
+/// A time to the second, in UTC, with its day: a time of day alone could
+/// not be told in another time zone.
+fn second(at: DateTime<Utc>) -> String {
+    at.format("%Y-%m-%d %H:%M:%S UTC").to_string()
+}
+
+/// Answers the script that asks for a page again with nothing, where the
+/// page has not changed since (UI-002).
+///
+/// `static/app.js` asks for the open page every few seconds, and sends the
+/// tag of what it was given last. Only the script sends one: no cache keeps
+/// a page. The page is still read and rendered, so what is saved is what
+/// would be sent, and a page that has changed is sent whole.
+async fn unchanged(request: Request, next: Next) -> Response {
+    let asked = match *request.method() {
+        Method::GET => request.headers().get(header::IF_NONE_MATCH).cloned(),
+        _ => None,
+    };
+    let response = next.run(request).await;
+    let Some(asked) = asked else {
+        return response;
+    };
+    // A page, and nothing else: an export is sent as it is read.
+    let content_type = response.headers().get(header::CONTENT_TYPE);
+    let is_page = response.status() == StatusCode::OK
+        && content_type.is_some_and(|kind| kind.as_bytes().starts_with(b"text/html"));
+    if !is_page {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let body = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(body) => body,
+        Err(error) => {
+            tracing::error!(%error, "reading a page to tell whether it changed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let tag = tag_of(&body);
+    parts.headers.insert(header::ETAG, tag.clone());
+    if asked == tag {
+        parts.status = StatusCode::NOT_MODIFIED;
+        parts.headers.remove(header::CONTENT_TYPE);
+        parts.headers.remove(header::CONTENT_LENGTH);
+        return Response::from_parts(parts, Body::empty());
+    }
+    Response::from_parts(parts, Body::from(body))
+}
+
+/// What tells one state of a page from another: a part of the digest of
+/// what it holds, as an entity tag writes it.
+fn tag_of(body: &[u8]) -> HeaderValue {
+    let digest = Sha256::digest(body);
+    let hex: String = digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    // Hexadecimal digits between quotes are always a header value.
+    HeaderValue::from_str(&format!("\"{hex}\""))
+        .unwrap_or_else(|_| HeaderValue::from_static("\"\""))
 }
 
 /// Gives every request a correlation identifier. Whatever is logged while
@@ -212,6 +291,7 @@ mod tests {
     use std::sync::Arc;
 
     use axum::{body::Body, http::Request};
+    use chrono::TimeZone;
     use tower::ServiceExt;
 
     use super::*;
@@ -595,6 +675,281 @@ mod tests {
 
         let (status, _, _) = get("/static/missing.css").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// UI-001, UI-002, UI-003: what a page does in the browser is one file
+    /// of the service's own. Every page loads it, and holds no script
+    /// itself.
+    #[tokio::test]
+    async fn every_page_loads_the_one_script() {
+        let (status, content_type, script) = get("/static/app.js").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(content_type.contains("javascript"), "{content_type}");
+        // It writes text and elements that the server rendered, never
+        // markup from text.
+        for part in ["innerHTML", "outerHTML =", "insertAdjacentHTML", "eval("] {
+            assert!(!script.contains(part), "{part}");
+        }
+
+        for path in ["/", "/sign-in", "/sign-up", "/reset-password"] {
+            let (status, _, page) = get(path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(
+                page.matches(r#"<script src="/static/app.js" defer></script>"#)
+                    .count(),
+                1,
+                "{path}: {page}"
+            );
+            assert_eq!(page.matches("<script").count(), 1, "{path}: {page}");
+            // UI-001: the product name, and a page that fits a phone.
+            assert!(
+                page.contains(r#"<a class="brand" href="/">Ecnanib</a>"#),
+                "{path}: {page}"
+            );
+            assert!(page.contains("Ecnanib</title>"), "{path}: {page}");
+            assert!(
+                page.contains(
+                    r#"<meta name="viewport" content="width=device-width, initial-scale=1">"#
+                ),
+                "{path}: {page}"
+            );
+            // A visitor has no setting: times are told in their time zone.
+            assert!(page.contains(r#"<html lang="en">"#), "{path}: {page}");
+        }
+    }
+
+    /// UI-003: every time that a page tells is written in UTC in one of
+    /// three shapes. `static/app.js` reads exactly these and rewrites them
+    /// in the time zone of the browser: a shape that it does not know stays
+    /// in UTC. Whoever changes a shape here changes `TIME` there.
+    #[test]
+    fn a_time_is_written_in_a_shape_that_the_script_reads() {
+        let at = Utc.with_ymd_and_hms(2026, 12, 22, 21, 24, 5).unwrap();
+        assert_eq!(minute(at), "2026-12-22 21:24 UTC");
+        assert_eq!(second(at), "2026-12-22 21:24:05 UTC");
+        assert_eq!(crate::agents::midnight(at), "22 December 2026 at 21:24 UTC");
+        // A day of one digit is written with one.
+        let early = Utc.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap();
+        assert_eq!(
+            crate::agents::midnight(early),
+            "1 December 2026 at 08:00 UTC"
+        );
+
+        let script = include_str!("../static/app.js");
+        for shape in [
+            // `minute` and `second`.
+            r"(\\d{4})-(\\d{2})-(\\d{2}) (\\d{2}):(\\d{2})(?::(\\d{2}))? UTC",
+            // `agents::midnight`.
+            r"(\\d{1,2}) (' + MONTHS.join('|') + ') (\\d{4}) at (\\d{2}):(\\d{2}) UTC",
+        ] {
+            assert!(script.contains(shape), "{shape}");
+        }
+        // What a model wrote and what a prompt holds is never rewritten.
+        assert!(script.contains(".said, .lesson"), "{script}");
+        assert!(script.contains("pre, code"), "{script}");
+    }
+
+    /// What `request` is answered: the status, the headers and the body.
+    async fn answered(request: Request<Body>) -> (StatusCode, HeaderMap, String) {
+        testutil::send(testutil::state(), request).await
+    }
+
+    fn asking(path: &str, tag: Option<&str>) -> Request<Body> {
+        let request = Request::get(path);
+        let request = match tag {
+            Some(tag) => request.header(header::IF_NONE_MATCH, tag),
+            None => request,
+        };
+        request.body(Body::empty()).unwrap()
+    }
+
+    /// UI-002: the script asks for the open page again every few seconds,
+    /// with the tag of what it was given last. A page that has not changed
+    /// is answered with nothing, and one that has is sent whole.
+    #[tokio::test]
+    async fn a_page_that_has_not_changed_is_answered_with_nothing() {
+        // A browser that loads a page sends no tag, and is given none: no
+        // cache keeps a page.
+        let (status, headers, page) = answered(asking("/sign-in", None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!headers.contains_key(header::ETAG), "{headers:?}");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+
+        // The script has nothing yet: the page, and its tag.
+        let (status, headers, first) = answered(asking("/sign-in", Some("\"-\""))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first, page);
+        let tag = headers[header::ETAG].to_str().unwrap().to_owned();
+        assert_eq!(tag.len(), 34, "{tag}");
+        assert!(tag.starts_with('"') && tag.ends_with('"'), "{tag}");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+
+        // The same page again: nothing.
+        let (status, headers, body) = answered(asking("/sign-in", Some(&tag))).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert_eq!(body, "");
+        assert_eq!(headers[header::ETAG], tag.as_str());
+        assert!(!headers.contains_key(header::CONTENT_TYPE), "{headers:?}");
+        assert!(headers.contains_key("x-correlation-id"), "{headers:?}");
+
+        // Another page under the tag of the first: that page, whole.
+        let (status, headers, other) = answered(asking("/sign-up", Some(&tag))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(other.contains(r#"action="/sign-up""#), "{other}");
+        assert_ne!(headers[header::ETAG], tag.as_str());
+
+        // Only a page is told apart: not a file, not the health of the
+        // service, not what leads elsewhere, and nothing that a form sends.
+        let (status, headers, _) = answered(asking("/static/app.css", Some(&tag))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!headers.contains_key(header::ETAG), "{headers:?}");
+        let (status, headers, _) = answered(asking("/health", Some(&tag))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!headers.contains_key(header::ETAG), "{headers:?}");
+        // The session has ended: the script is led to the sign-in page.
+        let (status, headers, _) = answered(asking("/agents", Some(&tag))).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers[header::LOCATION], "/sign-in");
+        assert!(!headers.contains_key(header::ETAG), "{headers:?}");
+        let mut sent = testutil::form("/sign-in", None, &[("email", ""), ("password", "")]);
+        let tag_of_form = HeaderValue::from_str(&tag).unwrap();
+        sent.headers_mut()
+            .insert(header::IF_NONE_MATCH, tag_of_form);
+        let (status, headers, _) = answered(sent).await;
+        assert_ne!(status, StatusCode::NOT_MODIFIED);
+        assert!(!headers.contains_key(header::ETAG), "{headers:?}");
+    }
+
+    /// The tag of a page tells what the page holds, and nothing else.
+    #[test]
+    fn the_tag_of_a_page_is_a_digest_of_what_it_holds() {
+        assert_eq!(tag_of(b"<p>one</p>"), tag_of(b"<p>one</p>"));
+        assert_ne!(tag_of(b"<p>one</p>"), tag_of(b"<p>two</p>"));
+        // SHA-256 of nothing, by its first sixteen bytes.
+        assert_eq!(tag_of(b""), "\"e3b0c44298fc1c149afbf4c8996fb924\"");
+    }
+
+    // The test below needs the database of `config.toml`:
+    // `cargo test -- --ignored`
+
+    /// UI-005: the ten screens of the interface, each under the product
+    /// name (UI-001) and reached from the header of every other. The four
+    /// that show what changes by itself are kept current (UI-002).
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_ten_screens_are_there_under_the_product_name() {
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+        use crate::{
+            agents::tests::{PROVIDERS, catalog, form, keys, now, service},
+            db::{entity::user, testing},
+        };
+
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let get = |path: String, token: Option<String>| {
+            testutil::send(state.clone(), testutil::page(&path, token.as_deref()))
+        };
+
+        // Sign-up and sign-in. A new account is led to the dashboard.
+        for (path, heading) in [("/sign-up", "Sign up"), ("/sign-in", "Sign in")] {
+            let (status, _, page) = get(path.to_owned(), None).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert!(page.contains(&format!("<h1>{heading}</h1>")), "{page}");
+            assert!(page.contains(&format!("<title>{heading} · Ecnanib</title>")));
+            assert!(page.contains(r#"<a class="brand" href="/">Ecnanib</a>"#));
+            // A visitor is told nothing that changes.
+            assert!(!page.contains("data-live"), "{page}");
+            assert!(!page.contains(r#"<footer class="foot">"#), "{page}");
+        }
+        let fields = [
+            ("email", "admin@example.com"),
+            ("password", "correct horse battery"),
+            ("sign_up_code", testutil::SIGN_UP_CODE),
+        ];
+        let sign_up = testutil::form("/sign-up", None, &fields);
+        let (status, headers, page) = testutil::send(state.clone(), sign_up).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(
+            page.contains(r#"<a class="button" href="/agents">I have saved it</a>"#),
+            "{page}"
+        );
+        let token = testutil::session_token(&headers);
+        let admin = user::Entity::find()
+            .filter(user::Column::Email.eq("admin@example.com"))
+            .one(&state.db)
+            .await
+            .unwrap()
+            .unwrap();
+        let team = catalog(&state.db).await;
+        keys(&state, &admin, &PROVIDERS).await;
+        let agent = crate::agents::create(&state, &admin, &form(&state, &team), now())
+            .await
+            .unwrap();
+        let id = agent.id;
+
+        // The other screens, with whether each is kept current.
+        let screens = [
+            ("/agents".to_owned(), "Dashboard", true),
+            ("/agents/new".to_owned(), "New agent", false),
+            (format!("/agents/{id}/edit"), "Edit Scalper", false),
+            (format!("/agents/{id}"), "Scalper", true),
+            ("/credentials".to_owned(), "Credentials", false),
+            ("/models".to_owned(), "Models", false),
+            ("/experience".to_owned(), "Provider experience", false),
+            ("/notifications".to_owned(), "Notifications", true),
+            ("/settings".to_owned(), "Settings", false),
+            ("/administration".to_owned(), "Administration", true),
+        ];
+        let header_of_every_page = [
+            r#"<a class="brand" href="/">Ecnanib</a>"#,
+            r#"<nav aria-label="Screens">"#,
+            r#"<a href="/agents">Dashboard</a>"#,
+            r#"<a href="/notifications">Notifications<span data-live="unread"></span></a>"#,
+            r#"<a href="/experience">Experience</a>"#,
+            r#"<a href="/models">Models</a>"#,
+            r#"<a href="/administration">Administration</a>"#,
+            r#"<a href="/credentials">Credentials</a>"#,
+            r#"<a href="/settings">Settings</a>"#,
+            r#"<span class="who">admin@example.com</span>"#,
+            r#"<script src="/static/app.js" defer></script>"#,
+            r#"<meta name="viewport" content="width=device-width, initial-scale=1">"#,
+            // What the script says below the page, and where it says it.
+            r#"<span id="zone">Times are in UTC.</span>"#,
+            r#"<p id="live" hidden>This page updates by itself.</p>"#,
+            r#"<p id="stalled" role="status"></p>"#,
+        ];
+        for (path, heading, current) in screens {
+            let (status, _, page) = get(path.clone(), token.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert!(
+                page.contains(&format!("<h1>{heading}</h1>")),
+                "{path}: {page}"
+            );
+            let title = format!("<title>{heading} · Ecnanib</title>");
+            assert!(page.contains(&title), "{path}: {page}");
+            for part in header_of_every_page {
+                assert!(page.contains(part), "{path}: {part}: {page}");
+            }
+            assert_eq!(page.matches("<script").count(), 1, "{path}: {page}");
+            // The script asks again only for a page that holds a part to
+            // keep current beside the number in the header.
+            let main = &page[page.find("<main>").unwrap()..page.find("</main>").unwrap()];
+            assert_eq!(main.contains(" data-live=\""), current, "{path}: {main}");
+        }
+
+        // Somebody who is no Administrator is offered nine of them.
+        let fields = [
+            ("email", "ada@example.com"),
+            ("password", "correct horse battery"),
+        ];
+        let sign_up = testutil::form("/sign-up", None, &fields);
+        let (_, headers, _) = testutil::send(state.clone(), sign_up).await;
+        let ada = testutil::session_token(&headers);
+        let (_, _, page) = get("/agents".to_owned(), ada.clone()).await;
+        assert!(!page.contains("/administration"), "{page}");
+        let (status, _, _) = get("/administration".to_owned(), ada).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

@@ -6,6 +6,7 @@
     <div class="sheet wide">
       <p class="back"><a href="/agents/{{ id }}">{{ name }}</a></p>
       <h1>Prompts of {{ name }}</h1>
+      <p class="badges"><span class="mode {{ mode.slug() }}">{{ mode }}</span></p>
       <p>What each role of this agent is told before it decides: the prompts for {{ market }} {{ timeframe }}, with the agent's own settings. An Administrator of the service writes the instructions, and the service adds everything after them.</p>
       <p>When a new version of a prompt is published, the agent uses it from its next decision cycle.</p>
 {% if records %}

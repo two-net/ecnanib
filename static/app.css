@@ -12,28 +12,49 @@
 body {
   margin: 0;
   min-height: 100vh;
+  /* What a phone shows of the page, without the bars that it hides. */
+  min-height: 100dvh;
   display: grid;
   /* Never wider than the screen, whatever a page holds. */
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto 1fr;
+  /* The header, the page, and what is said below it. */
+  grid-template-rows: auto 1fr auto;
   background: Canvas;
   color: CanvasText;
 }
 
+/* The name, the screens, and whose account it is. */
 .top {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem 1rem;
+  gap: 0.5rem 1.5rem;
   padding: 0.75rem 1.25rem;
 }
 
 .top nav {
   display: flex;
+  flex: 1;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 0.25rem 1rem;
+  order: 1;
+}
+
+/* The screen that is open: told to a screen reader, and by its weight. */
+.top nav a[aria-current] {
+  color: inherit;
+  font-weight: 650;
+  text-decoration: none;
+}
+
+.signed-in {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  min-width: 0;
+  order: 2;
 }
 
 .top form {
@@ -1004,4 +1025,233 @@ ul.plain small {
 
 .search input {
   margin-top: 0;
+}
+
+/* The interface as a whole. */
+
+/* A time, whichever zone it is told in: on one line, and as wide as any
+   other. */
+time {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* In a heading a time is as large as the heading, and wider than a phone. */
+h1 time {
+  white-space: normal;
+}
+
+/* Below a page: the zone of its times, and whether it updates. */
+.foot {
+  padding: 1rem 1.25rem 1.5rem;
+  font-size: 0.875rem;
+  text-align: center;
+}
+
+.foot p {
+  margin: 0.15rem 0;
+}
+
+.foot #zone,
+.foot #live {
+  opacity: 0.75;
+}
+
+/* The page no longer updates: said where it is seen, wherever the page is
+   scrolled to. What it shows may be out of date. */
+.foot #stalled:not(:empty) {
+  position: fixed;
+  inset-inline: 1rem;
+  bottom: 1rem;
+  z-index: 1;
+  max-width: 38rem;
+  margin: 0 auto;
+  padding: 0.6rem 0.9rem;
+  border: 1px solid var(--line);
+  border-inline-start: 0.25rem solid var(--caution);
+  border-radius: 0.4rem;
+  background: color-mix(in srgb, var(--caution) 12%, Canvas);
+  box-shadow: 0 0.25rem 1rem color-mix(in srgb, CanvasText 18%, transparent);
+  text-align: start;
+}
+
+/* Paper and Live beside a heading. */
+h2 .mode,
+h3 .mode {
+  margin-inline-start: 0.35rem;
+  vertical-align: middle;
+}
+
+/* A line of a table that is of one mode: told by the badge in it, and by
+   the line at its side too. Live is the one that stands out. */
+tr[data-mode] > :first-child {
+  padding-inline-start: 0.75rem;
+  border-inline-start: 0.25rem dashed var(--line);
+}
+
+tr[data-mode="live"] > :first-child {
+  border-inline-start: 0.25rem solid var(--danger);
+}
+
+/* What the trades of an agent came to, in each mode: a line for each,
+   never added up. */
+.results {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.results li + li {
+  margin-top: 0.35rem;
+}
+
+.results .figure {
+  display: inline-block;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* The team at work: a role is named by a few words. */
+.seats tbody th {
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.seats td small {
+  opacity: 0.7;
+}
+
+/* A choice of one among a few. */
+fieldset.choice {
+  padding-top: 0.25rem;
+}
+
+fieldset.choice label.check {
+  margin-top: 0.75rem;
+}
+
+/* A narrow screen: a phone, or a window beside another. */
+
+@media (max-width: 48rem) {
+  .top {
+    padding: 0.6rem 1rem 0;
+    justify-content: space-between;
+  }
+
+  .who {
+    max-width: 11rem;
+  }
+
+  /* The screens in one row, which scrolls sideways. */
+  .top nav {
+    flex: 0 0 auto;
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    gap: 1.25rem;
+    order: 3;
+    box-sizing: border-box;
+    width: calc(100% + 2rem);
+    margin-inline: -1rem;
+    padding: 0 1rem;
+    border-bottom: 1px solid var(--line);
+    overflow-x: auto;
+    white-space: nowrap;
+    scrollbar-width: none;
+  }
+
+  .top nav::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* As tall as a finger needs. */
+  .top nav a {
+    padding: 0.65rem 0;
+  }
+
+  main {
+    padding-block: 1.25rem;
+  }
+
+  /* A table whose lines are cards, where a line is read as a whole: an
+     agent of the dashboard, and a role of the team at work. The heads of
+     the columns are not shown, so each cell says what it is. */
+  .cards thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .cards,
+  .cards tbody,
+  .cards tr,
+  .cards th,
+  .cards td {
+    display: block;
+  }
+
+  .cards tr {
+    padding: 0.75rem 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .cards tr[data-mode] {
+    padding-inline-start: 0.75rem;
+    border-inline-start: 0.25rem dashed var(--line);
+  }
+
+  .cards tr[data-mode="live"] {
+    border-inline-start: 0.25rem solid var(--danger);
+  }
+
+  .cards tbody th,
+  .cards td,
+  .cards tr[data-mode] > :first-child {
+    min-width: 0;
+    padding: 0.2rem 0;
+    border: 0;
+    text-align: start;
+    white-space: normal;
+  }
+
+  .cards tbody th {
+    font-size: 1.0625rem;
+  }
+
+  .cards td[data-label] {
+    position: relative;
+    min-height: 1.5em;
+    padding-inline-start: 8.5rem;
+  }
+
+  .cards td[data-label]::before {
+    content: attr(data-label);
+    position: absolute;
+    inset-inline-start: 0;
+    width: 8rem;
+    opacity: 0.7;
+  }
+}
+
+@media (max-width: 36rem) {
+  /* What a value is, above it. */
+  dl {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+
+  dt {
+    margin-top: 0.6rem;
+    font-size: 0.875rem;
+  }
+
+  dl > dt:first-child {
+    margin-top: 0;
+  }
+
+  .pages,
+  .tabs {
+    gap: 1rem;
+  }
 }

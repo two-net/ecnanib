@@ -576,7 +576,7 @@ mod tests {
         );
         // A notice is an Administrator's.
         let (_, _, page) = get(&state, "/risk?done=halted", token).await;
-        assert!(!page.contains(r#"role="status""#), "{page}");
+        assert!(!page.contains(r#"class="notice""#), "{page}");
 
         let (status, _, _) = post(&state, "/risk/halt", token, &[("reason", "Mine.")]).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
@@ -640,7 +640,7 @@ mod tests {
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(headers[header::LOCATION], "/risk?done=halted");
         let (_, _, page) = get(&state, "/risk?done=halted", token).await;
-        assert!(page.contains(r#"role="status""#), "{page}");
+        assert!(page.contains(r#"class="notice""#), "{page}");
         assert!(page.contains("Binance is under maintenance."), "{page}");
         assert!(page.contains("Halted by admin@example.com."), "{page}");
         assert_eq!((count(&page, HALT), count(&page, RESUME)), (0, 1), "{page}");

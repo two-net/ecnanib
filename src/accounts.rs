@@ -142,6 +142,7 @@ pub async fn register(
         role: Set(role),
         theme: Set(user::Theme::System),
         motion: Set(user::Motion::System),
+        times: Set(user::Times::Local),
         // Issue #28 presents the terms and records their acceptance.
         terms_accepted_at: Set(None),
         risk_acknowledged_at: Set(None),
@@ -414,6 +415,21 @@ pub async fn claim_administrator(
     )
     .await?;
     transaction.commit().await?;
+    Ok(())
+}
+
+/// Has `user` shown times in their local time zone or in UTC (UI-003).
+/// Every page of the account tells them so from then on.
+pub async fn show_times(
+    state: &AppState,
+    user: &user::Model,
+    times: user::Times,
+    now: DateTime<Utc>,
+) -> Result<(), Error> {
+    let mut account: user::ActiveModel = user.clone().into();
+    account.times = Set(times);
+    account.updated_at = Set(now);
+    account.update(&state.db).await?;
     Ok(())
 }
 

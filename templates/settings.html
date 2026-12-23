@@ -22,6 +22,19 @@
         </dl>
       </section>
 
+      <section aria-labelledby="display">
+        <h2 id="display">Display</h2>
+        <form method="post" action="/settings/display">
+          <fieldset class="choice">
+            <legend>Times</legend>
+            <label class="check"><input type="radio" name="times" value="local"{% if !utc %} checked{% endif %}> <span>In my local time zone, as my browser tells it.</span></label>
+            <label class="check"><input type="radio" name="times" value="utc"{% if utc %} checked{% endif %}> <span>In UTC.</span></label>
+          </fieldset>
+          <p class="hint">A day of an AI budget, of a loss limit and of a cost is a UTC day, however times are shown. A browser that runs no script shows times in UTC.</p>
+          <button type="submit">Save</button>
+        </form>
+      </section>
+
       <section aria-labelledby="change-password">
         <h2 id="change-password">Password</h2>
         <form method="post" action="/settings/password">

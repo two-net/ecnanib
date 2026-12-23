@@ -1081,7 +1081,8 @@ mod tests {
         // Then the notification of the agent's user.
         let event = notification::Event::AgentPaused;
         let message = "Scalper is paused.".to_owned();
-        notifications::notify(&pausing, user.id, Some(agent.id), event, message, now())
+        let about = Some((agent.id, agent.mode));
+        notifications::notify(&pausing, user.id, about, event, message, now())
             .await
             .unwrap();
         pausing.commit().await.unwrap();

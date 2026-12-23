@@ -53,6 +53,8 @@ struct CostPage<'a> {
     account: Option<Account<'a>>,
     id: i64,
     name: &'a str,
+    /// The mode that the agent is in now (UI-004).
+    mode: Mode,
     /// The periods, as the columns name them.
     periods: [&'static str; 4],
     budgets: Vec<BudgetView>,
@@ -329,6 +331,7 @@ async fn cost_page(
             account: Some(current.account()),
             id: agent.id,
             name: &agent.name,
+            mode: agent.mode,
             periods: Period::ALL.map(Period::label),
             budgets: budgets(&standing),
             total: costs_of(&report.total()),
@@ -779,7 +782,8 @@ mod tests {
 
     /// The part of a page under the heading with `id`.
     fn section<'a>(page: &'a str, id: &str) -> &'a str {
-        let labelled = format!(r#"<section aria-labelledby="{id}">"#);
+        // A section that is kept current names that after its heading.
+        let labelled = format!(r#"<section aria-labelledby="{id}""#);
         let from = page
             .find(&labelled)
             .unwrap_or_else(|| panic!("{id}: {page}"));
@@ -1011,13 +1015,14 @@ mod tests {
         // The dashboard: today and the 30 days.
         let (_, _, page) = get(&state, "/agents", Some(&ada)).await;
         for column in ["AI cost, today", "AI cost, 30 days"] {
-            let head = format!(r#"<th scope="col" class="number">{column}</th>"#);
+            let head =
+                format!(r#"<th scope="col" role="columnheader" class="number">{column}</th>"#);
             assert_eq!(count(&page, &head), 1, "{page}");
+            let shown = format!(
+                r#"<td role="cell" class="number" data-label="{column}"><a href="{cost_page}">$0.03</a><span class="measured">1 call of unknown cost left out</span></td>"#
+            );
+            assert_eq!(count(&page, &shown), 1, "{page}");
         }
-        let shown = format!(
-            r#"<td class="number"><a href="{cost_page}">$0.03</a><span class="measured">1 call of unknown cost left out</span></td>"#
-        );
-        assert_eq!(count(&page, &shown), 2, "{page}");
         assert!(page.contains("An AI cost is an estimate in US dollars"));
         assert!(
             page.contains(r#"<a href="/cost/export" download>"#),

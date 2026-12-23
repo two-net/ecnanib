@@ -24,7 +24,7 @@ use sea_orm::DerivePartialModel;
 use serde::Deserialize;
 
 use super::{
-    page,
+    minute, page,
     session::{Account, CurrentUser},
 };
 use crate::{
@@ -133,10 +133,9 @@ impl StoredView {
         Self {
             masked: stored.masked.clone(),
             valid: stored.validation_state == ValidationState::Valid,
-            checked: stored.validated_at.map_or_else(
-                || "Never".to_owned(),
-                |at| at.format("%Y-%m-%d %H:%M UTC").to_string(),
-            ),
+            checked: stored
+                .validated_at
+                .map_or_else(|| "Never".to_owned(), minute),
             exchange,
         }
     }

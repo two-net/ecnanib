@@ -6,6 +6,7 @@
     <div class="sheet wide">
       <p class="back"><a href="/agents/{{ agent_id }}/decisions">Decisions of {{ agent_name }}</a></p>
       <h1>Decision of <time>{{ line.close }}</time></h1>
+      <div data-live="record">
       <p class="badges"><span class="mode {{ mode.slug() }}">{{ mode }}</span> <span class="state {{ line.status.0 }}">{{ line.status.1 }}</span></p>
       <p class="decided"><strong>{{ line.action }}.</strong> {{ line.why }}</p>
       <dl>
@@ -246,5 +247,6 @@
         <p>This record holds no snapshot. The cycle ended before it made one, or the snapshot was removed: a record keeps it for {{ snapshot_days }} days.</p>
 {% endif %}
       </section>
+      </div>
     </div>
 {% endblock %}

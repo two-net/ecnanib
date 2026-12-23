@@ -324,15 +324,8 @@ pub async fn report(
         message.push_str(" The agent is paused until you resume it.");
     }
     let event = notification::Event::ReconciliationDifference;
-    notifications::notify(
-        &transaction,
-        agent.user_id,
-        Some(agent.id),
-        event,
-        message,
-        now,
-    )
-    .await?;
+    let about = Some((agent.id, agent.mode));
+    notifications::notify(&transaction, agent.user_id, about, event, message, now).await?;
     transaction.commit().await?;
     trading.tell(agent.id, told);
     tracing::warn!(

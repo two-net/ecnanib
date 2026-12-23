@@ -1185,6 +1185,7 @@ mod tests {
         email: "ada@example.com",
         unread: 0,
         administrator: false,
+        utc: false,
     };
 
     fn decimal(text: &str) -> Decimal {

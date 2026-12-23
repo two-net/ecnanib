@@ -1,6 +1,8 @@
 //! The pages of an account: sign-up, sign-in and password reset (ACC-001,
-//! ACC-002), and the account part of the settings (ACC-002, ACC-006,
-//! ACC-007).
+//! ACC-002), and the settings: how times are shown (UI-003), and the account
+//! part (ACC-002, ACC-006, ACC-007).
+//!
+//! Signing in leads to the dashboard (UI-005).
 //!
 //! The rules are in [`accounts`]. A form is sent with POST, and what it
 //! holds goes nowhere but there: a refused form comes back with the address
@@ -36,6 +38,7 @@ pub fn routes() -> Router<AppState> {
         .route("/sign-out", post(sign_out))
         .route("/reset-password", get(reset_page).post(reset))
         .route("/settings", get(settings_page))
+        .route("/settings/display", post(change_display))
         .route("/settings/password", post(change_password))
         .route("/settings/recovery-code", post(renew_recovery_code))
         .route("/settings/administrator", post(claim_administrator))
@@ -84,6 +87,9 @@ struct SettingsPage<'a> {
     error: Option<String>,
     email: &'a str,
     administrator: bool,
+    /// Times are shown in UTC, and not in the time zone of the browser
+    /// (UI-003).
+    utc: bool,
     /// The address is an Administrator's and the account has not taken the
     /// role yet.
     may_claim: bool,
@@ -139,6 +145,13 @@ struct PasswordForm {
 #[derive(Deserialize)]
 struct ClaimForm {
     sign_up_code: String,
+}
+
+/// How times are to be shown. A form that chooses nothing sends nothing.
+#[derive(Deserialize)]
+struct DisplayForm {
+    #[serde(default)]
+    times: String,
 }
 
 /// What a settings form that was carried out leaves in the address of the
@@ -241,7 +254,8 @@ async fn sign_in_page() -> Response {
 async fn sign_in(State(state): State<AppState>, Form(form): Form<SignInForm>) -> Response {
     let signed_in = accounts::sign_in(&state, &form.email, &form.password, Utc::now()).await;
     match signed_in.map_err(refused) {
-        Ok(signed_in) => with_session(&state, &signed_in, Redirect::to("/").into_response()),
+        // UI-005: to the dashboard.
+        Ok(signed_in) => with_session(&state, &signed_in, Redirect::to("/agents").into_response()),
         Err(Ok((status, error))) => {
             let form = SignInPage {
                 account: None,
@@ -340,6 +354,7 @@ async fn settings(
         error,
         email: &user.email,
         administrator: user.role == user::Role::Administrator,
+        utc: user.times == user::Times::Utc,
         may_claim: accounts::may_claim_administrator(state, user),
         agents,
         credentials,
@@ -372,6 +387,8 @@ async fn settings_page(
     let notice = match done.done.as_deref() {
         Some("password") => Some("Your password is changed. Every other sign-in has ended."),
         Some("administrator") => Some("This account is now an Administrator."),
+        Some("times-local") => Some("Times are shown in your local time zone."),
+        Some("times-utc") => Some("Times are shown in UTC."),
         _ => None,
     };
     settings(&state, &current, StatusCode::OK, notice, None).await
@@ -392,6 +409,25 @@ async fn change_password(
     )
     .await;
     settings_after(&state, &current, "password", changed).await
+}
+
+/// UI-003: times in the user's local time zone, or in UTC.
+async fn change_display(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Form(form): Form<DisplayForm>,
+) -> Response {
+    let (times, done) = match form.times.as_str() {
+        "local" => (user::Times::Local, "times-local"),
+        "utc" => (user::Times::Utc, "times-utc"),
+        _ => {
+            let error = "Choose how times are shown.".to_owned();
+            let status = StatusCode::UNPROCESSABLE_ENTITY;
+            return settings(&state, &current, status, None, Some(error)).await;
+        }
+    };
+    let shown = accounts::show_times(&state, &current.user, times, Utc::now()).await;
+    settings_after(&state, &current, done, shown).await
 }
 
 async fn renew_recovery_code(
@@ -614,7 +650,8 @@ mod tests {
         let fields = [("email", email), ("password", PASSWORD)];
         let (status, headers, _) = post(&state, "/sign-in", None, &fields).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
-        assert_eq!(headers[header::LOCATION], "/");
+        // UI-005: signing in leads to the dashboard.
+        assert_eq!(headers[header::LOCATION], "/agents");
         let again = testutil::session_token(&headers).unwrap();
         assert_ne!(again, token);
         let (status, _, _) = get(&state, "/settings", Some(&again)).await;
@@ -727,7 +764,7 @@ mod tests {
         // The page says only what it knows.
         let (_, _, body) = get(&state, "/settings?done=%3Cb%3Ehunter2%3C%2Fb%3E", token).await;
         assert!(!body.contains("hunter2"), "{body}");
-        assert!(!body.contains("role=\"status\""), "{body}");
+        assert!(!body.contains("class=\"notice\""), "{body}");
 
         // A new recovery code.
         let password = [("password", OTHER_PASSWORD)];
@@ -811,6 +848,100 @@ mod tests {
     }
 
     /// LOG-003: the entries of a signed-in user's request carry the user.
+    /// UI-003: times are told in the user's local time zone, with the
+    /// option to tell them in UTC. The choice is the account's: every page
+    /// carries it, for the script that rewrites the times.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_user_chooses_how_times_are_shown() {
+        const LOCAL: &str = r#"<input type="radio" name="times" value="local""#;
+        const UTC: &str = r#"<input type="radio" name="times" value="utc""#;
+        const IN_UTC: &str = r#"<html lang="en" data-times="utc">"#;
+
+        let _turn = testing::TURN.lock().await;
+        let state = service().await;
+        let (token, _) = signed_up(&state, "ada@example.com").await;
+        let token = Some(token.as_str());
+        let email = "ada@example.com";
+        let times = |state: AppState| async move {
+            let id = user_id(&state, email).await;
+            let user = user::Entity::find_by_id(id).one(&state.db).await;
+            user.unwrap().unwrap().times
+        };
+
+        // A new account is told times in its own time zone.
+        assert_eq!(times(state.clone()).await, user::Times::Local);
+        let (_, _, page) = get(&state, "/settings", token).await;
+        assert!(page.contains(r#"<h2 id="display">Display</h2>"#), "{page}");
+        assert!(
+            page.contains(r#"<form method="post" action="/settings/display">"#),
+            "{page}"
+        );
+        assert!(page.contains(&format!("{LOCAL} checked>")), "{page}");
+        assert!(page.contains(&format!("{UTC}>")), "{page}");
+        assert!(page.contains(r#"<html lang="en">"#), "{page}");
+        // Without the script a page is in UTC, and says so. It leads to
+        // the choice.
+        assert!(
+            page.contains(
+                r##"<span id="zone">Times are in UTC.</span> <a href="/settings#display">Change how times are shown</a>"##
+            ),
+            "{page}"
+        );
+
+        // In UTC: every page of the account says so from then on.
+        let utc = [("times", "utc")];
+        let (status, headers, _) = post(&state, "/settings/display", token, &utc).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers[header::LOCATION], "/settings?done=times-utc");
+        assert_eq!(times(state.clone()).await, user::Times::Utc);
+        let (_, _, page) = get(&state, "/settings?done=times-utc", token).await;
+        assert!(
+            page.contains(r#"<p class="notice" role="status">Times are shown in UTC.</p>"#),
+            "{page}"
+        );
+        assert!(page.contains(&format!("{UTC} checked>")), "{page}");
+        assert!(page.contains(&format!("{LOCAL}>")), "{page}");
+        for path in ["/settings", "/agents", "/notifications", "/"] {
+            let (_, _, page) = get(&state, path, token).await;
+            assert!(page.contains(IN_UTC), "{path}: {page}");
+        }
+        // A visitor has no such choice.
+        let (_, _, page) = get(&state, "/sign-in", None).await;
+        assert!(!page.contains("data-times"), "{page}");
+
+        // What is no choice changes nothing, and says so.
+        for fields in [&[("times", "moon")][..], &[]] {
+            let (status, _, page) = post(&state, "/settings/display", token, fields).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(
+                page.contains(r#"<p class="error" role="alert">Choose how times are shown.</p>"#),
+                "{page}"
+            );
+            assert!(!page.contains("moon"), "{page}");
+            assert_eq!(times(state.clone()).await, user::Times::Utc);
+        }
+
+        // Back to the time zone of the browser.
+        let local = [("times", "local")];
+        let (status, headers, _) = post(&state, "/settings/display", token, &local).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers[header::LOCATION], "/settings?done=times-local");
+        assert_eq!(times(state.clone()).await, user::Times::Local);
+        let (_, _, page) = get(&state, "/settings?done=times-local", token).await;
+        assert!(
+            page.contains("Times are shown in your local time zone.</p>"),
+            "{page}"
+        );
+        assert!(!page.contains("data-times"), "{page}");
+
+        // ACC-004: nobody chooses without a session.
+        let (status, headers, _) = post(&state, "/settings/display", None, &utc).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers[header::LOCATION], "/sign-in");
+        assert_eq!(times(state.clone()).await, user::Times::Local);
+    }
+
     /// LOG-004: none carries the session token.
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]

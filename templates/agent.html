@@ -3,8 +3,8 @@
 {% block title %}{{ name }} · Ecnanib{% endblock %}
 
 {% block content %}
-    <div class="sheet wide">
-      <p class="back"><a href="/agents">Agents</a></p>
+    <div class="sheet wide" data-live-src="/agents/{{ id }}">
+      <p class="back"><a href="/agents">Dashboard</a></p>
       <h1>{{ name }}</h1>
 {% if let Some(notice) = notice %}
       <p class="notice" role="status">{{ notice }}</p>
@@ -12,6 +12,7 @@
 {% if let Some(error) = error %}
       <p class="error" role="alert">{{ error }}</p>
 {% endif %}
+      <div data-live="status">
       <p class="badges"><span class="mode {{ mode.slug() }}">{{ mode }}</span> <span class="state {{ state.slug() }}">{{ state }}</span>{% if let Some(at) = archived %} <span class="state archived">Archived {{ at }}</span>{% endif %}</p>
 {% if archived.is_some() %}
       <p>This agent is archived. It keeps its records and takes no further action. Duplicate it to work with its settings again.</p>
@@ -43,9 +44,46 @@
         </ul>
       </section>
 {% endif %}
+      </div>
 
-      <section aria-labelledby="position">
-        <h2 id="position">Position</h2>
+      <section aria-labelledby="at-work" data-live="at-work">
+        <h2 id="at-work">Team at work</h2>
+{% if let Some(work) = at_work %}
+{% if work.running %}
+        <p><span class="mode {{ work.line.mode.slug() }}">{{ work.line.mode }}</span> <span class="state running">Deciding</span> The team is deciding at the candle close of <a href="/agents/{{ id }}/decisions/{{ work.line.id }}">{{ work.line.close }}</a>.</p>
+{% else %}
+        <p><span class="mode {{ work.line.mode.slug() }}">{{ work.line.mode }}</span> <span class="state {{ work.line.status.0 }}">{{ work.line.status.1 }}</span> The team last worked at the candle close of <a href="/agents/{{ id }}/decisions/{{ work.line.id }}">{{ work.line.close }}</a>. <strong>{{ work.line.action }}.</strong> {{ work.line.why }}</p>
+{% endif %}
+        <div class="scroll" role="region" aria-label="Team at work" tabindex="0">
+          <table class="seats cards" role="table">
+            <thead role="rowgroup">
+              <tr role="row">
+                <th scope="col" role="columnheader">Role</th>
+                <th scope="col" role="columnheader">Model</th>
+                <th scope="col" role="columnheader">State</th>
+                <th scope="col" role="columnheader">What it came to</th>
+              </tr>
+            </thead>
+            <tbody role="rowgroup">
+{% for seat in work.seats %}
+              <tr role="row">
+                <th scope="row" role="rowheader">{{ seat.role }}</th>
+                <td role="cell" data-label="Model">{% if let Some(model) = seat.model %}{{ model.0 }} <small>{{ model.1 }}</small>{% else %}No model{% endif %}</td>
+                <td role="cell" data-label="State"><span class="state {{ seat.state.0 }}">{{ seat.state.1 }}</span></td>
+                <td role="cell" data-label="What it came to">{% if seat.said.is_empty() %}—{% else %}{% for fact in seat.said %}<small>{{ fact.0 }}</small> {{ fact.1 }}{% if !loop.last %} · {% endif %}{% endfor %}{% endif %}</td>
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <p class="hint">The two analysts are asked together. The Strategist is asked once both have answered, and the Risk Reviewer after the Strategist.{% if let Some(next) = next_close %} The agent decides next at the candle close of {{ next }}.{% endif %}</p>
+{% else %}
+        <p>The team has not worked yet. It decides at the close of every candle of the agent's timeframe, while the agent runs.{% if let Some(next) = next_close %} The next candle closes at {{ next }}.{% endif %}</p>
+{% endif %}
+      </section>
+
+      <section aria-labelledby="position" data-live="position">
+        <h2 id="position">Position{% if let Some(position) = position %} <span class="mode {{ position.mode.slug() }}">{{ position.mode }}</span>{% endif %}</h2>
 {% if let Some(position) = position %}
         <dl>
 {% for fact in position.facts %}
@@ -62,7 +100,7 @@
         <form method="post" action="/agents/{{ id }}/close-position">
           <button type="submit" class="destructive">Close position</button>
         </form>
-        <p class="hint">Closes it at once, at the market price{% if mode == Mode::Live %}, with real funds on your Binance account{% endif %}. The agent stays in the state it is in.</p>
+        <p class="hint">Closes it at once, at the market price{% if position.mode == Mode::Live %}, with real funds on your Binance account{% endif %}. The agent stays in the state it is in.</p>
 {% endif %}
 {% else %}
         <p>The agent holds no position.</p>
@@ -105,6 +143,7 @@
             <thead>
               <tr>
                 <th scope="col">Closed</th>
+                <th scope="col">Mode</th>
                 <th scope="col">Direction</th>
                 <th scope="col" class="number">Quantity</th>
                 <th scope="col" class="number">Entry</th>
@@ -118,8 +157,9 @@
             </thead>
             <tbody>
 {% for trade in trades %}
-              <tr>
+              <tr data-mode="{{ trade.mode.slug() }}">
                 <th scope="row">{% if let Some(decision) = trade.decision %}<a href="/agents/{{ id }}/decisions/{{ decision }}"><time>{{ trade.closed }}</time></a>{% else %}<time>{{ trade.closed }}</time>{% endif %}</th>
+                <td><span class="mode {{ trade.mode.slug() }}">{{ trade.mode }}</span></td>
                 <td>{{ trade.direction }}</td>
                 <td class="number">{{ trade.quantity }}</td>
                 <td class="number">{{ trade.entry }}</td>
@@ -132,7 +172,7 @@
               </tr>
 {% if let Some(lesson) = trade.lesson %}
               <tr class="lesson">
-                <td colspan="10"><strong>Lesson</strong> {{ lesson }}</td>
+                <td colspan="11"><strong>Lesson</strong> {{ lesson }}</td>
               </tr>
 {% endif %}
 {% endfor %}
@@ -143,7 +183,7 @@
 {% endif %}
       </section>
 
-      <section aria-labelledby="settings">
+      <section aria-labelledby="settings" data-live="settings">
         <h2 id="settings">Settings</h2>
         <dl>
 {% for setting in settings %}
@@ -156,7 +196,7 @@
 {% endif %}
       </section>
 
-      <section aria-labelledby="team">
+      <section aria-labelledby="team" data-live="team">
         <h2 id="team">Team</h2>
         <dl>
 {% for member in team %}
@@ -187,10 +227,10 @@
 {% endif %}
         <p class="hint">Strength is the share of a model's scored stances and closed trades in the role that turned out well, in your own {{ mode }} experience. A model is measured once {{ min_scored }} of its decisions in the role are scored. Automatic role assignment is {% if automatic %}on: a recommended team is applied without your confirmation{% else %}off: a recommended team is applied only when you confirm it{% endif %}.</p>
         <p><a href="/agents/{{ id }}/prompts">Read what each role is told</a></p>
-        <p><a href="/agents/{{ id }}/experience">Provider experience of this agent</a>, with what its <a href="/agents/{{ id }}/experience/trading">trades</a> came to for each model and a <a href="/agents/{{ id }}/experience/comparison">comparison</a> of the providers.</p>
       </section>
-{% if archived.is_none() %}
 
+      <div data-live="mode">
+{% if archived.is_none() %}
       <section aria-labelledby="mode">
         <h2 id="mode">Mode</h2>
 {% if mode == Mode::Paper %}
@@ -212,8 +252,9 @@
 {% endif %}
       </section>
 {% endif %}
+      </div>
 
-      <section aria-labelledby="decisions">
+      <section aria-labelledby="decisions" data-live="decisions">
         <h2 id="decisions">Decisions</h2>
 {% if decisions.is_empty() %}
         <p>The agent has decided nothing yet. It decides at the close of every candle of its timeframe while it runs.</p>
@@ -223,6 +264,7 @@
             <thead>
               <tr>
                 <th scope="col">Candle close</th>
+                <th scope="col">Mode</th>
                 <th scope="col">Status</th>
                 <th scope="col">Decision</th>
                 <th scope="col">Why</th>
@@ -230,8 +272,9 @@
             </thead>
             <tbody>
 {% for line in decisions %}
-              <tr>
+              <tr data-mode="{{ line.mode.slug() }}">
                 <th scope="row"><a href="/agents/{{ id }}/decisions/{{ line.id }}"><time>{{ line.close }}</time></a></th>
+                <td><span class="mode {{ line.mode.slug() }}">{{ line.mode }}</span></td>
                 <td><span class="state {{ line.status.0 }}">{{ line.status.1 }}</span></td>
                 <td>{{ line.action }}</td>
                 <td class="why">{{ line.why }}</td>
@@ -244,7 +287,7 @@
 {% endif %}
       </section>
 
-      <section aria-labelledby="cost">
+      <section aria-labelledby="cost" data-live="cost">
         <h2 id="cost">AI cost</h2>
         <dl>
 {% for period in cost %}
@@ -262,7 +305,13 @@
         <p><a href="/agents/{{ id }}/cost">AI cost by provider, model and role</a>, with what a cycle and a trade cost and what the trades made after it.</p>
       </section>
 
-      <section aria-labelledby="history">
+      <section aria-labelledby="experience">
+        <h2 id="experience">Experience</h2>
+        <p><a href="/agents/{{ id }}/experience">Provider experience of this agent</a>, with what its <a href="/agents/{{ id }}/experience/trading">trades</a> came to for each model and a <a href="/agents/{{ id }}/experience/comparison">comparison</a> of the providers.</p>
+        <p class="hint">Paper and Live experience are kept and counted apart. The Team section above tells how strong each model has proved in its role.</p>
+      </section>
+
+      <section aria-labelledby="history" data-live="history">
         <h2 id="history">History</h2>
 {% if history.is_empty() %}
         <p>Nothing is recorded yet.</p>
@@ -274,8 +323,9 @@
         </ol>
 {% endif %}
       </section>
-{% if archived.is_none() %}
 
+      <div data-live="archive">
+{% if archived.is_none() %}
       <section aria-labelledby="archive">
         <h2 id="archive">Archive</h2>
         <p>An archived agent keeps its records and takes no further action. It cannot be brought back, but it can be duplicated.</p>
@@ -288,5 +338,6 @@
 {% endif %}
       </section>
 {% endif %}
+      </div>
     </div>
 {% endblock %}

@@ -5,14 +5,16 @@
 //! position with the levels of its protective orders and with what it has
 //! cost (EXC-010), the orders that rest, and the last trades with what
 //! closed each. The record of a decision shows the orders that came of it.
-//! Whatever ended outside the service says so (EXC-008).
+//! Whatever ended outside the service says so (EXC-008). A position and a
+//! trade tell the mode that they are of (UI-004): one agent can have traded
+//! on paper and with real funds.
 
 use sea_orm::prelude::Decimal;
 
 use super::minute;
 use crate::{
     agents::settings::written,
-    db::entity::{order, trade},
+    db::entity::{agent::Mode, order, trade},
     exchange::MarketType,
     orders::signed,
     risk,
@@ -66,6 +68,8 @@ impl OrderRow {
 
 /// The open position of an agent.
 pub(super) struct PositionView {
+    /// Paper or Live (UI-004).
+    pub(super) mode: Mode,
     pub(super) facts: Vec<(&'static str, String)>,
     /// Whether an order that closes it is on its way.
     pub(super) closing: bool,
@@ -124,6 +128,7 @@ impl PositionView {
             facts.push(("Liquidation price", written(price)));
         }
         Self {
+            mode: position.mode,
             facts,
             closing,
             unprotected,
@@ -133,6 +138,8 @@ impl PositionView {
 
 /// A closed trade as a table shows it.
 pub(super) struct TradeRow {
+    /// Paper or Live (UI-004).
+    pub(super) mode: Mode,
     /// When it closed, in UTC.
     pub(super) closed: String,
     /// The decision that opened it.
@@ -161,6 +168,7 @@ impl TradeRow {
             .result
             .map(|result| result - closed.fees - closed.funding);
         Self {
+            mode: closed.mode,
             closed: closed.closed_at.map_or_else(|| "Open".to_owned(), minute),
             decision: closed.entry_decision_id,
             direction: direction(closed.direction),

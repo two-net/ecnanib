@@ -7,8 +7,9 @@
 {% if let Some(agent) = editing %}
       <p class="back"><a href="/agents/{{ agent.0 }}">{{ agent.1 }}</a></p>
       <h1>Edit {{ agent.1 }}</h1>
+      <p class="badges"><span class="mode {{ mode.slug() }}">{{ mode }}</span></p>
 {% else %}
-      <p class="back"><a href="/agents">Agents</a></p>
+      <p class="back"><a href="/agents">Dashboard</a></p>
       <h1>New agent</h1>
 {% endif %}
 {% if let Some(error) = error %}

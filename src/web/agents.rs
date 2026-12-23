@@ -9,8 +9,12 @@
 //! signed-in user's: another user's agent does not exist here (ACC-004), for
 //! an Administrator either (ADM-002).
 //!
-//! Paper and Live are told apart by a word and by a color wherever an agent
-//! is shown (UI-004).
+//! Paper and Live are told apart by a word, a color and a shape wherever an
+//! agent, a position or a result is shown (UI-004). The dashboard tells what
+//! the trades of each agent came to, for each mode apart (UI-005).
+//!
+//! The dashboard and the page of an agent are kept current while they are
+//! open (UI-002): their `data-live` regions, by `static/app.js`.
 //!
 //! The editor proposes a new agent its team (TEAM-004), and says which
 //! providers the user holds no key for (TEAM-005). The page of an agent shows
@@ -40,7 +44,8 @@ use serde::Deserialize;
 
 use super::{
     costs::{BudgetView, Cell, budgets, cost, cost_alone},
-    decisions::Line,
+    decisions::{AtWork, Line},
+    experience::{amount, counted},
     minute,
     orders::{OrderRow, PositionView, TradeRow},
     page,
@@ -62,10 +67,11 @@ use crate::{
         agent::{self, Mode, State as AgentState},
         audit_event,
         credential::Service,
-        provider_model,
+        decision, provider_model,
     },
     decisions,
     exchange::MarketType,
+    experience::trading::{self, Figures},
     orders::{self, Closing},
     provider::{ProviderId, Role},
     risk,
@@ -153,6 +159,8 @@ struct Row {
     timeframe: Timeframe,
     mode: Mode,
     state: AgentState,
+    /// What its closed trades came to, in each mode that it closed one in.
+    results: Vec<Came>,
     /// What its AI calls cost in each of [`SHOWN`]: an estimate (COST-004,
     /// COST-007).
     cost: Vec<Cell>,
@@ -160,12 +168,37 @@ struct Row {
     actions: Vec<Action>,
 }
 
+/// What the closed trades of an agent came to in one mode, after their fees
+/// and their funding (UI-005). Paper and Live are never added up (UI-004).
+struct Came {
+    mode: Mode,
+    /// An amount of each asset that the trades are in.
+    amounts: Vec<String>,
+    /// How many trades they are.
+    trades: String,
+}
+
+impl Came {
+    fn of(mode: Mode, figures: &Figures) -> Self {
+        Self {
+            mode,
+            amounts: figures
+                .money
+                .iter()
+                .map(|money| amount(money.net, &money.unit))
+                .collect(),
+            trades: counted(figures.trades, "trade"),
+        }
+    }
+}
+
 /// The periods that the dashboard shows the AI cost of an agent for.
 const SHOWN: [Period; 2] = [Period::Today, Period::ThirtyDays];
 
 impl Row {
-    /// `agent`, whose AI calls cost `spent` in each of [`SHOWN`].
-    fn of(agent: agent::Model, spent: &[Spend; 2]) -> Self {
+    /// `agent`, whose AI calls cost `spent` in each of [`SHOWN`] and whose
+    /// closed trades `came_to` this in each mode.
+    fn of(agent: agent::Model, spent: &[Spend; 2], came_to: &[(Mode, Figures)]) -> Self {
         let actions = if agent.archived_at.is_some() {
             Vec::new()
         } else {
@@ -179,6 +212,10 @@ impl Row {
             timeframe: agent.timeframe,
             mode: agent.mode,
             state: agent.state,
+            results: came_to
+                .iter()
+                .map(|(mode, figures)| Came::of(*mode, figures))
+                .collect(),
             cost: spent.iter().map(cost_alone).collect(),
             actions,
         }
@@ -232,6 +269,12 @@ struct AgentPage<'a> {
     can_archive: bool,
     /// The latest decisions (DEC-014).
     decisions: Vec<Line>,
+    /// The team at work on the latest cycle that asked anybody (UI-005).
+    /// None while the agent has run none.
+    at_work: Option<AtWork>,
+    /// The candle close that the agent decides at next, in UTC, while it
+    /// runs.
+    next_close: Option<String>,
     /// What its AI calls cost in each period, under the name of the period:
     /// an estimate (COST-004, COST-007).
     cost: Vec<(&'static str, Cell)>,
@@ -275,6 +318,8 @@ struct EditorPage<'a> {
     /// The agent that is edited: its identifier and its name as stored. None
     /// for a new one.
     editing: Option<(i64, &'a str)>,
+    /// The mode of the agent: a new one trades on paper (UI-004).
+    mode: Mode,
     form: &'a Submitted,
     changeable: Changeable,
     markets: Vec<Choice>,
@@ -504,9 +549,12 @@ async fn dashboard(
     let listed: Vec<i64> = agents.iter().map(|agent| agent.id).collect();
     let spent = costs::of_agents(&state.db, &listed, SHOWN, Utc::now()).await?;
     let nothing = [Spend::default(); 2];
+    // UI-005: what the trades of each agent came to.
+    let came_to = trading::of_agents(&state.db, &listed).await?;
     let row = |agent: agent::Model| {
         let spent = spent.get(&agent.id).unwrap_or(&nothing);
-        Row::of(agent, spent)
+        let came_to = came_to.get(&agent.id).map_or(&[][..], Vec::as_slice);
+        Row::of(agent, spent, came_to)
     };
     let view = DashboardPage {
         account: Some(current.account()),
@@ -556,6 +604,16 @@ async fn agent_view(
         .iter()
         .filter_map(|member| Some(member.model.as_ref()?.provider));
     let shared = team::shared_provider(providers).map(Service::from);
+    // The model that holds each role now.
+    let holders: HashMap<Role, (String, Service)> = review
+        .members
+        .iter()
+        .filter_map(|member| {
+            let model = member.model.as_ref()?;
+            let holder = (model.display_name.clone(), Service::from(model.provider));
+            Some((member.role, holder))
+        })
+        .collect();
     let team = review
         .members
         .into_iter()
@@ -585,6 +643,17 @@ async fn agent_view(
         .filter_map(told)
         .collect();
     let decided = decisions::timeline(db, agent.id, None, LATEST_DECISIONS).await?;
+    // UI-005: the team at work. A cycle that was skipped asked nobody.
+    let worked = decided
+        .iter()
+        .find(|decision| decision.status != decision::Status::Skipped);
+    let at_work = match worked {
+        Some(latest) => {
+            let seated = decisions::consulted(db, latest).await?;
+            Some(AtWork::of(latest, &seated, &holders))
+        }
+        None => None,
+    };
     let open = orders::open_orders(db, agent.id).await?;
     let position = match orders::position(db, agent.id).await? {
         Some(position) => {
@@ -635,6 +704,9 @@ async fn agent_view(
         mode_changeable: !archived && changeable.market,
         can_archive: !archived && agent.state.is_at_rest() && !holds_position,
         decisions: decided.iter().map(Line::of).collect(),
+        at_work,
+        next_close: (agent.state == AgentState::Running && !archived)
+            .then(|| minute(agent.timeframe.next_close(now))),
         cost: Period::ALL
             .into_iter()
             .zip(&spent)
@@ -1050,6 +1122,7 @@ async fn editor(
         account: Some(current.account()),
         error,
         editing: editing.map(|agent| (agent.id, agent.name.as_str())),
+        mode,
         form,
         changeable,
         markets,
@@ -1902,8 +1975,17 @@ mod tests {
             "{page}"
         );
         assert!(!page.contains("Stop all agents"), "{page}");
-        // Every page of a signed-in user leads here.
-        assert!(page.contains(r#"<a href="/agents">Agents</a>"#), "{page}");
+        // Every page of a signed-in user leads here, and it is named as
+        // Table 4 names it (UI-005).
+        assert!(
+            page.contains(r#"<a href="/agents">Dashboard</a>"#),
+            "{page}"
+        );
+        assert!(page.contains("<h1>Dashboard</h1>"), "{page}");
+        assert!(
+            page.contains("<title>Dashboard · Ecnanib</title>"),
+            "{page}"
+        );
 
         let first = created(&state, &ada, &filled(&state, &team)).await;
         let swing = Submitted {
@@ -1932,15 +2014,16 @@ mod tests {
             count(&page, r#"<span class="state running">Running</span>"#),
             1
         );
+        // A cell names its column: on a narrow screen a row is a card,
+        // and the heads of the columns are not shown (UI-001).
         for told in [
-            "<td>Spot</td>",
-            "<td>Futures</td>",
+            r#"<td role="cell" data-label="Market">Spot</td>"#,
+            r#"<td role="cell" data-label="Market">Futures</td>"#,
             ">BTCUSDT</td>",
             ">ETHUSDT</td>",
+            r#"<td role="cell" data-label="Timeframe">1H</td>"#,
+            r#"<td role="cell" data-label="Timeframe">4H</td>"#,
         ] {
-            assert_eq!(count(&page, told), 1, "{told}");
-        }
-        for told in ["<td>1H</td>", "<td>4H</td>"] {
             assert_eq!(count(&page, told), 1, "{told}");
         }
         // What the state of each allows, and nothing else.
@@ -2646,7 +2729,7 @@ mod tests {
         let (_, _, page) = get(state, &path, Some(&ada)).await;
         assert!(
             page.contains(
-                r#"<td colspan="10"><strong>Lesson</strong> The &#60;stop&#62; was too tight.</td>"#
+                r#"<td colspan="11"><strong>Lesson</strong> The &#60;stop&#62; was too tight.</td>"#
             ),
             "{page}"
         );
@@ -2654,6 +2737,224 @@ mod tests {
         // Once more: there is nothing left to close.
         let (status, _, _) = post(state, &closes, Some(&ada), &[]).await;
         assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    /// The page at `path` as the script of an open page asks for it again:
+    /// with the tag of what it was given last.
+    async fn asked_again(
+        state: &AppState,
+        path: &str,
+        token: &str,
+        tag: &str,
+    ) -> (StatusCode, HeaderMap, String) {
+        let mut request = testutil::page(path, Some(token));
+        let tag = header::HeaderValue::from_str(tag).unwrap();
+        request.headers_mut().insert(header::IF_NONE_MATCH, tag);
+        testutil::send(state.clone(), request).await
+    }
+
+    /// UI-002, UI-004, UI-005: the page of an agent shows the team at
+    /// work, and the dashboard what the trades came to. Both name the parts
+    /// that are kept current, and both tell Paper from Live wherever a
+    /// position, a trade, a decision or a result is shown.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_screens_of_an_agent_are_kept_current_and_tell_paper_from_live() {
+        use sea_orm::{ActiveModelTrait, Set};
+
+        use crate::{
+            db::entity::{decision, trade},
+            decisions::tests::{close, desk_for, running},
+            experience::trading::{Unit, net},
+        };
+
+        const ANSWERED: &str = r#"<span class="state completed">Answered</span>"#;
+
+        let _turn = testing::TURN.lock().await;
+        let (state, fakes) = service().await;
+        let (ada, user) = signed_up(&state, "ada@example.com").await;
+        let desk = desk_for(state, fakes, user).await;
+        let state = &desk.state;
+        let db = &state.db;
+        let id = desk.ready.agent.id;
+        let path = format!("/agents/{id}");
+
+        // UI-002: the page says where it is asked for again, and names
+        // each part that is kept current once.
+        let (_, _, page) = get(state, &path, Some(&ada)).await;
+        let source = format!(r#"<div class="sheet wide" data-live-src="{path}">"#);
+        assert_eq!(count(&page, &source), 1, "{page}");
+        for region in [
+            "unread",
+            "status",
+            "at-work",
+            "position",
+            "settings",
+            "team",
+            "mode",
+            "decisions",
+            "cost",
+            "history",
+            "archive",
+        ] {
+            let named = format!(r#" data-live="{region}""#);
+            assert_eq!(count(&page, &named), 1, "{region}: {page}");
+        }
+        // UI-005: the team has not worked yet. The agent runs, so the page
+        // tells when it decides next.
+        let at_work = &page[page.find(r#"<h2 id="at-work">Team at work</h2>"#).unwrap()..];
+        let at_work = &at_work[..at_work.find("</section>").unwrap()];
+        assert!(
+            at_work.contains("The team has not worked yet."),
+            "{at_work}"
+        );
+        assert!(
+            at_work.contains("The next candle closes at 20"),
+            "{at_work}"
+        );
+        assert!(!at_work.contains("<table"), "{at_work}");
+
+        // A cycle is under way: the two analysts are at work, and the other
+        // two wait for them. Each role names the model that holds it.
+        let begun = running(&desk, close()).await;
+        let (_, _, page) = get(state, &path, Some(&ada)).await;
+        let record = format!("{path}/decisions/{}", begun.id);
+        let deciding = format!(
+            r#"{PAPER} <span class="state running">Deciding</span> The team is deciding at the candle close of <a href="{record}">"#
+        );
+        assert_eq!(count(&page, &deciding), 1, "{page}");
+        assert_eq!(
+            count(&page, r#"<span class="state running">Working</span>"#),
+            2,
+            "{page}"
+        );
+        assert_eq!(
+            count(&page, r#"<span class="state waiting">Waiting</span>"#),
+            2,
+            "{page}"
+        );
+        for model in &desk.ready.team {
+            let held = format!(
+                r#"<td role="cell" data-label="Model">{} <small>"#,
+                model.display_name
+            );
+            assert_eq!(count(&page, &held), 1, "{held}: {page}");
+        }
+        decision::Entity::delete_by_id(begun.id)
+            .exec(db)
+            .await
+            .unwrap();
+
+        // A cycle opens a position on paper.
+        desk.agree();
+        desk.run(close(), chrono::TimeDelta::seconds(2)).await;
+        let decided = desk.decisions().await.remove(0);
+        let record = format!("{path}/decisions/{}", decided.id);
+        let (_, headers, page) = get(state, &path, Some(&ada)).await;
+        // A browser that loads the page is given no tag.
+        assert!(!headers.contains_key(header::ETAG), "{headers:?}");
+        let worked = format!(
+            r#"{PAPER} <span class="state completed">Decided</span> The team last worked at the candle close of <a href="{record}">"#
+        );
+        assert_eq!(count(&page, &worked), 1, "{page}");
+        assert!(page.contains("<strong>Open long.</strong>"), "{page}");
+        assert_eq!(count(&page, ANSWERED), 4, "{page}");
+        for said in [
+            "<small>Stance</small> Bullish · <small>Confidence</small> 0.7</td>",
+            "<small>Stance</small> Neutral · <small>Confidence</small> 0.4</td>",
+            "<small>Proposal</small> Open a long position",
+            "<small>Verdict</small> Approve",
+        ] {
+            assert_eq!(count(&page, said), 1, "{said}: {page}");
+        }
+        // UI-004: the position and the decision tell their mode.
+        let held = format!(r#"<h2 id="position">Position {PAPER}</h2>"#);
+        assert!(page.contains(&held), "{page}");
+        let line = format!(
+            r#"<tr data-mode="paper">
+                <th scope="row"><a href="{record}"><time>"#
+        );
+        assert_eq!(count(&page, &line), 1, "{page}");
+        let badge = format!("<td>{PAPER}</td>");
+        assert_eq!(count(&page, &badge), 1, "{page}");
+
+        // UI-002: nothing has changed, so the script is answered with
+        // nothing. Then the position is closed, and it is given the page.
+        let (status, headers, _) = asked_again(state, &path, &ada, "\"-\"").await;
+        assert_eq!(status, StatusCode::OK);
+        let tag = headers[header::ETAG].to_str().unwrap().to_owned();
+        let (status, _, body) = asked_again(state, &path, &ada, &tag).await;
+        assert_eq!((status, body.as_str()), (StatusCode::NOT_MODIFIED, ""));
+        let closes = format!("{path}/close-position");
+        let (status, _, _) = post(state, &closes, Some(&ada), &[]).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (status, headers, page) = asked_again(state, &path, &ada, &tag).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(headers[header::ETAG], tag.as_str());
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert!(
+            page.contains(r#"<h2 id="position">Position</h2>"#),
+            "{page}"
+        );
+        // The trade tells its mode too: the line of the decision, and now
+        // that of the trade.
+        assert_eq!(count(&page, r#"<tr data-mode="paper">"#), 2, "{page}");
+        assert_eq!(count(&page, &badge), 2, "{page}");
+
+        // UI-005: the dashboard tells what the trades came to, after fees
+        // and funding, with the mode that they were made in.
+        let closed = trade::Entity::find().one(db).await.unwrap().unwrap();
+        let came_to = net(closed.result.unwrap(), closed.fees, closed.funding);
+        let unit = Unit::of(closed.quote_asset.clone(), &closed.pair);
+        let result = |mode: &str| {
+            format!(
+                r#"<li>{mode} <span class="figure">{}</span><span class="measured">1 trade</span></li>"#,
+                amount(came_to, &unit)
+            )
+        };
+        let (_, _, page) = get(state, "/agents", Some(&ada)).await;
+        assert_eq!(
+            count(&page, r#"<div class="sheet wide" data-live-src="/agents">"#),
+            1,
+            "{page}"
+        );
+        assert_eq!(count(&page, r#"<div data-live="agents">"#), 1, "{page}");
+        assert_eq!(
+            count(&page, r#"<tr role="row" data-mode="paper">"#),
+            1,
+            "{page}"
+        );
+        assert!(page.contains("USDT</span>"), "{page}");
+        assert_eq!(count(&page, &result(PAPER)), 1, "{page}");
+        assert!(!page.contains("No closed trade"), "{page}");
+        assert!(!page.contains(LIVE), "{page}");
+
+        // A result is of the mode that its trades were made in, whatever
+        // mode the agent is in now. Paper and Live are never added up.
+        let mut with_real_funds: trade::ActiveModel = closed.clone().into();
+        with_real_funds.id = sea_orm::ActiveValue::NotSet;
+        with_real_funds.mode = Set(Mode::Live);
+        with_real_funds.insert(db).await.unwrap();
+        let (_, _, page) = get(state, "/agents", Some(&ada)).await;
+        assert_eq!(count(&page, &result(PAPER)), 1, "{page}");
+        assert_eq!(count(&page, &result(LIVE)), 1, "{page}");
+        assert!(
+            page.find(&result(PAPER)) < page.find(&result(LIVE)),
+            "{page}"
+        );
+        assert_eq!(
+            count(&page, r#"<tr role="row" data-mode="paper">"#),
+            1,
+            "{page}"
+        );
+        let (_, _, page) = get(state, &path, Some(&ada)).await;
+        assert_eq!(count(&page, r#"<tr data-mode="live">"#), 1, "{page}");
+        assert_eq!(count(&page, &format!("<td>{LIVE}</td>")), 1, "{page}");
+
+        // An agent without a closed trade says so.
+        let (grace, _) = signed_up(state, "grace@example.com").await;
+        let (_, _, page) = get(state, "/agents", Some(&grace)).await;
+        assert!(!page.contains(r#"class="results""#), "{page}");
     }
 
     /// EXC-003: the editor refuses a pair that Binance does not list on the

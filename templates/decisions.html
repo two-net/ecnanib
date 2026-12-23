@@ -6,7 +6,9 @@
     <div class="sheet wide">
       <p class="back"><a href="/agents/{{ agent_id }}">{{ agent_name }}</a></p>
       <h1>Decisions of {{ agent_name }}</h1>
+      <p class="badges"><span class="mode {{ mode.slug() }}">{{ mode }}</span></p>
       <p>The agent decides once at the close of every candle of its timeframe, while it runs. Each decision is kept with what the four roles said and why the agent acted or held.</p>
+      <div data-live="decisions">
 {% if lines.is_empty() %}
 {% if latest %}
       <p>The agent has decided nothing yet.</p>
@@ -19,6 +21,7 @@
           <thead>
             <tr>
               <th scope="col">Candle close</th>
+              <th scope="col">Mode</th>
               <th scope="col">Status</th>
               <th scope="col">Decision</th>
               <th scope="col">Why</th>
@@ -27,8 +30,9 @@
           </thead>
           <tbody>
 {% for line in lines %}
-            <tr>
+            <tr data-mode="{{ line.mode.slug() }}">
               <th scope="row"><a href="/agents/{{ agent_id }}/decisions/{{ line.id }}"><time>{{ line.close }}</time></a></th>
+              <td><span class="mode {{ line.mode.slug() }}">{{ line.mode }}</span></td>
               <td><span class="state {{ line.status.0 }}">{{ line.status.1 }}</span></td>
               <td>{{ line.action }}</td>
               <td class="why">{{ line.why }}</td>
@@ -50,5 +54,6 @@
 {% endif %}
       </p>
 {% endif %}
+      </div>
     </div>
 {% endblock %}

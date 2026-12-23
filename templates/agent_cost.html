@@ -6,9 +6,11 @@
     <div class="sheet wide">
       <p class="back"><a href="/agents/{{ id }}">{{ name }}</a></p>
       <h1>AI cost</h1>
+      <p class="badges"><span class="mode {{ mode.slug() }}">{{ mode }}</span></p>
       <p>What the AI calls for this agent cost, in US dollars: those of its decision cycles and of its post-trade reviews, whatever came of a call.</p>
       <p class="warning" role="note"><strong>Every cost here is an estimate.</strong> It is computed from the tokens that the provider reported and the prices in the model catalog when the call was made. Your provider's own invoice is authoritative. What a provider bills for a search is not in it.</p>
 
+      <div data-live="cost">
       <section aria-labelledby="estimated">
         <h2 id="estimated">Estimated cost</h2>
         <dl>
@@ -123,22 +125,22 @@
         <p class="hint">A post-trade review counts for the Strategist, whose model writes it.</p>
       </section>
 {% endif %}
-{% for mode in modes %}
+{% for apart in modes %}
 
-      <section aria-labelledby="{{ mode.0.slug() }}">
-        <h2 id="{{ mode.0.slug() }}">For each cycle and each trade <span class="mode {{ mode.0.slug() }}">{{ mode.0 }}</span></h2>
-        <div class="scroll" role="region" aria-label="AI cost for each cycle and each trade in {{ mode.0 }} mode" tabindex="0">
+      <section aria-labelledby="{{ apart.0.slug() }}">
+        <h2 id="{{ apart.0.slug() }}">For each cycle and each trade <span class="mode {{ apart.0.slug() }}">{{ apart.0 }}</span></h2>
+        <div class="scroll" role="region" aria-label="AI cost for each cycle and each trade in {{ apart.0 }} mode" tabindex="0">
           <table class="experience">
             <thead>
               <tr>
-                <th scope="col">In {{ mode.0 }} mode</th>
+                <th scope="col">In {{ apart.0 }} mode</th>
 {% for period in periods %}
                 <th scope="col" class="number">{{ period }}</th>
 {% endfor %}
               </tr>
             </thead>
             <tbody>
-{% for row in mode.1 %}
+{% for row in apart.1 %}
               <tr>
                 <th scope="row">{{ row.name }}{% if let Some(of) = row.of %} <small>{{ of }}</small>{% endif %}</th>
 {% for cell in row.cells %}
@@ -174,6 +176,7 @@
         <p class="hint">An AI call is kept for {{ calls_days }} days. After that the calls of a day are summarized, and go on counting here.</p>
       </section>
 {% endif %}
+      </div>
 
       <section aria-labelledby="export">
         <h2 id="export">Export</h2>

@@ -57,14 +57,15 @@ use std::{
 
 use chrono::{DateTime, TimeDelta, Utc};
 use sea_orm::{
-    ConnectionTrait, DbErr, FromQueryResult, QueryOrder, QuerySelect,
+    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
+    QuerySelect,
     prelude::{Decimal, Expr},
 };
 
 use super::report::{self, By, CallGroup, Filter, Key, Rate, Subject};
 use crate::{
     config::ExperienceSettings,
-    db::entity::{ai_call, experience_score, trade},
+    db::entity::{agent::Mode, ai_call, experience_score, trade},
     provider::{ProviderId, Role},
 };
 
@@ -362,6 +363,73 @@ pub async fn report(
         .collect();
     lines.sort_by_key(|line| report::place(line.role, &line.subject));
     Ok(lines)
+}
+
+/// A closed trade of an agent, as the dashboard counts it.
+#[derive(FromQueryResult)]
+struct OfAgent {
+    agent_id: i64,
+    mode: Mode,
+    pair: String,
+    quote_asset: Option<String>,
+    result: Decimal,
+    fees: Decimal,
+    funding: Decimal,
+    opened_at: DateTime<Utc>,
+    closed_at: DateTime<Utc>,
+}
+
+/// What the closed trades of each of `agents` came to, ever: for each mode
+/// that the agent closed a trade in, Paper before Live. The two are never
+/// taken together (TXP-003). An agent that has closed no trade is not in
+/// it.
+///
+/// The dashboard shows it (UI-005). Whose the agents are is for the caller
+/// to see to.
+pub async fn of_agents(
+    db: &impl ConnectionTrait,
+    agents: &[i64],
+) -> Result<HashMap<i64, Vec<(Mode, Figures)>>, DbErr> {
+    let traded: Vec<OfAgent> = trade::Entity::find()
+        .select_only()
+        .columns([
+            trade::Column::AgentId,
+            trade::Column::Mode,
+            trade::Column::Pair,
+            trade::Column::QuoteAsset,
+            trade::Column::Result,
+            trade::Column::Fees,
+            trade::Column::Funding,
+            trade::Column::OpenedAt,
+            trade::Column::ClosedAt,
+        ])
+        .filter(trade::Column::AgentId.is_in(agents.iter().copied()))
+        .filter(trade::Column::ClosedAt.is_not_null())
+        .filter(trade::Column::Result.is_not_null())
+        // In the order that they closed in: see `figures`.
+        .order_by_asc(trade::Column::ClosedAt)
+        .order_by_asc(trade::Column::Id)
+        .into_model()
+        .all(db)
+        .await?;
+    let mut closed: HashMap<(i64, Mode), Vec<Closed>> = HashMap::new();
+    for trade in traded {
+        let counted = Closed {
+            unit: Unit::of(trade.quote_asset, &trade.pair),
+            net: net(trade.result, trade.fees, trade.funding),
+            held: trade.closed_at - trade.opened_at,
+        };
+        let key = (trade.agent_id, trade.mode);
+        closed.entry(key).or_default().push(counted);
+    }
+    let mut of_agents: HashMap<i64, Vec<(Mode, Figures)>> = HashMap::new();
+    for mode in [Mode::Paper, Mode::Live] {
+        for ((agent, _), trades) in closed.iter().filter(|((_, of), _)| *of == mode) {
+            let came_to = (mode, figures(trades));
+            of_agents.entry(*agent).or_default().push(came_to);
+        }
+    }
+    Ok(of_agents)
 }
 
 /// The trades of `money` whose unit counts as US dollars, taken together.
@@ -978,5 +1046,58 @@ pub mod tests {
                 .await
                 .is_empty()
         );
+    }
+
+    /// UI-005, UI-004: the dashboard tells what the closed trades of each
+    /// agent came to, after fees and funding, for Paper and for Live
+    /// apart. A trade that is still open counts for nothing.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_trades_of_each_agent_are_added_up_for_each_mode_apart() {
+        let _turn = testing::TURN.lock().await;
+        let seeded = seeded_trades().await;
+        let db = &seeded.state.db;
+        let (first, second) = (seeded.agent.id, seeded.second.id);
+
+        let came_to = of_agents(db, &[first, second]).await.unwrap();
+        assert_eq!(came_to.len(), 2);
+        // The mode, the number of trades, and the amount of each unit.
+        type Told = (Mode, u64, Vec<(Unit, Decimal)>);
+        let told = |agent: i64| -> Vec<Told> {
+            let amounts = |figures: &Figures| {
+                let amount = |money: &Money| (money.unit.clone(), money.net);
+                figures.money.iter().map(amount).collect()
+            };
+            came_to[&agent]
+                .iter()
+                .map(|(mode, figures)| (*mode, figures.trades, amounts(figures)))
+                .collect()
+        };
+        // Paper before Live, and never the two together. The trade that is
+        // open is in neither.
+        assert_eq!(
+            told(first),
+            [
+                (Mode::Paper, 2, vec![(usdt(), decimal("17.5"))]),
+                (Mode::Live, 1, vec![(usdt(), decimal("4"))]),
+            ]
+        );
+        // A trade that recorded no asset is in the quote asset of its pair.
+        let unrecorded = Unit::QuoteOf("BTCUSDT".to_owned());
+        assert_eq!(
+            told(second),
+            [(Mode::Paper, 1, vec![(unrecorded, decimal("6"))])]
+        );
+
+        // Only the agents that are asked for: Grace's is not among Ada's.
+        let hers = of_agents(db, &[seeded.graces.id]).await.unwrap();
+        assert_eq!(hers.len(), 1);
+        assert_eq!(hers[&seeded.graces.id][0].1.money[0].net, decimal("-100"));
+        assert!(!came_to.contains_key(&seeded.graces.id));
+
+        // An agent that has closed no trade is not in it, and neither is
+        // anything where no agent is asked for.
+        assert!(of_agents(db, &[i64::MAX]).await.unwrap().is_empty());
+        assert!(of_agents(db, &[]).await.unwrap().is_empty());
     }
 }

@@ -1788,7 +1788,7 @@ mod tests {
             "{page}"
         );
         assert!(
-            page.contains("<dd>m20261223_000013_administration</dd>"),
+            page.contains("<dd>m20261223_000014_interface</dd>"),
             "{page}"
         );
         assert!(page.contains("<dt>New positions</dt>\n          <dd>Open</dd>"));

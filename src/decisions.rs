@@ -1845,6 +1845,66 @@ pub struct Record {
     pub orders: Vec<order::Model>,
 }
 
+/// What a role of a cycle has come to so far.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seated {
+    pub role: Role,
+    /// The stance, with the model that gave it. None while the role has not
+    /// finished, and for a role that was not asked.
+    pub score: Option<experience_score::Model>,
+    /// The model that held the role when it was asked.
+    pub model: Option<provider_model::Model>,
+    /// What the role answered. None where it gave no valid answer, and once
+    /// the retention period has passed (DB-005).
+    pub output: Option<Value>,
+}
+
+/// The four roles of `decision`, in the order they are consulted, each with
+/// what it has come to so far: the team at work (UI-005).
+///
+/// A role is recorded when it finishes, so a cycle that is running tells
+/// here how far it is. This leaves out what [`record`] holds beside: the
+/// prompts, the snapshot and the calls. The page of an agent reads it every
+/// few seconds while it is open (UI-002).
+pub async fn consulted(
+    db: &impl ConnectionTrait,
+    decision: &decision::Model,
+) -> Result<Vec<Seated>, DbErr> {
+    let scores = experience_score::Entity::find()
+        .filter(experience_score::Column::DecisionId.eq(decision.id))
+        .all(db)
+        .await?;
+    let outputs: Vec<(Role, Option<Value>)> = provider_output::Entity::find()
+        .select_only()
+        .column(provider_output::Column::Role)
+        .column(provider_output::Column::Output)
+        .filter(provider_output::Column::DecisionId.eq(decision.id))
+        .order_by_asc(provider_output::Column::Id)
+        .into_tuple()
+        .all(db)
+        .await?;
+    let model_ids = scores.iter().map(|score| score.provider_model_id);
+    let models = provider_model::Entity::find()
+        .filter(provider_model::Column::Id.is_in(model_ids))
+        .all(db)
+        .await?;
+    let seated = Role::ALL.into_iter().map(|role| {
+        let score = scores.iter().find(|score| score.role == role).cloned();
+        let model = score.as_ref().and_then(|score| {
+            let held = |model: &&provider_model::Model| model.id == score.provider_model_id;
+            models.iter().find(held).cloned()
+        });
+        let answered = outputs.iter().find(|(of, _)| *of == role);
+        Seated {
+            role,
+            score,
+            model,
+            output: answered.and_then(|(_, output)| output.clone()),
+        }
+    });
+    Ok(seated.collect())
+}
+
 /// The record of `decision`: what DEC-013 names beside the decision itself.
 pub async fn record(
     db: &impl ConnectionTrait,
@@ -3990,5 +4050,85 @@ pub mod tests {
             (&json!("market_analyst"), &json!("model"))
         );
         assert_eq!(desk.asked(), [0; 4]);
+    }
+
+    /// UI-005: the team at work is read from what each role leaves when it
+    /// finishes. A cycle that is running tells how far it is, and one that
+    /// has ended tells what every role came to.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_roles_of_a_cycle_are_read_as_far_as_they_are() {
+        use experience_score::Stance::{Bullish, Neutral};
+
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        let db = &desk.state.db;
+        let team = &desk.ready.team;
+        desk.agree();
+
+        // A cycle that has ended: every role, in the order they are asked,
+        // with its stance, its model and its answer.
+        desk.run(close(), seconds(2)).await;
+        let decision = desk.decision().await;
+        let seated = consulted(db, &decision).await.unwrap();
+        let roles: Vec<Role> = seated.iter().map(|seat| seat.role).collect();
+        assert_eq!(roles, Role::ALL);
+        let stances: Vec<_> = seated
+            .iter()
+            .map(|seat| seat.score.as_ref().unwrap().stance)
+            .collect();
+        assert_eq!(
+            stances,
+            [Some(Bullish), Some(Neutral), Some(Bullish), Some(Bullish)]
+        );
+        for (seat, model) in seated.iter().zip(team) {
+            assert_eq!(seat.model.as_ref(), Some(model), "{:?}", seat.role);
+            assert_eq!(seat.score.as_ref().unwrap().decision_id, decision.id);
+        }
+        assert_eq!(seated[2].output.as_ref().unwrap()["action"], "open_long");
+        assert_eq!(seated[3].output.as_ref().unwrap()["verdict"], "approve");
+        // It is what the record of the decision holds, without the rest.
+        let kept = record(db, &decision).await.unwrap();
+        for (seat, of_role) in seated.iter().zip(&kept.roles) {
+            assert_eq!(seat.score, of_role.score);
+            let output = of_role.output.as_ref().unwrap().output.as_ref();
+            assert_eq!(seat.output.as_ref(), output);
+        }
+
+        // A cycle that is running, and has heard of nobody yet.
+        let begun = running(&desk, close() + hours(1)).await;
+        let seated = consulted(db, &begun).await.unwrap();
+        assert_eq!(seated.len(), 4);
+        for seat in &seated {
+            assert_eq!(
+                (&seat.score, &seat.model, &seat.output),
+                (&None, &None, &None)
+            );
+        }
+        // The roles of the cycle before it are not among its own.
+        let before = consulted(db, &decision).await.unwrap();
+        assert!(before.iter().all(|seat| seat.score.is_some()));
+        decision::Entity::delete_by_id(begun.id)
+            .exec(db)
+            .await
+            .unwrap();
+
+        // A role that gave no valid answer has finished, with no stance and
+        // no answer. Whoever comes after it was not asked.
+        desk.candle(close() + hours(2));
+        let sentiment = desk.role(Role::SentimentNewsAnalyst);
+        sentiment.say("Nothing to report.");
+        sentiment.say("Still nothing.");
+        desk.run(close() + hours(2), seconds(1)).await;
+        let failed = desk.decisions().await.pop().unwrap();
+        assert_eq!(failed.status, Status::Failed);
+        let seated = consulted(db, &failed).await.unwrap();
+        let finished: Vec<bool> = seated.iter().map(|seat| seat.score.is_some()).collect();
+        assert_eq!(finished, [true, true, false, false]);
+        let no_answer = seated[1].score.as_ref().unwrap();
+        assert_eq!((no_answer.stance, no_answer.confidence), (None, None));
+        assert_eq!(seated[1].output, None);
+        assert_eq!(seated[1].model.as_ref(), Some(&team[1]));
+        assert_eq!(seated[0].score.as_ref().unwrap().stance, Some(Bullish));
     }
 }

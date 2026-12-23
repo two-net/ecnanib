@@ -26,8 +26,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
-use sea_orm::{ColumnTrait, DbErr, QueryFilter, prelude::Decimal};
+use sea_orm::{ActiveEnum, ColumnTrait, DbErr, QueryFilter, prelude::Decimal};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -35,7 +37,7 @@ use super::{
     agents::owned,
     minute,
     orders::OrderRow,
-    page,
+    page, second,
     session::{Account, CurrentUser},
 };
 use crate::{
@@ -49,7 +51,7 @@ use crate::{
         experience_score::{self, Outcome, WouldHave},
         provider_model,
     },
-    decisions::{self, Call, Consultation, PAGE},
+    decisions::{self, Call, Consultation, PAGE, Seated},
     prompts::output,
     provider::Role,
 };
@@ -91,6 +93,8 @@ impl<S: Send + Sync> FromRequestParts<S> for Addressed {
 /// A decision as a list tells it: what the agent did, and why.
 pub(super) struct Line {
     pub id: i64,
+    /// The mode that the agent was in when the cycle ran (UI-004).
+    pub mode: Mode,
     /// The candle close that it decided at, in UTC.
     pub close: String,
     /// As a style names the status, and as a person reads it.
@@ -125,6 +129,7 @@ impl Line {
         };
         Self {
             id: decision.id,
+            mode: decision.mode,
             close: minute(decision.candle_close_at),
             status,
             action,
@@ -133,6 +138,95 @@ impl Line {
                 Status::Running => String::new(),
                 _ => dollars(decision.ai_cost),
             },
+        }
+    }
+}
+
+/// The team at work on one cycle, as the page of an agent shows it
+/// (UI-005): each role with how far it is, and with what it came to once it
+/// has finished. Every state is told in words, whatever else shows it
+/// (ANI-005).
+pub(super) struct AtWork {
+    /// The cycle, as a list tells it.
+    pub(super) line: Line,
+    /// Whether the cycle is still under way.
+    pub(super) running: bool,
+    /// The four roles, in the order they are asked.
+    pub(super) seats: Vec<Seat>,
+}
+
+/// A role of the team at work.
+pub(super) struct Seat {
+    pub(super) role: Role,
+    /// The model that holds the role, and its provider.
+    pub(super) model: Option<(String, Service)>,
+    /// As a style names the state, and as a person reads it.
+    pub(super) state: (&'static str, &'static str),
+    /// What the role came to: its stance, and what else it answered.
+    pub(super) said: Vec<(&'static str, String)>,
+}
+
+impl AtWork {
+    /// `decision` with its roles as [`decisions::consulted`] read them.
+    /// `holders` are the models that hold the roles of the agent now: a
+    /// role that is still to be asked is asked with that one.
+    pub(super) fn of(
+        decision: &decision::Model,
+        seated: &[Seated],
+        holders: &HashMap<Role, (String, Service)>,
+    ) -> Self {
+        let running = decision.status == Status::Running;
+        let finished = |role: Role| {
+            let mut seats = seated.iter();
+            seats.any(|seat| seat.role == role && seat.score.is_some())
+        };
+        let seat = |seated: &Seated| {
+            let stance = seated.score.as_ref().and_then(|score| score.stance);
+            let state = match &seated.score {
+                Some(_) if stance.is_some() => ("completed", "Answered"),
+                Some(_) => ("failed", "No valid answer"),
+                None if !running => ("skipped", "Not asked"),
+                None => {
+                    // DEC-006: the two analysts together, then the
+                    // Strategist, then the Risk Reviewer.
+                    let asked = match seated.role {
+                        Role::MarketAnalyst | Role::SentimentNewsAnalyst => true,
+                        Role::Strategist => {
+                            finished(Role::MarketAnalyst) && finished(Role::SentimentNewsAnalyst)
+                        }
+                        Role::RiskReviewer => finished(Role::Strategist),
+                    };
+                    match asked {
+                        true => ("running", "Working"),
+                        false => ("waiting", "Waiting"),
+                    }
+                }
+            };
+            let mut said = Vec::new();
+            if let Some(stance) = stance {
+                said.push(("Stance", capitalized(&ActiveEnum::to_value(&stance))));
+            }
+            let confidence = seated.score.as_ref().and_then(|score| score.confidence);
+            if let Some(confidence) = confidence {
+                said.push(("Confidence", written(confidence)));
+            }
+            said.extend(seated.output.as_ref().map(self::said).unwrap_or_default());
+            let model = seated.model.as_ref();
+            Seat {
+                role: seated.role,
+                // The model that was asked. For a role that is still to be
+                // asked, the one that holds it.
+                model: model
+                    .map(|model| (model.display_name.clone(), model.provider.into()))
+                    .or_else(|| holders.get(&seated.role).cloned()),
+                state,
+                said,
+            }
+        };
+        Self {
+            line: Line::of(decision),
+            running,
+            seats: seated.iter().map(seat).collect(),
         }
     }
 }
@@ -146,11 +240,6 @@ fn dollars(cost: Option<Decimal>) -> String {
     }
 }
 
-/// A time to the second, in UTC.
-fn second(at: DateTime<Utc>) -> String {
-    at.format("%H:%M:%S UTC").to_string()
-}
-
 /// A time that a snapshot holds, to the second, in UTC. A dash where it
 /// holds none.
 fn moment(text: Option<String>) -> String {
@@ -158,10 +247,7 @@ fn moment(text: Option<String>) -> String {
         return "—".to_owned();
     };
     match DateTime::parse_from_rfc3339(&text) {
-        Ok(at) => at
-            .with_timezone(&Utc)
-            .format("%Y-%m-%d %H:%M:%S UTC")
-            .to_string(),
+        Ok(at) => second(at.with_timezone(&Utc)),
         Err(_) => text,
     }
 }
@@ -178,6 +264,8 @@ struct DecisionsPage<'a> {
     account: Option<Account<'a>>,
     agent_id: i64,
     agent_name: &'a str,
+    /// The mode that the agent is in now. A line tells that of its cycle.
+    mode: Mode,
     lines: Vec<Line>,
     /// Whether these are the latest decisions.
     latest: bool,
@@ -435,7 +523,7 @@ fn role_view(consulted: &Consultation) -> RoleView {
             );
             (address, version.version)
         }),
-        stance: stance.map(|stance| capitalized(&sea_orm::ActiveEnum::to_value(&stance))),
+        stance: stance.map(|stance| capitalized(&ActiveEnum::to_value(&stance))),
         confidence: confidence.map(written),
         scored: score.as_ref().and_then(Scored::of),
         rationale: answer.and_then(|answer| told(answer, output::name::RATIONALE)),
@@ -683,6 +771,7 @@ async fn decisions_page(
                 account: Some(current.account()),
                 agent_id: agent.id,
                 agent_name: &agent.name,
+                mode: agent.mode,
                 older: decided.last().filter(|_| more).map(|last| last.id),
                 lines: decided.iter().map(Line::of).collect(),
                 latest: before.is_none(),
@@ -798,7 +887,8 @@ mod tests {
     /// The part of a page under the heading with `id`: a section, or the
     /// article of a role.
     fn section<'a>(page: &'a str, id: &str) -> &'a str {
-        let labelled = format!(r#" aria-labelledby="{id}">"#);
+        // A section that is kept current names that after its heading.
+        let labelled = format!(r#" aria-labelledby="{id}""#);
         let at = page.find(&labelled).unwrap_or_else(|| panic!("{page}"));
         let from = page[..at].rfind('<').expect("the part opens");
         let tag = page[from + 1..at].split(' ').next().unwrap_or_default();
@@ -904,7 +994,8 @@ mod tests {
         assert_eq!(seconds(0), "0.0 s");
         assert_eq!(seconds(1_234), "1.2 s");
         assert_eq!(seconds(8_960), "9.0 s");
-        assert_eq!(second(close()), "12:00:00 UTC");
+        // UI-003: with its day, so that it can be told in another zone.
+        assert_eq!(second(close()), "2026-12-22 12:00:00 UTC");
         assert_eq!(
             moment(Some("2026-12-22T12:00:02Z".to_owned())),
             "2026-12-22 12:00:02 UTC"
@@ -1067,6 +1158,237 @@ mod tests {
         let _ = recorded.into_active_model();
     }
 
+    /// What `role` of the cycle 41 came to: the `stance` of the model 4,
+    /// or no valid answer.
+    fn score(role: Role, stance: Option<experience_score::Stance>) -> experience_score::Model {
+        experience_score::Model {
+            id: 1,
+            user_id: 7,
+            agent_id: 12,
+            decision_id: 41,
+            role,
+            provider: crate::provider::ProviderId::Claude,
+            provider_model_id: 4,
+            prompt_version_id: 5,
+            mode: Mode::Paper,
+            market_type: crate::exchange::MarketType::Spot,
+            timeframe: crate::scheduler::Timeframe::H1,
+            pair: "BTCUSDT".to_owned(),
+            stance,
+            confidence: stance.map(|_| "0.70".parse().unwrap()),
+            outcome: None,
+            rule_version: None,
+            scored_at: None,
+            reference_price: None,
+            horizon_price: None,
+            min_move: None,
+            rejected_would_have: None,
+        }
+    }
+
+    /// UI-005: the team at work. Each role tells in a word how far it is,
+    /// in the order that a cycle asks the roles in (DEC-006), and what it
+    /// came to once it has finished.
+    #[test]
+    fn the_team_at_work_tells_how_far_each_role_is() {
+        use experience_score::Stance::{Bearish, Bullish};
+
+        let asked = provider_model::Model {
+            id: 4,
+            provider: crate::provider::ProviderId::Claude,
+            model_id: "claude-asked".to_owned(),
+            display_name: "Claude <Asked>".to_owned(),
+            status: provider_model::Status::Active,
+            structured_output: None,
+            live_search: None,
+            context_tokens: None,
+            first_seen_at: close(),
+            last_seen_at: close(),
+        };
+        // The models that hold the roles now. The Risk Reviewer has none.
+        let holders: HashMap<Role, (String, Service)> = [
+            (Role::MarketAnalyst, ("Gemini Holder", Service::Gemini)),
+            (Role::SentimentNewsAnalyst, ("Grok Holder", Service::Grok)),
+            (Role::Strategist, ("GPT Holder", Service::Gpt)),
+        ]
+        .into_iter()
+        .map(|(role, (name, service))| (role, (name.to_owned(), service)))
+        .collect();
+        // What a role came to, or nothing yet.
+        let seat = |role: Role, came_to: Option<(Option<experience_score::Stance>, Value)>| {
+            let (score, output) = match came_to {
+                Some((stance, output)) => (Some(score(role, stance)), Some(output)),
+                None => (None, None),
+            };
+            Seated {
+                role,
+                model: score.as_ref().map(|_| asked.clone()),
+                score,
+                // No valid answer keeps no answer.
+                output: output.filter(|output| !output.is_null()),
+            }
+        };
+        let states = |work: &AtWork| -> Vec<&'static str> {
+            work.seats.iter().map(|seat| seat.state.1).collect()
+        };
+        let running = decision::Model {
+            finished_at: None,
+            ..decided(Status::Running, None, None)
+        };
+        let [market, news, strategist, reviewer] = Role::ALL;
+
+        // The cycle has begun: the two analysts are asked together.
+        let nothing: Vec<Seated> = Role::ALL.into_iter().map(|role| seat(role, None)).collect();
+        let work = AtWork::of(&running, &nothing, &holders);
+        assert!(work.running);
+        assert_eq!(work.line.id, 41);
+        assert_eq!(work.line.mode, Mode::Paper);
+        assert_eq!(states(&work), ["Working", "Working", "Waiting", "Waiting"]);
+        let classes: Vec<&str> = work.seats.iter().map(|seat| seat.state.0).collect();
+        assert_eq!(classes, ["running", "running", "waiting", "waiting"]);
+        // A role that is still to be asked is asked with the model that
+        // holds it.
+        let models: Vec<Option<&str>> = work
+            .seats
+            .iter()
+            .map(|seat| seat.model.as_ref().map(|model| model.0.as_str()))
+            .collect();
+        assert_eq!(
+            models,
+            [
+                Some("Gemini Holder"),
+                Some("Grok Holder"),
+                Some("GPT Holder"),
+                None
+            ]
+        );
+        assert!(work.seats.iter().all(|seat| seat.said.is_empty()));
+
+        // One analyst has answered: the Strategist waits for the other.
+        let one = [
+            seat(
+                market,
+                Some((Some(Bullish), json!({ "stance": "bullish" }))),
+            ),
+            seat(news, None),
+            seat(strategist, None),
+            seat(reviewer, None),
+        ];
+        let work = AtWork::of(&running, &one, &holders);
+        assert_eq!(states(&work), ["Answered", "Working", "Waiting", "Waiting"]);
+        assert_eq!(work.seats[0].state.0, "completed");
+        // The model that was asked, whatever holds the role now.
+        let by = work.seats[0].model.as_ref().unwrap();
+        assert_eq!((by.0.as_str(), by.1), ("Claude <Asked>", Service::Claude));
+        assert_eq!(
+            work.seats[0].said,
+            [
+                ("Stance", "Bullish".to_owned()),
+                ("Confidence", "0.7".to_owned())
+            ]
+        );
+
+        // Both have finished, one of them with no valid answer: the
+        // Strategist is asked, and the Risk Reviewer waits for it.
+        let both = [
+            seat(
+                market,
+                Some((Some(Bullish), json!({ "stance": "bullish" }))),
+            ),
+            seat(news, Some((None, Value::Null))),
+            seat(strategist, None),
+            seat(reviewer, None),
+        ];
+        let work = AtWork::of(&running, &both, &holders);
+        assert_eq!(
+            states(&work),
+            ["Answered", "No valid answer", "Working", "Waiting"]
+        );
+        assert_eq!(work.seats[1].state.0, "failed");
+        assert!(work.seats[1].said.is_empty());
+
+        // The Strategist has proposed: the Risk Reviewer is asked.
+        let proposal = json!({
+            "stance": "bullish", "action": "open_long", "entry_type": "market",
+            "stop_loss": "49500", "take_profit": "51200",
+        });
+        let proposed = [
+            seat(
+                market,
+                Some((Some(Bullish), json!({ "stance": "bullish" }))),
+            ),
+            seat(news, Some((Some(Bearish), json!({ "stance": "bearish" })))),
+            seat(strategist, Some((Some(Bullish), proposal.clone()))),
+            seat(reviewer, None),
+        ];
+        let work = AtWork::of(&running, &proposed, &holders);
+        assert_eq!(
+            states(&work),
+            ["Answered", "Answered", "Answered", "Working"]
+        );
+        assert_eq!(
+            work.seats[2].said,
+            [
+                ("Stance", "Bullish".to_owned()),
+                ("Confidence", "0.7".to_owned()),
+                ("Proposal", "Open a long position".to_owned()),
+                ("Entry", "Market".to_owned()),
+                ("Stop-loss", "49500".to_owned()),
+                ("Take-profit", "51200".to_owned()),
+            ]
+        );
+
+        // The cycle has ended with every role.
+        let verdict = json!({ "stance": "bullish", "verdict": "approve" });
+        let whole = [
+            seat(
+                market,
+                Some((Some(Bullish), json!({ "stance": "bullish" }))),
+            ),
+            seat(news, Some((Some(Bearish), json!({ "stance": "bearish" })))),
+            seat(strategist, Some((Some(Bullish), proposal))),
+            seat(reviewer, Some((Some(Bullish), verdict))),
+        ];
+        let ended = decided(
+            Status::Completed,
+            Some(Action::OpenLong),
+            Some(json!({ "action": "open_long" })),
+        );
+        let work = AtWork::of(&ended, &whole, &holders);
+        assert!(!work.running);
+        assert_eq!(work.line.status, ("completed", "Decided"));
+        assert_eq!(states(&work), ["Answered"; 4]);
+        assert!(
+            work.seats[3]
+                .said
+                .contains(&("Verdict", "Approve".to_owned()))
+        );
+
+        // A cycle that broke off: who was not asked is told so, and is
+        // not said to wait.
+        let failed = decided(
+            Status::Failed,
+            Some(Action::Hold),
+            Some(json!({ "reason": "call_failed", "role": "strategist", "failure": "timed_out" })),
+        );
+        let broke_off = [
+            seat(
+                market,
+                Some((Some(Bullish), json!({ "stance": "bullish" }))),
+            ),
+            seat(news, Some((Some(Bearish), json!({ "stance": "bearish" })))),
+            seat(strategist, Some((None, Value::Null))),
+            seat(reviewer, None),
+        ];
+        let work = AtWork::of(&failed, &broke_off, &holders);
+        assert!(!work.running);
+        assert_eq!(
+            states(&work),
+            ["Answered", "Answered", "No valid answer", "Not asked"]
+        );
+        assert_eq!(work.seats[3].state.0, "skipped");
+    }
+
     // The tests below need the database of `config.toml`:
     // `cargo test -- --ignored`
 
@@ -1214,7 +1536,7 @@ mod tests {
         let why = "<strong>Open long.</strong> The Strategist proposed to open a long position, \
                    the Risk Reviewer approved it and the Risk Guard passed it.";
         assert_eq!(count(&page, why), 2, "{page}");
-        assert!(page.contains("<dd>12:00:02 UTC</dd>"), "{page}");
+        assert!(page.contains("<dd>2026-12-22 12:00:02 UTC</dd>"), "{page}");
         assert!(
             page.contains("<dt>AI cost, estimated</dt>\n        <dd>$0.016</dd>"),
             "{page}"

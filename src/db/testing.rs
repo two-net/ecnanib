@@ -114,6 +114,7 @@ pub async fn account(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> 
         role: Set(user::Role::User),
         theme: Set(user::Theme::System),
         motion: Set(user::Motion::System),
+        times: Set(user::Times::Local),
         terms_accepted_at: Set(Some(at)),
         risk_acknowledged_at: Set(None),
         recovery_code_hash: Set(Some(vec![0, 159, 146, 150, 255])),
@@ -466,6 +467,7 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
     let notification = notification::ActiveModel {
         user_id: Set(user.id),
         agent_id: Set(Some(agent.id)),
+        mode: Set(Some(agent.mode)),
         event: Set(notification::Event::PositionOpened),
         message: Set("Scalper opened a long position on BTCUSDT.".to_owned()),
         read_at: Set(None),

@@ -1062,7 +1062,7 @@ mod tests {
         }
         // Nor a notice of it.
         let (_, _, page) = get(&state, "/models?done=priced", token).await;
-        assert!(!page.contains("role=\"status\""), "{page}");
+        assert!(!page.contains("class=\"notice\""), "{page}");
 
         // ADM-001: neither is theirs to do.
         let asked = fakes.providers[&Claude].asked_with().len();

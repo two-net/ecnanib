@@ -80,14 +80,18 @@ pub struct CurrentUser {
     unread: u64,
 }
 
-/// What the header of every page shows of the signed-in user: who they are,
+/// What every page shows of the signed-in user: in its header who they are,
 /// how many of their notifications are unread (NTF-001), and for an
-/// Administrator the way to the Administration screen (ADM-001).
+/// Administrator the way to the Administration screen (ADM-001). And whether
+/// its times stay in UTC (UI-003).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Account<'a> {
     pub email: &'a str,
     pub unread: u64,
     pub administrator: bool,
+    /// The user asks for times in UTC. Otherwise `static/app.js` rewrites
+    /// them in the time zone of the browser.
+    pub utc: bool,
 }
 
 impl<'a> Account<'a> {
@@ -97,6 +101,7 @@ impl<'a> Account<'a> {
             email: &user.email,
             unread,
             administrator: user.role == user::Role::Administrator,
+            utc: user.times == user::Times::Utc,
         }
     }
 }
@@ -278,6 +283,7 @@ mod tests {
             email: "user-7@example.com",
             unread: 3,
             administrator: false,
+            utc: false,
         };
         assert_eq!(current.account(), shown);
         let sql = |query: sea_orm::sea_query::SelectStatement| {

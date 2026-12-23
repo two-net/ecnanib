@@ -8,8 +8,11 @@
 //!   as read: that one, or all of them. Reading the page changes nothing.
 //!
 //! The header of every page tells how many are unread, with the link that
-//! leads here: [`Account`]. A notification is shown from the next page that
-//! the user loads.
+//! leads here: [`Account`]. The list and that number are kept current while
+//! a page is open (UI-002): `static/app.js`.
+//!
+//! A notification about an agent tells the mode that the agent was in
+//! (UI-004).
 //!
 //! Another user's notification does not exist here (ACC-004).
 //!
@@ -33,7 +36,10 @@ use super::{
 };
 use crate::{
     AppState,
-    db::entity::notification::{self, Event},
+    db::entity::{
+        agent::Mode,
+        notification::{self, Event},
+    },
     notifications::{self, PAGE},
 };
 
@@ -149,6 +155,10 @@ struct Line {
     at: String,
     /// What it is about.
     kind: &'static str,
+    /// The mode that its agent was in, or that its position was of
+    /// (UI-004). None where it is about no agent, and for one that was
+    /// written before the mode was recorded.
+    mode: Option<Mode>,
     message: String,
     unread: bool,
     /// Where the user acts on it: the address, and what the link says.
@@ -161,6 +171,7 @@ impl Line {
             id: notification.id,
             at: minute(notification.created_at),
             kind: kind(notification.event),
+            mode: notification.mode,
             message: notification.message.clone(),
             unread: notification.read_at.is_none(),
             link: link(notification),
@@ -360,6 +371,7 @@ mod tests {
             email: "ada@example.com",
             unread,
             administrator: false,
+            utc: false,
         }
     }
 
@@ -384,6 +396,7 @@ mod tests {
             id,
             user_id: 1,
             agent_id: agent,
+            mode: agent.map(|_| Mode::Paper),
             event,
             message: format!("Notification {id}."),
             read_at: read.then_some(at),
@@ -536,6 +549,63 @@ mod tests {
         );
     }
 
+    /// UI-004: a notification about an agent tells the mode that the agent
+    /// was in. One that is about no agent tells none, and neither does one
+    /// that was written before the mode was recorded.
+    #[test]
+    fn a_notification_about_an_agent_tells_paper_from_live() {
+        const PAPER: &str = r#"<span class="kind">Position opened</span> <span class="mode paper">Paper</span> <span class="state unread">"#;
+        const LIVE: &str = r#"<span class="kind">Position closed</span> <span class="mode live">Live</span></div>"#;
+
+        let with_real_funds = notification::Model {
+            mode: Some(Mode::Live),
+            ..told(3, Event::PositionClosed, Some(7), true)
+        };
+        let before_it_was_recorded = notification::Model {
+            mode: None,
+            ..told(2, Event::AgentPaused, Some(7), true)
+        };
+        let found = [
+            told(4, Event::PositionOpened, Some(7), false),
+            with_real_funds,
+            before_it_was_recorded,
+            told(1, Event::CredentialInvalid, None, true),
+        ];
+        let lines: Vec<Option<Mode>> = found.iter().map(|told| Line::of(told).mode).collect();
+        assert_eq!(lines, [Some(Mode::Paper), Some(Mode::Live), None, None]);
+
+        let page = list_view(ada(1), all(), &found, false).render().unwrap();
+        assert_eq!(count(&page, PAPER), 1, "{page}");
+        assert_eq!(count(&page, LIVE), 1, "{page}");
+        assert_eq!(count(&page, r#"<span class="mode "#), 2, "{page}");
+        assert!(
+            page.contains(r#"<span class="kind">Agent paused</span></div>"#),
+            "{page}"
+        );
+    }
+
+    /// UI-002: the list is kept current while the page is open, with what
+    /// marks it as read: a form marks through the newest that is shown.
+    #[test]
+    fn the_list_is_a_part_that_is_kept_current() {
+        let found = [told(3, Event::AgentError, Some(7), false)];
+        let page = list_view(ada(1), all(), &found, false).render().unwrap();
+        assert_eq!(count(&page, r#"<div data-live="notifications">"#), 1);
+        let list = &page[page.find(r#"<div data-live="notifications">"#).unwrap()..];
+        let list = &list[..list.find("</main>").unwrap()];
+        for part in [
+            r#"<input type="hidden" name="through" value="3">"#,
+            r#"<ul class="notifications">"#,
+            "1 notification is unread.",
+        ] {
+            assert_eq!(count(list, part), 1, "{part}: {list}");
+        }
+        // The tabs stay as they are: they say which list is open.
+        assert!(!list.contains(r#"<nav class="tabs""#), "{list}");
+        // The number in the header is another part, on every page.
+        assert_eq!(count(&page, r#"<span data-live="unread">"#), 1, "{page}");
+    }
+
     /// NTF-002: the unread ones alone, and the pages of a long list. A form
     /// leads back to the list that it was sent from.
     #[test]
@@ -628,13 +698,15 @@ mod tests {
         let page = list_view(ada(3), all(), &[], false).render().unwrap();
         assert!(
             page.contains(
-                r#"<a href="/notifications">Notifications<span class="count"> 3<span class="unseen"> unread</span></span></a>"#
+                r#"<a href="/notifications">Notifications<span data-live="unread"><span class="count"> 3<span class="unseen"> unread</span></span></span></a>"#
             ),
             "{page}"
         );
         let page = list_view(ada(0), all(), &[], false).render().unwrap();
         assert!(
-            page.contains(r#"<a href="/notifications">Notifications</a>"#),
+            page.contains(
+                r#"<a href="/notifications">Notifications<span data-live="unread"></span></a>"#
+            ),
             "{page}"
         );
         assert!(!page.contains(r#"class="count""#), "{page}");

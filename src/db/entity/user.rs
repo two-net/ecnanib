@@ -1,4 +1,4 @@
-//! User: identity, role, theme and motion settings, acknowledgements.
+//! User: identity, role, theme, motion and time settings, acknowledgements.
 
 use sea_orm::entity::prelude::*;
 
@@ -16,6 +16,9 @@ pub struct Model {
     pub role: Role,
     pub theme: Theme,
     pub motion: Motion,
+    /// Whether times are shown in the user's local time zone or in UTC
+    /// (UI-003).
+    pub times: Times,
     /// When the user accepted the terms of service (LEG-004).
     pub terms_accepted_at: Option<DateTimeUtc>,
     /// When the user acknowledged the risk disclosure (LEG-002).
@@ -67,4 +70,12 @@ pub enum Theme {
 pub enum Motion {
     System,
     Off,
+}
+
+/// UI-003. `Local` is the time zone of the user's browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
+#[sea_orm(rs_type = "String", db_type = "Text", rename_all = "snake_case")]
+pub enum Times {
+    Local,
+    Utc,
 }

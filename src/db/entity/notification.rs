@@ -11,6 +11,10 @@ pub struct Model {
     pub user_id: i64,
     /// The agent the event concerns, if any.
     pub agent_id: Option<i64>,
+    /// The mode that the agent was in when the event happened (UI-004). Null
+    /// for an event that concerns no agent, and for a notification that was
+    /// written before the mode was recorded.
+    pub mode: Option<super::agent::Mode>,
     pub event: Event,
     #[sea_orm(column_type = "Text")]
     pub message: String,

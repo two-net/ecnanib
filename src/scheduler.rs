@@ -45,6 +45,14 @@ impl Timeframe {
             Self::D1 => 24 * 60 * 60,
         }
     }
+
+    /// The first close of a candle of this length strictly after `now`: when
+    /// an agent of the timeframe decides next.
+    pub fn next_close(self, now: DateTime<Utc>) -> DateTime<Utc> {
+        let step = self.seconds();
+        let next = (now.timestamp().div_euclid(step) + 1) * step;
+        DateTime::from_timestamp(next, 0).expect("a candle from now is a valid time")
+    }
 }
 
 impl fmt::Display for Timeframe {
