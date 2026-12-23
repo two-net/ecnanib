@@ -229,6 +229,7 @@ pub fn account(email: &str) -> Account<'_> {
         email,
         unread: 0,
         administrator: false,
+        theme: None,
         utc: false,
     }
 }

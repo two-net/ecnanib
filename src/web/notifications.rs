@@ -371,6 +371,7 @@ mod tests {
             email: "ada@example.com",
             unread,
             administrator: false,
+            theme: None,
             utc: false,
         }
     }

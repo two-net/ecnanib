@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="en"{% if let Some(account) = account %}{% if account.utc %} data-times="utc"{% endif %}{% endif %}>
+<html lang="en"{% if let Some(account) = account %}{% if let Some(theme) = account.theme %} data-theme="{{ theme }}"{% endif %}{% if account.utc %} data-times="utc"{% endif %}{% endif %}>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light dark">
+  <meta name="color-scheme" content="{% if let Some(account) = account %}{% if let Some(theme) = account.theme %}{{ theme }}{% else %}light dark{% endif %}{% else %}light dark{% endif %}">
   <title>{% block title %}Ecnanib{% endblock %}</title>
   <link rel="stylesheet" href="/static/app.css">
   <script src="/static/app.js" defer></script>

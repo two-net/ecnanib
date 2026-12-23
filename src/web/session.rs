@@ -82,13 +82,18 @@ pub struct CurrentUser {
 
 /// What every page shows of the signed-in user: in its header who they are,
 /// how many of their notifications are unread (NTF-001), and for an
-/// Administrator the way to the Administration screen (ADM-001). And whether
-/// its times stay in UTC (UI-003).
+/// Administrator the way to the Administration screen (ADM-001). And what
+/// the page itself takes from their settings: its theme (THM-003), and
+/// whether its times stay in UTC (UI-003).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Account<'a> {
     pub email: &'a str,
     pub unread: u64,
     pub administrator: bool,
+    /// The theme that the user chose, as a page names it: `dark` or
+    /// `light`. The page is written in it, so that it is drawn in it from
+    /// the start. `None` is System: the page follows the device (THM-002).
+    pub theme: Option<&'static str>,
     /// The user asks for times in UTC. Otherwise `static/app.js` rewrites
     /// them in the time zone of the browser.
     pub utc: bool,
@@ -101,6 +106,11 @@ impl<'a> Account<'a> {
             email: &user.email,
             unread,
             administrator: user.role == user::Role::Administrator,
+            theme: match user.theme {
+                user::Theme::System => None,
+                user::Theme::Dark => Some("dark"),
+                user::Theme::Light => Some("light"),
+            },
             utc: user.times == user::Times::Utc,
         }
     }
@@ -283,6 +293,7 @@ mod tests {
             email: "user-7@example.com",
             unread: 3,
             administrator: false,
+            theme: None,
             utc: false,
         };
         assert_eq!(current.account(), shown);
@@ -299,6 +310,23 @@ mod tests {
             orders.ends_with(r#"FROM "orders" WHERE "orders"."user_id" = 7"#),
             "{orders}"
         );
+    }
+
+    /// THM-001, THM-003: a page is told the theme that its user chose. Of
+    /// System it is told nothing: it follows the device (THM-002).
+    #[test]
+    fn a_page_is_told_the_theme_that_its_user_chose() {
+        for (chosen, told) in [
+            (user::Theme::System, None),
+            (user::Theme::Dark, Some("dark")),
+            (user::Theme::Light, Some("light")),
+        ] {
+            let user = user::Model {
+                theme: chosen,
+                ..testutil::user(7)
+            };
+            assert_eq!(Account::of(&user, 0).theme, told, "{chosen:?}");
+        }
     }
 
     // The tests below need the database of `config.toml`:

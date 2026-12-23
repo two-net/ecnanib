@@ -26,6 +26,13 @@
         <h2 id="display">Display</h2>
         <form method="post" action="/settings/display">
           <fieldset class="choice">
+            <legend>Theme</legend>
+            <label class="check"><input type="radio" name="theme" value="system"{% if theme == crate::db::entity::user::Theme::System %} checked{% endif %}> <span>System: as my device is set.</span></label>
+            <label class="check"><input type="radio" name="theme" value="dark"{% if theme == crate::db::entity::user::Theme::Dark %} checked{% endif %}> <span>Dark.</span></label>
+            <label class="check"><input type="radio" name="theme" value="light"{% if theme == crate::db::entity::user::Theme::Light %} checked{% endif %}> <span>Light.</span></label>
+          </fieldset>
+          <p class="hint">System changes when your device does, also while a page is open. The theme is kept with your account, wherever you sign in. The pages before sign-in are as the device is set.</p>
+          <fieldset class="choice">
             <legend>Times</legend>
             <label class="check"><input type="radio" name="times" value="local"{% if !utc %} checked{% endif %}> <span>In my local time zone, as my browser tells it.</span></label>
             <label class="check"><input type="radio" name="times" value="utc"{% if utc %} checked{% endif %}> <span>In UTC.</span></label>

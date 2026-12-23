@@ -418,15 +418,19 @@ pub async fn claim_administrator(
     Ok(())
 }
 
-/// Has `user` shown times in their local time zone or in UTC (UI-003).
-/// Every page of the account tells them so from then on.
-pub async fn show_times(
+/// Has the pages of `user` drawn in `theme` (THM-001), and their times shown
+/// in the user's local time zone or in UTC (UI-003). The account keeps
+/// both: every page of it is so from then on, in whichever browser the user
+/// signs in (THM-003).
+pub async fn set_display(
     state: &AppState,
     user: &user::Model,
+    theme: user::Theme,
     times: user::Times,
     now: DateTime<Utc>,
 ) -> Result<(), Error> {
     let mut account: user::ActiveModel = user.clone().into();
+    account.theme = Set(theme);
     account.times = Set(times);
     account.updated_at = Set(now);
     account.update(&state.db).await?;

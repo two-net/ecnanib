@@ -15,6 +15,12 @@
 //!   the shapes of [`minute`], [`second`] and [`crate::agents::midnight`].
 //!   The script rewrites them in the time zone of the browser, unless the
 //!   account asks for UTC. A new shape needs the script to know it.
+//!
+//! The theme needs no script (THM-001 to THM-004). A page is written in the
+//! theme that its user chose, in `templates/base.html`, so the browser draws
+//! it in that theme from the start. Every color of `static/app.css` is one
+//! of the system or a pair in `light-dark()`, so the color scheme of the page
+//! is all that a theme sets, and System follows the device by itself.
 
 use std::time::Instant;
 
@@ -713,8 +719,208 @@ mod tests {
                 ),
                 "{path}: {page}"
             );
-            // A visitor has no setting: times are told in their time zone.
+            // A visitor has no setting: times are told in their time zone,
+            // and the page follows the device (THM-002).
             assert!(page.contains(r#"<html lang="en">"#), "{path}: {page}");
+            assert!(
+                page.contains(r#"<meta name="color-scheme" content="light dark">"#),
+                "{path}: {page}"
+            );
+        }
+    }
+
+    /// THM-003: a page is written in the theme that its user chose, so the
+    /// browser draws it in that theme from the start and never in the other:
+    /// no script sets it. The `color-scheme` of the page tells the browser
+    /// before the styles are there. THM-002: of System a page says nothing,
+    /// and follows the device.
+    #[test]
+    fn a_page_is_written_in_the_theme_of_its_user() {
+        let settings = testutil::settings();
+        let written = |theme: Option<&'static str>, utc: bool| {
+            let account = Account {
+                theme,
+                utc,
+                ..testutil::account("ada@example.com")
+            };
+            let page = Home {
+                account: Some(account),
+                limits: &settings.limits,
+            };
+            page.render().unwrap()
+        };
+
+        for (theme, html, scheme) in [
+            (None, r#"<html lang="en">"#, "light dark"),
+            (
+                Some("dark"),
+                r#"<html lang="en" data-theme="dark">"#,
+                "dark",
+            ),
+            (
+                Some("light"),
+                r#"<html lang="en" data-theme="light">"#,
+                "light",
+            ),
+        ] {
+            let page = written(theme, false);
+            assert!(page.contains(html), "{theme:?}: {page}");
+            let meta = format!(r#"<meta name="color-scheme" content="{scheme}">"#);
+            assert!(page.contains(&meta), "{theme:?}: {page}");
+            assert_eq!(page.matches(r#"name="color-scheme""#).count(), 1, "{page}");
+            // Before the styles, which are read in the scheme.
+            let told = page.find(&meta).unwrap();
+            assert!(
+                told < page.find("<link rel=\"stylesheet\"").unwrap(),
+                "{page}"
+            );
+        }
+        // Beside how the times of the account are shown (UI-003).
+        let page = written(Some("dark"), true);
+        assert!(
+            page.contains(r#"<html lang="en" data-theme="dark" data-times="utc">"#),
+            "{page}"
+        );
+    }
+
+    /// The Light and the Dark color of the pair that `styles` names `name`.
+    fn pair(styles: &str, name: &str) -> (u32, u32) {
+        let declared = format!("\n  --{name}: light-dark(#");
+        let (_, rest) = styles
+            .split_once(&declared)
+            .unwrap_or_else(|| panic!("--{name} is no pair of colors"));
+        let (light, rest) = rest.split_once(", #").unwrap();
+        let (dark, _) = rest.split_once(");").unwrap();
+        let color = |hex: &str| {
+            assert_eq!(hex.len(), 6, "--{name}: {hex}");
+            u32::from_str_radix(hex, 16).unwrap()
+        };
+        (color(light), color(dark))
+    }
+
+    /// How light a color is, as WCAG 2.1 measures it.
+    fn luminance(color: u32) -> f64 {
+        let channel = |shift: u32| {
+            let value = f64::from((color >> shift) & 0xff) / 255.0;
+            if value <= 0.03928 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    }
+
+    /// The contrast of two colors, as WCAG 2.1 measures it: from 1 to 21.
+    fn contrast(one: u32, other: u32) -> f64 {
+        let (one, other) = (luminance(one), luminance(other));
+        (one.max(other) + 0.05) / (one.min(other) + 0.05)
+    }
+
+    /// THM-004: every screen is usable in Dark and in Light, because the
+    /// styles hold no color of one theme alone. A color is one of the
+    /// system, which the browser has in both, or a pair in `light-dark()`.
+    /// So the color scheme of the page is all that a theme sets. Whoever
+    /// adds a color, for a chart or an animation as well, adds it as a pair.
+    #[test]
+    fn every_color_of_the_styles_is_one_of_both_themes() {
+        let styles = include_str!("../static/app.css");
+        // What a theme sets: System follows the device (THM-002), and the
+        // theme that a page is written in overrides it (THM-001).
+        for rule in [
+            ":root {\n  color-scheme: light dark;\n",
+            ":root[data-theme=\"dark\"] {\n  color-scheme: dark;\n}",
+            ":root[data-theme=\"light\"] {\n  color-scheme: light;\n}",
+        ] {
+            assert!(styles.contains(rule), "{rule}");
+        }
+        assert_eq!(styles.matches("color-scheme:").count(), 3, "{styles}");
+
+        // A color that is written out, by its digits, by a function or by
+        // its name.
+        let written_out = [
+            r"#[0-9a-fA-F]{3,8}\b",
+            r"\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(",
+            r"\b(?:white|black|gr[ae]y|silver|red|green|blue|yellow|orange|purple)\b",
+        ];
+        let written_out = regex::Regex::new(&written_out.join("|")).unwrap();
+        let mut pairs = 0;
+        for line in styles.lines() {
+            // What a property is set to. A selector may hold a `#` too.
+            let Some((_, value)) = line.split_once(": ") else {
+                continue;
+            };
+            if !line.starts_with(' ') || !value.ends_with(';') {
+                continue;
+            }
+            if written_out.is_match(value) {
+                assert!(value.starts_with("light-dark("), "{line}");
+                pairs += 1;
+            }
+        }
+        assert_eq!(pairs, 4, "the pairs that `pair` reads");
+
+        // Nothing else colors a page: no template brings a style of its
+        // own, and the script sets none.
+        let templates = concat!(env!("CARGO_MANIFEST_DIR"), "/templates");
+        let mut read = Vec::new();
+        for file in std::fs::read_dir(templates).unwrap() {
+            let path = file.unwrap().path();
+            let template = std::fs::read_to_string(&path).unwrap();
+            for part in ["style=", "<style", "color=\""] {
+                assert!(!template.contains(part), "{}: {part}", path.display());
+            }
+            read.push(path);
+        }
+        // The one that every page is written from is among them.
+        assert!(
+            read.iter().any(|path| path.ends_with("base.html")),
+            "{read:?}"
+        );
+        let script = include_str!("../static/app.js");
+        assert!(!script.contains(".style"), "{script}");
+    }
+
+    /// THM-004, USE-002: what is told by a color is read in both themes.
+    /// Each color of a pair stands out from the page of its theme by 4.5 to
+    /// 1 at least, which is what WCAG 2.1 AA asks of text, and so does what
+    /// is written on the color of a warning.
+    #[test]
+    fn the_colors_are_read_in_both_themes() {
+        const ENOUGH: f64 = 4.5;
+        // `Canvas`, which a page is drawn on: white in Light, and in Dark
+        // what Chrome, Firefox and Safari each take.
+        const LIGHT: u32 = 0xff_ff_ff;
+        const DARK: [u32; 3] = [0x12_12_12, 0x1c_1b_22, 0x1e_1e_1e];
+
+        // The measure itself, by what WCAG 2.1 says of black and white.
+        assert!((contrast(0x00_00_00, LIGHT) - 21.0).abs() < 1e-9);
+        assert!((contrast(LIGHT, LIGHT) - 1.0).abs() < 1e-9);
+        assert!(contrast(0x77_77_77, LIGHT) < ENOUGH);
+        assert!(contrast(0x76_76_76, LIGHT) >= ENOUGH);
+
+        let styles = include_str!("../static/app.css");
+        for name in ["ok", "danger", "caution"] {
+            let (light, dark) = pair(styles, name);
+            let on_light = contrast(light, LIGHT);
+            assert!(on_light >= ENOUGH, "--{name} in Light: {on_light:.2}");
+            for page in DARK {
+                let on_dark = contrast(dark, page);
+                assert!(
+                    on_dark >= ENOUGH,
+                    "--{name} in Dark, on #{page:06x}: {on_dark:.2}"
+                );
+            }
+        }
+        // Live, and a button that destroys: written on the color itself.
+        let (danger_light, danger_dark) = pair(styles, "danger");
+        let (on_light, on_dark) = pair(styles, "on-danger");
+        for (on, danger) in [(on_light, danger_light), (on_dark, danger_dark)] {
+            let written = contrast(on, danger);
+            assert!(
+                written >= ENOUGH,
+                "#{on:06x} on #{danger:06x}: {written:.2}"
+            );
         }
     }
 

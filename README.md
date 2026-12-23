@@ -1093,7 +1093,7 @@ The header of every page leads to the screens:
 | Models | `/models` | The catalog, with prices |
 | Provider experience | `/experience` | The Decisions, Trading and Comparison reports |
 | Notifications | `/notifications` | What the service told the user |
-| Settings | `/settings` | How times are shown, and the account. A theme and a motion setting are not offered yet. |
+| Settings | `/settings` | The theme, how times are shown, and the account. A motion setting is not offered yet. |
 | Administration | `/administration` | An Administrator's functions, and service health |
 
 - **Dashboard.** A trading result is what the closed trades of an agent came
@@ -1131,6 +1131,17 @@ The header of every page leads to the screens:
   model wrote and what a prompt holds are never rewritten. A day of an AI
   budget, of a loss limit and of a cost is a UTC day, however times are
   shown.
+- **Theme.** Under Display in Settings a user chooses Dark, Light or System.
+  A new account has System: its pages are as the device is set, and they
+  change when the device does, also while a page is open.
+  - The theme is kept with the account, not in the browser: the user finds
+    it wherever they sign in.
+  - The server writes the theme into every page of the account, so the
+    browser draws the page in it from the start. It is never drawn in the
+    other theme first.
+  - The pages before sign-in follow the device: nobody is known there whose
+    theme it would be.
+  - A page that is already open takes a new choice when it is loaded again.
 - **Paper and Live.** The mode is a badge of a word, a color and a shape:
   Paper in a dashed outline, Live filled in the color of a warning and in
   capitals. It stands wherever an agent, a position, a trade, a decision, a
@@ -1140,7 +1151,8 @@ The header of every page leads to the screens:
 - **Without the script.** `static/app.js` does the three things above that
   happen in the browser, and nothing else does: there is no library and no
   build step. A browser that does not run it shows every page whole, with
-  times in UTC, and shows a change when the page is loaded again.
+  times in UTC, and shows a change when the page is loaded again. The theme
+  needs no script.
 
 In code, a template marks a part to keep current with `data-live` and a name
 that is unique on its page. `data-live-src` names the address to ask again
@@ -1149,6 +1161,15 @@ The server writes a time in one of three shapes, those of `web::minute`,
 `web::second` and `agents::midnight`, and the script rewrites exactly these:
 a shape that it does not know stays in UTC. `decisions::consulted` reads the
 team at work, and `experience::trading::of_agents` the trading results.
+
+`templates/base.html` writes the theme of a page: `data-theme` on its `html`
+element, which is absent for System, and its `color-scheme`. Every color in
+`static/app.css` is a system color, such as `Canvas`, or a pair in
+`light-dark()`. So the color scheme is all that a theme sets, and what is
+drawn with these colors is right in both. Add a color as a pair, for a chart
+or an animation as well, and give no template or script a color of its own.
+Tests hold the styles to this, and check that each pair is read on the page
+of its theme with a contrast of 4.5 to 1 at least.
 
 ## Logging
 
@@ -1241,8 +1262,8 @@ service's own schema alone, but no instance may be running on the database.
 | `src/db/migration.rs`, `src/db/migration/` | The migrations that create and change the schema |
 | `src/db/retention.rs` | The job that removes records past their retention period |
 | `src/web.rs` | Web interface routes, the refusal of requests from other sites, the answer to a page that has not changed, and how a page writes a time |
-| `src/web/session.rs` | The session cookie, the signed-in user of a request, and what the header of every page shows of them |
-| `src/web/account.rs` | Sign-up, sign-in, password reset and the Settings page: how times are shown, and the account |
+| `src/web/session.rs` | The session cookie, the signed-in user of a request, and what every page shows of them: its header, and its theme |
+| `src/web/account.rs` | Sign-up, sign-in, password reset and the Settings page: the theme, how times are shown, and the account |
 | `src/web/credentials.rs` | The Credentials page |
 | `src/web/models.rs` | The Models page, with the Administrator's synchronization and prices |
 | `src/web/notifications.rs` | The Notifications page: the list, the mode of each agent's notification, and what marks a notification as read |
@@ -1272,7 +1293,7 @@ service's own schema alone, but no instance may be running on the database.
 | `src/exchange.rs`, `src/exchange/` | Exchange contract and the Binance adapter: market data, trading rules, orders, and Binance's request limits |
 | `src/provider.rs`, `src/provider/` | AI provider contract and the Claude, Gemini, GPT and Grok adapters |
 | `templates/` | Pages, compiled into the binary |
-| `static/app.css`, `static/app.js` | The styles, and the one script: local times, live updates and the current screen in the header. Compiled into the binary |
+| `static/app.css`, `static/app.js` | The styles, in Dark and in Light, and the one script: local times, live updates and the current screen in the header. Compiled into the binary |
 
 Agent logic uses the exchange and the providers only through the two contracts.
 A provider's protocol and quirks stay inside its adapter.

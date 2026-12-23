@@ -1,3 +1,10 @@
+/* The themes (THM-001 to THM-004). Every color of this file is a color of
+   the system, such as `Canvas`, or a pair in `light-dark()`: one for Light
+   and one for Dark. So the color scheme of the page is all that a theme
+   sets, and whatever is drawn with these colors is right in both. A color
+   that is added is added as a pair. */
+
+/* System, and a visitor: as the device is set, and it changes with it. */
 :root {
   color-scheme: light dark;
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -7,6 +14,16 @@
   --on-danger: light-dark(#ffffff, #410002);
   --ok: light-dark(#1b6e3c, #86d9a0);
   --caution: light-dark(#7a4f00, #f2c063);
+}
+
+/* The theme that the user chose. The server writes it into the page, so the
+   page is drawn in it from the start. */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
 }
 
 body {
