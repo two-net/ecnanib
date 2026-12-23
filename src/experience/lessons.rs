@@ -11,6 +11,12 @@
 //!   (TXP-001), with the key of the user for its provider (KEY-005). No call
 //!   is made while the catalog no longer lists the model, or while the user
 //!   holds no valid key for it: the trade waits.
+//! - **Within the budget.** A review is an AI call for the agent, and counts
+//!   against its AI budgets (COST-006). While one is used up no review is
+//!   asked for: the trade waits for the next UTC day or month, or for the
+//!   user to raise the budget, and has no lesson if that comes after
+//!   [`REVIEWED_WITHIN`]. After a review the agent is held to its budgets,
+//!   as after a call of a cycle.
 //! - **When.** [`sweep`] looks for closed trades without a lesson once a
 //!   minute. A review that fails is asked for again after [`RETRY_AFTER`],
 //!   [`ATTEMPTS`] times at most, and no longer once the trade has been
@@ -67,8 +73,9 @@ use tracing::Instrument;
 use super::trading;
 use crate::{
     AppState,
-    agents::settings::written,
+    agents::{self, settings::written},
     config::ExperienceSettings,
+    costs::budget::{self, Level},
     credentials::{self, Plain},
     db::entity::{
         Owned,
@@ -272,6 +279,11 @@ async fn review(
     let Some(agent) = agent::Entity::find_by_id(trade.agent_id).one(db).await? else {
         return Ok(Reviewed::Waits);
     };
+    // COST-006: no call past a budget.
+    if budget::Standing::read(db, &agent, now).await?.level() == Level::UsedUp {
+        tracing::debug!("an AI budget of the agent is used up: its trade is not reviewed yet");
+        return Ok(Reviewed::Waits);
+    }
     let model = provider_model::Entity::find_by_id(model_id).one(db).await?;
     let Some(model) = model.filter(|model| model.status.is_usable()) else {
         tracing::debug!("the model that proposed a trade is no longer listed");
@@ -341,6 +353,7 @@ async fn review(
                 _ => ai_call::Outcome::Failed,
             };
             decisions::finish_call(db, call, &made(outcome, took, &[])).await?;
+            hold_to_budgets(state, &agent, now).await;
             // LOG-005.
             tracing::warn!(%error, "a review call failed");
             if matches!(error, ProviderError::Auth) {
@@ -355,6 +368,7 @@ async fn review(
         Err(problem) => {
             let outcome = ai_call::Outcome::InvalidOutput;
             decisions::finish_call(db, call, &made(outcome, took, &reply.tokens)).await?;
+            hold_to_budgets(state, &agent, now).await;
             tracing::warn!(problem, "a review is not a lesson");
             return Ok(Reviewed::Failed);
         }
@@ -362,6 +376,7 @@ async fn review(
     // The call first: what was spent is recorded whatever follows.
     let succeeded = ai_call::Outcome::Succeeded;
     decisions::finish_call(db, call, &made(succeeded, took, &reply.tokens)).await?;
+    hold_to_budgets(state, &agent, now).await;
     lesson::ActiveModel {
         user_id: Set(trade.user_id),
         agent_id: Set(trade.agent_id),
@@ -375,6 +390,26 @@ async fn review(
     .await?;
     tracing::info!("a lesson was stored");
     Ok(Reviewed::Learned)
+}
+
+/// COST-006: holds `agent` to its AI budgets, after a review was recorded
+/// for it. At 80% of one its user is told, and an agent that has used one up
+/// is paused.
+///
+/// A failure here fails no review: it is logged, and the next call for the
+/// agent or the next candle close looks again.
+async fn hold_to_budgets(state: &AppState, agent: &agent::Model, now: DateTime<Utc>) {
+    if !budget::has_any(agent) {
+        return;
+    }
+    match agents::apply_ai_budgets(state, agent.user_id, agent.id, now).await {
+        Ok(_) => {}
+        // The agent was archived meanwhile, perhaps.
+        Err(agents::Error::Refused(refusal)) => {
+            tracing::debug!(%refusal, "AI budgets not applied");
+        }
+        Err(error) => tracing::warn!(%error, "applying the AI budgets failed"),
+    }
 }
 
 /// One call to the provider of `model`, with the user's key (KEY-005). It
@@ -1359,6 +1394,74 @@ mod tests {
         let after = sweep(&desk.state, close() + TimeDelta::hours(23), &stopped).await;
         assert_eq!(after.unwrap(), NOTHING);
         assert_eq!(strategist.questions().len(), asked_before + 2);
+    }
+
+    /// COST-006: a review is an AI call for the agent. None is asked for
+    /// while a budget of the agent is used up, and no attempt is used up by
+    /// waiting. The review that uses a budget up pauses the agent.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_review_waits_while_an_ai_budget_is_used_up() {
+        use crate::{agents::tests::called, db::entity::notification};
+
+        let _turn = testing::TURN.lock().await;
+        let (desk, _) = traded().await;
+        let db = &desk.state.db;
+        let agent = &desk.ready.agent;
+        let strategist = desk.role(Role::Strategist);
+        let asked_before = strategist.questions().len();
+        // A review costs 0.004.
+        desk.priced(Role::Strategist, "2", "10", close() - TimeDelta::hours(1))
+            .await;
+        let budget = async |daily: &str| {
+            let mut row: agent::ActiveModel = agent.clone().into();
+            row.daily_ai_budget = Set(Some(decimal(daily)));
+            row.update(db).await.unwrap();
+        };
+
+        // The budget of the day is used up: the trade waits.
+        called(db, agent, close(), Some("0.01")).await;
+        budget("0.01").await;
+        strategist.say(LESSON);
+        let waiting = Swept {
+            waiting: 1,
+            ..NOTHING
+        };
+        assert_eq!(swept(&desk, minutes(1)).await, waiting);
+        assert_eq!(swept(&desk, minutes(20)).await, waiting);
+        assert_eq!(strategist.questions().len(), asked_before);
+        assert!(reviews(db).await.is_empty());
+        assert!(lessons(db).await.is_empty());
+
+        // With room for it, the review is asked for. It uses the budget
+        // up, and the agent is paused.
+        budget("0.014").await;
+        assert_eq!(reloaded(db, agent).await.state, agent::State::Running);
+        let learned = Swept {
+            learned: 1,
+            ..NOTHING
+        };
+        assert_eq!(swept(&desk, minutes(21)).await, learned);
+        assert_eq!(strategist.questions().len(), asked_before + 1);
+        let calls = reviews(db).await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].cost, Some(decimal("0.004")));
+        assert_eq!(lessons(db).await.len(), 1);
+        assert_eq!(reloaded(db, agent).await.state, agent::State::Paused);
+        let told = notification::Entity::owned_by(agent.user_id)
+            .filter(notification::Column::Event.eq(notification::Event::BudgetThreshold))
+            .all(db)
+            .await
+            .unwrap();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(
+            told[0].message.starts_with(
+                "Scalper is paused: it has used $0.014 of its daily AI budget of $0.014 in this \
+                 UTC day."
+            ),
+            "{}",
+            told[0].message
+        );
     }
 
     /// TXP-005: the Strategist and the Risk Reviewer of an agent are told

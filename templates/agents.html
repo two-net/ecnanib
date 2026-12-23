@@ -41,7 +41,7 @@
       <p>You have no agent yet.</p>
 {% else %}
       <div class="scroll" role="region" aria-label="Your agents" tabindex="0">
-        <table>
+        <table class="agents">
           <thead>
             <tr>
               <th scope="col">Agent</th>
@@ -50,6 +50,9 @@
               <th scope="col">Market</th>
               <th scope="col">Pair</th>
               <th scope="col">Timeframe</th>
+{% for period in periods %}
+              <th scope="col" class="number">AI cost, {{ period|lower }}</th>
+{% endfor %}
               <th scope="col">Actions</th>
             </tr>
           </thead>
@@ -62,6 +65,9 @@
               <td>{{ agent.market }}</td>
               <td translate="no">{{ agent.pair }}</td>
               <td>{{ agent.timeframe }}</td>
+{% for cell in agent.cost %}
+              <td class="number"><a href="/agents/{{ agent.id }}/cost">{{ cell.figure }}</a>{% for note in cell.notes %}<span class="measured">{{ note }}</span>{% endfor %}</td>
+{% endfor %}
               <td>
                 <div class="actions inline">
 {% for action in agent.actions %}
@@ -76,6 +82,7 @@
           </tbody>
         </table>
       </div>
+      <p class="hint">An AI cost is an estimate in US dollars, from the tokens that the provider reported and the prices in the model catalog when the call was made. Your provider's own invoice is authoritative. Unknown means that a price was missing, not that the calls were free. A day is a UTC day. <a href="/cost/export" download>Export the records of your AI calls</a> as a CSV file.</p>
 {% endif %}
 {% if !archived.is_empty() %}
 

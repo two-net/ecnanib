@@ -52,6 +52,7 @@ use crate::{
     AppState,
     agents::settings::written,
     config::Settings,
+    costs::usd,
     db::entity::{agent::Mode, credential::Service},
     exchange::MarketType,
     experience::{
@@ -393,7 +394,7 @@ fn points(share: Decimal) -> Decimal {
 }
 
 /// "1 call", "5 calls".
-fn counted(count: u64, what: &str) -> String {
+pub(super) fn counted(count: u64, what: &str) -> String {
     match count {
         1 => format!("1 {what}"),
         count => format!("{count} {what}s"),
@@ -462,16 +463,6 @@ fn median(milliseconds: Option<i32>, calls: u64) -> Cell {
     Cell {
         sample: Some(counted(calls, "call")),
         ..Cell::of(seconds(milliseconds.into()))
-    }
-}
-
-/// An amount of US dollars, to the hundredth of a cent.
-fn usd(amount: Decimal) -> String {
-    let rounded = written(amount.abs().round_dp(4));
-    if amount < Decimal::ZERO && rounded != "0" {
-        format!("-${rounded}")
-    } else {
-        format!("${rounded}")
     }
 }
 
@@ -584,7 +575,7 @@ const TRADED: [&str; 8] = [
 ];
 
 /// An amount of `unit`, to the eighth decimal place.
-fn amount(amount: Decimal, unit: &Unit) -> String {
+pub(super) fn amount(amount: Decimal, unit: &Unit) -> String {
     let amount = written(amount.round_dp(8));
     match unit {
         Unit::Asset(asset) => format!("{amount} {asset}"),
@@ -969,7 +960,7 @@ fn head<'a>(
 }
 
 /// The assets that count as US dollars, in words: "USDT, USDC and FDUSD".
-fn dollars_in_words(settings: &Settings) -> String {
+pub(super) fn dollars_in_words(settings: &Settings) -> String {
     match settings.experience.usd_quote_assets.as_slice() {
         [] => String::new(),
         [only] => only.clone(),

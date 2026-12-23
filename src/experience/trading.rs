@@ -365,7 +365,7 @@ pub async fn report(
 }
 
 /// The trades of `money` whose unit counts as US dollars, taken together.
-fn dollars(money: &[Money], settings: &ExperienceSettings) -> Option<Dollars> {
+pub(crate) fn dollars(money: &[Money], settings: &ExperienceSettings) -> Option<Dollars> {
     let counted = |money: &&Money| match &money.unit {
         Unit::Asset(asset) => settings.counts_as_dollars(asset),
         Unit::QuoteOf(_) => false,

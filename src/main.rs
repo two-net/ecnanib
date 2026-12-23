@@ -20,6 +20,7 @@ mod agents;
 mod audit;
 mod catalog;
 mod config;
+mod costs;
 mod credentials;
 mod db;
 mod decisions;

@@ -511,6 +511,12 @@ label.check input {
   opacity: 0.75;
 }
 
+/* What is said of a cost wraps under it, so that the actions of an agent
+   stay in view. */
+.agents .measured {
+  white-space: normal;
+}
+
 .recommended {
   font-weight: 600;
 }

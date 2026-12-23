@@ -961,6 +961,8 @@ mod tests {
             min_confidence: "0.6".parse().unwrap(),
             daily_ai_budget: None,
             monthly_ai_budget: None,
+            daily_budget_warned_at: None,
+            monthly_budget_warned_at: None,
             automatic_roles: false,
             experience_in_prompts: true,
             lessons_in_prompts: true,

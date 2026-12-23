@@ -1,0 +1,189 @@
+{% extends "base.html" %}
+
+{% block title %}AI cost of {{ name }} · Ecnanib{% endblock %}
+
+{% block content %}
+    <div class="sheet wide">
+      <p class="back"><a href="/agents/{{ id }}">{{ name }}</a></p>
+      <h1>AI cost</h1>
+      <p>What the AI calls for this agent cost, in US dollars: those of its decision cycles and of its post-trade reviews, whatever came of a call.</p>
+      <p class="warning" role="note"><strong>Every cost here is an estimate.</strong> It is computed from the tokens that the provider reported and the prices in the model catalog when the call was made. Your provider's own invoice is authoritative. What a provider bills for a search is not in it.</p>
+
+      <section aria-labelledby="estimated">
+        <h2 id="estimated">Estimated cost</h2>
+        <dl>
+{% for cell in total %}
+          <dt>{{ periods[loop.index0] }}</dt>
+          <dd>{{ cell.figure }}{% if !cell.notes.is_empty() %} <small>{{ cell.said() }}</small>{% endif %}</dd>
+{% endfor %}
+        </dl>
+        <p class="hint">A day is a UTC day. The 7 days and the 30 days are today and the days before it. Unknown means that a price was missing, not that the calls were free.</p>
+      </section>
+
+      <section aria-labelledby="budgets">
+        <h2 id="budgets">Budgets</h2>
+{% if budgets.is_empty() %}
+        <p>This agent has no AI budget. Set a daily or a monthly one in its <a href="/agents/{{ id }}/edit">settings</a>.</p>
+{% else %}
+        <dl>
+{% for budget in budgets %}
+          <dt>{{ budget.name }}</dt>
+          <dd>{{ budget.used }}{% if let Some(level) = budget.level %} <span class="state {{ level.1 }}">{{ level.0 }}</span>{% endif %}
+            <span class="measured">{{ budget.then }}{% if let Some(not_counted) = budget.not_counted %} {{ not_counted }}{% endif %}</span>
+          </dd>
+{% endfor %}
+        </dl>
+        <p class="hint">A budget counts the estimated cost of the calls whose cost is known. An agent that has used up a budget is paused, and a position that it holds stays open under its protective orders at the exchange. It runs again when you resume it, once the budget has room.</p>
+{% endif %}
+      </section>
+{% if by_provider.is_empty() %}
+
+      <section aria-labelledby="none">
+        <h2 id="none">Calls</h2>
+        <p>No AI call has been made for this agent yet. A call is made when the agent decides, at the close of every candle of its timeframe while it runs.</p>
+      </section>
+{% else %}
+
+      <section aria-labelledby="by-provider">
+        <h2 id="by-provider">Estimated cost by provider</h2>
+        <div class="scroll" role="region" aria-label="Estimated cost by provider" tabindex="0">
+          <table class="experience">
+            <thead>
+              <tr>
+                <th scope="col">Provider</th>
+{% for period in periods %}
+                <th scope="col" class="number">{{ period }}</th>
+{% endfor %}
+              </tr>
+            </thead>
+            <tbody>
+{% for row in by_provider %}
+              <tr>
+                <th scope="row">{{ row.name }}</th>
+{% for cell in row.cells %}
+                <td class="number">{{ cell.figure }}{% for note in cell.notes %}<span class="measured">{{ note }}</span>{% endfor %}</td>
+{% endfor %}
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section aria-labelledby="by-model">
+        <h2 id="by-model">Estimated cost by model</h2>
+        <div class="scroll" role="region" aria-label="Estimated cost by model" tabindex="0">
+          <table class="experience">
+            <thead>
+              <tr>
+                <th scope="col">Model</th>
+{% for period in periods %}
+                <th scope="col" class="number">{{ period }}</th>
+{% endfor %}
+              </tr>
+            </thead>
+            <tbody>
+{% for row in by_model %}
+              <tr>
+                <th scope="row">{{ row.name }}{% if let Some(of) = row.of %} <small>{{ of }}</small>{% endif %}</th>
+{% for cell in row.cells %}
+                <td class="number">{{ cell.figure }}{% for note in cell.notes %}<span class="measured">{{ note }}</span>{% endfor %}</td>
+{% endfor %}
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section aria-labelledby="by-role">
+        <h2 id="by-role">Estimated cost by role</h2>
+        <div class="scroll" role="region" aria-label="Estimated cost by role" tabindex="0">
+          <table class="experience">
+            <thead>
+              <tr>
+                <th scope="col">Role</th>
+{% for period in periods %}
+                <th scope="col" class="number">{{ period }}</th>
+{% endfor %}
+              </tr>
+            </thead>
+            <tbody>
+{% for row in by_role %}
+              <tr>
+                <th scope="row">{{ row.name }}</th>
+{% for cell in row.cells %}
+                <td class="number">{{ cell.figure }}{% for note in cell.notes %}<span class="measured">{{ note }}</span>{% endfor %}</td>
+{% endfor %}
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <p class="hint">A post-trade review counts for the Strategist, whose model writes it.</p>
+      </section>
+{% endif %}
+{% for mode in modes %}
+
+      <section aria-labelledby="{{ mode.0.slug() }}">
+        <h2 id="{{ mode.0.slug() }}">For each cycle and each trade <span class="mode {{ mode.0.slug() }}">{{ mode.0 }}</span></h2>
+        <div class="scroll" role="region" aria-label="AI cost for each cycle and each trade in {{ mode.0 }} mode" tabindex="0">
+          <table class="experience">
+            <thead>
+              <tr>
+                <th scope="col">In {{ mode.0 }} mode</th>
+{% for period in periods %}
+                <th scope="col" class="number">{{ period }}</th>
+{% endfor %}
+              </tr>
+            </thead>
+            <tbody>
+{% for row in mode.1 %}
+              <tr>
+                <th scope="row">{{ row.name }}{% if let Some(of) = row.of %} <small>{{ of }}</small>{% endif %}</th>
+{% for cell in row.cells %}
+                <td class="number">{{ cell.figure }}{% for other in cell.others %}<span class="also">{{ other }}</span>{% endfor %}{% for note in cell.notes %}<span class="measured">{{ note }}</span>{% endfor %}</td>
+{% endfor %}
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+{% endfor %}
+{% if !modes.is_empty() || !by_provider.is_empty() %}
+
+      <section aria-labelledby="measured">
+        <h2 id="measured">How this is measured</h2>
+        <p>What the agent spends is real in either mode, so the cost by provider, model and role is of both. What it comes to for each cycle and each trade is told for Paper and for Live apart, as its experience is.</p>
+        <dl>
+          <dt>Cycles</dt>
+          <dd>The decision cycles that ran to their end or failed, by the candle close that they decided at. A cycle that was skipped asked no model.</dd>
+          <dt>AI cost per cycle</dt>
+          <dd>The estimated cost of the calls of the cycles, for each cycle.</dd>
+          <dt>AI cost per trade</dt>
+          <dd>The estimated cost of every call, those of the cycles that led to no trade and the post-trade reviews among them, for each trade that closed.</dd>
+          <dt>Trading result</dt>
+          <dd>The results of the closed trades, after their fees and their funding. An amount of the quote asset of the pair: amounts of different assets are never added up.</dd>
+          <dt>Trading result after AI cost</dt>
+          <dd>The trading result less the estimated AI cost, in US dollars. These assets count as US dollars, one for one: {{ dollars }}. Where a trade is in another asset, the AI cost is not taken off.</dd>
+        </dl>
+{% if let Some(cells) = without_mode %}
+        <p class="hint">Some calls are recorded without the mode of their cycle. They count in the cost by provider, model and role, and for neither mode: {% for cell in cells %}{{ periods[loop.index0] }} {{ cell.figure }}{% if !loop.last %}, {% endif %}{% endfor %}.</p>
+{% endif %}
+        <p class="hint">An AI call is kept for {{ calls_days }} days. After that the calls of a day are summarized, and go on counting here.</p>
+      </section>
+{% endif %}
+
+      <section aria-labelledby="export">
+        <h2 id="export">Export</h2>
+        <p>The records of the AI calls for this agent, as a CSV file: one line for each call, with its time, cycle, purpose, role, provider, model, outcome and response time, its tokens and the price applied for each token type, and its estimated cost.</p>
+        <ul class="plain">
+{% for export in exports %}
+          <li><a href="/agents/{{ id }}/cost/export?period={{ export.0 }}" download>{{ export.1 }}</a></li>
+{% endfor %}
+        </ul>
+        <p class="hint">A file holds the calls that are still kept: {{ calls_days }} days. The cost column is empty where the cost is not known. <a href="/cost/export" download>The calls of all your agents</a>, with those that validated a key.</p>
+      </section>
+    </div>
+{% endblock %}

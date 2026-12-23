@@ -244,6 +244,24 @@
 {% endif %}
       </section>
 
+      <section aria-labelledby="cost">
+        <h2 id="cost">AI cost</h2>
+        <dl>
+{% for period in cost %}
+          <dt>{{ period.0 }}</dt>
+          <dd>{{ period.1.figure }}{% if !period.1.notes.is_empty() %} <small>{{ period.1.said() }}</small>{% endif %}</dd>
+{% endfor %}
+{% for budget in budgets %}
+          <dt>{{ budget.name }}</dt>
+          <dd>{{ budget.used }}{% if let Some(level) = budget.level %} <span class="state {{ level.1 }}">{{ level.0 }}</span>{% endif %}
+            <span class="measured">{{ budget.then }}{% if let Some(not_counted) = budget.not_counted %} {{ not_counted }}{% endif %}</span>
+          </dd>
+{% endfor %}
+        </dl>
+        <p class="hint">Estimates in US dollars, from the tokens that the provider reported and the prices in the model catalog when the call was made. Your provider's own invoice is authoritative. Unknown means that a price was missing, not that the calls were free.</p>
+        <p><a href="/agents/{{ id }}/cost">AI cost by provider, model and role</a>, with what a cycle and a trade cost and what the trades made after it.</p>
+      </section>
+
       <section aria-labelledby="history">
         <h2 id="history">History</h2>
 {% if history.is_empty() %}

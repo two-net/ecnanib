@@ -2,7 +2,7 @@
 //! (DB-005), so that lifetime cost stays exact (COST-004).
 //!
 //! The retention job writes one row for each combination of the columns up
-//! to `provider_model_id`, in the transaction that removes the calls.
+//! to `mode`, in the transaction that removes the calls.
 
 use sea_orm::entity::prelude::*;
 
@@ -22,6 +22,10 @@ pub struct Model {
     pub role: Option<Role>,
     pub provider: ProviderId,
     pub provider_model_id: Option<i64>,
+    /// The mode of the cycles that the calls belong to, so that what an
+    /// agent spent on paper and with real funds stays apart (COST-005,
+    /// DXP-008). Null for calls that belong to no cycle.
+    pub mode: Option<super::agent::Mode>,
     pub calls: i64,
     /// How many of the calls had no known cost. `cost` leaves them out, so a
     /// report must not show it as complete (COST-003).

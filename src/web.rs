@@ -25,6 +25,7 @@ use crate::{AppState, config::LimitSettings, logging};
 
 mod account;
 mod agents;
+mod costs;
 mod credentials;
 mod decisions;
 mod experience;
@@ -59,6 +60,7 @@ pub fn router(state: AppState) -> Router {
         .route("/static/{*path}", get(asset))
         .merge(account::routes())
         .merge(agents::routes())
+        .merge(costs::routes())
         .merge(credentials::routes())
         .merge(decisions::routes())
         .merge(experience::routes())
@@ -376,6 +378,10 @@ mod tests {
             "/agents/1",
             "/agents/1/edit",
             "/agents/1/live",
+            // What an agent cost, and the records of it (COST-004, COST-008).
+            "/agents/1/cost",
+            "/agents/1/cost/export",
+            "/cost/export",
         ] {
             let request = testutil::page(path, None);
             let (status, headers, body) = testutil::send(state.clone(), request).await;

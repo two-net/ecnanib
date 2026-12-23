@@ -34,6 +34,22 @@
 //! decide, `orders` does when a trade closes, and the Risk Guard opens no
 //! position for an agent that has reached one, whatever state it is in.
 //!
+//! The AI budgets of an agent change its state without its user too
+//! (COST-006). How they are measured is in `costs::budget`.
+//!
+//! - At 80% of its daily or of its monthly budget the user is told, once in
+//!   that UTC day or month.
+//! - An agent that has used up a budget is **paused**, and its user is told.
+//!   A position stays as it is, under its protective orders. The agent runs
+//!   again when its user resumes it. Until the budget has room nothing
+//!   starts or resumes it: its user waits for the next UTC day or month, or
+//!   raises or removes the budget.
+//!
+//! [`on_candle_close`] holds the agents of the timeframe to their budgets
+//! before they decide, a decision cycle does after each of its calls, and
+//! `experience::lessons` after each post-trade review: all with
+//! [`apply_ai_budgets`].
+//!
 //! Only the service puts an agent in **Error**, with [`enter_error`]: when
 //! its position has no stop-loss on the exchange and cannot be closed either
 //! (RSK-004). Its user is told, and stops the agent or starts it again.
@@ -75,7 +91,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait,
     QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
-    prelude::Expr,
+    prelude::{Decimal, Expr},
     sea_query::{ExprTrait, LockType, OnConflict},
 };
 use serde_json::{Value, json};
@@ -83,7 +99,11 @@ use tokio_util::sync::CancellationToken;
 
 pub use self::settings::{Invalid, Settings, Submitted};
 use crate::{
-    AppState, audit, config,
+    AppState, audit, catalog, config,
+    costs::{
+        self,
+        budget::{self, Level},
+    },
     db::entity::{
         Owned,
         agent::{self, Mode, State},
@@ -117,6 +137,10 @@ const MAX_DRAWDOWN: &str = "max_drawdown";
 /// The cause of the resume that ends a pause by the daily loss limit.
 const NEXT_UTC_DAY: &str = "next_utc_day";
 
+/// The cause of the pause of an agent that has used up an AI budget
+/// (COST-006).
+const AI_BUDGET: &str = "ai_budget";
+
 /// Called by the scheduler when a candle of `timeframe` closes. Returns when
 /// what the close started has ended.
 ///
@@ -127,6 +151,8 @@ const NEXT_UTC_DAY: &str = "next_utc_day";
 ///   passed (RSK-006). Every timeframe has a close at midnight UTC.
 /// - An agent that has reached its daily loss limit is paused, and one that
 ///   has reached its maximum drawdown is stopped (RSK-006).
+/// - An agent that has used up an AI budget is paused (COST-006), so that
+///   no cycle asks a provider past it.
 /// - An agent with automatic role assignment gets the team that its
 ///   measurements recommend (TEAM-007), so that its cycle decides with it.
 ///
@@ -145,6 +171,10 @@ pub async fn on_candle_close(
     let held = hold_to_loss_limits(&state, timeframe, close_time).await;
     if held > 0 {
         tracing::info!(%timeframe, held, "agents paused or stopped by a loss limit");
+    }
+    let over_budget = hold_to_ai_budgets(&state, timeframe, close_time).await;
+    if over_budget > 0 {
+        tracing::info!(%timeframe, over_budget, "agents paused by an AI budget");
     }
     let reassigned = reassign_automatically(&state, timeframe, close_time).await;
     if reassigned > 0 {
@@ -255,6 +285,15 @@ pub enum Blocker {
     /// The agent has reached its daily loss limit (RSK-006). Holds when the
     /// next UTC day begins: it can run again then.
     DailyLoss { until: DateTime<Utc> },
+    /// The agent has used up an AI budget (COST-006). Holds what it has
+    /// used of what, in US dollars, and when the next UTC day or month
+    /// begins: the budget has room again then.
+    AiBudget {
+        kind: budget::Kind,
+        used: Decimal,
+        limit: Decimal,
+        until: DateTime<Utc>,
+    },
 }
 
 impl fmt::Display for Blocker {
@@ -298,6 +337,19 @@ impl fmt::Display for Blocker {
             Self::DailyLoss { until } => write!(
                 f,
                 "The agent has reached its daily loss limit. It can run again on {}.",
+                midnight(*until)
+            ),
+            Self::AiBudget {
+                kind,
+                used,
+                limit,
+                until,
+            } => write!(
+                f,
+                "The agent has used up its {kind} AI budget: {} of {}. It can run again on {}, or \
+                 once you raise or remove the budget.",
+                costs::usd(*used),
+                costs::usd(*limit),
                 midnight(*until)
             ),
         }
@@ -579,8 +631,17 @@ pub async fn save(
         false => Vec::new(),
     };
 
+    // COST-006: another budget is told of anew, at its own 80%.
+    let daily_changed = settings.daily_ai_budget != stored.daily_ai_budget;
+    let monthly_changed = settings.monthly_ai_budget != stored.monthly_ai_budget;
     let mut row: agent::ActiveModel = stored.into();
     settings.apply(&mut row);
+    if daily_changed {
+        row.daily_budget_warned_at = Set(None);
+    }
+    if monthly_changed {
+        row.monthly_budget_warned_at = Set(None);
+    }
     row.updated_at = Set(now);
     let saved = row.update(&transaction).await?;
     assign(&transaction, &saved, &settings.models).await?;
@@ -1052,6 +1113,8 @@ async fn reassign(
 ///   has one Binance key, so those two would share it (AGT-009).
 /// - It has not reached its daily loss limit in the UTC day of `now`, and
 ///   that limit does not hold it paused (RSK-006).
+/// - It has not used up its daily AI budget in the UTC day of `now`, nor its
+///   monthly one in the UTC month (COST-006).
 pub async fn blockers(
     db: &impl ConnectionTrait,
     configuration: &config::Settings,
@@ -1154,6 +1217,16 @@ pub async fn blockers(
     if let Some(until) = held.or_else(|| reached.then(|| limits::next_day(now))) {
         blockers.push(Blocker::DailyLoss { until });
     }
+
+    // COST-006: until the budget has room. It has when its day or month has
+    // passed, or when the user has raised or removed it.
+    let budgets = budget::Standing::read(db, agent, now).await?;
+    blockers.extend(budgets.used_up().map(|budget| Blocker::AiBudget {
+        kind: budget.kind,
+        used: budget.used(),
+        limit: budget.limit,
+        until: budget.until,
+    }));
     Ok(blockers)
 }
 
@@ -1554,6 +1627,179 @@ async fn resume_when_due(
     Ok(false)
 }
 
+/// What holding an agent to its AI budgets came to (COST-006).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budgeted {
+    /// Where the agent stands against its budgets.
+    pub level: Level,
+    /// The budget that is used up, if one is: the daily one, if both are.
+    pub used_up: Option<budget::Kind>,
+    /// Whether the agent was paused now.
+    pub paused: bool,
+}
+
+/// Holds the running agents of `timeframe` that have an AI budget to it
+/// (COST-006), as the records of their calls tell at `now`. Returns how many
+/// it paused.
+///
+/// One agent's failure holds up no other: it is logged, and a cycle looks
+/// again after each of its calls.
+pub async fn hold_to_ai_budgets(state: &AppState, timeframe: Timeframe, now: DateTime<Utc>) -> u64 {
+    let with_a_budget = Condition::any()
+        .add(agent::Column::DailyAiBudget.is_not_null())
+        .add(agent::Column::MonthlyAiBudget.is_not_null());
+    let running = agent::Entity::find()
+        .filter(agent::Column::State.eq(State::Running))
+        .filter(agent::Column::Timeframe.eq(timeframe))
+        .filter(agent::Column::ArchivedAt.is_null())
+        .filter(with_a_budget)
+        .order_by_asc(agent::Column::Id)
+        .all(&state.db)
+        .await;
+    let agents = match running {
+        Ok(agents) => agents,
+        Err(error) => {
+            tracing::error!(%error, %timeframe, "reading the agents to hold to their AI budgets");
+            return 0;
+        }
+    };
+    let mut paused = 0;
+    for agent in agents {
+        let (user, id) = (agent.user_id, agent.id);
+        match apply_ai_budgets(state, user, id, now).await {
+            Ok(budgeted) if budgeted.paused => paused += 1,
+            Ok(_) => {}
+            // The agent, or its account, changed meanwhile.
+            Err(Error::Refused(refusal)) => {
+                tracing::debug!(user, agent = id, %refusal, "AI budgets not applied");
+            }
+            Err(error) => {
+                tracing::warn!(user, agent = id, %error, "applying the AI budgets failed");
+            }
+        }
+    }
+    paused
+}
+
+/// Holds the agent `agent_id` of the user `user_id` to its AI budgets
+/// (COST-006), as the records of its calls tell at `now`, and says where it
+/// stands against them.
+///
+/// - It has used 80% of a budget: its user is told, once in the UTC day of a
+///   daily budget and once in the UTC month of a monthly one.
+/// - It has used up a budget while it runs: it is paused. The pause is
+///   written to the audit trail with its cause (AGT-004), and its user is
+///   told (NTF-001). A position stays as it is, under its protective orders
+///   at the exchange: nothing is closed and no order is cancelled. The agent
+///   runs again when its user resumes it, which [`blockers`] refuses until
+///   the budget has room.
+///
+/// A budget counts the cost that is known. What the user is told says how
+/// many calls have none (COST-003).
+pub async fn apply_ai_budgets(
+    state: &AppState,
+    user_id: i64,
+    agent_id: i64,
+    now: DateTime<Utc>,
+) -> Result<Budgeted, Error> {
+    let transaction = state.db.begin().await?;
+    hold_account(&transaction, user_id).await?;
+    let agent = hold_agent(&transaction, user_id, agent_id).await?;
+    let standing = budget::Standing::read(&transaction, &agent, now).await?;
+    let level = standing.level();
+    if level == Level::Within {
+        return Ok(Budgeted {
+            level,
+            used_up: None,
+            paused: false,
+        });
+    }
+    let used_of = |budget: &budget::Budget| {
+        format!(
+            "{} of its {} AI budget of {} in {}",
+            costs::usd(budget.used()),
+            budget.kind,
+            costs::usd(budget.limit),
+            budget.kind.period(),
+        )
+    };
+    // COST-003: what a budget does not count, it says.
+    let not_counted = |unpriced: u64| match unpriced {
+        0 => String::new(),
+        1 => " 1 call of unknown cost is not counted.".to_owned(),
+        calls => format!(" {calls} calls of unknown cost are not counted."),
+    };
+    let event = notification::Event::BudgetThreshold;
+
+    let used_up: Vec<&budget::Budget> = standing.used_up().collect();
+    let paused = agent.state == State::Running && !used_up.is_empty();
+    if let (true, Some(first)) = (paused, used_up.first()) {
+        let change = Change {
+            action: Action::Pause,
+            cause: AI_BUDGET,
+            about: Some(("budget", json!(first.kind.slug()))),
+            actor: None,
+            until: None,
+        };
+        let this = Condition::all().add(agent::Column::Id.eq(agent.id));
+        change_state(&transaction, this, State::Running, &change, now).await?;
+        let used: Vec<String> = used_up.iter().map(|budget| used_of(budget)).collect();
+        let until = used_up.iter().map(|budget| budget.until).max();
+        let unpriced = used_up.iter().map(|budget| budget.spent.unpriced_calls);
+        let message = format!(
+            "{} is paused: it has used {}. A position that it holds stays open, under its \
+             protective orders at the exchange. It can run again on {}, or once you raise or \
+             remove the budget.{}",
+            agent.name,
+            catalog::in_words(&used),
+            midnight(until.unwrap_or(first.until)),
+            not_counted(unpriced.max().unwrap_or(0)),
+        );
+        notifications::notify(&transaction, user_id, Some(agent.id), event, message, now).await?;
+    }
+
+    // Told once in the period of a budget. The pause told of a budget that
+    // is used up.
+    let mut told = agent::Entity::update_many().filter(agent::Column::Id.eq(agent.id));
+    let mut any_told = false;
+    for budget in &standing.budgets {
+        let reached = budget.level();
+        if reached == Level::Within || budget.kind.was_told(&agent, now) {
+            continue;
+        }
+        let column = match budget.kind {
+            budget::Kind::Daily => agent::Column::DailyBudgetWarnedAt,
+            budget::Kind::Monthly => agent::Column::MonthlyBudgetWarnedAt,
+        };
+        told = told.col_expr(column, Expr::value(Some(now)));
+        any_told = true;
+        if paused && reached == Level::UsedUp {
+            continue;
+        }
+        let then = match reached {
+            Level::UsedUp => "It does not run until the budget has room.",
+            _ => "At 100% it is paused.",
+        };
+        let message = format!(
+            "{} has used {}: {}%. {then}{}",
+            agent.name,
+            used_of(budget),
+            budget.percent(),
+            not_counted(budget.spent.unpriced_calls),
+        );
+        notifications::notify(&transaction, user_id, Some(agent.id), event, message, now).await?;
+    }
+    if any_told {
+        told.exec(&transaction).await?;
+    }
+    transaction.commit().await?;
+    Ok(Budgeted {
+        level,
+        used_up: used_up.first().map(|budget| budget.kind),
+        paused,
+    })
+}
+
 /// A change of state, as the audit trail holds it (AGT-004).
 struct Change {
     action: Action,
@@ -1831,6 +2077,8 @@ fn new_agent(user_id: i64, now: DateTime<Utc>) -> agent::ActiveModel {
         automatic_roles: Set(false),
         experience_in_prompts: Set(true),
         lessons_in_prompts: Set(true),
+        daily_budget_warned_at: Set(None),
+        monthly_budget_warned_at: Set(None),
         state: Set(State::Draft),
         archived_at: Set(None),
         paused_until: Set(None),
@@ -1915,13 +2163,13 @@ pub mod tests {
     use std::sync::Arc;
 
     use chrono::{TimeDelta, TimeZone};
-    use sea_orm::{DatabaseConnection, Iterable, prelude::Decimal};
+    use sea_orm::{DatabaseConnection, Iterable};
 
     use super::*;
     use crate::{
         config::{Secret, Settings as Configuration},
         credentials,
-        db::testing,
+        db::{entity::ai_call, testing},
         exchange::{
             KeyPermissions, Listing,
             fake::{self, Answer as ExchangeAnswer, TRADING},
@@ -2161,6 +2409,33 @@ pub mod tests {
         closed.result = Set(Some(decimal(result)));
         closed.funding = Set(decimal("0.1"));
         closed.update(db).await.unwrap()
+    }
+
+    /// Records an AI call for `agent` at `called_at` that cost `cost` US
+    /// dollars, or whose cost is not known.
+    pub async fn called(
+        db: &DatabaseConnection,
+        agent: &agent::Model,
+        called_at: DateTime<Utc>,
+        cost: Option<&str>,
+    ) -> ai_call::Model {
+        ai_call::ActiveModel {
+            user_id: Set(agent.user_id),
+            agent_id: Set(Some(agent.id)),
+            decision_id: Set(None),
+            purpose: Set(ai_call::Purpose::Decision),
+            role: Set(Some(Role::Strategist)),
+            provider: Set(ProviderId::Gpt),
+            provider_model_id: Set(None),
+            cost: Set(cost.map(decimal)),
+            outcome: Set(ai_call::Outcome::Succeeded),
+            called_at: Set(called_at),
+            response_ms: Set(1200),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap()
     }
 
     /// The notifications so far, oldest first: the agent, the event and the
@@ -4514,5 +4789,478 @@ pub mod tests {
         let decided = decisions::timeline(db, agent.id, None, 10).await.unwrap();
         assert_eq!(decided.len(), 1);
         assert_eq!(decided[0].candle_close_at, midnight);
+    }
+
+    /// The form of [`ready`] with the AI budgets `daily` and `monthly`.
+    fn budgets(state: &AppState, ready: &Ready, daily: &str, monthly: &str) -> Submitted {
+        Submitted {
+            daily_ai_budget: daily.to_owned(),
+            monthly_ai_budget: monthly.to_owned(),
+            ..form(state, &ready.team)
+        }
+    }
+
+    fn budgeted(level: Level, used_up: Option<budget::Kind>, paused: bool) -> Budgeted {
+        Budgeted {
+            level,
+            used_up,
+            paused,
+        }
+    }
+
+    /// COST-006: the user is told when an agent has used 80% of a budget:
+    /// once in the UTC day of a daily budget, and anew after the budget
+    /// changed. A call of unknown cost adds nothing, and is told of
+    /// (COST-003).
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_user_is_told_once_when_an_agent_has_used_80_percent_of_a_budget() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let ready = ready(&state).await;
+        let (user, agent) = (&ready.user, &ready.agent);
+        let with = |daily: &str| budgets(&state, &ready, daily, "40");
+        save(&state, user, agent.id, &with("3.50"), now())
+            .await
+            .unwrap();
+        act(&state, user, agent.id, Action::Start, now())
+            .await
+            .unwrap();
+        let apply = |at| apply_ai_budgets(&state, user.id, agent.id, at);
+        let event = notification::Event::BudgetThreshold;
+
+        // Below 80% nothing is said. What was spent yesterday is not spent
+        // today, and a call of unknown cost adds nothing.
+        called(db, agent, at(1), Some("2.7999")).await;
+        called(db, agent, at(1), None).await;
+        called(db, agent, now() - TimeDelta::hours(13), Some("3")).await;
+        let within = budgeted(Level::Within, None, false);
+        assert_eq!(apply(at(1)).await.unwrap(), within);
+        assert!(notified(db).await.is_empty());
+        assert_eq!(reload(db, agent).await.daily_budget_warned_at, None);
+
+        // 80% is reached at 80%: 0.0001 more.
+        called(db, agent, at(2), Some("0.0001")).await;
+        let warned = budgeted(Level::Warned, None, false);
+        assert_eq!(apply(at(2)).await.unwrap(), warned);
+        let message = "Scalper has used $2.8 of its daily AI budget of $3.5 in this UTC day: 80%. \
+                       At 100% it is paused. 1 call of unknown cost is not counted.";
+        assert_eq!(
+            notified(db).await,
+            [(Some(agent.id), event, message.to_owned())]
+        );
+        let told = reload(db, agent).await;
+        assert_eq!(told.daily_budget_warned_at, Some(at(2)));
+        assert_eq!(told.monthly_budget_warned_at, None);
+        assert_eq!(told.state, State::Running);
+        // Once in the day.
+        called(db, agent, at(3), Some("0.1")).await;
+        assert_eq!(apply(at(3)).await.unwrap(), warned);
+        assert_eq!(notified(db).await.len(), 1);
+
+        // Another budget is told of anew, at its own 80%.
+        save(&state, user, agent.id, &with("3.60"), at(4))
+            .await
+            .unwrap();
+        assert_eq!(reload(db, agent).await.daily_budget_warned_at, None);
+        assert_eq!(apply(at(4)).await.unwrap(), warned);
+        let message = "Scalper has used $2.9 of its daily AI budget of $3.6 in this UTC day: 80%. \
+                       At 100% it is paused. 1 call of unknown cost is not counted.";
+        let told = notified(db).await;
+        assert_eq!(told.len(), 2);
+        assert_eq!(told[1], (Some(agent.id), event, message.to_owned()));
+        // The same budget, saved again, is not.
+        save(&state, user, agent.id, &with("3.6"), at(5))
+            .await
+            .unwrap();
+        assert_eq!(reload(db, agent).await.daily_budget_warned_at, Some(at(4)));
+        assert_eq!(apply(at(5)).await.unwrap(), warned);
+        assert_eq!(notified(db).await.len(), 2);
+
+        // The next UTC day starts at nothing, and is told of when it gets
+        // there.
+        let next_day = midnight_after();
+        assert_eq!(apply(next_day).await.unwrap(), within);
+        called(db, agent, next_day, Some("2.88")).await;
+        assert_eq!(apply(next_day).await.unwrap(), warned);
+        let message = "Scalper has used $2.88 of its daily AI budget of $3.6 in this UTC day: \
+                       80%. At 100% it is paused.";
+        let told = notified(db).await;
+        assert_eq!(told.len(), 3);
+        assert_eq!(told[2], (Some(agent.id), event, message.to_owned()));
+        // The month is not at 80% of its own budget: 8.78 of 40.
+        assert_eq!(reload(db, agent).await.monthly_budget_warned_at, None);
+    }
+
+    /// COST-006: an agent that has used up a budget is paused, and its
+    /// position stays as it is. Its user resumes it, once the budget has
+    /// room: on the next UTC day, or after raising the budget.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn an_agent_that_has_used_up_an_ai_budget_is_paused_and_keeps_its_position() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let ready = ready(&state).await;
+        let (user, agent) = (&ready.user, &ready.agent);
+        let with = |daily: &str| budgets(&state, &ready, daily, "");
+        save(&state, user, agent.id, &with("3.50"), now())
+            .await
+            .unwrap();
+        act(&state, user, agent.id, Action::Start, now())
+            .await
+            .unwrap();
+        let position = open_trade(db, agent).await;
+        let apply = |at| apply_ai_budgets(&state, user.id, agent.id, at);
+        let event = notification::Event::BudgetThreshold;
+
+        // A hundredth of a cent short of the budget, the agent runs.
+        called(db, agent, at(1), Some("3.4999")).await;
+        called(db, agent, at(1), None).await;
+        called(db, agent, at(1), None).await;
+        assert_eq!(hold_to_ai_budgets(&state, Timeframe::H1, at(1)).await, 0);
+        assert_eq!(state_of(db, agent).await, State::Running);
+        assert_eq!(notified(db).await.len(), 1);
+
+        // At the budget it is paused, at the close of its own timeframe.
+        called(db, agent, at(2), Some("0.0001")).await;
+        assert_eq!(hold_to_ai_budgets(&state, Timeframe::M15, at(2)).await, 0);
+        assert_eq!(state_of(db, agent).await, State::Running);
+        let events = audited(db).await.len();
+        assert_eq!(hold_to_ai_budgets(&state, Timeframe::H1, at(2)).await, 1);
+
+        let paused = reload(db, agent).await;
+        assert_eq!(paused.state, State::Paused);
+        // No day ends the pause: its user does.
+        assert_eq!(paused.paused_until, None);
+        assert_eq!(paused.updated_at, at(2));
+        // AGT-004: with its time, its cause and nobody as its actor.
+        let details = json!({
+            "user": user.id,
+            "agent": agent.id,
+            "cause": "ai_budget",
+            "budget": "daily",
+        });
+        let by_the_budget = ("agent_paused".to_owned(), None, at(2), details);
+        assert_eq!(audited(db).await[events..], [by_the_budget]);
+        // NTF-001: told once, by the pause.
+        let message = "Scalper is paused: it has used $3.5 of its daily AI budget of $3.5 in this \
+                       UTC day. A position that it holds stays open, under its protective orders \
+                       at the exchange. It can run again on 23 December 2026 at 00:00 UTC, or \
+                       once you raise or remove the budget. 2 calls of unknown cost are not \
+                       counted.";
+        let told = notified(db).await;
+        assert_eq!(told.len(), 2);
+        assert_eq!(told[1], (Some(agent.id), event, message.to_owned()));
+        // The position is as it was: nothing is closed.
+        let held = trade::Entity::find_by_id(position.id).one(db).await;
+        assert_eq!(held.unwrap(), Some(position));
+        // Once.
+        assert_eq!(hold_to_ai_budgets(&state, Timeframe::H1, at(3)).await, 0);
+        let daily = Some(budget::Kind::Daily);
+        let used_up = budgeted(Level::UsedUp, daily, false);
+        assert_eq!(apply(at(3)).await.unwrap(), used_up);
+        assert_eq!(notified(db).await.len(), 2);
+
+        // Its user does not resume it while the budget is used up.
+        let in_the_way = Refusal::Blocked(vec![Blocker::AiBudget {
+            kind: budget::Kind::Daily,
+            used: decimal("3.5"),
+            limit: decimal("3.5"),
+            until: midnight_after(),
+        }]);
+        let refused = act(&state, user, agent.id, Action::Resume, at(3)).await;
+        assert_eq!(refusal(refused), in_the_way);
+        assert_eq!(
+            in_the_way.to_string(),
+            "The agent cannot run as it is. The agent has used up its daily AI budget: $3.5 of \
+             $3.5. It can run again on 23 December 2026 at 00:00 UTC, or once you raise or remove \
+             the budget."
+        );
+        let before = midnight_after() - TimeDelta::seconds(1);
+        let refused = act(&state, user, agent.id, Action::Resume, before).await;
+        assert_eq!(refusal(refused), in_the_way);
+        // The service does not resume it either.
+        assert_eq!(
+            resume_after_daily_loss(&state, None, midnight_after()).await,
+            0
+        );
+
+        // A higher budget has room, and the agent runs when its user says.
+        save(&state, user, agent.id, &with("5"), at(4))
+            .await
+            .unwrap();
+        assert_eq!(state_of(db, agent).await, State::Paused);
+        let resumed = act(&state, user, agent.id, Action::Resume, at(4)).await;
+        assert_eq!(resumed.unwrap().state, State::Running);
+        assert_eq!(
+            apply(at(4)).await.unwrap(),
+            budgeted(Level::Within, None, false)
+        );
+        // No budget is lowered under what an agent that runs has used.
+        let refused = save(&state, user, agent.id, &with("3"), at(4)).await;
+        let lowered = Refusal::Blocked(vec![Blocker::AiBudget {
+            kind: budget::Kind::Daily,
+            used: decimal("3.5"),
+            limit: decimal("3"),
+            until: midnight_after(),
+        }]);
+        assert_eq!(refusal(refused), lowered);
+        assert_eq!(reload(db, agent).await.daily_ai_budget, Some(decimal("5")));
+
+        // Used up again: the pause tells of it, and nothing tells twice.
+        called(db, agent, at(5), Some("1.6")).await;
+        assert_eq!(
+            apply(at(5)).await.unwrap(),
+            budgeted(Level::UsedUp, daily, true)
+        );
+        let told = notified(db).await;
+        assert_eq!(told.len(), 3);
+        assert!(
+            told[2]
+                .2
+                .starts_with("Scalper is paused: it has used $5.1 of")
+        );
+        assert_eq!(reload(db, agent).await.daily_budget_warned_at, Some(at(5)));
+        // The next UTC day has room.
+        let resumed = act(&state, user, agent.id, Action::Resume, midnight_after()).await;
+        assert_eq!(resumed.unwrap().state, State::Running);
+        let within = budgeted(Level::Within, None, false);
+        assert_eq!(apply(midnight_after()).await.unwrap(), within);
+        assert_eq!(notified(db).await.len(), 3);
+    }
+
+    /// COST-006: a monthly budget is of the UTC calendar month. An agent
+    /// over both budgets runs again when both have room.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_monthly_ai_budget_is_of_the_utc_calendar_month() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let ready = ready(&state).await;
+        let (user, agent) = (&ready.user, &ready.agent);
+        save(
+            &state,
+            user,
+            agent.id,
+            &budgets(&state, &ready, "9", "40"),
+            now(),
+        )
+        .await
+        .unwrap();
+        act(&state, user, agent.id, Action::Start, now())
+            .await
+            .unwrap();
+        let apply = |at| apply_ai_budgets(&state, user.id, agent.id, at);
+        let event = notification::Event::BudgetThreshold;
+        let december = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        let january = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+
+        // The last second of November is not of December, and its first is.
+        called(db, agent, december - TimeDelta::seconds(1), Some("100")).await;
+        called(db, agent, december, Some("26")).await;
+        called(db, agent, at(1), Some("5.9999")).await;
+        assert_eq!(
+            apply(at(1)).await.unwrap(),
+            budgeted(Level::Within, None, false)
+        );
+        called(db, agent, at(1), Some("0.0001")).await;
+        assert_eq!(
+            apply(at(1)).await.unwrap(),
+            budgeted(Level::Warned, None, false)
+        );
+        let message = "Scalper has used $32 of its monthly AI budget of $40 in this UTC month: \
+                       80%. At 100% it is paused.";
+        assert_eq!(
+            notified(db).await,
+            [(Some(agent.id), event, message.to_owned())]
+        );
+        let told = reload(db, agent).await;
+        assert_eq!(told.monthly_budget_warned_at, Some(at(1)));
+        assert_eq!(told.daily_budget_warned_at, None);
+
+        // Over both: the pause names both, and when both have room.
+        called(db, agent, at(2), Some("8.5")).await;
+        let events = audited(db).await.len();
+        let daily = Some(budget::Kind::Daily);
+        assert_eq!(
+            apply(at(2)).await.unwrap(),
+            budgeted(Level::UsedUp, daily, true)
+        );
+        let message = "Scalper is paused: it has used $14.5 of its daily AI budget of $9 in this \
+                       UTC day and $40.5 of its monthly AI budget of $40 in this UTC month. A \
+                       position that it holds stays open, under its protective orders at the \
+                       exchange. It can run again on 1 January 2027 at 00:00 UTC, or once you \
+                       raise or remove the budget.";
+        let told = notified(db).await;
+        assert_eq!(told.len(), 2);
+        assert_eq!(told[1], (Some(agent.id), event, message.to_owned()));
+        let details = &audited(db).await[events].3;
+        assert_eq!(details["cause"], "ai_budget");
+        assert_eq!(details["budget"], "daily");
+        assert_eq!(reload(db, agent).await.daily_budget_warned_at, Some(at(2)));
+
+        // The next day has room for the day, and none for the month.
+        let monthly = |until| {
+            Refusal::Blocked(vec![Blocker::AiBudget {
+                kind: budget::Kind::Monthly,
+                used: decimal("40.5"),
+                limit: decimal("40"),
+                until,
+            }])
+        };
+        let refused = act(&state, user, agent.id, Action::Resume, midnight_after()).await;
+        assert_eq!(refusal(refused), monthly(january));
+        assert_eq!(
+            monthly(january).to_string(),
+            "The agent cannot run as it is. The agent has used up its monthly AI budget: $40.5 \
+             of $40. It can run again on 1 January 2027 at 00:00 UTC, or once you raise or \
+             remove the budget."
+        );
+        let refused = act(
+            &state,
+            user,
+            agent.id,
+            Action::Resume,
+            january - TimeDelta::seconds(1),
+        );
+        assert_eq!(refusal(refused.await), monthly(january));
+        // The next month has.
+        let resumed = act(&state, user, agent.id, Action::Resume, january).await;
+        assert_eq!(resumed.unwrap().state, State::Running);
+        assert_eq!(
+            apply(january).await.unwrap(),
+            budgeted(Level::Within, None, false)
+        );
+        assert_eq!(notified(db).await.len(), 2);
+    }
+
+    /// COST-006: an agent without a budget is held to none, and one that
+    /// does not run is told of its budget and not paused.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn only_a_running_agent_is_paused_by_its_ai_budget() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let ready = ready(&state).await;
+        let (user, agent) = (&ready.user, &ready.agent);
+        act(&state, user, agent.id, Action::Start, now())
+            .await
+            .unwrap();
+        let apply = |at| apply_ai_budgets(&state, user.id, agent.id, at);
+
+        // No budget: whatever it spends.
+        called(db, agent, at(1), Some("250")).await;
+        assert_eq!(hold_to_ai_budgets(&state, Timeframe::H1, at(1)).await, 0);
+        assert_eq!(
+            apply(at(1)).await.unwrap(),
+            budgeted(Level::Within, None, false)
+        );
+        assert_eq!(state_of(db, agent).await, State::Running);
+        assert!(
+            blockers(db, &state.settings, agent, at(1))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(notified(db).await.is_empty());
+
+        // A stopped agent is given a budget that is used up already: it is
+        // told of, and its state stays.
+        act(&state, user, agent.id, Action::Stop, at(2))
+            .await
+            .unwrap();
+        save(
+            &state,
+            user,
+            agent.id,
+            &budgets(&state, &ready, "", "200"),
+            at(2),
+        )
+        .await
+        .unwrap();
+        let events = audited(db).await.len();
+        let monthly = Some(budget::Kind::Monthly);
+        assert_eq!(
+            apply(at(2)).await.unwrap(),
+            budgeted(Level::UsedUp, monthly, false)
+        );
+        assert_eq!(state_of(db, agent).await, State::Stopped);
+        assert_eq!(audited(db).await.len(), events);
+        let message = "Scalper has used $250 of its monthly AI budget of $200 in this UTC month: \
+                       125%. It does not run until the budget has room.";
+        let event = notification::Event::BudgetThreshold;
+        assert_eq!(
+            notified(db).await,
+            [(Some(agent.id), event, message.to_owned())]
+        );
+        // It does not start.
+        let refused = act(&state, user, agent.id, Action::Start, at(3)).await;
+        assert!(matches!(
+            refusal(refused),
+            Refusal::Blocked(found) if matches!(found[..], [Blocker::AiBudget { .. }])
+        ));
+        assert_eq!(
+            apply(at(3)).await.unwrap(),
+            budgeted(Level::UsedUp, monthly, false)
+        );
+        assert_eq!(notified(db).await.len(), 1);
+
+        // An archived agent is held to nothing.
+        archive(&state, user, agent.id, at(4)).await.unwrap();
+        assert_eq!(refusal(apply(at(4)).await), Refusal::Archived);
+    }
+
+    /// COST-006, DEC-001: at a candle close, an agent is held to its AI
+    /// budgets before it decides. No model is asked for one that has used
+    /// a budget up, and the next day does not resume it: its user does.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_candle_close_holds_an_agent_to_its_ai_budgets_before_it_decides() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let ready = ready(&state).await;
+        let (user, agent) = (&ready.user, &ready.agent);
+        save(
+            &state,
+            user,
+            agent.id,
+            &budgets(&state, &ready, "3.50", ""),
+            now(),
+        )
+        .await
+        .unwrap();
+        act(&state, user, agent.id, Action::Start, now())
+            .await
+            .unwrap();
+        called(db, agent, at(1), Some("3.5")).await;
+
+        let shutdown = CancellationToken::new();
+        on_candle_close(state.clone(), Timeframe::H1, at(2), shutdown.clone()).await;
+        assert_eq!(state_of(db, agent).await, State::Paused);
+        let decided = decisions::timeline(db, agent.id, None, 10).await.unwrap();
+        assert!(decided.is_empty(), "{decided:?}");
+
+        // Every timeframe has a close at midnight UTC.
+        let midnight = midnight_after();
+        on_candle_close(state.clone(), Timeframe::H1, midnight, shutdown.clone()).await;
+        assert_eq!(state_of(db, agent).await, State::Paused);
+        let decided = decisions::timeline(db, agent.id, None, 10).await.unwrap();
+        assert!(decided.is_empty(), "{decided:?}");
+
+        // Resumed by its user, it decides again.
+        act(&state, user, agent.id, Action::Resume, midnight)
+            .await
+            .unwrap();
+        let next = midnight + TimeDelta::hours(1);
+        on_candle_close(state.clone(), Timeframe::H1, next, shutdown).await;
+        assert_eq!(state_of(db, agent).await, State::Running);
+        let decided = decisions::timeline(db, agent.id, None, 10).await.unwrap();
+        assert_eq!(decided.len(), 1);
+        assert_eq!(decided[0].candle_close_at, next);
     }
 }

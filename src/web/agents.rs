@@ -39,6 +39,7 @@ use sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, prelude:
 use serde::Deserialize;
 
 use super::{
+    costs::{BudgetView, Cell, budgets, cost, cost_alone},
     decisions::Line,
     minute,
     orders::{OrderRow, PositionView, TradeRow},
@@ -53,6 +54,10 @@ use crate::{
         team::{self, Strength},
     },
     catalog::{self, Prices, in_words},
+    costs::{
+        self, Period, Spend,
+        budget::{self, WARN_AT_PERCENT},
+    },
     db::entity::{
         agent::{self, Mode, State as AgentState},
         audit_event,
@@ -135,6 +140,8 @@ struct DashboardPage<'a> {
     any_to_stop: bool,
     /// Whether new positions are halted for the whole service (RSK-008).
     halted: bool,
+    /// The periods that the AI cost of an agent is shown for.
+    periods: [&'static str; 2],
 }
 
 /// An agent on the dashboard.
@@ -146,12 +153,19 @@ struct Row {
     timeframe: Timeframe,
     mode: Mode,
     state: AgentState,
+    /// What its AI calls cost in each of [`SHOWN`]: an estimate (COST-004,
+    /// COST-007).
+    cost: Vec<Cell>,
     /// What its state allows.
     actions: Vec<Action>,
 }
 
+/// The periods that the dashboard shows the AI cost of an agent for.
+const SHOWN: [Period; 2] = [Period::Today, Period::ThirtyDays];
+
 impl Row {
-    fn of(agent: agent::Model) -> Self {
+    /// `agent`, whose AI calls cost `spent` in each of [`SHOWN`].
+    fn of(agent: agent::Model, spent: &[Spend; 2]) -> Self {
         let actions = if agent.archived_at.is_some() {
             Vec::new()
         } else {
@@ -165,6 +179,7 @@ impl Row {
             timeframe: agent.timeframe,
             mode: agent.mode,
             state: agent.state,
+            cost: spent.iter().map(cost_alone).collect(),
             actions,
         }
     }
@@ -217,6 +232,11 @@ struct AgentPage<'a> {
     can_archive: bool,
     /// The latest decisions (DEC-014).
     decisions: Vec<Line>,
+    /// What its AI calls cost in each period, under the name of the period:
+    /// an estimate (COST-004, COST-007).
+    cost: Vec<(&'static str, Cell)>,
+    /// Where it stands against its AI budgets (COST-006).
+    budgets: Vec<BudgetView>,
     history: Vec<Told>,
     /// Whether new positions are halted for the whole service (RSK-008).
     halted: bool,
@@ -480,6 +500,14 @@ async fn dashboard(
         .iter()
         .any(|agent| Action::Stop.from(agent.state).is_some());
     let limits = &state.settings.limits;
+    // COST-004: what the calls for each agent cost.
+    let listed: Vec<i64> = agents.iter().map(|agent| agent.id).collect();
+    let spent = costs::of_agents(&state.db, &listed, SHOWN, Utc::now()).await?;
+    let nothing = [Spend::default(); 2];
+    let row = |agent: agent::Model| {
+        let spent = spent.get(&agent.id).unwrap_or(&nothing);
+        Row::of(agent, spent)
+    };
     let view = DashboardPage {
         account: Some(&current.user.email),
         notice,
@@ -488,8 +516,10 @@ async fn dashboard(
         running: (running, limits.running_agents_per_user.get()),
         any_to_stop,
         halted: risk::halt::current(&state.db).await?.is_some(),
-        agents: agents.into_iter().map(Row::of).collect(),
-        archived: archived.into_iter().map(Row::of).collect(),
+        periods: SHOWN.map(Period::label),
+        agents: agents.into_iter().map(&row).collect(),
+        // Its page tells what an archived agent cost.
+        archived: archived.into_iter().map(&row).collect(),
     };
     Ok(page(status, &view))
 }
@@ -567,6 +597,10 @@ async fn agent_view(
     // TXP-004: what was learned from each.
     let reviewed = trades.iter().map(|trade| trade.id);
     let mut lessons = crate::experience::lessons::of_trades(db, reviewed).await?;
+    // COST-004, COST-006.
+    let now = Utc::now();
+    let spent = costs::totals(db, agent.id, now).await?;
+    let standing = budget::Standing::read(db, agent, now).await?;
     let view = AgentPage {
         account: Some(&current.user.email),
         notice,
@@ -601,6 +635,12 @@ async fn agent_view(
         mode_changeable: !archived && changeable.market,
         can_archive: !archived && agent.state.is_at_rest() && !holds_position,
         decisions: decided.iter().map(Line::of).collect(),
+        cost: Period::ALL
+            .into_iter()
+            .zip(&spent)
+            .map(|(period, spent)| (period.label(), cost(spent)))
+            .collect(),
+        budgets: budgets(&standing),
         history,
         // An archived agent opens nothing anyway.
         halted: !archived && risk::halt::current(db).await?.is_some(),
@@ -726,6 +766,17 @@ fn told(event: &audit_event::Model) -> Option<Told> {
         }
         (Some("next_utc_day"), _) => {
             ": the day in which it reached its daily loss limit has passed".to_owned()
+        }
+        // COST-006.
+        (Some("ai_budget"), _) => {
+            let budget = detail("budget")
+                .and_then(|budget| budget.as_str())
+                .and_then(budget::Kind::named);
+            let budget = match budget {
+                Some(kind) => format!("its {kind} AI budget"),
+                None => "an AI budget".to_owned(),
+            };
+            format!(": it used up {budget}. It runs again when you resume it")
         }
         // EXC-006.
         (Some("hedge_mode"), _) => {
@@ -966,20 +1017,27 @@ async fn editor(
             true,
         ),
     ];
-    let optional = "In US dollars. Leave it empty for no budget.".to_owned();
+    // COST-006.
+    let budget = |period: &str| {
+        format!(
+            "In US dollars, for the estimated cost of the agent's AI calls in a UTC {period}. \
+             You are told at {WARN_AT_PERCENT}% of it, and at 100% the agent is paused. Leave it \
+             empty for no budget."
+        )
+    };
     let budgets = vec![
         field(
             "daily_ai_budget",
             "Daily AI budget, $",
             &form.daily_ai_budget,
-            optional.clone(),
+            budget("day"),
             false,
         ),
         field(
             "monthly_ai_budget",
             "Monthly AI budget, $",
             &form.monthly_ai_budget,
-            optional,
+            budget("calendar month"),
             false,
         ),
     ];
@@ -1632,6 +1690,19 @@ mod tests {
             said("agent_stopped", by("max_drawdown")),
             "Stopped: it reached its maximum drawdown. It runs again only when you start it"
         );
+        // COST-006: which budget paused it. Only a budget that there is is
+        // named.
+        for (budget, named) in [
+            ("daily", "its daily AI budget"),
+            ("monthly", "its monthly AI budget"),
+            ("<b>", "an AI budget"),
+        ] {
+            let used_up = json!({ "user": 7, "agent": 3, "cause": "ai_budget", "budget": budget });
+            assert_eq!(
+                said("agent_paused", used_up),
+                format!("Paused: it used up {named}. It runs again when you resume it")
+            );
+        }
         let anew = json!({ "agent": 3, "cause": "user", "drawdown": "measured_anew" });
         assert_eq!(
             said("agent_started", anew),
@@ -2417,7 +2488,7 @@ mod tests {
         administrator.role = Set(user::Role::Administrator);
         administrator.update(db).await.unwrap();
 
-        let pages = ["", "/edit", "/live"];
+        let pages = ["", "/edit", "/live", "/cost", "/cost/export"];
         let actions = [
             "",
             "/duplicate",

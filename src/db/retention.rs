@@ -6,7 +6,8 @@
 //! - snapshots and provider outputs are removed. What a decision record needs
 //!   for good is in `decisions` and `experience_scores`;
 //! - AI calls are summarized into `ai_call_summaries` and then removed, so
-//!   that lifetime cost stays exact (COST-004).
+//!   that lifetime cost stays exact (COST-004). A summary keeps the mode of
+//!   the cycles that its calls belong to (COST-005).
 //!
 //! The job also removes what an account leaves behind: a session once it has
 //! expired, and a deleted account, with everything it owns, once its own
@@ -24,7 +25,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use super::entity::{
-    ai_call, ai_call_summary, ai_call_token, provider_output, session, snapshot, user,
+    agent::Mode, ai_call, ai_call_summary, ai_call_token, decision, provider_output, session,
+    snapshot, user,
 };
 use crate::{
     AppState,
@@ -181,6 +183,7 @@ type SummaryKey = (
     Option<Role>,
     ProviderId,
     Option<i64>,
+    Option<Mode>,
 );
 
 /// The AI calls of one day that share a [`SummaryKey`].
@@ -192,6 +195,7 @@ struct CallGroup {
     role: Option<Role>,
     provider: ProviderId,
     provider_model_id: Option<i64>,
+    mode: Option<Mode>,
     calls: i64,
     priced_calls: i64,
     cost: Option<Decimal>,
@@ -206,6 +210,7 @@ struct TokenGroup {
     role: Option<Role>,
     provider: ProviderId,
     provider_model_id: Option<i64>,
+    mode: Option<Mode>,
     tokens: i64,
 }
 
@@ -266,16 +271,24 @@ async fn summarize_and_remove_day(
         .begin_with_config(Some(IsolationLevel::RepeatableRead), None)
         .await?;
 
-    let mut calls = ai_call::Entity::find().select_only().filter(in_day());
+    // The mode of a call is that of the cycle that it belongs to (COST-005).
+    let mode = || Expr::col((decision::Entity, decision::Column::Mode));
+    let mut calls = ai_call::Entity::find()
+        .select_only()
+        .left_join(decision::Entity)
+        .filter(in_day());
     let mut tokens = ai_call::Entity::find()
         .select_only()
         .inner_join(ai_call_token::Entity)
+        .left_join(decision::Entity)
         .filter(in_day());
     for column in key_columns {
-        let qualified = (ai_call::Entity, column);
-        calls = calls.column(column).group_by(column);
-        tokens = tokens.column(column).group_by(Expr::col(qualified));
+        let qualified = || Expr::col((ai_call::Entity, column));
+        calls = calls.column(column).group_by(qualified());
+        tokens = tokens.column(column).group_by(qualified());
     }
+    let calls = calls.column_as(mode(), "mode").group_by(mode());
+    let tokens = tokens.column_as(mode(), "mode").group_by(mode());
     let calls: Vec<CallGroup> = calls
         .column_as(ai_call::Column::Id.count(), "calls")
         // Counting a column counts the rows in which it is not null.
@@ -303,6 +316,7 @@ async fn summarize_and_remove_day(
                 group.role,
                 group.provider,
                 group.provider_model_id,
+                group.mode,
             );
             (key, group.tokens)
         })
@@ -319,6 +333,7 @@ async fn summarize_and_remove_day(
                 group.role,
                 group.provider,
                 group.provider_model_id,
+                group.mode,
             );
             ai_call_summary::ActiveModel {
                 user_id: Set(group.user_id),
@@ -328,6 +343,7 @@ async fn summarize_and_remove_day(
                 role: Set(group.role),
                 provider: Set(group.provider),
                 provider_model_id: Set(group.provider_model_id),
+                mode: Set(group.mode),
                 calls: Set(group.calls),
                 unpriced_calls: Set(group.calls - group.priced_calls),
                 tokens: Set(tokens.remove(&key).unwrap_or(0)),
@@ -476,6 +492,40 @@ mod tests {
         for (hour, role, cost, tokens) in long_ago {
             call_at(&db, &seed, day(2025, 11, 17, hour), role, cost, &tokens).await;
         }
+        // The same day: a call of a cycle that ran in Live mode, and one that
+        // belongs to no cycle. The seed's own cycle ran on paper.
+        let live = decision::ActiveModel {
+            id: sea_orm::NotSet,
+            mode: Set(Mode::Live),
+            candle_close_at: Set(day(2025, 11, 17, 22)),
+            ..seed.decision.clone().into()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        for (cycle, cost) in [(Some(live.id), "0.03"), (None, "0.004")] {
+            let call = ai_call::ActiveModel {
+                id: sea_orm::NotSet,
+                decision_id: Set(cycle),
+                called_at: Set(day(2025, 11, 17, 22)),
+                role: Set(Some(Role::MarketAnalyst)),
+                cost: Set(Some(decimal(cost))),
+                ..seed.ai_call.clone().into()
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+            ai_call_token::ActiveModel {
+                ai_call_id: Set(call.id),
+                token_type: Set("input".to_owned()),
+                user_id: Set(seed.user.id),
+                tokens: Set(40),
+                unit_price: Set(Some(decimal("1.25"))),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+        }
         // The last day that has expired as a whole.
         call_at(
             &db,
@@ -512,7 +562,7 @@ mod tests {
             Removed {
                 snapshots: 1,
                 provider_outputs: 1,
-                ai_calls: 4,
+                ai_calls: 6,
                 ..Removed::default()
             }
         );
@@ -538,12 +588,21 @@ mod tests {
         assert_eq!(ai_call::Entity::find().count(&db).await.unwrap(), 2);
         // The token rows of the removed calls went with them.
         assert_eq!(ai_call_token::Entity::find().count(&db).await.unwrap(), 2);
+        // The cycle of a call that went stays: it is the decision record.
+        assert!(
+            decision::Entity::find_by_id(live.id)
+                .one(&db)
+                .await
+                .unwrap()
+                .is_some()
+        );
 
         let summaries = || async {
             ai_call_summary::Entity::find()
                 .filter(ai_call_summary::Column::Id.ne(seed.ai_call_summary.id))
                 .order_by_asc(ai_call_summary::Column::Day)
                 .order_by_desc(ai_call_summary::Column::Role)
+                .order_by_asc(ai_call_summary::Column::Mode)
                 .all(&db)
                 .await
                 .unwrap()
@@ -557,6 +616,7 @@ mod tests {
                     (
                         summary.day.to_string(),
                         summary.role,
+                        summary.mode,
                         summary.calls,
                         summary.unpriced_calls,
                         summary.tokens,
@@ -569,6 +629,7 @@ mod tests {
             (
                 "2025-11-17".to_owned(),
                 Some(Role::Strategist),
+                Some(Mode::Paper),
                 2,
                 0,
                 1_700,
@@ -579,14 +640,36 @@ mod tests {
             (
                 "2025-11-17".to_owned(),
                 Some(Role::RiskReviewer),
+                Some(Mode::Paper),
                 1,
                 1,
                 300,
                 None,
             ),
+            // COST-005: what was spent in Live mode stays apart from what
+            // was spent on paper, and from what belongs to no cycle.
+            (
+                "2025-11-17".to_owned(),
+                Some(Role::MarketAnalyst),
+                Some(Mode::Live),
+                1,
+                0,
+                40,
+                Some(decimal("0.03")),
+            ),
+            (
+                "2025-11-17".to_owned(),
+                Some(Role::MarketAnalyst),
+                None,
+                1,
+                0,
+                40,
+                Some(decimal("0.004")),
+            ),
             (
                 "2025-12-21".to_owned(),
                 Some(Role::Strategist),
+                Some(Mode::Paper),
                 1,
                 0,
                 0,

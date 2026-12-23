@@ -30,6 +30,11 @@
 //!   answer, each call with its tokens and its cost at the prices of that
 //!   moment, the final decision and the Risk Guard's result make the
 //!   decision record (DEC-013, COST-001, COST-002).
+//! - **Within its budget.** After each call the agent is held to its AI
+//!   budgets (COST-006). Once one is used up the agent is paused and the
+//!   cycle asks nobody else: the answers that it paid for are kept, and it
+//!   ends as hold. If its last call used the budget up it has every answer,
+//!   and ends as a cycle does whose agent was paused meanwhile.
 //! - **Told its record.** The prompt of a role says how the latest stances
 //!   of its model were scored for the agent, unless the user switched that
 //!   off (DXP-007). `experience` scores a stance once its evaluation horizon
@@ -52,6 +57,7 @@
 //! | completed | hold | `not_running`: the agent was paused or stopped while the cycle ran |
 //! | failed | hold | `call_failed`: a role gave no usable answer |
 //! | failed | hold | `cannot_decide`: a role without a usable model, prompt or key |
+//! | failed | hold | `ai_budget`: an AI budget of the agent was used up before every role was asked (COST-006) |
 //! | failed | hold | `no_snapshot`: the exchange could not be read |
 //! | failed | hold | `deadline`, `shutdown`, `restart`, `internal` |
 //! | skipped | none | `previous_running` |
@@ -68,7 +74,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -87,6 +93,7 @@ use tracing::Instrument;
 
 use crate::{
     AppState, agents, catalog,
+    costs::budget,
     credentials::{self, Plain},
     db::entity::{
         Owned, agent, ai_call, ai_call_token,
@@ -144,6 +151,8 @@ pub enum Reason {
     NotRunning,
     CallFailed,
     CannotDecide,
+    /// COST-006.
+    AiBudget,
     NoSnapshot,
     Deadline,
     Shutdown,
@@ -153,7 +162,7 @@ pub enum Reason {
 }
 
 impl Reason {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::ProposedHold,
         Self::DoesNotApply,
         Self::Rejected,
@@ -167,6 +176,7 @@ impl Reason {
         Self::NotRunning,
         Self::CallFailed,
         Self::CannotDecide,
+        Self::AiBudget,
         Self::NoSnapshot,
         Self::Deadline,
         Self::Shutdown,
@@ -191,6 +201,7 @@ impl Reason {
             Self::NotRunning => "not_running",
             Self::CallFailed => "call_failed",
             Self::CannotDecide => "cannot_decide",
+            Self::AiBudget => "ai_budget",
             Self::NoSnapshot => "no_snapshot",
             Self::Deadline => "deadline",
             Self::Shutdown => "shutdown",
@@ -516,6 +527,17 @@ pub fn why(final_decision: &Value) -> String {
             };
             format!("{role} has {missing}, so the agent could not decide.")
         }
+        Reason::AiBudget => {
+            let budget = match word("budget") {
+                Some("daily") => "its daily AI budget",
+                Some("monthly") => "its monthly AI budget",
+                _ => "an AI budget",
+            };
+            format!(
+                "The agent used up {budget} while the cycle ran, so no further role was asked \
+                 and the agent held. It was paused."
+            )
+        }
         Reason::NoSnapshot => {
             "The market data could not be read from the exchange, so there was nothing to decide \
              on."
@@ -737,6 +759,7 @@ async fn decide_together(
             agent,
             decision,
             limits: limits.clone(),
+            over_budget: Mutex::new(None),
         });
         let run = cycle.clone().run(read.clone()).instrument(span.clone());
         running.insert(cycles.spawn(run).id(), (cycle, span));
@@ -923,6 +946,9 @@ type Consulted = Result<Answer, Stopped>;
 enum Stopped {
     Failed(Role, CallFailure),
     Halted(Halt),
+    /// COST-006: the budget that was used up before the role was asked, or
+    /// asked again.
+    OverBudget(budget::Kind),
 }
 
 impl Stopped {
@@ -932,6 +958,7 @@ impl Stopped {
             Self::Failed(role, failure) => Ending::failed(Reason::CallFailed)
                 .with("role", role.slug())
                 .with("failure", failure.slug()),
+            Self::OverBudget(kind) => Ending::failed(Reason::AiBudget).with("budget", kind.slug()),
         }
     }
 }
@@ -942,6 +969,10 @@ struct Cycle {
     agent: agent::Model,
     decision: decision::Model,
     limits: Limits,
+    /// The AI budget that the calls of the cycle used up, once they have
+    /// (COST-006). The two analysts are asked together, and either may be
+    /// the one to find it.
+    over_budget: Mutex<Option<budget::Kind>>,
 }
 
 impl Cycle {
@@ -1219,6 +1250,10 @@ impl Cycle {
             if let Some(halt) = self.limits.halted() {
                 break Err(Stopped::Halted(halt));
             }
+            // COST-006: no call past a budget.
+            if let Some(kind) = self.over_budget() {
+                break Err(Stopped::OverBudget(kind));
+            }
             let question = Question {
                 model: &seat.model.model_id,
                 prompt: &prompt,
@@ -1379,7 +1414,49 @@ impl Cycle {
             took,
             tokens,
         };
-        record_call(&self.state.db, &made).await
+        record_call(&self.state.db, &made).await?;
+        self.hold_to_budgets().await;
+        Ok(())
+    }
+
+    /// The AI budget that the cycle found used up, if it found one.
+    fn over_budget(&self) -> Option<budget::Kind> {
+        *self
+            .over_budget
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// COST-006: holds the agent to its AI budgets, after a call was
+    /// recorded for it. At 80% of one its user is told, and once one is used
+    /// up the agent is paused and the cycle asks nobody else.
+    ///
+    /// A failure here fails no cycle: it is logged, and the next call or the
+    /// next candle close looks again.
+    async fn hold_to_budgets(&self) {
+        // As the cycle read the agent: a budget that is set meanwhile counts
+        // from the next cycle on.
+        if !budget::has_any(&self.agent) {
+            return;
+        }
+        let (user, agent) = (self.agent.user_id, self.agent.id);
+        let now = self.limits.clock.now();
+        match agents::apply_ai_budgets(&self.state, user, agent, now).await {
+            Ok(budgeted) => {
+                if let Some(kind) = budgeted.used_up {
+                    let mut over_budget = self
+                        .over_budget
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    over_budget.get_or_insert(kind);
+                }
+            }
+            // The agent was archived meanwhile, perhaps.
+            Err(agents::Error::Refused(refusal)) => {
+                tracing::debug!(%refusal, "AI budgets not applied");
+            }
+            Err(error) => tracing::warn!(%error, "applying the AI budgets failed"),
+        }
     }
 }
 
@@ -3713,6 +3790,144 @@ pub mod tests {
         desk.candle(close() + hours(2));
         desk.run(close() + hours(2), seconds(1)).await;
         assert_eq!(desk.decisions().await[2].ai_cost, Some(decimal("0.018")));
+    }
+
+    /// Gives the agent of `desk` the daily AI budget `daily`, in US dollars,
+    /// as saving its settings does, and lets it run.
+    async fn budget_of(desk: &Desk, daily: &str) {
+        let mut agent: agent::ActiveModel = desk.ready.agent.clone().into();
+        agent.daily_ai_budget = Set(Some(decimal(daily)));
+        agent.daily_budget_warned_at = Set(None);
+        agent.state = Set(agent::State::Running);
+        agent.update(&desk.state.db).await.unwrap();
+    }
+
+    /// The messages that told the user of an AI budget, oldest first.
+    async fn told_of_a_budget(desk: &Desk) -> Vec<String> {
+        notification::Entity::owned_by(desk.ready.user.id)
+            .filter(notification::Column::Event.eq(notification::Event::BudgetThreshold))
+            .order_by_asc(notification::Column::Id)
+            .all(&desk.state.db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|told| told.message)
+            .collect()
+    }
+
+    /// COST-006: a cycle whose call uses up an AI budget keeps the answer
+    /// that it paid for, asks no further role and holds. The agent is
+    /// paused, and its user is told.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_cycle_asks_nobody_once_an_ai_budget_is_used_up() {
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        let db = &desk.state.db;
+        let agent = &desk.ready.agent;
+        desk.agree();
+        // A call costs 0.004.
+        for role in Role::ALL {
+            desk.priced(role, "2", "10", close() - hours(1)).await;
+        }
+        let state_of = async || {
+            let found = agent::Entity::find_by_id(agent.id).one(db).await.unwrap();
+            found.unwrap().state
+        };
+
+        // The two analysts are within the budget, and the Strategist uses
+        // it up.
+        budget_of(&desk, "0.012").await;
+        desk.run(close(), seconds(1)).await;
+
+        let decision = desk.decision().await;
+        assert_eq!(
+            ended(&decision),
+            (Status::Failed, Some(Action::Hold), "ai_budget")
+        );
+        let said = decision.final_decision.as_ref().unwrap();
+        assert_eq!(said["budget"], "daily");
+        assert_eq!(
+            why(said),
+            "The agent used up its daily AI budget while the cycle ran, so no further role was \
+             asked and the agent held. It was paused."
+        );
+        // The Risk Reviewer was not asked.
+        assert_eq!(desk.asked(), [1, 1, 1, 0]);
+        let mut calls = desk.calls(&decision).await;
+        calls.sort_by_key(|(role, _)| Role::ALL.iter().position(|known| known == role));
+        let succeeded = ai_call::Outcome::Succeeded;
+        assert_eq!(
+            calls,
+            [
+                (Role::MarketAnalyst, succeeded),
+                (Role::SentimentNewsAnalyst, succeeded),
+                (Role::Strategist, succeeded),
+            ]
+        );
+        // What was paid for is kept: the answer of the Strategist too.
+        assert_eq!(decision.ai_cost, Some(decimal("0.012")));
+        let kept = record(db, &decision).await.unwrap();
+        let answered: Vec<bool> = kept
+            .roles
+            .iter()
+            .map(|role| role.output.is_some())
+            .collect();
+        assert_eq!(answered, [true, true, true, false]);
+        assert!(kept.orders.is_empty());
+
+        assert_eq!(state_of().await, agent::State::Paused);
+        let told = told_of_a_budget(&desk).await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(
+            told[0].starts_with(
+                "Scalper is paused: it has used $0.012 of its daily AI budget of $0.012 in this \
+                 UTC day."
+            ),
+            "{}",
+            told[0]
+        );
+        // A paused agent does not decide.
+        desk.candle(close() + hours(1));
+        desk.run(close() + hours(1), seconds(1)).await;
+        assert_eq!(desk.decisions().await.len(), 1);
+
+        // With room for three calls more, the user is told at 80% and the
+        // cycle goes on: 0.012 and 0.012 of 0.028.
+        budget_of(&desk, "0.028").await;
+        desk.run(close() + hours(1), seconds(1)).await;
+        let decided = desk.decisions().await;
+        assert_eq!(decided.len(), 2);
+        assert_eq!(desk.asked(), [2, 2, 2, 1]);
+        // The Risk Reviewer used the budget up: the cycle has every answer,
+        // and ends as one does whose agent was paused meanwhile.
+        assert_eq!(
+            ended(&decided[1]),
+            (Status::Completed, Some(Action::Hold), "not_running")
+        );
+        assert_eq!(decided[1].ai_cost, Some(decimal("0.016")));
+        assert!(record(db, &decided[1]).await.unwrap().orders.is_empty());
+        assert_eq!(state_of().await, agent::State::Paused);
+        let told = told_of_a_budget(&desk).await;
+        assert_eq!(told.len(), 3, "{told:?}");
+        assert_eq!(
+            told[1],
+            "Scalper has used $0.024 of its daily AI budget of $0.028 in this UTC day: 85%. At \
+             100% it is paused."
+        );
+        assert!(told[2].starts_with("Scalper is paused: it has used $0.028 of"));
+
+        // An agent without a budget is held to none.
+        let mut without: agent::ActiveModel = agent.clone().into();
+        without.daily_ai_budget = Set(None);
+        without.state = Set(agent::State::Running);
+        without.update(db).await.unwrap();
+        desk.candle(close() + hours(2));
+        desk.run(close() + hours(2), seconds(1)).await;
+        let decided = desk.decisions().await;
+        assert_eq!(reason(&decided[2]), "approved");
+        assert_eq!(state_of().await, agent::State::Running);
+        assert_eq!(told_of_a_budget(&desk).await.len(), 3);
     }
 
     /// A cycle that cannot decide holds, and says what it lacked: the

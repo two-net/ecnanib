@@ -273,11 +273,15 @@ resumes, stops and archives their agents on the Agents page.
   the provider of every role, and its settings are within the limits as they
   are now. A Live agent also needs a valid Binance key that may trade on its
   market, and on Futures an account in one-way mode. An agent that has
-  reached its daily loss limit does not run before the next UTC day. The page
-  of an agent lists everything that stands in its way.
+  reached its daily loss limit does not run before the next UTC day, and one
+  that has used up an AI budget does not run until the budget has room. The
+  page of an agent lists everything that stands in its way.
 - **Paused and stopped by its loss limits.** An agent that reaches its daily
   loss limit is paused until the next UTC day, and one that reaches its
   maximum drawdown is stopped: see [Risk](#risk).
+- **Paused by its AI budget.** An agent that has used up its daily or its
+  monthly AI budget is paused, and its user resumes it once the budget has
+  room: see [AI cost](#ai-cost).
 - **Paper first.** A new agent, and a copy of one, trades on paper. Switching
   it to Live takes an explicit confirmation on a page of its own, which shows
   the risk disclosure. Before a user's first Live activation it also takes
@@ -318,8 +322,9 @@ An agent holds a position while a trade of it is open.
 
 In code, `agents::blockers` tells what stands in the way of an agent running,
 `agents::act` takes it from one state to another, `agents::apply_loss_limits`
-holds it to its loss limits, `orders::close_position` closes its position,
-and every change of state goes through one function that records it.
+holds it to its loss limits and `agents::apply_ai_budgets` to its AI budgets,
+`orders::close_position` closes its position, and every change of state goes
+through one function that records it.
 
 ## Team
 
@@ -520,6 +525,12 @@ the four roles of the agent, and records what they said and what came of it.
   within `decision.deadline_seconds` of the candle close. A call that fails
   for good, a missed deadline and a stop of the service each end the cycle as
   hold.
+- **Within the AI budget.** After each call the agent is held to its
+  [AI budgets](#ai-cost). Once a call has used one up, the agent is paused
+  and the cycle asks no further role: the answers that it paid for are kept,
+  and it ends as hold, with the reason `ai_budget`. If its last call used
+  the budget up, the cycle has every answer and ends as one does whose agent
+  was paused while it ran: a position is not opened.
 - **One at a time.** The cycles of one agent do not overlap. A cycle that
   finds the one before it still running is recorded as skipped. A cycle that
   a stop of the service interrupted is ended at the next start, and is not
@@ -528,8 +539,9 @@ the four roles of the agent, and records what they said and what came of it.
   answer of each role with its model and its prompt version, every AI call
   with its tokens and its estimated cost, the final decision with its
   reason, and the orders that came of it. The page of an agent lists its
-  latest decisions, and the page of a decision shows the record. A cost is unknown where a price is missing, and
-  is never shown as nothing. What a provider bills for a search is not in it.
+  latest decisions, and the page of a decision shows the record. A cost is
+  unknown where a price is missing, and is never shown as nothing. What a
+  provider bills for a search is not in it.
 - **Scored later.** The record also holds the stance and the confidence of
   each role. Once the evaluation horizon has passed, each stance is scored
   against the price move that followed, and the page of the decision says
@@ -675,7 +687,10 @@ Scores also feed the [strength](#team) of a model in a role.
   closed trades once a minute. A review that fails is asked for again after
   15 minutes, three times at most, and not after the trade has been closed
   for a day. No review is asked for while the provider no longer lists the
-  model or the user holds no valid key for it. Each call is recorded with the
+  model or the user holds no valid key for it, and none while an
+  [AI budget](#ai-cost) of the agent is used up: a review counts against the
+  budgets, and the one that uses a budget up pauses the agent. Each call is
+  recorded with the
   purpose of a post-trade review, under the cycle that opened the trade. It
   is recorded before it is made, so that it counts as an attempt whatever
   happens to the service after the provider was asked. A call whose outcome
@@ -701,6 +716,68 @@ is due, `experience::report::report` counts the decisions,
 `experience::trading::report` counts the trades, `experience::lessons::sweep`
 asks for the reviews, and `experience::told` gives what the prompt of each
 role tells.
+
+## AI cost
+
+Every call to a model is recorded, with what it cost. The service adds the
+records up for each agent, and holds an agent to the AI budgets that its
+user gave it.
+
+- **Recorded.** A call is recorded with its user, agent, cycle, purpose,
+  role, provider and model, its tokens by type, the price applied to each
+  type, its cost, its time, its response time and its outcome: the calls of
+  the decision cycles, the post-trade reviews and the validations of a key.
+  A call that failed is recorded too.
+- **An estimate.** A cost is computed from the tokens that the provider
+  reported and the catalog prices in force when the call was made, which are
+  stored with the call. Every page that shows a cost says that it is an
+  estimate, and that the provider's own invoice is authoritative. What a
+  provider bills for a search is not in it.
+- **Unknown is not nothing.** A call to a model without a price, or with
+  tokens of a type that has none, has an unknown cost. It is never counted
+  as 0: a page shows "Unknown", or the cost of the other calls with how many
+  it leaves out.
+- **Four periods.** The dashboard shows what the calls for each agent cost
+  today and in the last 30 days. The page of an agent shows today, the last
+  7 days, the last 30 days and its lifetime, and its AI cost page breaks
+  each down by provider, by model and by role. A day is a UTC day, and the
+  7 days are today and the six days before it. Calls that the
+  [retention job](#database) summarized go on counting, so a lifetime cost
+  stays complete.
+- **For each cycle and each trade.** The AI cost page also tells the cost of
+  a decision cycle and of a closed trade on average, and what the trades
+  made after AI cost. These are told for Paper and for Live apart, as
+  experience is: a call counts for the mode of the cycle that it belongs to.
+  The cost of a trade is that of every call, those of the cycles that led to
+  no trade among them. The result after AI cost is told in US dollars, where
+  every trade is in an asset of `experience.usd_quote_assets`, as in the
+  [Trading report](#trading-experience).
+- **Budgets.** An agent has a daily AI budget, a monthly one, both or
+  neither, in US dollars. The daily one is of the UTC day and the monthly
+  one of the UTC calendar month. A budget counts the estimated cost of every
+  call for the agent whose cost is known. A call of unknown cost cannot be
+  counted: the pages and the notifications say how many there are.
+- **Told at 80%.** When an agent has used 80% of a budget, its user is
+  notified: once in the day or the month, and anew after the budget was
+  changed.
+- **Paused at 100%.** An agent that has used up a budget is paused, and its
+  user is notified. No model is asked for it from then on: its cycle asks no
+  further role, no cycle starts, and no post-trade review is asked for.
+  Nothing is closed and no order is cancelled: a position stays open under
+  its protective orders at the exchange. The agent runs again when its user
+  resumes it, which is refused until the budget has room: on the next UTC
+  day or month, or once the user raises or removes the budget. A budget is
+  not lowered under what an agent that runs has used already.
+- **Export.** The records are exported as a CSV file: those of one agent
+  from its AI cost page, and all of the user's from the dashboard, of today,
+  7 days, 30 days or all that are kept. A line holds all that is recorded of
+  a call. The cost is empty where it is unknown. A file holds the calls that
+  are still kept, `retention.ai_calls_days`, and is the user's own.
+
+In code, `decisions::record_call` records a call, `costs::report` adds up
+what an agent cost, `costs::budget` measures a budget,
+`agents::apply_ai_budgets` tells the user and pauses the agent, and
+`costs::export` writes the file.
 
 ## Risk
 
@@ -904,9 +981,9 @@ PostgreSQL is the only place the service keeps data.
   what they own.
 - No table is partitioned. A job removes high-volume records once they are
   older than their period in `[retention]`: snapshots, provider outputs and AI
-  calls. AI calls are first summarized by day in `ai_call_summaries`, so that
-  lifetime cost stays complete. The same job removes sessions that have
-  expired and accounts that were deleted.
+  calls. AI calls are first summarized by day in `ai_call_summaries`, with the
+  mode of their cycles, so that lifetime cost stays complete. The same job
+  removes sessions that have expired and accounts that were deleted.
 
 To change the schema, change the entity, add a migration that makes the same
 change, and list it in `src/db/migration.rs`. A migration that has been
@@ -945,6 +1022,7 @@ service's own schema alone, but no instance may be running on the database.
 | `src/web/prompts.rs` | The Prompts page, the page of a prompt with the Administrator's form, and the prompts of an agent |
 | `src/web/decisions.rs` | The decisions of an agent, and the page of a decision record |
 | `src/web/experience.rs` | The Experience pages: the Decisions, Trading and Comparison reports, of all agents and of one |
+| `src/web/costs.rs` | The AI cost page of an agent, and the export of cost records |
 | `src/web/risk.rs` | The Risk page, with the Administrator's halt of new positions |
 | `src/accounts.rs`, `src/accounts/` | Account rules: registration, sessions, recovery, lockout, roles and deletion |
 | `src/credentials.rs`, `src/credentials/` | Credential rules: validation, encryption, masking, the agents that depend on a key, and the change of the master key |
@@ -952,11 +1030,12 @@ service's own schema alone, but no instance may be running on the database.
 | `src/audit.rs` | The audit trail: who did what, and when |
 | `src/notifications.rs` | What the service tells a user in the interface |
 | `src/scheduler.rs` | The candle clock that starts decision cycles |
-| `src/agents.rs`, `src/agents/` | Agent rules: settings and their limits, the five states and what changes them, what an agent needs to run, Live activation, and where agents run at each candle close |
+| `src/agents.rs`, `src/agents/` | Agent rules: settings and their limits, the five states and what changes them, what an agent needs to run, Live activation, the pause by an AI budget, and where agents run at each candle close |
 | `src/agents/team.rs` | Team rules: the strength of a model in a role, the recommended team, and the team that a new agent is proposed |
 | `src/prompts.rs`, `src/prompts/` | Prompt rules: the thirty-two definitions and their versions, the built-in texts, what every prompt states, and the format of an answer with its check |
 | `src/decisions.rs`, `src/decisions/` | Decision cycles: the snapshot and its indicators, the order of the four roles, position sizing, the three gates before an order, and the decision record |
 | `src/experience.rs`, `src/experience/` | Provider experience. Decisions: the scoring rule, the job that scores stances after their horizon, the report, and the record that a prompt tells its model. Trading: the report of closed trades, the job that asks for post-trade reviews, and the trades and lessons that a prompt tells |
+| `src/costs.rs`, `src/costs/` | AI cost: what the calls for an agent cost in each period, for each cycle and each trade, how an AI budget is measured, and the CSV export |
 | `src/orders.rs`, `src/orders/` | Orders: carrying out a plan in Paper and Live mode, protective orders, fills and trades, the loop that follows and reconciles them, and outages |
 | `src/risk.rs`, `src/risk/` | The Aggressive profile's safeguards: the Risk Guard, which checks a plan before an order, the two loss limits, the halt of new positions, and the rules for where an order is sent |
 | `src/exchange.rs`, `src/exchange/` | Exchange contract and the Binance adapter: market data, trading rules, orders, and Binance's request limits |

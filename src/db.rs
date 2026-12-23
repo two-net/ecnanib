@@ -457,8 +457,11 @@ mod tests {
         let unique = testing::lines(&db, &one_lesson).await;
         assert_eq!(unique.len(), 1, "{unique:?}");
         assert!(unique[0].starts_with("CREATE UNIQUE INDEX"), "{unique:?}");
-        let last = applied(&db).await.pop().unwrap();
-        assert_eq!(last, "m20261223_000010_trading_experience");
+        // It is taken back with the migrations that came after it.
+        let all = applied(&db).await;
+        let last = "m20261223_000010_trading_experience".to_owned();
+        let place = all.iter().position(|name| *name == last).unwrap();
+        let from_it_on = u32::try_from(all.len() - place).unwrap();
 
         // An agent whose prompts tell no trades, and a trade with its asset
         // and its lesson.
@@ -480,7 +483,9 @@ mod tests {
             "{refused}"
         );
 
-        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        migration::Migrator::down(&db, Some(from_it_on))
+            .await
+            .unwrap();
         assert!(testing::lines(&db, columns).await.is_empty());
         assert!(testing::lines(&db, &closed).await.is_empty());
         let plain = testing::lines(&db, &one_lesson).await;
@@ -496,7 +501,7 @@ mod tests {
         migrate(&db).await.unwrap();
         assert_eq!(testing::lines(&db, columns).await, added);
         assert_eq!(testing::lines(&db, &closed).await.len(), 1);
-        assert_eq!(applied(&db).await.pop(), Some(last));
+        assert_eq!(applied(&db).await, all);
         // What an agent had before the migration: its prompts tell the
         // trades. What a trade had: no asset that was recorded.
         assert_eq!(testing::lines(&db, told).await, ["true"]);
@@ -507,6 +512,79 @@ mod tests {
                        WHERE table_schema = current_schema() \
                          AND column_name = 'lessons_in_prompts'";
         assert_eq!(testing::lines(&db, default).await, ["none"]);
+    }
+
+    /// The migration of issue #17 is taken back whole, and applied again.
+    /// A summary of AI calls that was there before it gets the mode of its
+    /// agent's cycles of that day (COST-005), and no user was told of a
+    /// budget yet (COST-006).
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_cost_tracking_migration_is_reverted_and_applied_again() {
+        let _turn = testing::TURN.lock().await;
+        let db = testing::migrated_schema(testing::SCHEMA).await;
+        let columns = "SELECT format('%s.%s', table_name, column_name) \
+                       FROM information_schema.columns \
+                       WHERE table_schema = current_schema() \
+                         AND (table_name, column_name) IN ( \
+                             ('agents', 'daily_budget_warned_at'), \
+                             ('agents', 'monthly_budget_warned_at'), \
+                             ('ai_call_summaries', 'mode')) \
+                       ORDER BY 1";
+        let added = [
+            "agents.daily_budget_warned_at",
+            "agents.monthly_budget_warned_at",
+            "ai_call_summaries.mode",
+        ];
+        let indexes = "SELECT indexname::text FROM pg_indexes \
+                       WHERE schemaname = current_schema() \
+                         AND indexname LIKE 'idx_ai_calls_agent_id%'";
+        let modes = "SELECT coalesce(mode, 'none') FROM ai_call_summaries ORDER BY day";
+        let warned = "SELECT coalesce(daily_budget_warned_at::text, 'none') FROM agents";
+        assert_eq!(testing::lines(&db, columns).await, added);
+        // What an agent spent in a period is read by an index of both.
+        assert_eq!(
+            testing::lines(&db, indexes).await,
+            ["idx_ai_calls_agent_id_called_at"]
+        );
+        let last = applied(&db).await.pop().unwrap();
+        assert_eq!(last, "m20261223_000011_cost_tracking");
+
+        // An agent whose cycle of the day ran in Live mode, with the summary
+        // of that day and one of a day on which it did not decide.
+        let at = Utc.with_ymd_and_hms(2026, 12, 23, 9, 0, 0).unwrap();
+        let seed = testing::seed(&db, "ada", at).await;
+        let mut cycle: entity::decision::ActiveModel = seed.decision.into();
+        cycle.mode = Set(agent::Mode::Live);
+        cycle.update(&db).await.unwrap();
+        let mut earlier: entity::ai_call_summary::ActiveModel = seed.ai_call_summary.into();
+        earlier.id = sea_orm::NotSet;
+        earlier.day = Set(at.date_naive() - chrono::Days::new(1));
+        earlier.insert(&db).await.unwrap();
+        assert_eq!(testing::lines(&db, modes).await, ["paper", "paper"]);
+        assert_ne!(testing::lines(&db, warned).await, ["none"]);
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(testing::lines(&db, columns).await.is_empty());
+        assert_eq!(
+            testing::lines(&db, indexes).await,
+            ["idx_ai_calls_agent_id"]
+        );
+        assert!(!applied(&db).await.contains(&last));
+        // What was summarized is as it was.
+        let costs = "SELECT cost::text FROM ai_call_summaries";
+        assert_eq!(testing::lines(&db, costs).await, ["1.1808", "1.1808"]);
+
+        migrate(&db).await.unwrap();
+        assert_eq!(testing::lines(&db, columns).await, added);
+        assert_eq!(
+            testing::lines(&db, indexes).await,
+            ["idx_ai_calls_agent_id_called_at"]
+        );
+        assert_eq!(applied(&db).await.pop(), Some(last));
+        // The mode of the cycle of the day, and none where there was none.
+        assert_eq!(testing::lines(&db, modes).await, ["none", "live"]);
+        assert_eq!(testing::lines(&db, warned).await, ["none"]);
     }
 
     /// DB-003: a migration that fails is reported and leaves nothing behind,

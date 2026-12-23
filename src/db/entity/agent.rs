@@ -35,6 +35,12 @@ pub struct Model {
     /// The optional AI budget, in US dollars (COST-006).
     pub daily_ai_budget: Option<Decimal>,
     pub monthly_ai_budget: Option<Decimal>,
+    /// When the user was last told that the agent had reached 80% of its
+    /// daily budget, and of its monthly one (COST-006): they are told once
+    /// in a UTC day, and once in a UTC month. Null: not told, or not since
+    /// the budget changed.
+    pub daily_budget_warned_at: Option<DateTimeUtc>,
+    pub monthly_budget_warned_at: Option<DateTimeUtc>,
     /// Whether a recommended reassignment of its roles is applied without
     /// the user's confirmation (TEAM-007). Off unless the user switches it
     /// on.
@@ -69,7 +75,7 @@ impl ActiveModelBehavior for ActiveModel {}
 
 /// Simulated orders, or real orders on the user's account. Records made in
 /// one mode stay apart from those of the other (DXP-008).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumIter, DeriveActiveEnum)]
 #[sea_orm(rs_type = "String", db_type = "Text", rename_all = "snake_case")]
 pub enum Mode {
     Paper,
