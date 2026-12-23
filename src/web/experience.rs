@@ -1186,6 +1186,7 @@ mod tests {
         unread: 0,
         administrator: false,
         theme: None,
+        still: false,
         utc: false,
     };
 

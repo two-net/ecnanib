@@ -44,7 +44,7 @@ use serde::Deserialize;
 
 use super::{
     costs::{BudgetView, Cell, budgets, cost, cost_alone},
-    decisions::{AtWork, Line},
+    decisions::{AtWork, Chart, Line},
     experience::{amount, counted},
     minute,
     orders::{OrderRow, PositionView, TradeRow},
@@ -272,6 +272,10 @@ struct AgentPage<'a> {
     /// The team at work on the latest cycle that asked anybody (UI-005).
     /// None while the agent has run none.
     at_work: Option<AtWork>,
+    /// The candles that the team last decided on, as a drawing (ANI-001).
+    /// None while the agent has run no cycle, and once the snapshot of the
+    /// cycle is no longer kept.
+    chart: Option<Chart>,
     /// The candle close that the agent decides at next, in UTC, while it
     /// runs.
     next_close: Option<String>,
@@ -305,6 +309,9 @@ struct MemberModel {
 
 /// A line of the history of an agent.
 struct Told {
+    /// What tells it from the other lines, so that the page knows a line
+    /// that is new (ANI-001).
+    id: i64,
     /// When, in UTC.
     at: String,
     what: String,
@@ -647,12 +654,16 @@ async fn agent_view(
     let worked = decided
         .iter()
         .find(|decision| decision.status != decision::Status::Skipped);
-    let at_work = match worked {
+    let (at_work, chart) = match worked {
         Some(latest) => {
             let seated = decisions::consulted(db, latest).await?;
-            Some(AtWork::of(latest, &seated, &holders))
+            let snapshot = decisions::snapshot_of(db, latest).await?;
+            (
+                Some(AtWork::of(latest, &seated, &holders)),
+                snapshot.as_ref().and_then(Chart::of),
+            )
         }
-        None => None,
+        None => (None, None),
     };
     let open = orders::open_orders(db, agent.id).await?;
     let position = match orders::position(db, agent.id).await? {
@@ -705,6 +716,7 @@ async fn agent_view(
         can_archive: !archived && agent.state.is_at_rest() && !holds_position,
         decisions: decided.iter().map(Line::of).collect(),
         at_work,
+        chart,
         next_close: (agent.state == AgentState::Running && !archived)
             .then(|| minute(agent.timeframe.next_close(now))),
         cost: Period::ALL
@@ -948,6 +960,7 @@ fn told(event: &audit_event::Model) -> Option<Told> {
         _ => return None,
     };
     Some(Told {
+        id: event.id,
         at: minute(event.occurred_at),
         what,
     })
@@ -2788,6 +2801,7 @@ mod tests {
             "unread",
             "status",
             "at-work",
+            "chart",
             "position",
             "settings",
             "team",
@@ -2812,7 +2826,10 @@ mod tests {
             at_work.contains("The next candle closes at 20"),
             "{at_work}"
         );
-        assert!(!at_work.contains("<table"), "{at_work}");
+        assert!(!at_work.contains(r#"<ol class="team""#), "{at_work}");
+        // ANI-001: nor are there candles to draw yet.
+        assert!(page.contains("There are no candles yet."), "{page}");
+        assert!(!page.contains("<svg"), "{page}");
 
         // A cycle is under way: the two analysts are at work, and the other
         // two wait for them. Each role names the model that holds it.
@@ -2833,13 +2850,62 @@ mod tests {
             2,
             "{page}"
         );
+        // ANI-002: each role is a card of the team, in the steps of a
+        // cycle (DEC-006): the two analysts together, then the Strategist,
+        // then the Risk Reviewer. A card says how far its role is, which is
+        // what highlights the one at work.
+        let at_work = &page[page.find(r#"<h2 id="at-work">Team at work</h2>"#).unwrap()..];
+        let at_work = &at_work[..at_work.find("</section>").unwrap()];
+        assert_eq!(count(at_work, r#"<ol class="team""#), 1, "{at_work}");
+        let steps: Vec<&str> = at_work.split("<li>").skip(1).collect();
+        let cards = |step: &str| -> Vec<String> {
+            let seats = step.split(r#"<div class="seat" "#).skip(1);
+            seats
+                .map(|seat| seat[..seat.find('>').unwrap()].to_owned())
+                .collect()
+        };
+        assert_eq!(steps.len(), 3, "{at_work}");
+        assert_eq!(
+            cards(steps[0]),
+            [
+                r#"data-key="market_analyst" data-state="running""#,
+                r#"data-key="sentiment_news_analyst" data-state="running""#,
+            ]
+        );
+        assert_eq!(
+            cards(steps[1]),
+            [r#"data-key="strategist" data-state="waiting""#]
+        );
+        assert_eq!(
+            cards(steps[2]),
+            [r#"data-key="risk_reviewer" data-state="waiting""#]
+        );
+        for role in [
+            "Market Analyst",
+            "Sentiment &#38; News Analyst",
+            "Strategist",
+            "Risk Reviewer",
+        ] {
+            let named = format!("<h3>{role}</h3>");
+            assert_eq!(count(at_work, &named), 1, "{named}: {at_work}");
+        }
+        // Each names its provider and the model that holds it.
         for model in &desk.ready.team {
+            let provider = Service::from(model.provider);
             let held = format!(
-                r#"<td role="cell" data-label="Model">{} <small>"#,
+                r#"<p class="holder"><span class="provider">{provider}</span> {}</p>"#,
                 model.display_name
             );
-            assert_eq!(count(&page, &held), 1, "{held}: {page}");
+            assert_eq!(count(at_work, &held), 1, "{held}: {at_work}");
         }
+        // ANI-003: what a role has still to come to has its place, and its
+        // state says in a word that nothing is there yet (ANI-005).
+        let awaited = r#"<p class="came"><span class="pending" aria-hidden="true"></span><span class="unseen">Nothing yet</span></p>"#;
+        assert_eq!(count(at_work, awaited), 4, "{at_work}");
+        // A cycle that has no snapshot has no candles to draw, and the page
+        // says so.
+        assert!(page.contains("are not kept"), "{page}");
+        assert!(!page.contains("<svg"), "{page}");
         decision::Entity::delete_by_id(begun.id)
             .exec(db)
             .await
@@ -2860,19 +2926,50 @@ mod tests {
         assert!(page.contains("<strong>Open long.</strong>"), "{page}");
         assert_eq!(count(&page, ANSWERED), 4, "{page}");
         for said in [
-            "<small>Stance</small> Bullish · <small>Confidence</small> 0.7</td>",
-            "<small>Stance</small> Neutral · <small>Confidence</small> 0.4</td>",
-            "<small>Proposal</small> Open a long position",
-            "<small>Verdict</small> Approve",
+            r#"<p class="came"><span class="fact"><small>Stance</small> Bullish&nbsp;·</span> <span class="fact"><small>Confidence</small> 0.7</span></p>"#,
+            r#"<p class="came"><span class="fact"><small>Stance</small> Neutral&nbsp;·</span> <span class="fact"><small>Confidence</small> 0.4</span></p>"#,
+            r#"<span class="fact"><small>Proposal</small> Open a long position"#,
+            r#"<span class="fact"><small>Verdict</small> Approve"#,
         ] {
             assert_eq!(count(&page, said), 1, "{said}: {page}");
         }
+        // ANI-002: the cards say that every role has finished, and nothing
+        // holds a place any more.
+        assert_eq!(count(&page, r#" data-state="completed">"#), 4, "{page}");
+        assert!(!page.contains(r#"class="pending""#), "{page}");
+        // ANI-001: the candles that the cycle was given are drawn, the
+        // newest of them, each told from the others by when it opened. The
+        // drawing is told in figures too, and leads to the candles as a
+        // table (ANI-005).
+        let chart = &page[page.find(r#"<h2 id="chart">Candles</h2>"#).unwrap()..];
+        let chart = &chart[..chart.find("</section>").unwrap()];
+        assert_eq!(count(chart, "<svg "), 1, "{chart}");
+        assert_eq!(
+            count(chart, "role=\"img\" aria-label=\"60 candles of 1H. "),
+            1
+        );
+        assert_eq!(count(chart, r#"<g class="candle "#), Chart::DRAWN);
+        let keys: HashSet<&str> = chart
+            .split(r#"" data-key=""#)
+            .skip(1)
+            .map(|rest| &rest[..rest.find('"').unwrap()])
+            .collect();
+        assert_eq!(keys.len(), Chart::DRAWN, "{chart}");
+        assert!(chart.contains("<dt>Last close</dt>"), "{chart}");
+        assert!(
+            chart.contains(&format!(r#"<a href="{record}#snapshot">"#)),
+            "{chart}"
+        );
+        // No style and no color of its own: the styles hold both (THM-004).
+        assert!(!chart.contains("style="), "{chart}");
+        assert!(!chart.contains("fill="), "{chart}");
         // UI-004: the position and the decision tell their mode.
         let held = format!(r#"<h2 id="position">Position {PAPER}</h2>"#);
         assert!(page.contains(&held), "{page}");
         let line = format!(
-            r#"<tr data-mode="paper">
-                <th scope="row"><a href="{record}"><time>"#
+            r#"<tr data-mode="paper" data-key="{}">
+                <th scope="row"><a href="{record}"><time>"#,
+            decided.id
         );
         assert_eq!(count(&page, &line), 1, "{page}");
         let badge = format!("<td>{PAPER}</td>");
@@ -2898,7 +2995,11 @@ mod tests {
         );
         // The trade tells its mode too: the line of the decision, and now
         // that of the trade.
-        assert_eq!(count(&page, r#"<tr data-mode="paper">"#), 2, "{page}");
+        assert_eq!(
+            count(&page, r#"<tr data-mode="paper" data-key=""#),
+            2,
+            "{page}"
+        );
         assert_eq!(count(&page, &badge), 2, "{page}");
 
         // UI-005: the dashboard tells what the trades came to, after fees
@@ -2920,7 +3021,7 @@ mod tests {
         );
         assert_eq!(count(&page, r#"<div data-live="agents">"#), 1, "{page}");
         assert_eq!(
-            count(&page, r#"<tr role="row" data-mode="paper">"#),
+            count(&page, r#"<tr role="row" data-mode="paper" data-key=""#),
             1,
             "{page}"
         );
@@ -2943,12 +3044,16 @@ mod tests {
             "{page}"
         );
         assert_eq!(
-            count(&page, r#"<tr role="row" data-mode="paper">"#),
+            count(&page, r#"<tr role="row" data-mode="paper" data-key=""#),
             1,
             "{page}"
         );
         let (_, _, page) = get(state, &path, Some(&ada)).await;
-        assert_eq!(count(&page, r#"<tr data-mode="live">"#), 1, "{page}");
+        assert_eq!(
+            count(&page, r#"<tr data-mode="live" data-key=""#),
+            1,
+            "{page}"
+        );
         assert_eq!(count(&page, &format!("<td>{LIVE}</td>")), 1, "{page}");
 
         // An agent without a closed trade says so.

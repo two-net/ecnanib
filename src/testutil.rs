@@ -230,6 +230,7 @@ pub fn account(email: &str) -> Account<'_> {
         unread: 0,
         administrator: false,
         theme: None,
+        still: false,
         utc: false,
     }
 }

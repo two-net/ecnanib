@@ -1088,28 +1088,47 @@ The header of every page leads to the screens:
 | Sign-up and sign-in | `/sign-up`, `/sign-in` | The two forms. Both lead to the Dashboard. |
 | Dashboard | `/agents` | The agents, each with its state, its mode, its trading result and its AI cost |
 | Agent editor | `/agents/new`, `/agents/{id}/edit` | The settings of an agent, and the model of each role |
-| Agent detail | `/agents/{id}` | The team at work, the open position, the last trades, the latest decisions, the AI cost, the experience and the history |
+| Agent detail | `/agents/{id}` | The team at work, the candles it was given, the open position, the last trades, the latest decisions, the AI cost, the experience and the history |
 | Credentials | `/credentials` | The stored keys, masked |
 | Models | `/models` | The catalog, with prices |
 | Provider experience | `/experience` | The Decisions, Trading and Comparison reports |
 | Notifications | `/notifications` | What the service told the user |
-| Settings | `/settings` | The theme, how times are shown, and the account. A motion setting is not offered yet. |
+| Settings | `/settings` | The theme, the motion, how times are shown, and the account |
 | Administration | `/administration` | An Administrator's functions, and service health |
 
 - **Dashboard.** A trading result is what the closed trades of an agent came
   to, after their fees and their funding: an amount of each quote asset, with
   the number of trades. It is told for Paper and for Live apart.
 - **Team at work.** The page of an agent shows the latest decision cycle
-  that asked a model, and each of the four roles in the order they are
-  asked: its model, and whether it waits, works, has answered, gave no valid
-  answer or was not asked. A role that has answered shows its stance, its
-  confidence, and the Strategist's proposal or the Risk Reviewer's verdict.
-  A cycle records each role as the role finishes, so the section fills in
-  while the cycle runs.
+  that asked a model. Each of the four roles is a card, in the steps that
+  they are asked in: the two analysts side by side, then the Strategist,
+  then the Risk Reviewer, with an arrow from a step to the next.
+  - A card names the role, its provider and its model, and says whether the
+    role waits, works, has answered, gave no valid answer or was not asked.
+  - The card of a role at work is highlighted: its outline, a line along its
+    top and its provider take the color of what runs, and the place of its
+    answer is held by a bar.
+  - A role that has answered shows its stance, its confidence, and the
+    Strategist's proposal or the Risk Reviewer's verdict.
+  - A cycle records each role as the role finishes, so the cards fill in
+    while the cycle runs.
+- **Candles.** Under the team, the page of an agent draws the candles that
+  the cycle was given: the 60 newest of the agent's timeframe, from the
+  snapshot of the cycle. Nothing is asked of Binance to draw them.
+  - A cycle stores its snapshot before it asks anybody, so the drawing takes
+    its next candle at every candle close while the agent runs.
+  - A candle that closed at or above its open is an outline, and one that
+    closed below it is filled. Resting the pointer on a candle tells its
+    time and its four prices.
+  - The last close, the highest and the lowest price stand beside the
+    drawing as figures, and the decision record lists every candle.
+  - A snapshot is kept for `retention.snapshots_days`. The page says so
+    where the candles of the latest cycle are gone.
 - **Narrow screens.** Below 48rem the links of the header are one row that
-  scrolls sideways. Each agent of the Dashboard is a card, and so is each
-  role of the team at work. Every other wide table scrolls sideways within
-  the page. The page itself does not.
+  scrolls sideways. Each agent of the Dashboard is a card. The cards of the
+  team at work stand one under the other, and the arrows lead down. Every
+  other wide table scrolls sideways within the page. The page itself does
+  not.
 - **Live updates.** A page that shows what changes by itself is kept current
   while it is open: the Dashboard, the page of an agent, its decisions, a
   decision record, its AI cost, Notifications and Administration. Every 5
@@ -1142,17 +1161,47 @@ The header of every page leads to the screens:
   - The pages before sign-in follow the device: nobody is known there whose
     theme it would be.
   - A page that is already open takes a new choice when it is loaded again.
+- **Animation.** A movement shows that something changed.
+  - A screen that opens fades in. In a part that is kept current, a line
+    that is new slides in, and a value that changed settles into its place:
+    an agent's state, a figure, a decision, a trade, a notification, and the
+    count of unread notifications in the header of every page.
+  - On the page of an agent, a line runs along the card of a role at work
+    and a light over the place of its answer. The answer is revealed when
+    the role has finished. A new candle grows into the drawing, and the
+    others make room for it.
+  - While a link or a form is on its way, a line runs along the top of the
+    page that is still shown, once the answer takes longer than 150 ms.
+  - What shows a change lasts 400 ms at most. What shows work that goes on
+    repeats for as long as the work does.
+  - No movement keeps a click or a key from the page. Nothing lies over a
+    page while it moves, and a button that was pressed can be pressed again.
+  - Under Display in Settings a user turns animations off. With System, the
+    default, they play unless the device asks for reduced motion. The
+    choice is kept with the account. The pages before sign-in follow the
+    device.
+  - Nothing is told by a movement alone. With animations off every page
+    says the same: a state in a word, a new line in its list, a role at
+    work by its card, and a page on its way by a line that stands still.
+  - Only opacity and position are animated, which a browser draws without
+    laying the page out again, and no script runs for a frame. The SRS
+    names reference devices for the target of 60 frames per second
+    (ANI-006) and defines none, so the target is not measured on any. What
+    was measured: Chrome on a development machine kept 60 frames per second
+    while the page of an agent took a new cycle, also with its processor
+    slowed down six times.
 - **Paper and Live.** The mode is a badge of a word, a color and a shape:
   Paper in a dashed outline, Live filled in the color of a warning and in
   capitals. It stands wherever an agent, a position, a trade, a decision, a
   result or a notification about an agent is shown. A trade, a decision and
   a result tell the mode that they were made in, which need not be the mode
   that the agent is in now.
-- **Without the script.** `static/app.js` does the three things above that
-  happen in the browser, and nothing else does: there is no library and no
-  build step. A browser that does not run it shows every page whole, with
-  times in UTC, and shows a change when the page is loaded again. The theme
-  needs no script.
+- **Without the script.** `static/app.js` does what happens in the browser:
+  live updates, local times, the mark of what changed, the line of a page
+  on its way and the current screen in the header. Nothing else does: there
+  is no library and no build step. A browser that does not run it shows
+  every page whole, with times in UTC, and shows a change when the page is
+  loaded again. The theme and the motion setting need no script.
 
 In code, a template marks a part to keep current with `data-live` and a name
 that is unique on its page. `data-live-src` names the address to ask again
@@ -1160,7 +1209,8 @@ where that is not the address of the page. `web::unchanged` answers `304`.
 The server writes a time in one of three shapes, those of `web::minute`,
 `web::second` and `agents::midnight`, and the script rewrites exactly these:
 a shape that it does not know stays in UTC. `decisions::consulted` reads the
-team at work, and `experience::trading::of_agents` the trading results.
+team at work, `decisions::snapshot_of` the candles, and
+`experience::trading::of_agents` the trading results.
 
 `templates/base.html` writes the theme of a page: `data-theme` on its `html`
 element, which is absent for System, and its `color-scheme`. Every color in
@@ -1170,6 +1220,24 @@ drawn with these colors is right in both. Add a color as a pair, for a chart
 or an animation as well, and give no template or script a color of its own.
 Tests hold the styles to this, and check that each pair is read on the page
 of its theme with a contrast of 4.5 to 1 at least.
+
+Every movement is in the last section of `static/app.css`, and nowhere else.
+The section applies only where the device asks for no less motion and the
+page does not carry `data-motion="off"`, which `templates/base.html` writes
+for an account that turned animations off.
+
+- The script moves nothing. When it puts in a part that is kept current, it
+  compares it with the one before: a line that is new gets `data-arrived`,
+  and a value that changed gets `data-changed`. The section shows both.
+- A line is told from the others of its part by its `data-key`. Give a
+  repeated line one, so that it is known as new when it arrives.
+- A page on its way has `data-loading` on its `html` element.
+- Add a movement inside the section. Give it one of the three lengths
+  `--quick`, `--move` and `--slow`, unless it shows work that goes on and
+  repeats. Let its frames change `opacity` and `transform` only. Show the
+  same change without it as well, above the section.
+
+Tests hold the styles and the script to these rules.
 
 ## Logging
 
@@ -1261,16 +1329,16 @@ service's own schema alone, but no instance may be running on the database.
 | `src/db/entity.rs`, `src/db/entity/` | The data model: one entity for each table |
 | `src/db/migration.rs`, `src/db/migration/` | The migrations that create and change the schema |
 | `src/db/retention.rs` | The job that removes records past their retention period |
-| `src/web.rs` | Web interface routes, the refusal of requests from other sites, the answer to a page that has not changed, and how a page writes a time |
-| `src/web/session.rs` | The session cookie, the signed-in user of a request, and what every page shows of them: its header, and its theme |
-| `src/web/account.rs` | Sign-up, sign-in, password reset and the Settings page: the theme, how times are shown, and the account |
+| `src/web.rs` | Web interface routes, the refusal of requests from other sites, the answer to a page that has not changed, how a page writes a time, and the tests that hold the styles to the rules of the themes and of motion |
+| `src/web/session.rs` | The session cookie, the signed-in user of a request, and what every page shows of them: its header, its theme, and whether it moves |
+| `src/web/account.rs` | Sign-up, sign-in, password reset and the Settings page: the theme, the motion, how times are shown, and the account |
 | `src/web/credentials.rs` | The Credentials page |
 | `src/web/models.rs` | The Models page, with the Administrator's synchronization and prices |
 | `src/web/notifications.rs` | The Notifications page: the list, the mode of each agent's notification, and what marks a notification as read |
-| `src/web/agents.rs` | The agent pages: the Dashboard with trading results, the editor, the page of an agent with its team at work and its position, and the switch to Live |
+| `src/web/agents.rs` | The agent pages: the Dashboard with trading results, the editor, the page of an agent with its team at work, its candles and its position, and the switch to Live |
 | `src/web/orders.rs` | What the pages show of a position, an order and a closed trade |
 | `src/web/prompts.rs` | The Prompts page, the page of a prompt with the Administrator's form, and the prompts of an agent |
-| `src/web/decisions.rs` | The decisions of an agent, the page of a decision record, and the team at work as the page of an agent shows it |
+| `src/web/decisions.rs` | The decisions of an agent, the page of a decision record, and what the page of an agent shows of a cycle: the team at work, and the candles as a drawing |
 | `src/web/experience.rs` | The Experience pages: the Decisions, Trading and Comparison reports, of all agents and of one |
 | `src/web/costs.rs` | The AI cost page of an agent, and the export of cost records |
 | `src/web/risk.rs` | The Risk page, with the Administrator's halt of new positions |
@@ -1293,7 +1361,7 @@ service's own schema alone, but no instance may be running on the database.
 | `src/exchange.rs`, `src/exchange/` | Exchange contract and the Binance adapter: market data, trading rules, orders, and Binance's request limits |
 | `src/provider.rs`, `src/provider/` | AI provider contract and the Claude, Gemini, GPT and Grok adapters |
 | `templates/` | Pages, compiled into the binary |
-| `static/app.css`, `static/app.js` | The styles, in Dark and in Light, and the one script: local times, live updates and the current screen in the header. Compiled into the binary |
+| `static/app.css`, `static/app.js` | The styles, in Dark and in Light, with every movement in their last section. The one script: local times, live updates, the mark of what changed, the line of a page on its way and the current screen in the header. Compiled into the binary |
 
 Agent logic uses the exchange and the providers only through the two contracts.
 A provider's protocol and quirks stay inside its adapter.

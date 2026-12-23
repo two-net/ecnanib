@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en"{% if let Some(account) = account %}{% if let Some(theme) = account.theme %} data-theme="{{ theme }}"{% endif %}{% if account.utc %} data-times="utc"{% endif %}{% endif %}>
+<html lang="en"{% if let Some(account) = account %}{% if let Some(theme) = account.theme %} data-theme="{{ theme }}"{% endif %}{% if account.still %} data-motion="off"{% endif %}{% if account.utc %} data-times="utc"{% endif %}{% endif %}>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">

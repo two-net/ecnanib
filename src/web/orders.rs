@@ -22,6 +22,9 @@ use crate::{
 
 /// An order as a table shows it.
 pub(super) struct OrderRow {
+    /// What tells it from the other lines of a list, so that the page knows
+    /// a line that is new (ANI-001).
+    pub(super) id: i64,
     /// When it was recorded, in UTC.
     pub(super) placed: String,
     pub(super) kind: &'static str,
@@ -55,6 +58,7 @@ impl OrderRow {
             false => order.state.name().to_owned(),
         };
         Self {
+            id: order.id,
             placed: minute(order.created_at),
             kind: order.kind.name(),
             side: order.side.name(),
@@ -138,6 +142,8 @@ impl PositionView {
 
 /// A closed trade as a table shows it.
 pub(super) struct TradeRow {
+    /// What tells it from the other lines of a list (ANI-001).
+    pub(super) id: i64,
     /// Paper or Live (UI-004).
     pub(super) mode: Mode,
     /// When it closed, in UTC.
@@ -168,6 +174,7 @@ impl TradeRow {
             .result
             .map(|result| result - closed.fees - closed.funding);
         Self {
+            id: closed.id,
             mode: closed.mode,
             closed: closed.closed_at.map_or_else(|| "Open".to_owned(), minute),
             decision: closed.entry_decision_id,

@@ -8,10 +8,17 @@
 // - Live regions (UI-002). An element with `data-live` is kept current: the
 //   open page is asked for again every few seconds, and the regions that
 //   changed are put in.
+// - What changed (ANI-001). A region that is put in is marked where it says
+//   what the one before it did not: a line that is new, a value that
+//   changed. The styles show it by a movement, unless motion is off.
+// - Loading (ANI-003). A page that is on its way is told at the top of the
+//   one that is still shown.
 // - The header says which screen is open.
 //
 // Nothing here writes markup from text: what is put into a page is either
-// an element that the server rendered, or text.
+// an element that the server rendered, or text. Nothing here moves anything
+// either: it names what changed, and `static/app.css` holds every movement,
+// with the rule for when there is none (ANI-005).
 (() => {
   'use strict';
 
@@ -74,6 +81,11 @@
   function rewrite(node) {
     const text = node.data;
     const parent = node.parentElement;
+    // A drawing has no element for a time: what it says of one is text.
+    if (parent.closest('svg')) {
+      node.data = text.replace(TIME, (...found) => local(instant(found), found));
+      return;
+    }
     const pieces = [];
     let from = 0;
     TIME.lastIndex = 0;
@@ -158,6 +170,78 @@
     ].join('\n');
   }
 
+  // ---- What changed ----
+
+  // A line that the server gave a key: an agent, a decision, an order, a
+  // trade, a notification, a role of the team, a candle. The key tells it
+  // from the other lines of its region, whatever it says.
+  const LINES = '[data-key]';
+  // What a region says in one place: a figure, a state, a mode, a count.
+  const VALUES = 'dd, td, .state, .mode, .count, .figure, .came';
+  // How long a mark stays: longer than any movement that shows it.
+  const MARKED = 1000;
+
+  const said = (element) => element.textContent.replace(/\s+/g, ' ').trim();
+
+  // The values of `within` itself: those of no line within it.
+  function values(within) {
+    return [...within.querySelectorAll(VALUES)].filter((value) => {
+      const line = value.closest(LINES);
+      return line === within || !line || !within.contains(line);
+    });
+  }
+
+  // Marks each of `now` that says what its like in `was` did not.
+  function compare(was, now) {
+    if (was.length === now.length) {
+      now.forEach((value, nth) => {
+        if (said(value) !== said(was[nth])) {
+          value.dataset.changed = '';
+        }
+      });
+      return;
+    }
+    // One came or went, so none has its like: what was not said before.
+    const known = new Set(was.map(said));
+    for (const value of now) {
+      if (!known.has(said(value))) {
+        value.dataset.changed = '';
+      }
+    }
+  }
+
+  // Marks in `fresh` what `shown` did not say: a line that is new with
+  // `data-arrived`, and a value that changed with `data-changed`. A page
+  // that is loaded is marked nowhere: nothing of it changed.
+  function mark(shown, fresh) {
+    const before = new Map();
+    for (const line of shown.querySelectorAll(LINES)) {
+      before.set(line.dataset.key, line);
+    }
+    for (const line of fresh.querySelectorAll(LINES)) {
+      const was = before.get(line.dataset.key);
+      if (was) {
+        compare(values(was), values(line));
+      } else {
+        line.dataset.arrived = '';
+      }
+    }
+    compare(values(shown), values(fresh));
+    // The smallest that changed: a state within a cell, and not the cell.
+    for (const value of fresh.querySelectorAll('[data-changed]')) {
+      if (value.querySelector('[data-changed]')) {
+        delete value.dataset.changed;
+      }
+    }
+    // A mark is of the moment: what is opened or shown later does not move.
+    setTimeout(() => {
+      for (const marked of fresh.querySelectorAll('[data-arrived], [data-changed]')) {
+        delete marked.dataset.arrived;
+        delete marked.dataset.changed;
+      }
+    }, MARKED);
+  }
+
   // Puts `fresh` in the place of `shown`. A table stays scrolled to where it
   // was, what was opened stays open, and the keyboard stays where it was:
   // on the same link or button if it is still there, and never on another.
@@ -168,6 +252,7 @@
     const sought = focused && told_by(focused);
     const next = document.importNode(fresh, true);
     localize(next);
+    mark(shown, next);
     shown.replaceWith(next);
     next.querySelectorAll('.scroll').forEach((table, nth) => {
       table.scrollLeft = scrolled[nth] || 0;
@@ -269,6 +354,52 @@
     soon(failures >= 3 ? SLOWLY : EVERY);
   }
 
+  // ---- Loading ----
+
+  const root = document.documentElement;
+  // A page that comes at once is not told to be on its way.
+  const SOON = 150;
+  // A page that never comes: the user stopped it, or it was a file.
+  const GIVEN_UP = 10000;
+  let leaving = 0;
+  let given_up = 0;
+
+  // The page that was asked for is here, or will not come.
+  function arrived() {
+    clearTimeout(leaving);
+    clearTimeout(given_up);
+    delete root.dataset.loading;
+    for (const pressed of document.querySelectorAll('[aria-busy]')) {
+      pressed.removeAttribute('aria-busy');
+    }
+  }
+
+  // Another page is on its way. This one stays as it is, and takes every
+  // click and key: only the line at its top says so.
+  function leave() {
+    arrived();
+    leaving = setTimeout(() => {
+      root.dataset.loading = '';
+    }, SOON);
+    given_up = setTimeout(arrived, GIVEN_UP);
+  }
+
+  // Whether following `link` loads another page into this window.
+  function leads_away(link, event) {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+      return false;
+    }
+    if (link.hasAttribute('download') || (link.target && link.target !== '_self')) {
+      return false;
+    }
+    if (link.origin !== location.origin) {
+      return false;
+    }
+    // A place on the page that is open.
+    const here = link.pathname === location.pathname && link.search === location.search;
+    return !(here && link.hash);
+  }
+
   // ---- The page ----
 
   // Which screen is open, in the header.
@@ -302,6 +433,24 @@
     }
   }
   mark_screen();
+
+  document.addEventListener('click', (event) => {
+    const link = event.target instanceof Element ? event.target.closest('a[href]') : null;
+    if (link && !event.defaultPrevented && leads_away(link, event)) {
+      leave();
+    }
+  });
+  document.addEventListener('submit', (event) => {
+    if (event.defaultPrevented) {
+      return;
+    }
+    leave();
+    if (event.submitter) {
+      event.submitter.setAttribute('aria-busy', 'true');
+    }
+  });
+  // Also a page that the browser kept, and shows again.
+  addEventListener('pageshow', arrived);
 
   if (live) {
     tell(true);

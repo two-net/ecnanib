@@ -1,6 +1,6 @@
 //! The pages of an account: sign-up, sign-in and password reset (ACC-001,
-//! ACC-002), and the settings: the theme (THM-001), how times are shown
-//! (UI-003), and the account part (ACC-002, ACC-006, ACC-007).
+//! ACC-002), and the settings: the theme (THM-001), the motion (ANI-005), how
+//! times are shown (UI-003), and the account part (ACC-002, ACC-006, ACC-007).
 //!
 //! Signing in leads to the dashboard (UI-005).
 //!
@@ -89,6 +89,8 @@ struct SettingsPage<'a> {
     administrator: bool,
     /// The theme that the user chose (THM-001).
     theme: user::Theme,
+    /// Whether animations follow the device or are off (ANI-005).
+    motion: user::Motion,
     /// Times are shown in UTC, and not in the time zone of the browser
     /// (UI-003).
     utc: bool,
@@ -149,12 +151,14 @@ struct ClaimForm {
     sign_up_code: String,
 }
 
-/// The theme, and how times are to be shown. A form that chooses nothing
-/// of one sends nothing of it.
+/// The theme, the motion, and how times are to be shown. A form that chooses
+/// nothing of one sends nothing of it.
 #[derive(Deserialize)]
 struct DisplayForm {
     #[serde(default)]
     theme: String,
+    #[serde(default)]
+    motion: String,
     #[serde(default)]
     times: String,
 }
@@ -360,6 +364,7 @@ async fn settings(
         email: &user.email,
         administrator: user.role == user::Role::Administrator,
         theme: user.theme,
+        motion: user.motion,
         utc: user.times == user::Times::Utc,
         may_claim: accounts::may_claim_administrator(state, user),
         agents,
@@ -416,9 +421,9 @@ async fn change_password(
     settings_after(&state, &current, "password", changed).await
 }
 
-/// THM-001: the Dark, the Light or the System theme. UI-003: times in the
-/// user's local time zone, or in UTC. What is no choice of either changes
-/// neither.
+/// THM-001: the Dark, the Light or the System theme. ANI-005: animations as
+/// the device asks, or none. UI-003: times in the user's local time zone, or
+/// in UTC. What is no choice of one changes none of them.
 async fn change_display(
     State(state): State<AppState>,
     current: CurrentUser,
@@ -430,19 +435,25 @@ async fn change_display(
         "light" => Ok(user::Theme::Light),
         _ => Err("Choose a theme."),
     };
+    let motion = match form.motion.as_str() {
+        "system" => Ok(user::Motion::System),
+        "off" => Ok(user::Motion::Off),
+        _ => Err("Choose whether animations play."),
+    };
     let times = match form.times.as_str() {
         "local" => Ok(user::Times::Local),
         "utc" => Ok(user::Times::Utc),
         _ => Err("Choose how times are shown."),
     };
-    let (theme, times) = match (theme, times) {
-        (Ok(theme), Ok(times)) => (theme, times),
-        (Err(error), _) | (_, Err(error)) => {
+    let (theme, motion, times) = match (theme, motion, times) {
+        (Ok(theme), Ok(motion), Ok(times)) => (theme, motion, times),
+        (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
             let status = StatusCode::UNPROCESSABLE_ENTITY;
             return settings(&state, &current, status, None, Some(error.to_owned())).await;
         }
     };
-    let set = accounts::set_display(&state, &current.user, theme, times, Utc::now()).await;
+    let now = Utc::now();
+    let set = accounts::set_display(&state, &current.user, theme, motion, times, now).await;
     settings_after(&state, &current, "display", set).await
 }
 
@@ -908,7 +919,7 @@ mod tests {
         );
 
         // In UTC: every page of the account says so from then on.
-        let utc = [("theme", "system"), ("times", "utc")];
+        let utc = [("theme", "system"), ("motion", "system"), ("times", "utc")];
         let (status, headers, _) = post(&state, "/settings/display", token, &utc).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(headers[header::LOCATION], "/settings?done=display");
@@ -927,8 +938,8 @@ mod tests {
 
         // What is no choice changes nothing, and says so.
         for fields in [
-            &[("theme", "system"), ("times", "moon")][..],
-            &[("theme", "system")],
+            &[("theme", "system"), ("motion", "system"), ("times", "moon")][..],
+            &[("theme", "system"), ("motion", "system")],
         ] {
             let (status, _, page) = post(&state, "/settings/display", token, fields).await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -941,7 +952,11 @@ mod tests {
         }
 
         // Back to the time zone of the browser.
-        let local = [("theme", "system"), ("times", "local")];
+        let local = [
+            ("theme", "system"),
+            ("motion", "system"),
+            ("times", "local"),
+        ];
         let (status, headers, _) = post(&state, "/settings/display", token, &local).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(headers[header::LOCATION], "/settings?done=display");
@@ -999,7 +1014,7 @@ mod tests {
             ("dark", user::Theme::Dark, DARK),
             ("light", user::Theme::Light, LIGHT),
         ] {
-            let fields = [("theme", chosen), ("times", "local")];
+            let fields = [("theme", chosen), ("motion", "system"), ("times", "local")];
             let (status, headers, _) = post(&state, "/settings/display", token, &fields).await;
             assert_eq!(status, StatusCode::SEE_OTHER);
             assert_eq!(headers[header::LOCATION], "/settings?done=display");
@@ -1018,12 +1033,12 @@ mod tests {
             assert!(page.contains(SAVED), "{page}");
             assert!(page.contains(&format!("{radio} checked>")), "{page}");
             assert!(page.contains(&format!("{SYSTEM}>")), "{page}");
-            // One theme, and one way to show times.
-            assert_eq!(page.matches(" checked>").count(), 2, "{page}");
+            // One theme, one motion, and one way to show times.
+            assert_eq!(page.matches(" checked>").count(), 3, "{page}");
         }
 
         // Beside how times are shown: the form sets both.
-        let both = [("theme", "light"), ("times", "utc")];
+        let both = [("theme", "light"), ("motion", "system"), ("times", "utc")];
         post(&state, "/settings/display", token, &both).await;
         let (_, _, page) = get(&state, "/agents", token).await;
         assert!(
@@ -1034,9 +1049,9 @@ mod tests {
         // What is no choice changes nothing, of the times either, and says
         // so.
         for fields in [
-            &[("theme", "moon"), ("times", "local")][..],
-            &[("theme", ""), ("times", "local")],
-            &[("times", "local")],
+            &[("theme", "moon"), ("motion", "system"), ("times", "local")][..],
+            &[("theme", ""), ("motion", "system"), ("times", "local")],
+            &[("motion", "system"), ("times", "local")],
         ] {
             let (status, _, page) = post(&state, "/settings/display", token, fields).await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -1083,13 +1098,17 @@ mod tests {
         let (_, _, page) = get(&state, "/agents", Some(&other)).await;
         assert!(page.contains(NO_THEME), "{page}");
         assert!(page.contains(FOLLOWS), "{page}");
-        let dark = [("theme", "dark"), ("times", "local")];
+        let dark = [("theme", "dark"), ("motion", "system"), ("times", "local")];
         post(&state, "/settings/display", Some(&other), &dark).await;
         assert_eq!(theme(&state, "bob@example.com").await, user::Theme::Dark);
         assert_eq!(theme(&state, email).await, user::Theme::Light);
 
         // Back to System: the page says nothing of a theme again.
-        let system = [("theme", "system"), ("times", "local")];
+        let system = [
+            ("theme", "system"),
+            ("motion", "system"),
+            ("times", "local"),
+        ];
         let (status, _, _) = post(&state, "/settings/display", token, &system).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(theme(&state, email).await, user::Theme::System);
@@ -1103,6 +1122,122 @@ mod tests {
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(headers[header::LOCATION], "/sign-in");
         assert_eq!(theme(&state, email).await, user::Theme::System);
+    }
+
+    /// ANI-005: the interface offers a setting that turns animations off.
+    /// A new account has System, and its pages follow the device's
+    /// reduced-motion preference. The choice is the account's: every page of
+    /// it is written so, and no script is needed for it.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_user_turns_animations_off() {
+        const SYSTEM: &str = r#"<input type="radio" name="motion" value="system""#;
+        const OFF: &str = r#"<input type="radio" name="motion" value="off""#;
+        const MOVES: &str = r#"<html lang="en">"#;
+        const STILL: &str = r#"<html lang="en" data-motion="off">"#;
+
+        async fn motion(state: &AppState, email: &str) -> user::Motion {
+            let id = user_id(state, email).await;
+            let user = user::Entity::find_by_id(id).one(&state.db).await;
+            user.unwrap().unwrap().motion
+        }
+
+        let _turn = testing::TURN.lock().await;
+        let state = service().await;
+        let email = "ada@example.com";
+        let (first, _) = signed_up(&state, email).await;
+        let token = Some(first.as_str());
+
+        // A new account has System: its pages say nothing of motion, and
+        // follow the device.
+        assert_eq!(motion(&state, email).await, user::Motion::System);
+        let (_, _, page) = get(&state, "/settings", token).await;
+        assert!(page.contains("<legend>Motion</legend>"), "{page}");
+        assert!(page.contains(&format!("{SYSTEM} checked>")), "{page}");
+        assert!(page.contains(&format!("{OFF}>")), "{page}");
+        assert!(page.contains(MOVES), "{page}");
+
+        // Off: every page of the account is written so.
+        let off = [("theme", "system"), ("motion", "off"), ("times", "local")];
+        let (status, headers, _) = post(&state, "/settings/display", token, &off).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers[header::LOCATION], "/settings?done=display");
+        assert_eq!(motion(&state, email).await, user::Motion::Off);
+        for path in ["/settings?done=display", "/agents", "/notifications", "/"] {
+            let (status, _, page) = get(&state, path, token).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert!(page.contains(STILL), "{path}: {page}");
+        }
+        let (_, _, page) = get(&state, "/settings?done=display", token).await;
+        assert!(page.contains(SAVED), "{page}");
+        assert!(page.contains(&format!("{OFF} checked>")), "{page}");
+        assert!(page.contains(&format!("{SYSTEM}>")), "{page}");
+
+        // Beside the theme and how times are shown: the form sets all three.
+        let all = [("theme", "dark"), ("motion", "off"), ("times", "utc")];
+        post(&state, "/settings/display", token, &all).await;
+        let (_, _, page) = get(&state, "/agents", token).await;
+        let written = r#"<html lang="en" data-theme="dark" data-motion="off" data-times="utc">"#;
+        assert!(page.contains(written), "{page}");
+
+        // What is no choice changes nothing, of the other two either, and
+        // says so.
+        for fields in [
+            &[("theme", "light"), ("motion", "fast"), ("times", "local")][..],
+            &[("theme", "light"), ("motion", ""), ("times", "local")],
+            &[("theme", "light"), ("times", "local")],
+        ] {
+            let (status, _, page) = post(&state, "/settings/display", token, fields).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(
+                page.contains(
+                    r#"<p class="error" role="alert">Choose whether animations play.</p>"#
+                ),
+                "{page}"
+            );
+            assert!(!page.contains("fast"), "{page}");
+            assert!(page.contains(&format!("{OFF} checked>")), "{page}");
+            assert!(page.contains(written), "{page}");
+            assert_eq!(motion(&state, email).await, user::Motion::Off);
+        }
+
+        // The choice is the account's, not the browser's. Signed out, the
+        // pages follow the device: nobody is known whose choice it would be.
+        post(&state, "/sign-out", token, &[]).await;
+        for path in ["/", "/sign-in", "/sign-up", "/reset-password"] {
+            let (_, _, page) = get(&state, path, token).await;
+            assert!(page.contains(MOVES), "{path}: {page}");
+        }
+        let fields = [("email", email), ("password", PASSWORD)];
+        let (_, headers, _) = post(&state, "/sign-in", None, &fields).await;
+        let again = testutil::session_token(&headers).unwrap();
+        let token = Some(again.as_str());
+        let (_, _, page) = get(&state, "/agents", token).await;
+        assert!(page.contains(written), "{page}");
+
+        // Each user has their own.
+        let (other, _) = signed_up(&state, "bob@example.com").await;
+        let (_, _, page) = get(&state, "/agents", Some(&other)).await;
+        assert!(page.contains(MOVES), "{page}");
+
+        // Back to System: the page says nothing of motion again.
+        let system = [
+            ("theme", "system"),
+            ("motion", "system"),
+            ("times", "local"),
+        ];
+        let (status, _, _) = post(&state, "/settings/display", token, &system).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(motion(&state, email).await, user::Motion::System);
+        let (_, _, page) = get(&state, "/settings", token).await;
+        assert!(page.contains(MOVES), "{page}");
+        assert!(page.contains(&format!("{SYSTEM} checked>")), "{page}");
+
+        // ACC-004: nobody chooses without a session.
+        let (status, headers, _) = post(&state, "/settings/display", None, &off).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers[header::LOCATION], "/sign-in");
+        assert_eq!(motion(&state, email).await, user::Motion::System);
     }
 
     /// LOG-004: none carries the session token.

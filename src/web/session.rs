@@ -83,8 +83,9 @@ pub struct CurrentUser {
 /// What every page shows of the signed-in user: in its header who they are,
 /// how many of their notifications are unread (NTF-001), and for an
 /// Administrator the way to the Administration screen (ADM-001). And what
-/// the page itself takes from their settings: its theme (THM-003), and
-/// whether its times stay in UTC (UI-003).
+/// the page itself takes from their settings: its theme (THM-003), whether
+/// anything of it moves (ANI-005), and whether its times stay in UTC
+/// (UI-003).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Account<'a> {
     pub email: &'a str,
@@ -94,6 +95,10 @@ pub struct Account<'a> {
     /// `light`. The page is written in it, so that it is drawn in it from
     /// the start. `None` is System: the page follows the device (THM-002).
     pub theme: Option<&'static str>,
+    /// The user turned animations off (ANI-005). The page is written so,
+    /// and nothing of it moves. Otherwise it follows the device, which may
+    /// ask for less motion itself.
+    pub still: bool,
     /// The user asks for times in UTC. Otherwise `static/app.js` rewrites
     /// them in the time zone of the browser.
     pub utc: bool,
@@ -111,6 +116,7 @@ impl<'a> Account<'a> {
                 user::Theme::Dark => Some("dark"),
                 user::Theme::Light => Some("light"),
             },
+            still: user.motion == user::Motion::Off,
             utc: user.times == user::Times::Utc,
         }
     }
@@ -294,6 +300,7 @@ mod tests {
             unread: 3,
             administrator: false,
             theme: None,
+            still: false,
             utc: false,
         };
         assert_eq!(current.account(), shown);
@@ -326,6 +333,19 @@ mod tests {
                 ..testutil::user(7)
             };
             assert_eq!(Account::of(&user, 0).theme, told, "{chosen:?}");
+        }
+    }
+
+    /// ANI-005: a page is told that its user turned animations off. Of
+    /// System it is told nothing: it follows the device.
+    #[test]
+    fn a_page_is_told_that_its_user_turned_animations_off() {
+        for (chosen, still) in [(user::Motion::System, false), (user::Motion::Off, true)] {
+            let user = user::Model {
+                motion: chosen,
+                ..testutil::user(7)
+            };
+            assert_eq!(Account::of(&user, 0).still, still, "{chosen:?}");
         }
     }
 

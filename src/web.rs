@@ -4,8 +4,8 @@
 //! The browser is the only client, and a page needs nothing that the user
 //! would have to install (SVC-001).
 //!
-//! A page is whole as the server writes it, and `static/app.js` adds two
-//! things to it in the browser:
+//! A page is whole as the server writes it, and `static/app.js` adds to it
+//! in the browser:
 //!
 //! - **Live regions (UI-002).** An element with `data-live` is kept current:
 //!   the script asks for the open page again every few seconds and puts in
@@ -15,12 +15,23 @@
 //!   the shapes of [`minute`], [`second`] and [`crate::agents::midnight`].
 //!   The script rewrites them in the time zone of the browser, unless the
 //!   account asks for UTC. A new shape needs the script to know it.
+//! - **What changed (ANI-001).** The script marks in a region that it puts
+//!   in what the one before did not say: a line that is new, a value that
+//!   changed. A line is told from the others by its `data-key`.
+//! - **Loading (ANI-003).** The script says at the top of a page that
+//!   another is on its way.
 //!
 //! The theme needs no script (THM-001 to THM-004). A page is written in the
 //! theme that its user chose, in `templates/base.html`, so the browser draws
 //! it in that theme from the start. Every color of `static/app.css` is one
 //! of the system or a pair in `light-dark()`, so the color scheme of the page
 //! is all that a theme sets, and System follows the device by itself.
+//!
+//! Nor does the script move anything (ANI-001 to ANI-006). Every movement is
+//! in the last section of `static/app.css`, which applies only where the
+//! device asks for no less motion and the user has not turned animations off:
+//! `templates/base.html` then writes `data-motion="off"` on the page. A
+//! movement shows a change that the page also tells without it.
 
 use std::time::Instant;
 
@@ -780,6 +791,199 @@ mod tests {
         assert!(
             page.contains(r#"<html lang="en" data-theme="dark" data-times="utc">"#),
             "{page}"
+        );
+    }
+
+    /// ANI-005: a page is written with the choice of its user to have
+    /// nothing animated, and the styles then move nothing: no script is
+    /// needed for it. Of System a page says nothing, and follows the device.
+    #[test]
+    fn a_page_is_written_with_the_motion_of_its_user() {
+        let settings = testutil::settings();
+        let written = |account: Account<'_>| {
+            let page = Home {
+                account: Some(account),
+                limits: &settings.limits,
+            };
+            page.render().unwrap()
+        };
+        let ada = testutil::account("ada@example.com");
+        let page = written(ada);
+        assert!(page.contains(r#"<html lang="en">"#), "{page}");
+        assert!(!page.contains("data-motion"), "{page}");
+        let page = written(Account { still: true, ..ada });
+        assert!(
+            page.contains(r#"<html lang="en" data-motion="off">"#),
+            "{page}"
+        );
+        // Beside the theme, and how the times of the account are shown.
+        let all = Account {
+            theme: Some("dark"),
+            still: true,
+            utc: true,
+            ..ada
+        };
+        let page = written(all);
+        assert!(
+            page.contains(
+                r#"<html lang="en" data-theme="dark" data-motion="off" data-times="utc">"#
+            ),
+            "{page}"
+        );
+    }
+
+    /// The styles above the section that holds every movement, and that
+    /// section.
+    fn still_and_moving(styles: &str) -> (&str, &str) {
+        const SECTION: &str =
+            "\n/* Motion (ANI-001 to ANI-006). Everything that moves is in this section.\n";
+        assert_eq!(styles.matches(SECTION).count(), 1);
+        let (still, moving) = styles.split_once(SECTION).unwrap();
+        // What the section says of itself is no rule.
+        let (_, moving) = moving.split_once("*/\n").unwrap();
+        (still, moving)
+    }
+
+    /// The properties that the declarations of `styles` set, each with what
+    /// it is set to.
+    fn declarations(styles: &str) -> impl Iterator<Item = (&str, &str)> {
+        styles.lines().filter_map(|line| {
+            let (property, value) = line.trim().split_once(": ")?;
+            let declared = line.starts_with(' ') && !property.contains(' ');
+            Some((property, value.strip_suffix(';')?)).filter(|_| declared)
+        })
+    }
+
+    /// ANI-005: the interface honors the device's reduced-motion preference
+    /// and the setting that turns animations off, because whatever moves is
+    /// in one section of the styles, which applies under neither. ANI-004:
+    /// what shows a change there lasts 400 ms at most, and nothing keeps a
+    /// click from a page. ANI-006: only what a browser draws without laying
+    /// the page out again is animated. Whoever adds a movement adds it there.
+    #[test]
+    fn whatever_moves_is_in_one_section_that_a_page_can_turn_off() {
+        let styles = include_str!("../static/app.css");
+        let (still, moving) = still_and_moving(styles);
+        let moves = |property: &str| {
+            property.starts_with("animation") || property.starts_with("transition")
+        };
+
+        // Above the section nothing moves.
+        assert!(!still.contains("@keyframes"), "{still}");
+        assert!(!still.contains("@media (prefers-reduced-motion"), "{still}");
+        for (property, value) in declarations(still) {
+            assert!(!moves(property), "{property}: {value}");
+        }
+        assert!(declarations(still).count() > 100, "the styles are read");
+
+        // The section is one block, to the end of the styles: for a device
+        // that asks for no less motion.
+        const DEVICE: &str = "@media (prefers-reduced-motion: no-preference) {\n";
+        assert!(moving.starts_with(DEVICE), "{moving}");
+        assert!(moving.ends_with("\n}\n"), "{moving}");
+        let closed_before_the_end = moving.lines().filter(|line| line.starts_with('}')).count();
+        assert_eq!(closed_before_the_end, 1, "{moving}");
+        assert_eq!(styles.matches("@media (prefers-reduced-motion").count(), 1);
+        // Within it, one rule holds everything that moves: for a page whose
+        // user has not turned animations off. The frames follow it.
+        const PAGE: &str = "  :root:not([data-motion=\"off\"]) {\n";
+        let rules = moving.strip_prefix(DEVICE).unwrap();
+        assert!(rules.starts_with(PAGE), "{rules}");
+        let (page, frames) = rules.split_once("\n  }\n").unwrap();
+        let animated = declarations(page).filter(|(property, _)| moves(property));
+        assert!(animated.count() >= 8, "{page}");
+        for (property, value) in declarations(frames) {
+            assert!(!moves(property), "{property}: {value}");
+        }
+        assert!(!frames.contains("\n  :root"), "{frames}");
+
+        // ANI-004: a length of time is one of the three of the section,
+        // none above 400 ms. Only what shows work that goes on is given
+        // another, and repeats for as long as the work does.
+        let length = regex::Regex::new(r"(?:^|[ (,])(\d*\.?\d+)(ms|s)\b").unwrap();
+        let mut lengths = 0;
+        for (property, value) in declarations(page) {
+            let named = ["--quick", "--move", "--slow"].contains(&property);
+            if !named && !moves(property) {
+                assert!(!length.is_match(value), "{property}: {value}");
+                continue;
+            }
+            for found in length.captures_iter(value) {
+                let milliseconds = match &found[2] {
+                    "ms" => found[1].parse::<f64>().unwrap(),
+                    _ => found[1].parse::<f64>().unwrap() * 1000.0,
+                };
+                assert!(
+                    (named && milliseconds <= 400.0) || value.ends_with(" infinite"),
+                    "{property}: {value}"
+                );
+                lengths += 1;
+            }
+            // A movement that ends takes one of the three.
+            if moves(property) && value != "none" && !value.ends_with(" infinite") {
+                let timed = ["var(--quick)", "var(--move)", "var(--slow)"];
+                assert!(
+                    timed.iter().any(|length| value.contains(length)),
+                    "{property}: {value}"
+                );
+            }
+        }
+        assert!(lengths >= 6, "{page}");
+
+        // ANI-006: a frame changes how clear a thing is and where it is
+        // drawn, and nothing that lays the page out again.
+        assert!(frames.matches("@keyframes ").count() >= 5, "{frames}");
+        for (property, value) in declarations(frames) {
+            assert!(
+                ["opacity", "transform"].contains(&property),
+                "{property}: {value}"
+            );
+        }
+
+        // ANI-004: nothing keeps a click or a key from a page.
+        for part in ["pointer-events", "user-select: none", "inert"] {
+            assert!(!styles.contains(part), "{part}");
+        }
+    }
+
+    /// ANI-001, ANI-003: the script names what changed and that a page is on
+    /// its way, and the styles show it. It moves nothing itself, so that
+    /// motion is off wherever the styles say so (ANI-005), and nothing of it
+    /// runs for every frame (ANI-006).
+    #[test]
+    fn the_script_names_what_changed_and_the_styles_show_it() {
+        let script = include_str!("../static/app.js");
+        for part in [
+            ".style",
+            ".animate(",
+            "requestAnimationFrame",
+            "setInterval",
+            "startViewTransition",
+            "preventDefault",
+        ] {
+            assert!(!script.contains(part), "{part}");
+        }
+        let styles = include_str!("../static/app.css");
+        let (still, moving) = still_and_moving(styles);
+        for (named, shown) in [
+            ("dataset.arrived", "[data-arrived]"),
+            ("dataset.changed", "[data-changed]"),
+        ] {
+            assert!(script.contains(named), "{named}");
+            assert!(moving.contains(shown), "{shown}");
+            // Without motion a mark shows nothing: the page says the change.
+            assert!(!still.contains(shown), "{shown}");
+        }
+        // A page on its way is told with motion off as well, by a line that
+        // is still.
+        assert!(script.contains("dataset.loading"), "{script}");
+        assert!(still.contains(":root[data-loading]::before {"), "{still}");
+        assert!(moving.contains("&[data-loading]::before {"), "{moving}");
+        // So is a role at work (ANI-002), by its card.
+        assert!(still.contains(".seat[data-state=\"running\"] {"), "{still}");
+        assert!(
+            moving.contains(".seat[data-state=\"running\"]::before {"),
+            "{moving}"
         );
     }
 

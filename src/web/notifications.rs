@@ -372,6 +372,7 @@ mod tests {
             unread,
             administrator: false,
             theme: None,
+            still: false,
             utc: false,
         }
     }
@@ -502,8 +503,17 @@ mod tests {
             "{page}"
         );
         // Three lines, two of them unread.
-        assert_eq!(count(&page, "<li>"), 1, "{page}");
-        assert_eq!(count(&page, r#"<li class="unread">"#), 2, "{page}");
+        assert_eq!(count(&page, r#"<li data-key=""#), 1, "{page}");
+        assert_eq!(
+            count(&page, r#"<li class="unread" data-key=""#),
+            2,
+            "{page}"
+        );
+        // ANI-001: each is told from the others, so that the page knows a
+        // notification that arrives.
+        for id in 1..=3 {
+            assert_eq!(count(&page, &format!(r#" data-key="{id}">"#)), 1, "{page}");
+        }
         assert_eq!(count(&page, UNREAD), 2, "{page}");
         for part in [
             "<time>2026-12-21 16:20 UTC</time>",
@@ -661,6 +671,7 @@ mod tests {
         let page = list_view(ada(0), all(), &[], false).render().unwrap();
         assert!(page.contains("You have no notification yet."), "{page}");
         assert!(!page.contains("<li>"), "{page}");
+        assert!(!page.contains("<li "), "{page}");
         assert_eq!(count(&page, MARK_ALL), 0, "{page}");
 
         let page = list_view(ada(0), only_unread(), &[], false);

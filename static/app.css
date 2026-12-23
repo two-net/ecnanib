@@ -2,7 +2,10 @@
    the system, such as `Canvas`, or a pair in `light-dark()`: one for Light
    and one for Dark. So the color scheme of the page is all that a theme
    sets, and whatever is drawn with these colors is right in both. A color
-   that is added is added as a pair. */
+   that is added is added as a pair.
+
+   Motion (ANI-001 to ANI-006). Whatever moves is in the last section of
+   this file, and nowhere else. Above it every page is whole and still. */
 
 /* System, and a visitor: as the device is set, and it changes with it. */
 :root {
@@ -1128,14 +1131,209 @@ tr[data-mode="live"] > :first-child {
   white-space: nowrap;
 }
 
-/* The team at work: a role is named by a few words. */
-.seats tbody th {
+/* The team at work (ANI-002): the roles in the order they are asked, each
+   on a card. The two analysts are asked together and share a step. An arrow
+   leads from a step to the next. */
+.team {
+  display: flex;
+  margin: 1rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.team > li {
+  display: flex;
+  flex: 1 1 0;
+  gap: 0.75rem;
   min-width: 0;
+}
+
+/* The step of the two analysts is as wide as two. */
+.team > li:first-child {
+  flex-grow: 2;
+}
+
+/* Drawn, and not read out: the list is in the order already. */
+.team > li + li::before {
+  content: "\2192";
+  content: "\2192" / "";
+  align-self: center;
+  padding-inline: 0.6rem;
+  opacity: 0.6;
+}
+
+.seat {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 0.85rem 0.9rem 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  /* The line of a role at work stays within its card. */
+  overflow: clip;
+}
+
+.sheet .seat h3 {
+  margin: 0;
+}
+
+.seat p {
+  margin: 0.3rem 0 0;
+  overflow-wrap: anywhere;
+}
+
+.seat .holder {
+  font-size: 0.9375rem;
+}
+
+.seat small {
+  opacity: 0.7;
+}
+
+/* What a role came to: a fact stays on one line where it fits on one, and
+   the dot that parts it from the next stays with it. */
+.seat .fact {
+  display: inline-block;
+}
+
+/* The provider of a model, beside its name. */
+.provider {
+  display: inline-block;
+  padding: 0.05rem 0.45rem;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  font-size: 0.8125rem;
+  font-weight: 650;
   white-space: nowrap;
 }
 
-.seats td small {
-  opacity: 0.7;
+/* A role at work: told by its word, and by the line along its card and by
+   its provider too. */
+.seat[data-state="running"] {
+  border-color: var(--ok);
+}
+
+.seat[data-state="running"]::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  height: 0.2rem;
+  background: var(--ok);
+}
+
+.seat[data-state="running"] .provider {
+  border-color: var(--ok);
+  background: var(--ok);
+  color: Canvas;
+}
+
+/* A role that gave no valid answer. */
+.seat[data-state="failed"] {
+  border-color: var(--danger);
+}
+
+/* A role whose turn has not come, or never came. */
+.seat[data-state="waiting"],
+.seat[data-state="skipped"] {
+  border-style: dashed;
+}
+
+/* The place of what a role has still to come to (ANI-003): never a blank.
+   Its state says in a word that nothing is there yet. */
+.pending {
+  display: block;
+  position: relative;
+  width: min(100%, 11rem);
+  height: 0.7rem;
+  margin-top: 0.45rem;
+  border-radius: 0.4rem;
+  background: var(--line);
+  overflow: clip;
+}
+
+/* The candles that the team was given, as a drawing (ANI-001). It is as
+   wide as the page lets it be and always as tall: only its strokes keep
+   their width. Its colors are those of the page, so it is right in Dark and
+   in Light (THM-004). */
+.chart {
+  display: flex;
+  gap: 0.75rem;
+  margin-top: 1rem;
+}
+
+.candles {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 12rem;
+}
+
+/* The highest and the lowest price, at the lines that they are drawn at. */
+.scale {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  margin: 0;
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  opacity: 0.75;
+}
+
+.candles .grid {
+  stroke: var(--line);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+/* The room of a candle: what the pointer rests on to read it. */
+.candles .slot {
+  fill: transparent;
+}
+
+.candles .candle:hover .slot {
+  fill: color-mix(in srgb, CanvasText 8%, transparent);
+}
+
+.candles .wick,
+.candles .body {
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+}
+
+/* A candle that closed at or above its open is an outline, and one that
+   closed below it is filled: told by its shape, and by its color too. */
+.candle.up .wick,
+.candle.up .body {
+  stroke: var(--ok);
+}
+
+.candle.up .body {
+  fill: Canvas;
+}
+
+.candle.down .wick,
+.candle.down .body {
+  stroke: var(--danger);
+  fill: var(--danger);
+}
+
+/* A page is on its way (ANI-003): a line along the top of the one that is
+   still shown, which stays as it is and takes every click. */
+:root[data-loading]::before {
+  content: "";
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 2;
+  height: 0.2rem;
+  background: CanvasText;
+  opacity: 0.6;
+}
+
+/* The button that was pressed, while what it asked for is on its way. It
+   can be pressed again. */
+[aria-busy="true"] {
+  cursor: progress;
+  opacity: 0.75;
 }
 
 /* A choice of one among a few. */
@@ -1190,8 +1388,8 @@ fieldset.choice label.check {
   }
 
   /* A table whose lines are cards, where a line is read as a whole: an
-     agent of the dashboard, and a role of the team at work. The heads of
-     the columns are not shown, so each cell says what it is. */
+     agent of the dashboard. The heads of the columns are not shown, so each
+     cell says what it is. */
   .cards thead {
     position: absolute;
     width: 1px;
@@ -1249,6 +1447,27 @@ fieldset.choice label.check {
     width: 8rem;
     opacity: 0.7;
   }
+
+  /* The team at work: one card under the other, and the arrows lead down. */
+  .team,
+  .team > li {
+    flex-direction: column;
+  }
+
+  .team > li,
+  .seat {
+    flex: none;
+  }
+
+  .team > li + li::before {
+    content: "\2193";
+    content: "\2193" / "";
+    padding: 0.3rem 0;
+  }
+
+  .candles {
+    height: 9rem;
+  }
 }
 
 @media (max-width: 36rem) {
@@ -1270,5 +1489,142 @@ fieldset.choice label.check {
   .pages,
   .tabs {
     gap: 1rem;
+  }
+}
+
+/* Motion (ANI-001 to ANI-006). Everything that moves is in this section.
+
+   - It shows a change that the page also tells without it (ANI-005): a
+     state in a word, a line in its list, a value in its place.
+   - It applies only where the device asks for no less motion, and where the
+     user has not turned it off in Settings: the server then writes
+     `data-motion="off"` on the page. Otherwise nothing above moves.
+   - What shows a change lasts 400 ms at most (ANI-004). What shows work
+     that goes on repeats for as long as the work does.
+   - Nothing here keeps a click or a key from what is moving: no layer lies
+     over a page, and what is put in next takes the place of what moves.
+   - Only `opacity` and `transform` change, which a browser draws without
+     laying the page out again (ANI-006).
+
+   `static/app.js` marks what a live region did not say before:
+   `data-arrived` on a line that is new, `data-changed` on a value that
+   changed. */
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-motion="off"]) {
+    --quick: 150ms;
+    --move: 250ms;
+    --slow: 400ms;
+    --ease: cubic-bezier(0.2, 0, 0, 1);
+
+    /* A screen that opens. */
+    main {
+      animation: arrive var(--move) var(--ease);
+    }
+
+    /* A line that is new: an agent, a decision, an order, a trade, a
+       notification. */
+    [data-arrived] {
+      animation: arrive var(--slow) var(--ease);
+    }
+
+    /* A value that changed settles into its place. */
+    [data-changed] {
+      animation: settle var(--move) var(--ease);
+    }
+
+    /* The state of an agent or of a role that changed, a mode, and the
+       count of unread notifications in the header. */
+    .state[data-changed],
+    .mode[data-changed],
+    .count[data-changed] {
+      display: inline-block;
+      animation: pop var(--move) var(--ease);
+    }
+
+    /* The team at work (ANI-002). The line of a role at work runs along
+       its card, and so does the light over the place of its answer. */
+    .seat[data-state="running"]::before {
+      animation: sweep 1.4s linear infinite;
+    }
+
+    .seat[data-state="running"] .pending::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(90deg, transparent, Canvas, transparent);
+      animation: sweep 1.4s linear infinite;
+    }
+
+    /* What a role came to is revealed when it has finished. */
+    .seat .came[data-changed] {
+      animation: arrive var(--slow) var(--ease);
+    }
+
+    /* A new candle: the others make room for it, and it grows from its
+       middle. */
+    .candles:has([data-arrived]) .plot {
+      animation: shift var(--slow) var(--ease);
+    }
+
+    .candle[data-arrived] {
+      animation: none;
+    }
+
+    .candle[data-arrived] .wick,
+    .candle[data-arrived] .body {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: grow var(--slow) var(--ease);
+    }
+
+    /* A page that is on its way. */
+    &[data-loading]::before {
+      animation: sweep 1.4s linear infinite;
+    }
+  }
+
+  @keyframes arrive {
+    from {
+      opacity: 0;
+      transform: translateY(0.5rem);
+    }
+  }
+
+  @keyframes settle {
+    from {
+      opacity: 0;
+      transform: translateY(-0.3em);
+    }
+  }
+
+  @keyframes pop {
+    from {
+      opacity: 0;
+      transform: scale(0.8);
+    }
+  }
+
+  /* By the room of one candle, in the units of the drawing. */
+  @keyframes shift {
+    from {
+      transform: translateX(10px);
+    }
+  }
+
+  @keyframes grow {
+    from {
+      opacity: 0;
+      transform: scaleY(0);
+    }
+  }
+
+  @keyframes sweep {
+    from {
+      transform: translateX(-100%);
+    }
+
+    to {
+      transform: translateX(100%);
+    }
   }
 }

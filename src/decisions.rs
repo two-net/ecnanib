@@ -1905,6 +1905,21 @@ pub async fn consulted(
     Ok(seated.collect())
 }
 
+/// What the snapshot of `decision` holds (DEC-002): what the cycle decided
+/// on. The page of an agent draws its candles (ANI-001), and reads it every
+/// few seconds while it is open (UI-002). None once the retention period of
+/// a snapshot has passed (DB-005), and for a cycle that broke off before it
+/// had one.
+pub async fn snapshot_of(
+    db: &impl ConnectionTrait,
+    decision: &decision::Model,
+) -> Result<Option<Value>, DbErr> {
+    let snapshot = snapshot_row::Entity::find_by_id(decision.id)
+        .one(db)
+        .await?;
+    Ok(snapshot.map(|snapshot| snapshot.content))
+}
+
 /// The record of `decision`: what DEC-013 names beside the decision itself.
 pub async fn record(
     db: &impl ConnectionTrait,

@@ -12,6 +12,10 @@
 //! Another user's agent does not exist here (ACC-004), for an Administrator
 //! either (ADM-002).
 //!
+//! The page of an agent takes two views of a cycle from here: the team at
+//! work on it ([`AtWork`], ANI-002), and the candles that it decided on as a
+//! drawing ([`Chart`], ANI-001).
+//!
 //! What a provider wrote is shown as the text it is. A record keeps its
 //! snapshot and its answers for the retention periods of the configuration
 //! file (DB-005): a page says so where a part is gone.
@@ -143,9 +147,9 @@ impl Line {
 }
 
 /// The team at work on one cycle, as the page of an agent shows it
-/// (UI-005): each role with how far it is, and with what it came to once it
-/// has finished. Every state is told in words, whatever else shows it
-/// (ANI-005).
+/// (UI-005, ANI-002): each role with how far it is, and with what it came to
+/// once it has finished. Every state is told in words, whatever else shows
+/// it (ANI-005).
 pub(super) struct AtWork {
     /// The cycle, as a list tells it.
     pub(super) line: Line,
@@ -164,6 +168,14 @@ pub(super) struct Seat {
     pub(super) state: (&'static str, &'static str),
     /// What the role came to: its stance, and what else it answered.
     pub(super) said: Vec<(&'static str, String)>,
+}
+
+impl Seat {
+    /// Whether what the role comes to is still awaited: it works, or it
+    /// waits for its turn. The page then holds a place for it (ANI-003).
+    pub(super) fn awaited(&self) -> bool {
+        matches!(self.state.0, "running" | "waiting")
+    }
 }
 
 impl AtWork {
@@ -229,6 +241,153 @@ impl AtWork {
             seats: seated.iter().map(seat).collect(),
         }
     }
+
+    /// The roles in the steps of a cycle (DEC-006): the two analysts, who
+    /// are asked together, then the Strategist, then the Risk Reviewer.
+    pub(super) fn steps(&self) -> Vec<&[Seat]> {
+        let analyst =
+            |seat: &Seat| matches!(seat.role, Role::MarketAnalyst | Role::SentimentNewsAnalyst);
+        self.seats
+            .chunk_by(|one, next| analyst(one) && analyst(next))
+            .collect()
+    }
+}
+
+/// The candles that a cycle decided on, as the page of an agent draws them
+/// (ANI-001): the newest of the agent's own timeframe, from the snapshot of
+/// the cycle (DEC-002). A cycle stores its snapshot before it asks anybody,
+/// so the drawing takes its next candle at every candle close.
+///
+/// The drawing has units of its own: [`Chart::SLOT`] across for each candle,
+/// and [`Chart::HEIGHT`] from its top to its bottom, whatever room the page
+/// gives it. It is always [`Chart::WIDTH`] wide, with the newest candle at
+/// its right: a candle is as wide whatever their number. What it shows is told beside it in figures too, and the record
+/// of the decision lists every candle.
+pub(super) struct Chart {
+    /// The name of the timeframe.
+    pub(super) interval: String,
+    /// The oldest first.
+    pub(super) sticks: Vec<Stick>,
+    /// The close of the newest candle.
+    pub(super) last: String,
+    /// The highest and the lowest price of the candles: the top and the
+    /// bottom line of the drawing.
+    pub(super) high: String,
+    pub(super) low: String,
+}
+
+/// One candle of a [`Chart`].
+pub(super) struct Stick {
+    /// When it opened, as the snapshot writes it: what tells it from the
+    /// others, so that the page knows a candle that is new.
+    pub(super) key: String,
+    /// What it holds, in words.
+    pub(super) told: String,
+    /// It closed no lower than it opened. Told by its shape, and by its
+    /// color too.
+    pub(super) up: bool,
+    /// Where its room starts.
+    pub(super) x: usize,
+    /// Where its high and its low are.
+    pub(super) wick: (String, String),
+    /// Where its body starts, and how tall it is.
+    pub(super) body: (String, String),
+}
+
+impl Chart {
+    /// How many candles are drawn at most: the newest.
+    pub(super) const DRAWN: usize = 60;
+    /// The room of one candle across the drawing.
+    pub(super) const SLOT: usize = 10;
+    /// How wide the drawing is.
+    pub(super) const WIDTH: usize = Self::DRAWN * Self::SLOT;
+    /// How tall the drawing is.
+    pub(super) const HEIGHT: u32 = 100;
+    /// The room above the highest price and below the lowest.
+    pub(super) const EDGE: u32 = 4;
+
+    /// The candles of the agent's own timeframe that the snapshot `content`
+    /// holds. None where it holds none that can be read.
+    pub(super) fn of(content: &Value) -> Option<Self> {
+        let part = content.get("candles")?;
+        let rows = candle_rows(part)?;
+        // A candle: when it opened, as it is written, and its open, high,
+        // low and close.
+        let candles: Vec<(&str, [Decimal; 4])> = rows
+            .iter()
+            .filter_map(|row| {
+                let [opened, prices @ ..] = row.get(..5)? else {
+                    return None;
+                };
+                let mut read = prices.iter().map(|price| price.parse::<Decimal>().ok());
+                let prices = [read.next()??, read.next()??, read.next()??, read.next()??];
+                Some((opened.as_str(), prices))
+            })
+            .collect();
+        let older = candles.len().saturating_sub(Self::DRAWN);
+        let candles = &candles[older..];
+        let (_, [.., last]) = candles.last()?;
+        let high = candles.iter().map(|(_, [_, high, ..])| *high).max()?;
+        let low = candles.iter().map(|(_, [_, _, low, _])| *low).min()?;
+        // From the highest price at the top to the lowest at the bottom.
+        // Where they are the same, everything is in the middle.
+        let room = Decimal::from(Self::HEIGHT - 2 * Self::EDGE);
+        let at = |price: Decimal| {
+            let below = (high - price)
+                .checked_div(high - low)
+                .unwrap_or(Decimal::new(5, 1));
+            (Decimal::from(Self::EDGE) + below * room).round_dp(2)
+        };
+        let sticks = candles
+            .iter()
+            .enumerate()
+            .map(|(nth, (opened, [open, high, low, close]))| {
+                let when = match DateTime::parse_from_rfc3339(opened) {
+                    Ok(at) => minute(at.with_timezone(&Utc)),
+                    Err(_) => (*opened).to_owned(),
+                };
+                let (top, bottom) = (at(*open.max(close)), at(*open.min(close)));
+                // A candle that closed where it opened is still drawn.
+                let tall = (bottom - top).max(Decimal::new(6, 1));
+                Stick {
+                    key: (*opened).to_owned(),
+                    told: format!(
+                        "{when}: open {}, high {}, low {}, close {}",
+                        written(*open),
+                        written(*high),
+                        written(*low),
+                        written(*close)
+                    ),
+                    up: close >= open,
+                    x: (Self::DRAWN - candles.len() + nth) * Self::SLOT,
+                    wick: (written(at(*high)), written(at(*low))),
+                    body: (written(top), written(tall)),
+                }
+            })
+            .collect();
+        Some(Self {
+            interval: or_dash(told(part, "interval")),
+            sticks,
+            last: written(*last),
+            high: written(high),
+            low: written(low),
+        })
+    }
+}
+
+/// The candles that a part of a snapshot holds, the oldest first, each as
+/// its cells: when it opened, its open, high, low and close, and its volume.
+fn candle_rows(part: &Value) -> Option<Vec<Vec<String>>> {
+    let cells = |row: &Value| -> Option<Vec<String>> {
+        let cells = row.as_array()?.iter();
+        Some(
+            cells
+                .map(|cell| cell.as_str().unwrap_or_default().to_owned())
+                .collect(),
+        )
+    };
+    let rows = part.get("rows")?.as_array()?;
+    Some(rows.iter().filter_map(cells).collect())
 }
 
 /// A cost in US dollars. One that is not known is said to be unknown, and
@@ -710,19 +869,12 @@ fn snapshot(content: &Value) -> Snapshot {
         .into_iter()
         .filter_map(|part| {
             let part = content.get(part)?;
-            let rows = part.get("rows")?.as_array()?;
-            let cells = |row: &Value| -> Option<Vec<String>> {
-                let cells = row.as_array()?.iter();
-                Some(
-                    cells
-                        .map(|cell| cell.as_str().unwrap_or_default().to_owned())
-                        .collect(),
-                )
-            };
+            let mut rows = candle_rows(part)?;
+            // The newest first, as the rest of the page is.
+            rows.reverse();
             Some(Candles {
                 interval: or_dash(told(part, "interval")),
-                // The newest first, as the rest of the page is.
-                rows: rows.iter().rev().filter_map(cells).collect(),
+                rows,
             })
         })
         .collect();
@@ -1263,6 +1415,20 @@ mod tests {
             ]
         );
         assert!(work.seats.iter().all(|seat| seat.said.is_empty()));
+        // ANI-002: the steps of a cycle (DEC-006), as the page shows the
+        // team. The two analysts share the first.
+        let steps: Vec<Vec<Role>> = work
+            .steps()
+            .iter()
+            .map(|step| step.iter().map(|seat| seat.role).collect())
+            .collect();
+        assert_eq!(
+            steps,
+            [vec![market, news], vec![strategist], vec![reviewer]]
+        );
+        // ANI-003: the page holds a place for what each is still to come
+        // to.
+        assert!(work.seats.iter().all(Seat::awaited));
 
         // One analyst has answered: the Strategist waits for the other.
         let one = [
@@ -1387,6 +1553,124 @@ mod tests {
             ["Answered", "Answered", "No valid answer", "Not asked"]
         );
         assert_eq!(work.seats[3].state.0, "skipped");
+        // Nothing more is to come of this cycle: no place is held.
+        assert!(!work.seats.iter().any(Seat::awaited));
+        assert_eq!(work.steps().len(), 3);
+    }
+
+    /// A snapshot that holds `rows` as the candles of the agent's own
+    /// timeframe: each when it opened, its open, high, low and close, and
+    /// its volume.
+    fn candles(rows: &[[&str; 6]]) -> Value {
+        json!({
+            "candles": {
+                "interval": "1H",
+                "columns": ["open_time", "open", "high", "low", "close", "volume"],
+                "rows": rows,
+            },
+        })
+    }
+
+    /// ANI-001: the candles that a cycle decided on are drawn from its
+    /// snapshot. The highest price is at the top line of the drawing and the
+    /// lowest at the bottom one, and each candle is told from the others by
+    /// when it opened. ANI-005: what a candle holds is said in words, and
+    /// whether it rose is told apart from its color.
+    #[test]
+    fn the_candles_of_a_snapshot_are_drawn_to_scale() {
+        let snapshot = candles(&[
+            ["2026-12-22T09:00:00Z", "100", "110", "95", "105", "12"],
+            ["2026-12-22T10:00:00Z", "105", "120", "100", "101", "9.5"],
+            ["2026-12-22T11:00:00Z", "101", "101", "80", "80", "30"],
+        ]);
+        let chart = Chart::of(&snapshot).unwrap();
+        assert_eq!(chart.interval, "1H");
+        assert_eq!(
+            (chart.last.as_str(), chart.high.as_str(), chart.low.as_str()),
+            ("80", "120", "80")
+        );
+
+        // From 120 at the upper edge to 80 at the lower one: 2.3 for each
+        // unit of the price.
+        let (top, bottom) = (Chart::EDGE, Chart::HEIGHT - Chart::EDGE);
+        assert_eq!((top, bottom), (4, 96));
+        let [first, second, third] = &chart.sticks[..] else {
+            panic!("three candles");
+        };
+        assert_eq!(first.key, "2026-12-22T09:00:00Z");
+        assert_eq!(
+            first.told,
+            "2026-12-22 09:00 UTC: open 100, high 110, low 95, close 105"
+        );
+        assert!(first.up);
+        assert_eq!(first.wick, ("27".to_owned(), "61.5".to_owned()));
+        // Its body: from its close of 105 down to its open of 100.
+        assert_eq!(first.body, ("38.5".to_owned(), "11.5".to_owned()));
+        assert!(!second.up);
+        assert_eq!(second.wick, ("4".to_owned(), "50".to_owned()));
+        // From its open of 105 down to its close of 101.
+        assert_eq!(second.body, ("38.5".to_owned(), "9.2".to_owned()));
+        assert!(!third.up);
+        assert_eq!(third.wick, ("47.7".to_owned(), "96".to_owned()));
+        assert_eq!(third.body, ("47.7".to_owned(), "48.3".to_owned()));
+        // The newest candle is at the right of the drawing, whatever their
+        // number, and each has the same room.
+        let places: Vec<usize> = chart.sticks.iter().map(|stick| stick.x).collect();
+        assert_eq!(places, [570, 580, 590]);
+        assert_eq!(Chart::WIDTH, 600);
+    }
+
+    /// The drawing holds the newest candles, and leaves out a row that it
+    /// cannot read. A snapshot without candles has no drawing.
+    #[test]
+    fn a_drawing_holds_the_newest_candles_that_can_be_read() {
+        // More than are drawn: the oldest are left out.
+        let opened = |nth: usize| format!("2026-12-{:02}T{:02}:00:00Z", 1 + nth / 24, nth % 24);
+        let times: Vec<String> = (0..Chart::DRAWN + 5).map(opened).collect();
+        let rows: Vec<[&str; 6]> = times
+            .iter()
+            .map(|opened| [opened.as_str(), "100", "101", "99", "100", "1"])
+            .collect();
+        let chart = Chart::of(&candles(&rows)).unwrap();
+        assert_eq!(chart.sticks.len(), Chart::DRAWN);
+        assert_eq!(chart.sticks[0].key, times[5]);
+        assert_eq!(chart.sticks[0].x, 0);
+        assert_eq!(chart.sticks[Chart::DRAWN - 1].key, times[Chart::DRAWN + 4]);
+        assert_eq!(chart.sticks[Chart::DRAWN - 1].x, Chart::WIDTH - Chart::SLOT);
+        // A candle that closed where it opened rose no less, and is still
+        // drawn.
+        assert!(chart.sticks.iter().all(|stick| stick.up));
+        assert!(chart.sticks.iter().all(|stick| stick.body.1 == "0.6"));
+
+        // Every price is the same: the candles are in the middle.
+        let flat = candles(&[["2026-12-22T09:00:00Z", "7", "7", "7", "7", "0"]]);
+        let chart = Chart::of(&flat).unwrap();
+        assert_eq!(chart.sticks[0].wick, ("50".to_owned(), "50".to_owned()));
+
+        // A row that cannot be read is left out, and the others are drawn.
+        let part = candles(&[
+            ["2026-12-22T09:00:00Z", "100", "110", "95", "105", "12"],
+            ["2026-12-22T10:00:00Z", "105", "high", "100", "101", "9.5"],
+            ["2026-12-22T11:00:00Z", "", "", "", "", ""],
+        ]);
+        let chart = Chart::of(&part).unwrap();
+        assert_eq!(chart.sticks.len(), 1);
+        assert_eq!(chart.sticks[0].x, Chart::WIDTH - Chart::SLOT);
+        // A time that is not one is told as it is written.
+        let odd = candles(&[["then", "1", "2", "1", "2", "0"]]);
+        let chart = Chart::of(&odd).unwrap();
+        assert!(chart.sticks[0].told.starts_with("then: open 1, "));
+
+        // Nothing to draw.
+        for nothing in [
+            json!({}),
+            json!({ "candles": {} }),
+            json!({ "candles": { "interval": "1H", "rows": [] } }),
+            json!({ "candles": { "rows": [["2026-12-22T09:00:00Z", "100"]] } }),
+            json!({ "candles": { "rows": "none" } }),
+        ] {
+            assert!(Chart::of(&nothing).is_none(), "{nothing}");
+        }
     }
 
     // The tests below need the database of `config.toml`:
@@ -1722,7 +2006,10 @@ mod tests {
         ] {
             assert!(held.contains(told), "{told}: {held}");
         }
-        assert_eq!(count(held, "<tr>"), 3, "{held}");
+        // The line of the heads, and a line for each of the two orders, told
+        // from the other by its key (ANI-001).
+        assert_eq!(count(held, "<tr>"), 1, "{held}");
+        assert_eq!(count(held, r#"<tr data-key=""#), 2, "{held}");
         // Spot has no funding, and Paper has no margin at the exchange.
         for untold in ["Funding", "Liquidation price", "Last trades", "real funds"] {
             assert!(!held.contains(untold), "{untold}: {held}");

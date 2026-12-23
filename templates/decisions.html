@@ -30,7 +30,7 @@
           </thead>
           <tbody>
 {% for line in lines %}
-            <tr data-mode="{{ line.mode.slug() }}">
+            <tr data-mode="{{ line.mode.slug() }}" data-key="{{ line.id }}">
               <th scope="row"><a href="/agents/{{ agent_id }}/decisions/{{ line.id }}"><time>{{ line.close }}</time></a></th>
               <td><span class="mode {{ line.mode.slug() }}">{{ line.mode }}</span></td>
               <td><span class="state {{ line.status.0 }}">{{ line.status.1 }}</span></td>

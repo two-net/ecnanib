@@ -37,7 +37,7 @@
 {% else %}
       <ul class="notifications">
 {% for line in lines %}
-        <li{% if line.unread %} class="unread"{% endif %}>
+        <li{% if line.unread %} class="unread"{% endif %} data-key="{{ line.id }}">
           <div class="about"><time>{{ line.at }}</time> <span class="kind">{{ line.kind }}</span>{% if let Some(mode) = line.mode %} <span class="mode {{ mode.slug() }}">{{ mode }}</span>{% endif %}{% if line.unread %} <span class="state unread">Unread</span>{% endif %}</div>
           <p>{{ line.message }}</p>
 {% if line.unread || line.link.is_some() %}

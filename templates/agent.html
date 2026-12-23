@@ -54,31 +54,57 @@
 {% else %}
         <p><span class="mode {{ work.line.mode.slug() }}">{{ work.line.mode }}</span> <span class="state {{ work.line.status.0 }}">{{ work.line.status.1 }}</span> The team last worked at the candle close of <a href="/agents/{{ id }}/decisions/{{ work.line.id }}">{{ work.line.close }}</a>. <strong>{{ work.line.action }}.</strong> {{ work.line.why }}</p>
 {% endif %}
-        <div class="scroll" role="region" aria-label="Team at work" tabindex="0">
-          <table class="seats cards" role="table">
-            <thead role="rowgroup">
-              <tr role="row">
-                <th scope="col" role="columnheader">Role</th>
-                <th scope="col" role="columnheader">Model</th>
-                <th scope="col" role="columnheader">State</th>
-                <th scope="col" role="columnheader">What it came to</th>
-              </tr>
-            </thead>
-            <tbody role="rowgroup">
-{% for seat in work.seats %}
-              <tr role="row">
-                <th scope="row" role="rowheader">{{ seat.role }}</th>
-                <td role="cell" data-label="Model">{% if let Some(model) = seat.model %}{{ model.0 }} <small>{{ model.1 }}</small>{% else %}No model{% endif %}</td>
-                <td role="cell" data-label="State"><span class="state {{ seat.state.0 }}">{{ seat.state.1 }}</span></td>
-                <td role="cell" data-label="What it came to">{% if seat.said.is_empty() %}—{% else %}{% for fact in seat.said %}<small>{{ fact.0 }}</small> {{ fact.1 }}{% if !loop.last %} · {% endif %}{% endfor %}{% endif %}</td>
-              </tr>
+        <ol class="team" aria-label="The team, in the order it is asked">
+{% for step in work.steps() %}
+          <li>
+{% for seat in step %}
+            <div class="seat" data-key="{{ seat.role.slug() }}" data-state="{{ seat.state.0 }}">
+              <h3>{{ seat.role }}</h3>
+              <p class="holder">{% if let Some(model) = seat.model %}<span class="provider">{{ model.1 }}</span> {{ model.0 }}{% else %}No model{% endif %}</p>
+              <p><span class="state {{ seat.state.0 }}">{{ seat.state.1 }}</span></p>
+              <p class="came">{% if !seat.said.is_empty() %}{% for fact in seat.said %}<span class="fact"><small>{{ fact.0 }}</small> {{ fact.1 }}{% if !loop.last %}&nbsp;·{% endif %}</span>{% if !loop.last %} {% endif %}{% endfor %}{% else if seat.awaited() %}<span class="pending" aria-hidden="true"></span><span class="unseen">Nothing yet</span>{% else %}—{% endif %}</p>
+            </div>
 {% endfor %}
-            </tbody>
-          </table>
-        </div>
+          </li>
+{% endfor %}
+        </ol>
         <p class="hint">The two analysts are asked together. The Strategist is asked once both have answered, and the Risk Reviewer after the Strategist.{% if let Some(next) = next_close %} The agent decides next at the candle close of {{ next }}.{% endif %}</p>
 {% else %}
         <p>The team has not worked yet. It decides at the close of every candle of the agent's timeframe, while the agent runs.{% if let Some(next) = next_close %} The next candle closes at {{ next }}.{% endif %}</p>
+{% endif %}
+      </section>
+
+      <section aria-labelledby="chart" data-live="chart">
+        <h2 id="chart">Candles</h2>
+{% if let Some(work) = at_work %}
+{% if let Some(chart) = chart %}
+        <p>The {{ chart.sticks.len() }} latest candles of {{ chart.interval }} that the team was given at the candle close of <a href="/agents/{{ id }}/decisions/{{ work.line.id }}">{{ work.line.close }}</a>.</p>
+        <div class="chart">
+          <svg class="candles" viewBox="0 0 {{ Chart::WIDTH }} {{ Chart::HEIGHT }}" preserveAspectRatio="none" role="img" aria-label="{{ chart.sticks.len() }} candles of {{ chart.interval }}. The last closed at {{ chart.last }}. The highest price was {{ chart.high }}, and the lowest {{ chart.low }}.">
+            <line class="grid" x1="0" x2="{{ Chart::WIDTH }}" y1="{{ Chart::EDGE }}" y2="{{ Chart::EDGE }}"/>
+            <line class="grid" x1="0" x2="{{ Chart::WIDTH }}" y1="{{ Chart::HEIGHT - Chart::EDGE }}" y2="{{ Chart::HEIGHT - Chart::EDGE }}"/>
+            <g class="plot">
+{% for stick in chart.sticks %}
+              <g class="candle {% if stick.up %}up{% else %}down{% endif %}" data-key="{{ stick.key }}"><title>{{ stick.told }}</title><rect class="slot" x="{{ stick.x }}" y="0" width="{{ Chart::SLOT }}" height="{{ Chart::HEIGHT }}"/><line class="wick" x1="{{ stick.x + 5 }}" x2="{{ stick.x + 5 }}" y1="{{ stick.wick.0 }}" y2="{{ stick.wick.1 }}"/><rect class="body" x="{{ stick.x + 2 }}" y="{{ stick.body.0 }}" width="6" height="{{ stick.body.1 }}"/></g>
+{% endfor %}
+            </g>
+          </svg>
+          <p class="scale" aria-hidden="true"><span>{{ chart.high }}</span><span>{{ chart.low }}</span></p>
+        </div>
+        <dl>
+          <dt>Last close</dt>
+          <dd>{{ chart.last }}</dd>
+          <dt>Highest</dt>
+          <dd>{{ chart.high }}</dd>
+          <dt>Lowest</dt>
+          <dd>{{ chart.low }}</dd>
+        </dl>
+        <p class="hint">The oldest candle is at the left. A candle that closed at or above its open is an outline, and one that closed below it is filled. The line through a candle reaches from its high to its low. Rest the pointer on a candle to read it. <a href="/agents/{{ id }}/decisions/{{ work.line.id }}#snapshot">The record of the decision</a> lists every candle. The drawing takes its next candle when the team is next asked.</p>
+{% else %}
+        <p>The candles of the cycle at the candle close of <a href="/agents/{{ id }}/decisions/{{ work.line.id }}">{{ work.line.close }}</a> are not kept: the cycle broke off before it read them, or they are older than a snapshot is kept.</p>
+{% endif %}
+{% else %}
+        <p>There are no candles yet. The candles that the team is given are drawn here, from the first cycle on.</p>
 {% endif %}
       </section>
 
@@ -122,7 +148,7 @@
             </thead>
             <tbody>
 {% for order in resting %}
-              <tr>
+              <tr data-key="{{ order.id }}">
                 <th scope="row"><time>{{ order.placed }}</time></th>
                 <td>{{ order.kind }}</td>
                 <td>{{ order.side }}</td>
@@ -157,7 +183,7 @@
             </thead>
             <tbody>
 {% for trade in trades %}
-              <tr data-mode="{{ trade.mode.slug() }}">
+              <tr data-mode="{{ trade.mode.slug() }}" data-key="{{ trade.id }}">
                 <th scope="row">{% if let Some(decision) = trade.decision %}<a href="/agents/{{ id }}/decisions/{{ decision }}"><time>{{ trade.closed }}</time></a>{% else %}<time>{{ trade.closed }}</time>{% endif %}</th>
                 <td><span class="mode {{ trade.mode.slug() }}">{{ trade.mode }}</span></td>
                 <td>{{ trade.direction }}</td>
@@ -272,7 +298,7 @@
             </thead>
             <tbody>
 {% for line in decisions %}
-              <tr data-mode="{{ line.mode.slug() }}">
+              <tr data-mode="{{ line.mode.slug() }}" data-key="{{ line.id }}">
                 <th scope="row"><a href="/agents/{{ id }}/decisions/{{ line.id }}"><time>{{ line.close }}</time></a></th>
                 <td><span class="mode {{ line.mode.slug() }}">{{ line.mode }}</span></td>
                 <td><span class="state {{ line.status.0 }}">{{ line.status.1 }}</span></td>
@@ -318,7 +344,7 @@
 {% else %}
         <ol class="history" reversed>
 {% for line in history %}
-          <li><time>{{ line.at }}</time> {{ line.what }}</li>
+          <li data-key="{{ line.id }}"><time>{{ line.at }}</time> {{ line.what }}</li>
 {% endfor %}
         </ol>
 {% endif %}

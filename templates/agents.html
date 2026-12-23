@@ -60,7 +60,7 @@
           </thead>
           <tbody role="rowgroup">
 {% for agent in agents %}
-            <tr role="row" data-mode="{{ agent.mode.slug() }}">
+            <tr role="row" data-mode="{{ agent.mode.slug() }}" data-key="{{ agent.id }}">
               <th scope="row" role="rowheader"><a href="/agents/{{ agent.id }}">{{ agent.name }}</a></th>
               <td role="cell" data-label="Mode"><span class="mode {{ agent.mode.slug() }}">{{ agent.mode }}</span></td>
               <td role="cell" data-label="State"><span class="state {{ agent.state.slug() }}">{{ agent.state }}</span></td>
