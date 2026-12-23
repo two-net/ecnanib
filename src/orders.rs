@@ -315,6 +315,54 @@ pub async fn close_position(
         .one(&state.db)
         .await?
         .ok_or(agents::Error::Refused(agents::Refusal::NoAgent))?;
+    // SEC-009: what a person does to a position by hand is in the audit
+    // trail before anything is done. Where the trail cannot be written,
+    // nothing is sent.
+    let details = json!({ "user": user_id, "agent": agent_id });
+    let requested = "position_close_requested";
+    audit::record(&state.db, Some(user_id), requested, Some(details), now).await?;
+
+    let closing = close_now(state, &agent, now).await;
+    let outcome = match &closing {
+        Ok(Closing::Closed) => "closed",
+        Ok(Closing::OnItsWay) => "on_its_way",
+        Ok(Closing::NoPosition) => "no_position",
+        Ok(Closing::Refused(_)) => "refused",
+        Ok(Closing::Unavailable) => "unavailable",
+        // It is not known what became of the position: the next
+        // reconciliation finds out (EXC-007).
+        Err(_) => "failed",
+    };
+    let details = json!({ "user": user_id, "agent": agent_id, "outcome": outcome });
+    // What became of the request. The position is as it is whether this is
+    // written or not, so the answer is not changed by it: the request is in
+    // the trail already.
+    let ended = audit::record(
+        &state.db,
+        Some(user_id),
+        "position_close_ended",
+        Some(details),
+        now,
+    );
+    if let Err(error) = ended.await {
+        tracing::error!(
+            user = user_id,
+            agent = agent_id,
+            outcome,
+            %error,
+            "what became of a request to close a position is not in the audit trail"
+        );
+    }
+    closing
+}
+
+/// Closes the position of `agent` at the market, as its user asked.
+async fn close_now(
+    state: &AppState,
+    agent: &agent::Model,
+    now: DateTime<Utc>,
+) -> Result<Closing, Error> {
+    let (user, id) = (agent.user_id, agent.id);
     let trading = &state.orders;
     let exchange = state.exchange.as_ref();
     let listing = trading.listing(exchange, agent.market_type, &agent.pair);
@@ -324,22 +372,11 @@ pub async fn close_position(
         // What the venue did meanwhile comes first: the position may be
         // closed already.
         if let Err(error) = desk.follow(now).await {
-            tracing::warn!(user = user_id, agent = agent_id, %error, "the orders could not be followed before a close");
+            tracing::warn!(user, agent = id, %error, "the orders could not be followed before a close");
         }
         desk.close(trade::ExitReason::User, None, now).await
     };
-    let closing = desk::at_desk(state, &agent, &listing, now, work).await?;
-    let outcome = match &closing {
-        Closing::Closed => "closed",
-        Closing::OnItsWay => "on_its_way",
-        Closing::NoPosition => "no_position",
-        Closing::Refused(_) => "refused",
-        Closing::Unavailable => "unavailable",
-    };
-    let details = json!({ "user": user_id, "agent": agent_id, "outcome": outcome });
-    let action = "position_close_requested";
-    audit::record(&state.db, Some(user_id), action, Some(details), now).await?;
-    Ok(closing)
+    desk::at_desk(state, agent, &listing, now, work).await
 }
 
 /// The position of the agent `agent_id`, if it holds one.
@@ -2048,7 +2085,20 @@ mod tests {
             ]
         );
         assert_eq!(floor.agent_state().await, agent::State::Stopped);
-        let audited = floor.audited("position_close_requested").await;
+        // SEC-009: each request is in the audit trail, with who made it,
+        // and so is what became of it. What another user asked for of this
+        // agent is no request.
+        let requested = floor.audited("position_close_requested").await;
+        let asked: Vec<_> = requested
+            .iter()
+            .map(|event| (event.actor_user_id, event.details.clone().unwrap()))
+            .collect();
+        let request = json!({ "user": user, "agent": agent });
+        assert_eq!(
+            asked,
+            [(Some(user), request.clone()), (Some(user), request)]
+        );
+        let audited = floor.audited("position_close_ended").await;
         let outcomes: Vec<_> = audited
             .iter()
             .map(|event| {
@@ -2064,6 +2114,16 @@ mod tests {
                 (Some(user), json!("no_position")),
                 (Some(user), json!("closed"))
             ]
+        );
+        // The request is written before anything is done, and its end after.
+        let order: Vec<i64> = requested
+            .iter()
+            .chain(&audited)
+            .map(|event| event.id)
+            .collect();
+        assert!(
+            order[0] < order[2] && order[2] < order[1] && order[1] < order[3],
+            "{order:?}"
         );
         let (_, message) = floor.notified().await.pop().unwrap();
         assert!(message.ends_with("Closed by you."), "{message}");

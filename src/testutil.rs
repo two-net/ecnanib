@@ -82,9 +82,43 @@ pub fn config_with_catalog_keys(configured: &[ProviderId]) -> String {
     text
 }
 
-/// The client the application builds, with the template's timeouts.
+/// The client the application builds, with the template's timeouts. It
+/// also speaks plain HTTP, which the application's own does not: the servers
+/// of [`serve`] are local.
 pub fn http_client() -> reqwest::Client {
-    crate::http_client(&settings().http).unwrap()
+    crate::plain_http_client(&settings().http)
+}
+
+/// The source of the service outside its tests: every file of `src` up
+/// to its `tests` module, which is the last thing in a file. The two
+/// files that only tests use are left out.
+pub fn sources() -> Vec<(String, String)> {
+    fn gather(folder: &std::path::Path, found: &mut Vec<(String, String)>) {
+        let tests =
+            regex::Regex::new(r"#\[cfg\(test\)\]\s*(?:pub(?:\(\w+\))? )?mod tests \{").unwrap();
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.display().to_string();
+            if path.is_dir() {
+                gather(&path, found);
+            } else if name.ends_with("src/testutil.rs") || name.ends_with("db/testing.rs") {
+                continue;
+            } else if name.ends_with(".rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let end = tests.find(&text).map_or(text.len(), |tests| tests.start());
+                found.push((name, text[..end].to_owned()));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    gather(&src, &mut found);
+    assert!(found.len() > 40, "{}", found.len());
+    // The whole of a file that has no tests, and of the entry point up
+    // to its own.
+    let main = found.iter().find(|(file, _)| file.ends_with("src/main.rs"));
+    assert!(main.is_some_and(|(_, code)| code.contains("async fn serve(")));
+    found
 }
 
 /// Serves `router` on a free local port and returns its base URL.
@@ -286,6 +320,7 @@ pub fn state_with_fakes() -> (AppState, Fakes) {
         providers: Arc::new(providers),
         orders: Arc::default(),
         work: Arc::new(health::Work::new(exchange_time())),
+        throttle: Arc::default(),
     };
     let fakes = Fakes {
         exchange,

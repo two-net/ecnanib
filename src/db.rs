@@ -185,7 +185,7 @@ impl InstanceLock {
 #[cfg(test)]
 mod tests {
     use chrono::{TimeZone, Utc};
-    use sea_orm::{ActiveModelTrait, ConnectionTrait, Set};
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set};
     use sea_orm_migration::{
         MigrationName, MigrationTrait, SchemaManager, schema::big_pk_auto, sea_orm::DbErr,
         sea_query::Table,
@@ -731,6 +731,79 @@ mod tests {
         // No account is suspended by the migration.
         assert_eq!(testing::lines(&db, reasons).await, ["none", "none"]);
         assert_eq!(testing::lines(&db, accounts).await, both);
+    }
+
+    /// The migration of issue #23 is taken back whole, and applied again.
+    /// No key refers the actor of an audit event to a user, so an event
+    /// keeps the number of its actor when the account is gone (SEC-009).
+    /// Taken back, the key is there again, and the event of an account that
+    /// is gone is without its actor, as the key would have left it.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_security_migration_is_reverted_and_applied_again() {
+        let _turn = testing::TURN.lock().await;
+        let db = testing::migrated_schema(testing::SCHEMA).await;
+        // The keys of the audit trail, and what each does when the row it
+        // refers to goes: `n` empties the column.
+        let keys = "SELECT format('%s %s', c.conname, c.confdeltype) FROM pg_constraint c \
+                    JOIN pg_namespace n ON n.oid = c.connamespace \
+                    JOIN pg_class t ON t.oid = c.conrelid \
+                    WHERE n.nspname = current_schema() AND c.contype = 'f' \
+                      AND t.relname = 'audit_events'";
+        let none: [&str; 0] = [];
+        assert_eq!(testing::lines(&db, keys).await, none);
+        let all = applied(&db).await;
+        let last = "m20261224_000015_security".to_owned();
+        assert_eq!(all.last(), Some(&last));
+        assert_eq!(last_migration(&db).await.unwrap(), Some(last.clone()));
+
+        // An event of an account that is gone, one of an account that is
+        // there, and one of the service itself.
+        let at = Utc.with_ymd_and_hms(2026, 12, 24, 9, 0, 0).unwrap();
+        let gone = testing::seed(&db, "ada", at).await.user.id;
+        let there = testing::seed(&db, "linus", at).await.user.id;
+        crate::audit::record(&db, None, "catalog_synchronized", None, at)
+            .await
+            .unwrap();
+        entity::user::Entity::delete_by_id(gone)
+            .exec(&db)
+            .await
+            .unwrap();
+        let actors = "SELECT format('%s by %s', action, coalesce(actor_user_id::text, 'nobody')) \
+                      FROM audit_events ORDER BY id";
+        let kept = [
+            format!("sign_in by {gone}"),
+            format!("sign_in by {there}"),
+            "catalog_synchronized by nobody".to_owned(),
+        ];
+        assert_eq!(testing::lines(&db, actors).await, kept);
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        assert_eq!(
+            testing::lines(&db, keys).await,
+            ["fk_audit_events_actor_user_id n"]
+        );
+        assert!(!applied(&db).await.contains(&last));
+        // Every event is still there. A key cannot refer to an account that
+        // is gone.
+        let emptied = [
+            "sign_in by nobody".to_owned(),
+            format!("sign_in by {there}"),
+            "catalog_synchronized by nobody".to_owned(),
+        ];
+        assert_eq!(testing::lines(&db, actors).await, emptied);
+
+        migrate(&db).await.unwrap();
+        assert_eq!(testing::lines(&db, keys).await, none);
+        assert_eq!(applied(&db).await, all);
+        // What was emptied is not known any more, and nothing else changed.
+        assert_eq!(testing::lines(&db, actors).await, emptied);
+        // From here on an event keeps its actor.
+        entity::user::Entity::delete_by_id(there)
+            .exec(&db)
+            .await
+            .unwrap();
+        assert_eq!(testing::lines(&db, actors).await, emptied);
     }
 
     /// DB-003: a migration that fails is reported and leaves nothing behind,

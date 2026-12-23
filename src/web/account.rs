@@ -7,6 +7,10 @@
 //! The rules are in [`accounts`]. A form is sent with POST, and what it
 //! holds goes nowhere but there: a refused form comes back with the address
 //! filled in, never with a password or a code.
+//!
+//! The three forms that need no session are rate-limited (SEC-004): each is
+//! counted against what its client may send, before anything is done with
+//! it.
 
 use askama::Template;
 use axum::{
@@ -22,11 +26,11 @@ use serde::Deserialize;
 
 use super::{
     page,
-    session::{self, Account, CurrentUser},
+    session::{self, Account, Client, CurrentUser},
 };
 use crate::{
     AppState,
-    accounts::{self, Refusal, SignedIn},
+    accounts::{self, Refusal, SignedIn, throttle},
     db::entity::{agent, credential, user},
     notifications,
 };
@@ -176,7 +180,7 @@ fn refused(error: accounts::Error) -> Result<(StatusCode, String), Response> {
     match error {
         accounts::Error::Refused(refusal) => {
             let status = match refusal {
-                Refusal::Locked(_) => StatusCode::TOO_MANY_REQUESTS,
+                Refusal::Locked(_) | Refusal::TooMany(_) => StatusCode::TOO_MANY_REQUESTS,
                 // ADM-001: the right password, and no way in.
                 Refusal::Suspended(_) => StatusCode::FORBIDDEN,
                 _ => StatusCode::UNPROCESSABLE_ENTITY,
@@ -188,6 +192,26 @@ fn refused(error: accounts::Error) -> Result<(StatusCode, String), Response> {
             Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
     }
+}
+
+/// Counts a `form` that needs no session against what its `client` may
+/// send (SEC-004). A form that is one too many is not looked at: it reaches
+/// no account, and costs the service no password hash.
+fn admitted(state: &AppState, form: throttle::Form, client: Client) -> Result<(), Refusal> {
+    let limits = &state.settings.accounts.rate_limits;
+    state.throttle.admit(form, client.0, limits, Utc::now())
+}
+
+/// The `page` of a form that was one too many, which also tells a client
+/// that is no browser when to try again.
+fn too_many(refusal: &Refusal, page: Response) -> Response {
+    let Refusal::TooMany(minutes) = refusal else {
+        return page;
+    };
+    let mut response = page;
+    let seconds = HeaderValue::from(minutes.saturating_mul(60));
+    response.headers_mut().insert(header::RETRY_AFTER, seconds);
+    response
 }
 
 /// `response`, which also gives the browser the session that was opened.
@@ -219,7 +243,19 @@ async fn sign_up_page() -> Response {
     page(StatusCode::OK, &form)
 }
 
-async fn sign_up(State(state): State<AppState>, Form(form): Form<SignUpForm>) -> Response {
+async fn sign_up(
+    State(state): State<AppState>,
+    client: Client,
+    Form(form): Form<SignUpForm>,
+) -> Response {
+    if let Err(refusal) = admitted(&state, throttle::Form::SignUp, client) {
+        let form = SignUpPage {
+            account: None,
+            error: Some(refusal.to_string()),
+            email: &form.email,
+        };
+        return too_many(&refusal, page(StatusCode::TOO_MANY_REQUESTS, &form));
+    }
     let registered = accounts::register(
         &state,
         &form.email,
@@ -260,7 +296,19 @@ async fn sign_in_page() -> Response {
     page(StatusCode::OK, &form)
 }
 
-async fn sign_in(State(state): State<AppState>, Form(form): Form<SignInForm>) -> Response {
+async fn sign_in(
+    State(state): State<AppState>,
+    client: Client,
+    Form(form): Form<SignInForm>,
+) -> Response {
+    if let Err(refusal) = admitted(&state, throttle::Form::SignIn, client) {
+        let form = SignInPage {
+            account: None,
+            error: Some(refusal.to_string()),
+            email: &form.email,
+        };
+        return too_many(&refusal, page(StatusCode::TOO_MANY_REQUESTS, &form));
+    }
     let signed_in = accounts::sign_in(&state, &form.email, &form.password, Utc::now()).await;
     match signed_in.map_err(refused) {
         // UI-005: to the dashboard.
@@ -298,7 +346,19 @@ async fn reset_page() -> Response {
     page(StatusCode::OK, &form)
 }
 
-async fn reset(State(state): State<AppState>, Form(form): Form<ResetForm>) -> Response {
+async fn reset(
+    State(state): State<AppState>,
+    client: Client,
+    Form(form): Form<ResetForm>,
+) -> Response {
+    if let Err(refusal) = admitted(&state, throttle::Form::ResetPassword, client) {
+        let form = ResetPage {
+            account: None,
+            error: Some(refusal.to_string()),
+            email: &form.email,
+        };
+        return too_many(&refusal, page(StatusCode::TOO_MANY_REQUESTS, &form));
+    }
     let recovered = accounts::recover(
         &state,
         &form.email,
@@ -703,6 +763,118 @@ mod tests {
         let (status, headers, _) = post(&state, "/sign-in", None, &fields).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert!(!headers.contains_key(header::SET_COOKIE));
+    }
+
+    /// SEC-004: a client sends so many sign-in, sign-up and password-reset
+    /// forms in a window, whatever they hold. One more is refused without a
+    /// look at it, and tells when to try again. Each kind is counted by
+    /// itself, and so is each client: the address that the proxy tells.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_client_sends_so_many_forms_and_no_more() {
+        const HERE: &str = "203.0.113.7";
+        const ELSEWHERE: &str = "203.0.113.8";
+        const TOO_MANY: &str = "Too many attempts from your network. Try again in 15 minutes.";
+
+        let _turn = testing::TURN.lock().await;
+        let state = service().await;
+        let limits = state.settings.accounts.rate_limits;
+        assert_eq!(limits.window_minutes.get(), 15);
+        let email = "ada@example.com";
+        accounts::register(&state, email, PASSWORD, "", Utc::now())
+            .await
+            .unwrap();
+        // A form as the proxy passes it on, from the client it names.
+        let sent = async |from: &str, path: &str, fields: &[(&str, &str)]| {
+            let mut form = testutil::form(path, None, fields);
+            let from = HeaderValue::from_str(from).unwrap();
+            form.headers_mut().insert("x-forwarded-for", from);
+            testutil::send(state.clone(), form).await
+        };
+        let refused = |(status, headers, body): (StatusCode, HeaderMap, String)| {
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+            assert!(body.contains(TOO_MANY), "{body}");
+            // At most the whole window, in seconds.
+            let after: u32 = headers[header::RETRY_AFTER]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(after, 900);
+            assert!(!headers.contains_key(header::SET_COOKIE));
+            body
+        };
+
+        // Sign-in: wrong or right, each form counts.
+        let unknown = [
+            ("email", "nobody@example.com"),
+            ("password", WRONG_PASSWORD),
+        ];
+        let right = [("email", email), ("password", PASSWORD)];
+        for _ in 1..limits.sign_in.get() {
+            let (status, _, _) = sent(HERE, "/sign-in", &unknown).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let (status, headers, _) = sent(HERE, "/sign-in", &right).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(testutil::session_token(&headers).is_some());
+        // One more, and not even the right password opens a session.
+        let body = refused(sent(HERE, "/sign-in", &right).await);
+        assert!(body.contains("value=\"ada@example.com\""), "{body}");
+        assert!(!body.contains(PASSWORD), "{body}");
+        refused(sent(HERE, "/sign-in", &unknown).await);
+        // What the client writes before the proxy's word changes nothing.
+        let dressed = format!("{ELSEWHERE}, {HERE}");
+        refused(sent(&dressed, "/sign-in", &right).await);
+        // The account is not locked by it: another client signs in to it,
+        // and so does a form that came through no proxy.
+        let (status, _, _) = sent(ELSEWHERE, "/sign-in", &right).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (status, _, _) = post(&state, "/sign-in", None, &right).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+
+        // Each kind is counted by itself: the client still signs up. A form
+        // that is refused for what it holds counts like any other.
+        let short = [("email", "bob@example.com"), ("password", "hunter2")];
+        for _ in 0..limits.sign_up.get() {
+            let (status, _, _) = sent(HERE, "/sign-up", &short).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let accounts_before = user::Entity::find().count(&state.db).await.unwrap();
+        let good = [("email", "bob@example.com"), ("password", PASSWORD)];
+        let body = refused(sent(HERE, "/sign-up", &good).await);
+        assert!(body.contains("value=\"bob@example.com\""), "{body}");
+        // No account was made of it.
+        let accounts_after = user::Entity::find().count(&state.db).await.unwrap();
+        assert_eq!(accounts_after, accounts_before);
+        let (status, _, body) = sent(ELSEWHERE, "/sign-up", &good).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // Password reset. For no account: five failures would lock one,
+        // which is told in the same way and is another matter.
+        let wrong = [
+            ("email", "nobody@example.com"),
+            ("recovery_code", "0000-0000"),
+            ("password", OTHER_PASSWORD),
+        ];
+        for _ in 0..limits.password_reset.get() {
+            let (status, _, _) = sent(HERE, "/reset-password", &wrong).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let body = refused(sent(HERE, "/reset-password", &wrong).await);
+        assert!(!body.contains("0000-0000"), "{body}");
+        let (status, _, _) = sent(ELSEWHERE, "/reset-password", &wrong).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // The forms themselves are still read, and so is every other page:
+        // only what is sent is counted.
+        for path in ["/sign-in", "/sign-up", "/reset-password", "/"] {
+            let mut page = testutil::page(path, None);
+            let from = HeaderValue::from_static(HERE);
+            page.headers_mut().insert("x-forwarded-for", from);
+            let (status, _, _) = testutil::send(state.clone(), page).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+        }
     }
 
     /// ACC-002: reset a forgotten password, at the page.

@@ -5,7 +5,9 @@
 //! puts them on pages. Nothing here knows about a request.
 //!
 //! [`suspension`] holds what an Administrator does with the accounts of
-//! others (ADM-001): nobody signs in to a suspended account.
+//! others (ADM-001): nobody signs in to a suspended account. [`throttle`]
+//! holds how often one client may send the forms that need no session
+//! (SEC-004).
 //!
 //! The service sends no email, so nothing here depends on one:
 //!
@@ -39,6 +41,7 @@ use crate::{
 
 pub mod password;
 pub mod suspension;
+pub mod throttle;
 
 /// The longest address that is accepted.
 pub const LONGEST_EMAIL: usize = 254;
@@ -68,6 +71,10 @@ pub enum Refusal {
     AdministratorCode,
     #[error("Too many failed attempts. Try again in {}.", minutes(*.0))]
     Locked(i64),
+    /// The client has sent as many forms of a kind as it may within a
+    /// window (SEC-004), whatever account they were for.
+    #[error("Too many attempts from your network. Try again in {}.", minutes(*.0))]
+    TooMany(i64),
     /// An Administrator has suspended the account (ADM-001), with this
     /// reason if one was given. Told only to who gave the account's
     /// password or its recovery code.
@@ -240,12 +247,15 @@ pub async fn sign_out(
     token: &str,
     now: DateTime<Utc>,
 ) -> Result<(), Error> {
+    // Together: no session ends that the trail does not tell of (SEC-009).
+    let transaction = state.db.begin().await?;
     session::Entity::delete_many()
         .filter(session::Entity::OWNER.eq(user.id))
         .filter(session::Column::TokenHash.eq(digest(token)))
-        .exec(&state.db)
+        .exec(&transaction)
         .await?;
-    audit::record(&state.db, Some(user.id), "sign_out", None, now).await?;
+    audit::record(&transaction, Some(user.id), "sign_out", None, now).await?;
+    transaction.commit().await?;
     Ok(())
 }
 
@@ -679,7 +689,10 @@ async fn attempt(
         return Ok(());
     }
 
-    audit::record(db, Some(user.id), failure, None, now).await?;
+    // Together: no failure is counted that the trail does not tell of, and
+    // no account is locked without the event that says so (SEC-009).
+    let transaction = db.begin().await?;
+    audit::record(&transaction, Some(user.id), failure, None, now).await?;
     // Counted by the database, so that attempts made at the same time all
     // count.
     let counted = user::Entity::update_many()
@@ -688,7 +701,7 @@ async fn attempt(
             Expr::col(user::Column::FailedAttempts).add(1),
         )
         .filter(user::Column::Id.eq(user.id))
-        .exec_with_returning(db)
+        .exec_with_returning(&transaction)
         .await?;
     let settings = &state.settings.accounts;
     let limit = i32::try_from(settings.lockout_failures.get()).unwrap_or(i32::MAX);
@@ -696,6 +709,7 @@ async fn attempt(
         .into_iter()
         .find(|user| user.failed_attempts >= limit)
     else {
+        transaction.commit().await?;
         return Err(wrong.into());
     };
 
@@ -703,8 +717,9 @@ async fn attempt(
     let mut account: user::ActiveModel = account.into();
     account.failed_attempts = Set(0);
     account.locked_until = Set(Some(now + TimeDelta::minutes(lock_minutes)));
-    account.update(db).await?;
-    audit::record(db, Some(user.id), "account_locked", None, now).await?;
+    account.update(&transaction).await?;
+    audit::record(&transaction, Some(user.id), "account_locked", None, now).await?;
+    transaction.commit().await?;
     Err(Refusal::Locked(lock_minutes).into())
 }
 
@@ -1490,14 +1505,16 @@ mod tests {
         // The accounts that were not deleted are still there.
         assert_eq!(user::Entity::find().count(db).await.unwrap(), 2);
 
-        // The audit trail stays, without its actor and without the address.
+        // SEC-009: the audit trail stays, with the number of its actor and
+        // without the address. The number is all that is left of the
+        // account.
         let deletion = audit_event::Entity::find()
             .filter(audit_event::Column::Action.eq("account_deleted"))
             .one(db)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(deletion.actor_user_id, None);
+        assert_eq!(deletion.actor_user_id, Some(user.id));
         assert_eq!(deletion.occurred_at, deleted_at);
         assert_eq!(
             deletion.details,

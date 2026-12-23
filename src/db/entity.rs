@@ -539,7 +539,7 @@ mod tests {
             std::slice::from_ref(&staying.user)
         );
 
-        // The catalog stays, and so does the audit trail, without its actor.
+        // The catalog stays, and so does the audit trail.
         assert_eq!(provider_model::Entity::find().count(&db).await.unwrap(), 2);
         assert_eq!(model_price::Entity::find().count(&db).await.unwrap(), 2);
         assert_eq!(catalog_sync::Entity::find().count(&db).await.unwrap(), 2);
@@ -562,7 +562,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(event.actor_user_id, None);
+        // SEC-009: with the number of its actor, which refers to no user
+        // any more. An event without one is the service's own.
+        assert_eq!(event.actor_user_id, Some(leaving.user.id));
         assert_eq!(event.action, "sign_in");
     }
 }

@@ -107,8 +107,10 @@ pub fn router(state: AppState) -> Router {
         // what the script was given last.
         .layer(middleware::from_fn(unchanged))
         // The layer added last is the outer one: a request that is refused
-        // is correlated and logged like any other.
+        // is correlated and logged like any other, and its answer tells the
+        // browser what every answer does.
         .layer(middleware::from_fn(refuse_cross_site))
+        .layer(middleware::from_fn(secure))
         .layer(middleware::from_fn(correlate))
         .with_state(state)
 }
@@ -260,6 +262,104 @@ fn is_cross_site(headers: &HeaderMap) -> bool {
         // No browser: nothing sends its cookies along unasked.
         _ => false,
     }
+}
+
+/// The header in which the proxy tells how a request reached it.
+const FORWARDED_PROTO: &str = "x-forwarded-proto";
+
+/// What a page may load and do (SEC-005): the files of the service itself,
+/// and nothing else.
+///
+/// A page holds no script and no style of its own: both are files under
+/// `/static`. So a script that a text brought into a page would not run,
+/// whatever the escaping of the templates had let through.
+///
+/// - `default-src 'none'`: nothing that is not named below is loaded.
+/// - `script-src`, `style-src`, `img-src`: from the service itself.
+/// - `connect-src 'self'`: `static/app.js` asks for the open page again.
+/// - `form-action 'self'`: a form is sent to the service and nowhere else.
+/// - `base-uri 'none'`: nothing moves what the addresses of a page start
+///   from.
+/// - `frame-ancestors 'none'`: no page of another site shows one of these
+///   inside it, to have its user click on what they do not see.
+const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+     img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; \
+     frame-ancestors 'none'";
+
+/// What every answer tells the browser (SEC-001, SEC-005).
+///
+/// - `Strict-Transport-Security`: for a year, the browser reaches this host
+///   over HTTPS only, whatever address its user types or follows. A browser
+///   heeds it only where it came over HTTPS, so it does no harm where an
+///   operator tries the service out on its own host.
+/// - `X-Content-Type-Options`: a file is what the service says it is.
+/// - `X-Frame-Options`: what `frame-ancestors` says, for a browser that
+///   does not know it.
+/// - `Referrer-Policy`: no other site learns the address of a page. Not
+///   `no-referrer`: with it a browser sends `Origin: null` with the
+///   service's own forms, and [`is_cross_site`] would refuse them where the
+///   browser does not say `Sec-Fetch-Site`.
+const TOLD_TO_THE_BROWSER: [(HeaderName, &str); 5] = [
+    (header::STRICT_TRANSPORT_SECURITY, "max-age=31536000"),
+    (header::CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY),
+    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    (header::X_FRAME_OPTIONS, "DENY"),
+    (header::REFERRER_POLICY, "same-origin"),
+];
+
+/// What a person reads whose form reached the proxy over plain HTTP.
+const NOT_OVER_HTTPS: &str =
+    "This service is reached over HTTPS only. Open it at an address that starts with https://";
+
+/// Serves nothing that reached the proxy over plain HTTP (SEC-001), and
+/// tells the browser with every answer what protects a page (SEC-005).
+async fn secure(request: Request, next: Next) -> Response {
+    let mut response = match not_over_https(&request) {
+        Some(refusal) => refusal,
+        None => next.run(request).await,
+    };
+    let headers = response.headers_mut();
+    for (name, value) in TOLD_TO_THE_BROWSER {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    response
+}
+
+/// The answer to a request that the proxy says it took over plain HTTP: the
+/// same address over HTTPS for what reads a page, and a refusal for a form,
+/// which is not asked for again. `None` for every other request.
+///
+/// The proxy is expected to lead plain HTTP to HTTPS itself. This holds
+/// where it passes such a request on instead. A request that says nothing
+/// was made on the host itself, where the service listens.
+fn not_over_https(request: &Request) -> Option<Response> {
+    let headers = request.headers();
+    // The last word is the proxy's: what stands before it is the client's.
+    let scheme = headers.get_all(FORWARDED_PROTO).iter().next_back()?;
+    let scheme = scheme.to_str().ok()?.rsplit(',').next()?.trim();
+    if !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    tracing::warn!("request over plain HTTP refused");
+    let reads = matches!(*request.method(), Method::GET | Method::HEAD);
+    let host = headers
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok());
+    let address = request
+        .uri()
+        .path_and_query()
+        .map_or("/", |path| path.as_str());
+    let location = host
+        .filter(|_| reads)
+        .and_then(|host| HeaderValue::from_str(&format!("https://{host}{address}")).ok());
+    Some(match location {
+        Some(location) => (
+            StatusCode::PERMANENT_REDIRECT,
+            [(header::LOCATION, location)],
+        )
+            .into_response(),
+        None => (StatusCode::BAD_REQUEST, NOT_OVER_HTTPS).into_response(),
+    })
 }
 
 async fn home(
@@ -680,6 +780,195 @@ mod tests {
                 .unwrap();
             let (status, _, _) = testutil::send(testutil::state(), followed).await;
             assert_eq!(status, StatusCode::OK, "{path}");
+        }
+    }
+
+    /// SEC-001, SEC-005: every answer tells the browser to come over HTTPS
+    /// only, and what a page may load and do: a page, a file, an address
+    /// that there is nothing at, the way to the sign-in page, a refusal.
+    #[tokio::test]
+    async fn every_answer_tells_the_browser_what_protects_a_page() {
+        let read = |path: &str| Request::get(path).body(Body::empty()).unwrap();
+        let from_elsewhere = Request::post("/sign-out")
+            .header("sec-fetch-site", "cross-site")
+            .body(Body::empty())
+            .unwrap();
+        let over_plain_http = Request::get("/")
+            .header(FORWARDED_PROTO, "http")
+            .header(header::HOST, "ecnanib.example")
+            .body(Body::empty())
+            .unwrap();
+        for (request, answered) in [
+            (read("/"), StatusCode::OK),
+            (read("/sign-in"), StatusCode::OK),
+            (read("/static/app.js"), StatusCode::OK),
+            (read("/static/missing.css"), StatusCode::NOT_FOUND),
+            (read("/nowhere"), StatusCode::NOT_FOUND),
+            (read("/settings"), StatusCode::SEE_OTHER),
+            (from_elsewhere, StatusCode::FORBIDDEN),
+            (over_plain_http, StatusCode::PERMANENT_REDIRECT),
+        ] {
+            let path = request.uri().path().to_owned();
+            let (status, headers, _) = testutil::send(testutil::state(), request).await;
+            assert_eq!(status, answered, "{path}");
+            for (name, value) in [
+                ("strict-transport-security", "max-age=31536000"),
+                ("content-security-policy", CONTENT_SECURITY_POLICY),
+                ("x-content-type-options", "nosniff"),
+                ("x-frame-options", "DENY"),
+                ("referrer-policy", "same-origin"),
+            ] {
+                let told = headers.get_all(name).iter().collect::<Vec<_>>();
+                assert_eq!(told, [value], "{path}: {name}");
+            }
+        }
+    }
+
+    /// SEC-005: a page loads and runs what the service serves itself, and
+    /// nothing that is written into it. So no template holds a script, a
+    /// style or a handler of its own, and none writes a text as markup.
+    #[test]
+    fn a_page_runs_nothing_that_is_written_into_it() {
+        let policy: Vec<(&str, Vec<&str>)> = CONTENT_SECURITY_POLICY
+            .split(';')
+            .map(|directive| {
+                let mut words = directive.split_whitespace();
+                (words.next().unwrap(), words.collect())
+            })
+            .collect();
+        let sources = |name: &str| {
+            let found = policy.iter().find(|(directive, _)| *directive == name);
+            found
+                .unwrap_or_else(|| panic!("no `{name}` in {policy:?}"))
+                .1
+                .clone()
+        };
+        assert_eq!(sources("default-src"), ["'none'"]);
+        for directive in [
+            "script-src",
+            "style-src",
+            "img-src",
+            "connect-src",
+            "form-action",
+        ] {
+            assert_eq!(sources(directive), ["'self'"], "{directive}");
+        }
+        assert_eq!(sources("base-uri"), ["'none'"]);
+        assert_eq!(sources("frame-ancestors"), ["'none'"]);
+        // Nothing is named twice, and nothing lets in what a page holds
+        // itself or what another host serves.
+        assert_eq!(policy.len(), 8, "{policy:?}");
+        for word in [
+            "unsafe-inline",
+            "unsafe-eval",
+            "unsafe-hashes",
+            "*",
+            "data:",
+            "http",
+        ] {
+            assert!(!CONTENT_SECURITY_POLICY.contains(word), "{word}");
+        }
+
+        // What the policy would refuse is in no template to begin with.
+        let handler = regex::Regex::new(r#"(?i)[\s"']on[a-z]+\s*="#).unwrap();
+        let templates = concat!(env!("CARGO_MANIFEST_DIR"), "/templates");
+        let mut scripts = 0;
+        for file in std::fs::read_dir(templates).unwrap() {
+            let path = file.unwrap().path();
+            let template = std::fs::read_to_string(&path).unwrap();
+            let name = path.display();
+            for part in [
+                "style=",
+                "<style",
+                "javascript:",
+                "srcdoc=",
+                "<iframe",
+                "<object",
+            ] {
+                assert!(!template.contains(part), "{name}: {part}");
+            }
+            assert!(!handler.is_match(&template), "{name}: a handler");
+            // A text is escaped where it is written (askama), and nothing
+            // switches that off.
+            for part in ["|safe", "| safe", "escape =", "escape=", "{% autoescape"] {
+                assert!(!template.contains(part), "{name}: {part}");
+            }
+            // No address of another host: a page asks no other for anything.
+            for part in ["http://", "https://", "src=\"//", "href=\"//"] {
+                assert!(!template.contains(part), "{name}: {part}");
+            }
+            scripts += template.matches("<script").count();
+        }
+        // The one script, in the page that every other is written from.
+        assert_eq!(scripts, 1);
+        let base = include_str!("../templates/base.html");
+        assert!(base.contains(r#"<script src="/static/app.js" defer></script>"#));
+    }
+
+    /// SEC-001: what reached the proxy over plain HTTP is not served. A
+    /// page is asked for again over HTTPS, and a form is refused: what it
+    /// held has been sent in the clear already.
+    #[tokio::test]
+    async fn a_request_over_plain_http_is_not_served() {
+        let asked = |method: Method, address: &str, scheme: &[&str], host: Option<&str>| {
+            let mut request = Request::builder().method(method).uri(address);
+            for scheme in scheme {
+                request = request.header(FORWARDED_PROTO, *scheme);
+            }
+            if let Some(host) = host {
+                request = request.header(header::HOST, host);
+            }
+            let request = request
+                .header("sec-fetch-site", "same-origin")
+                .body(Body::empty())
+                .unwrap();
+            testutil::send(testutil::state(), request)
+        };
+        let here = Some("ecnanib.example");
+
+        for (address, scheme) in [
+            ("/", vec!["http"]),
+            ("/sign-in", vec!["HTTP"]),
+            ("/static/app.css", vec![" http "]),
+            ("/prompts/futures/15m/strategist?version=1", vec!["http"]),
+            // The last word is the proxy's.
+            ("/", vec!["https, http"]),
+            ("/", vec!["https", "http"]),
+        ] {
+            for method in [Method::GET, Method::HEAD] {
+                let (status, headers, body) = asked(method, address, &scheme, here).await;
+                assert_eq!(status, StatusCode::PERMANENT_REDIRECT, "{address}");
+                let location = format!("https://ecnanib.example{address}");
+                assert_eq!(headers[header::LOCATION], location.as_str());
+                assert_eq!(body, "");
+                assert!(!headers.contains_key(header::SET_COOKIE));
+            }
+        }
+        // A form is not asked for again, and nothing is done with it.
+        for method in [Method::POST, Method::PUT, Method::DELETE] {
+            let (status, headers, body) = asked(method, "/sign-out", &["http"], here).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body, NOT_OVER_HTTPS);
+            assert!(!headers.contains_key(header::LOCATION));
+            assert!(!headers.contains_key(header::SET_COOKIE));
+        }
+        // Without a host there is nowhere to lead.
+        let (status, _, body) = asked(Method::GET, "/", &["http"], None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, NOT_OVER_HTTPS);
+
+        // Over HTTPS, and on the host itself, where no proxy says anything.
+        for scheme in [
+            vec!["https"],
+            vec!["http, https"],
+            vec!["http", "https"],
+            vec![],
+        ] {
+            let (status, _, _) = asked(Method::GET, "/", &scheme, here).await;
+            assert_eq!(status, StatusCode::OK, "{scheme:?}");
+            let (status, headers, _) = asked(Method::POST, "/sign-out", &scheme, here).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{scheme:?}");
+            assert_eq!(headers[header::LOCATION], "/");
         }
     }
 

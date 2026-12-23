@@ -14,7 +14,9 @@
 # Start with another file:  ecnanib /path/to/config.toml
 
 [server]
-# Address the web interface listens on.
+# Address the web interface listens on: a loopback address. The service speaks
+# plain HTTP, so it speaks it to its own host only. A proxy on the same host
+# terminates TLS for the browsers and passes their requests on.
 listen = "127.0.0.1:8080"
 # The public IP addresses that the service's outbound requests come from.
 # Users see them, so that they can restrict their Binance keys to them.
@@ -62,6 +64,17 @@ session_days = 30
 lockout_failures = 5
 lockout_minutes = 15
 
+# How many sign-in, sign-up and password-reset forms the service takes from
+# one client address within window_minutes, whatever they hold and whether
+# they succeed. One more is refused until the window has passed. Several
+# people can share an address, so leave room. The client address is the last
+# one in the X-Forwarded-For header, which the proxy sets.
+[accounts.rate_limits]
+window_minutes = 15
+sign_in = 30
+sign_up = 5
+password_reset = 10
+
 # What the service logs and where. Credentials, passwords, session tokens and
 # the master key are masked before an entry reaches an output.
 [logging]
@@ -91,7 +104,7 @@ rotation = "daily"
 keep_files = 30
 
 # Outbound calls. The service makes them only to the exchange and provider
-# addresses below.
+# addresses below, and only over HTTPS: each address starts with https://.
 [http]
 # Limit for one call to the exchange or to a provider.
 timeout_seconds = 30

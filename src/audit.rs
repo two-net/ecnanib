@@ -1,7 +1,12 @@
 //! The audit trail (SEC-009, ADM-003): who did what, and when.
 //!
 //! The trail belongs to the service and outlives the account it tells of
-//! (ACC-007).
+//! (ACC-007): an event keeps the number of its actor when the account is
+//! gone, and the number names nobody by then. An event without an actor is
+//! the service's own doing.
+//!
+//! Nothing changes or removes an event: this module writes them, and no
+//! other code touches the table.
 
 use chrono::{DateTime, Utc};
 use sea_orm::{ActiveModelTrait, ConnectionTrait, DbErr, Set};

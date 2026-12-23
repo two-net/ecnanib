@@ -504,6 +504,110 @@ mod tests {
         }
     }
 
+    /// SEC-003, ACC-004: a key is its user's own at every address. There is
+    /// no address for the key of another user, so what one user stores,
+    /// checks and deletes reaches their own keys only, and the page shows
+    /// nothing of another's.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn what_a_user_does_with_keys_reaches_their_own_only() {
+        const HERS: &str = "<code>vmPU…Eh8A</code>";
+        const HIS: &str = "<code>Zq4f…6Du9</code>";
+
+        let _turn = testing::TURN.lock().await;
+        let (state, fakes) = service().await;
+        let db = &state.db;
+        fakes.exchange.answer(ExchangeAnswer::Permissions(TRADING));
+        let (ada, hers) = signed_up(&state, "ada@example.com").await;
+        let (bob, his) = signed_up(&state, "bob@example.com").await;
+        let (ada, bob) = (Some(ada.as_str()), Some(bob.as_str()));
+        let keys_of = async |owner: i64| {
+            credential::Entity::find()
+                .filter(credential::Column::UserId.eq(owner))
+                .all(db)
+                .await
+                .unwrap()
+        };
+        let location = |(status, headers, body): (StatusCode, HeaderMap, String)| {
+            assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+            headers[header::LOCATION].to_str().unwrap().to_owned()
+        };
+
+        // Ada stores a Binance key and a Claude key.
+        let binance = [("api_key", KEY), ("api_secret", SECRET)];
+        let claude = [("api_key", PROVIDER_KEY)];
+        location(post(&state, "/credentials/binance", ada, &binance).await);
+        location(post(&state, "/credentials/claude", ada, &claude).await);
+        let stored = keys_of(hers.id).await;
+        assert_eq!(stored.len(), 2);
+
+        // Bob is shown nothing of them.
+        let (status, _, page) = get(&state, "/credentials", bob).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(count(&page, NOTHING_STORED), 5, "{page}");
+        assert!(!page.contains("vmPU") && !page.contains("sk-t"), "{page}");
+        shows_no_key(&page);
+
+        // He checks and deletes the keys of those services: his own, of
+        // which there are none. Hers are as they were.
+        for service in ["binance", "claude"] {
+            for action in ["check", "delete"] {
+                let path = format!("/credentials/{service}/{action}");
+                let (status, _, page) = post(&state, &path, bob, &[]).await;
+                assert_ne!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}");
+                assert!(!page.contains("vmPU") && !page.contains("sk-t"), "{path}");
+                assert_eq!(keys_of(hers.id).await, stored, "{path}");
+            }
+        }
+        assert!(keys_of(his.id).await.is_empty());
+
+        // He stores a Binance key of his own, under the same address. It is
+        // another row, and hers is not replaced.
+        let other = [("api_key", OTHER_KEY), ("api_secret", OTHER_SECRET)];
+        let saved = location(post(&state, "/credentials/binance", bob, &other).await);
+        assert_eq!(saved, "/credentials?done=saved&service=binance");
+        assert_eq!(keys_of(hers.id).await, stored);
+        let (_, _, page) = get(&state, &saved, bob).await;
+        assert!(page.contains(HIS) && !page.contains("vmPU"), "{page}");
+        assert_eq!(count(&page, NOTHING_STORED), 4, "{page}");
+        let (_, _, page) = get(&state, "/credentials", ada).await;
+        assert!(page.contains(HERS) && !page.contains("Zq4f"), "{page}");
+        assert_eq!(count(&page, NOTHING_STORED), 3, "{page}");
+
+        // He checks it, replaces it and deletes it: hers stays, with what
+        // it holds and when it was last checked.
+        location(post(&state, "/credentials/binance/check", bob, &[]).await);
+        location(post(&state, "/credentials/binance", bob, &other).await);
+        assert_eq!(keys_of(his.id).await.len(), 1);
+        assert_eq!(keys_of(hers.id).await, stored);
+        let deleted = location(post(&state, "/credentials/binance/delete", bob, &[]).await);
+        assert_eq!(deleted, "/credentials?done=deleted&service=binance");
+        assert!(keys_of(his.id).await.is_empty());
+        assert_eq!(keys_of(hers.id).await, stored);
+        let (_, _, page) = get(&state, "/credentials", ada).await;
+        assert!(page.contains(HERS), "{page}");
+        assert_eq!(count(&page, NOTHING_STORED), 3, "{page}");
+
+        // SEC-009: each change is in the audit trail under who made it.
+        let changes = testing::lines(
+            db,
+            "SELECT format('%s %s by %s', action, details ->> 'service', actor_user_id) \
+             FROM audit_events WHERE action LIKE 'credential%' ORDER BY id",
+        )
+        .await;
+        let (hers, his) = (hers.id, his.id);
+        assert_eq!(
+            changes,
+            [
+                format!("credential_saved binance by {hers}"),
+                format!("credential_saved claude by {hers}"),
+                format!("credential_saved binance by {his}"),
+                format!("credential_saved binance by {his}"),
+                format!("credential_deleted binance by {his}"),
+            ]
+        );
+    }
+
     /// KEY-001, KEY-003, KEY-006 to KEY-009: a user stores, checks, replaces
     /// and deletes their keys at the page.
     #[tokio::test]

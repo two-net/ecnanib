@@ -1068,7 +1068,7 @@ mod tests {
             timeout: Duration::from_millis(50),
             connect_timeout: Duration::from_secs(5),
         };
-        let exchange = Binance::new(&settings, crate::http_client(&limits).unwrap());
+        let exchange = Binance::new(&settings, crate::plain_http_client(&limits));
 
         let result = exchange.server_time(MarketType::Spot).await;
         assert!(matches!(result, Err(ExchangeError::Timeout)), "{result:?}");
@@ -2770,38 +2770,6 @@ mod tests {
         assert_eq!(written(decimal("0.000000010")), "0.00000001");
     }
 
-    /// The source of the service outside its tests: every file of `src` up
-    /// to its `tests` module, which is the last thing in a file. The two
-    /// files that only tests use are left out.
-    fn sources() -> Vec<(String, String)> {
-        fn gather(folder: &std::path::Path, found: &mut Vec<(String, String)>) {
-            let tests =
-                regex::Regex::new(r"#\[cfg\(test\)\]\s*(?:pub(?:\(\w+\))? )?mod tests \{").unwrap();
-            for entry in std::fs::read_dir(folder).unwrap() {
-                let path = entry.unwrap().path();
-                let name = path.display().to_string();
-                if path.is_dir() {
-                    gather(&path, found);
-                } else if name.ends_with("src/testutil.rs") || name.ends_with("db/testing.rs") {
-                    continue;
-                } else if name.ends_with(".rs") {
-                    let text = std::fs::read_to_string(&path).unwrap();
-                    let end = tests.find(&text).map_or(text.len(), |tests| tests.start());
-                    found.push((name, text[..end].to_owned()));
-                }
-            }
-        }
-        let mut found = Vec::new();
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        gather(&src, &mut found);
-        assert!(found.len() > 40, "{}", found.len());
-        // The whole of a file that has no tests, and of the entry point up
-        // to its own.
-        let main = found.iter().find(|(file, _)| file.ends_with("src/main.rs"));
-        assert!(main.is_some_and(|(_, code)| code.contains("async fn serve(")));
-        found
-    }
-
     /// RSK-009: the service never withdraws or transfers funds, and holds no
     /// function that does. It calls these endpoints of Binance and no
     /// other, and none of them moves funds out of an account or between
@@ -2878,7 +2846,7 @@ mod tests {
             file.ends_with("exchange/binance.rs") || file.contains("exchange/binance/")
         };
 
-        let sources = sources();
+        let sources = testutil::sources();
         let mut called = std::collections::BTreeSet::new();
         for (file, code) in &sources {
             for found in endpoint.find_iter(code) {

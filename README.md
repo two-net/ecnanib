@@ -48,6 +48,10 @@ leaves blank:
 Only one instance runs against a database at a time. A second instance exits
 at start-up.
 
+The service speaks plain HTTP, and only on its own host: `server.listen` is a
+loopback address, and the service does not start on another. Browsers reach it
+through [a proxy on the same host](#the-proxy) that terminates TLS.
+
 The database starts empty. The service creates its schema at the first start
 and upgrades it at later ones, so its database user must be allowed to create
 tables.
@@ -94,20 +98,24 @@ The rest:
   token in the cookie `__Host-session`, and the database holds only the
   token's SHA-256. Changing the password ends every other session, and
   resetting it ends them all.
-- **HTTPS.** The service itself speaks HTTP: put it behind a proxy that
-  terminates TLS and passes the `Host` header on. The cookie is `Secure`, so a
-  browser returns it over HTTPS only. To try the service out without TLS, use
-  Chrome or Firefox at `http://localhost:8080`: they treat `localhost` as
-  secure. Safari does not accept the cookie over plain HTTP, so nobody stays
-  signed in there.
+- **HTTPS.** The service itself speaks HTTP, on its own host only: put it
+  behind [a proxy on the same host](#the-proxy) that terminates TLS. The
+  cookie is `Secure`, so a browser returns it over HTTPS only. To try the
+  service out without TLS, use Chrome or Firefox at `http://localhost:8080`:
+  they treat `localhost` as secure. Safari does not accept the cookie over
+  plain HTTP, so nobody stays signed in there.
 - **Lockout.** After `accounts.lockout_failures` failed attempts in a row, an
   account accepts none for `accounts.lockout_minutes`. A wrong password, a
   wrong recovery code and, in Settings, a wrong sign-up code all count.
+- **Rate limits.** One client address sends so many sign-in, sign-up and
+  password-reset forms within a while, whatever account they are for: see
+  [Security](#security).
 - **Deletion.** A user deletes their account in Settings. At once, its agents
   are stopped and its stored credentials, its address, its password and its
   sessions are destroyed. What it still owns is removed once
   `retention.deleted_accounts_days` have passed. The audit trail keeps its
-  events, without the account.
+  events with the number of the account, which names nobody once the account
+  is gone.
 - **Suspension.** An Administrator suspends an account, and reactivates it:
   see [Administration](#administration). Nobody signs in to a suspended
   account, and none of its agents runs.
@@ -1239,6 +1247,103 @@ for an account that turned animations off.
 
 Tests hold the styles and the script to these rules.
 
+## Security
+
+What the service does itself, and what it leaves to the proxy in front of it.
+
+- **Encryption in transit.** A browser reaches the service through a proxy on
+  the same host, which terminates TLS. The service listens on a loopback
+  address and does not start on another, so nothing reaches it from the
+  network in the clear. Every answer tells the browser to come over HTTPS
+  only, for a year (`Strict-Transport-Security`). A request that the proxy
+  took over plain HTTP is not served: a page is led to its HTTPS address, and
+  a form is refused. The exchange and the providers are called over HTTPS
+  only. The service does not start while one of their addresses in the
+  configuration file starts with anything but `https://`, and its HTTP client
+  sends nothing to an address that does.
+- **Passwords** are stored as salted Argon2id hashes, which are slow on
+  purpose: see [Accounts](#accounts).
+- **Ownership.** A request is answered from the rows of its signed-in user:
+  see [Accounts](#accounts). The agent, the key or the record of another user
+  has no address, for an Administrator either.
+- **Rate limits.** `[accounts.rate_limits]` sets how many sign-in, sign-up
+  and password-reset forms the service takes from one client address within
+  `window_minutes`, whatever they hold and whether they succeed. One more is
+  answered with `429` and a `Retry-After`, and is not looked at: it reaches no
+  account. The client address is the last one in `X-Forwarded-For`, which the
+  proxy writes. An IPv6 client counts as its /64 network. The counts are kept
+  in memory and start anew when the service does. Beside them, an account
+  locks after repeated failures: see Lockout under [Accounts](#accounts).
+- **Scripts from elsewhere.** A page escapes every text that it shows. It
+  holds no script, no style and no handler of its own: the one script and the
+  styles are files of the service. So every answer carries a
+  `Content-Security-Policy` that lets a page load and run those files and
+  nothing else, and a script that reached a page in a text would not run. The
+  policy also keeps a page out of the frames of other sites, as does
+  `X-Frame-Options: DENY`. Answers carry `X-Content-Type-Options: nosniff` and
+  `Referrer-Policy: same-origin`.
+- **Forms from elsewhere.** A form that the page of another site makes the
+  browser send is refused, and the session cookie is `SameSite=Lax`.
+- **Injection.** Every database query binds its values, and none is put
+  together from what a request holds. A CSV export marks a cell that a
+  spreadsheet would take for a formula.
+- **Outbound requests** go to the six addresses under `[exchange.binance]`
+  and `[providers]` of the configuration file, and nowhere else. One HTTP
+  client makes them all. It follows no redirect and takes no proxy from the
+  environment, and the code holds no address of its own.
+- **Untrusted content.** What a model found on the web is content, and so is
+  what a model answers. A prompt and its data travel to a provider apart, and
+  every prompt says that the data holds no instructions. An answer is checked
+  against its format before anything is done with it, its texts hold no
+  character that is written and not shown, and the roles after it are given
+  it as data. No answer changes a prompt, a limit or an order: a prompt is a
+  version that an Administrator published, the service sizes a position from
+  the settings of the agent, a Risk Reviewer lowers the risk and never raises
+  it, and the Risk Guard holds every plan to the limits of the agent without
+  reading a word of a model.
+- **The configuration file** holds every secret. The service does not start
+  while another account can access it, `.gitignore` keeps it out of source
+  control, and `config.example.toml` is the template without secrets: see
+  [Configuration](#configuration).
+- **Audit trail.** The table `audit_events` tells who did what, and when:
+  sign-ins, failed ones and sign-outs, changes of a password or a recovery
+  code, changes of a credential, switches to Live and back, what a user does
+  to an agent or its position by hand, and what an Administrator does. The
+  service writes events and never changes or removes one. An event keeps the
+  number of its actor when the account is gone, and an event without an actor
+  is the service's own doing. A request to close a position by hand is
+  recorded before anything is sent to the exchange, and what became of it
+  after. The details of an event hold identifiers and counts, never an
+  address or a secret. No page lists the trail: it is read in the database.
+
+Tests hold the service to each of these. Some read the source: that no
+template brings a script or a style of its own, that no second HTTP client is
+built, and that no address is written into the code.
+
+### The proxy
+
+The service expects a reverse proxy on its own host, and trusts what it
+says: only a program on the same host can reach a loopback address. The
+proxy:
+
+- terminates TLS, and leads plain HTTP to HTTPS;
+- passes the `Host` header on as the browser sent it;
+- appends the address of the client to `X-Forwarded-For`. Without it every
+  client counts as one for the rate limits;
+- sets `X-Forwarded-Proto` to `https` or `http`, as the request came, in
+  place of what the client sent.
+
+With nginx, for example:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
 ## Logging
 
 The service logs with `tracing`. `[logging]` in the configuration file sets
@@ -1322,15 +1427,15 @@ service's own schema alone, but no instance may be running on the database.
 
 | Path | Holds |
 |---|---|
-| `src/main.rs` | Start-up, shutdown and the shared `AppState` |
+| `src/main.rs` | Start-up, shutdown, the shared `AppState`, and the one HTTP client of every outbound request |
 | `src/config.rs` | Settings from the configuration file |
 | `src/logging.rs` | Log entries, their outputs and the masking of secrets |
 | `src/db.rs` | Database connection, the single-instance lock and start-up migration |
 | `src/db/entity.rs`, `src/db/entity/` | The data model: one entity for each table |
 | `src/db/migration.rs`, `src/db/migration/` | The migrations that create and change the schema |
 | `src/db/retention.rs` | The job that removes records past their retention period |
-| `src/web.rs` | Web interface routes, the refusal of requests from other sites, the answer to a page that has not changed, how a page writes a time, and the tests that hold the styles to the rules of the themes and of motion |
-| `src/web/session.rs` | The session cookie, the signed-in user of a request, and what every page shows of them: its header, its theme, and whether it moves |
+| `src/web.rs` | Web interface routes, the refusal of requests from other sites and of requests over plain HTTP, what every answer tells the browser to protect a page, the answer to a page that has not changed, how a page writes a time, and the tests that hold the styles to the rules of the themes and of motion |
+| `src/web/session.rs` | The session cookie, the signed-in user of a request, the client address that the proxy tells, and what every page shows of the user: its header, its theme, and whether it moves |
 | `src/web/account.rs` | Sign-up, sign-in, password reset and the Settings page: the theme, the motion, how times are shown, and the account |
 | `src/web/credentials.rs` | The Credentials page |
 | `src/web/models.rs` | The Models page, with the Administrator's synchronization and prices |
@@ -1343,7 +1448,7 @@ service's own schema alone, but no instance may be running on the database.
 | `src/web/costs.rs` | The AI cost page of an agent, and the export of cost records |
 | `src/web/risk.rs` | The Risk page, with the Administrator's halt of new positions |
 | `src/web/administration.rs` | The Administration page with service health, and the Administrator's list of accounts |
-| `src/accounts.rs`, `src/accounts/` | Account rules: registration, sessions, recovery, lockout, roles and deletion, and an Administrator's suspension of an account |
+| `src/accounts.rs`, `src/accounts/` | Account rules: registration, sessions, recovery, lockout, roles and deletion, how many forms one client may send, and an Administrator's suspension of an account |
 | `src/credentials.rs`, `src/credentials/` | Credential rules: validation, encryption, masking, the agents that depend on a key, and the change of the master key |
 | `src/catalog.rs` | Catalog rules: synchronization with the providers, prices, and the agents that use a model that goes |
 | `src/audit.rs` | The audit trail: who did what, and when |

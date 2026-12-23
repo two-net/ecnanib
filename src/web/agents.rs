@@ -941,8 +941,10 @@ fn told(event: &audit_event::Model) -> Option<Told> {
         "reconciliation_difference" => {
             format!("Its records differed from Binance{}", differed())
         }
-        // AGT-008.
-        "position_close_requested" => {
+        // AGT-008. The request is recorded before anything is done, and
+        // what became of it after (SEC-009): the page tells the second. An
+        // event from before the two were told apart holds both.
+        "position_close_ended" | "position_close_requested" => {
             match detail("outcome").and_then(|outcome| outcome.as_str()) {
                 Some("closed") => "Position closed by you".to_owned(),
                 Some("on_its_way") => {
@@ -950,6 +952,9 @@ fn told(event: &audit_event::Model) -> Option<Told> {
                 }
                 Some("refused" | "unavailable") => {
                     "You asked to close the position, and it could not be closed".to_owned()
+                }
+                Some("failed") => {
+                    "You asked to close the position, and the request failed".to_owned()
                 }
                 _ => return None,
             }
@@ -1815,6 +1820,42 @@ mod tests {
             "Switched to Paper"
         );
 
+        // AGT-008, SEC-009: a close by hand is told by what became of it.
+        // The request that the trail holds before it is not a line of its
+        // own.
+        let closing = |outcome: &str| json!({ "user": 7, "agent": 3, "outcome": outcome });
+        for (outcome, told) in [
+            ("closed", "Position closed by you"),
+            (
+                "on_its_way",
+                "You asked to close the position: the order was sent",
+            ),
+            (
+                "refused",
+                "You asked to close the position, and it could not be closed",
+            ),
+            (
+                "unavailable",
+                "You asked to close the position, and it could not be closed",
+            ),
+            (
+                "failed",
+                "You asked to close the position, and the request failed",
+            ),
+        ] {
+            assert_eq!(said("position_close_ended", closing(outcome)), told);
+        }
+        // An event from before the request and its end were told apart.
+        assert_eq!(
+            said("position_close_requested", closing("closed")),
+            "Position closed by you"
+        );
+        let request = json!({ "user": 7, "agent": 3 });
+        assert_eq!(line("position_close_requested", request), None);
+        for outcome in ["no_position", "<b>"] {
+            assert_eq!(line("position_close_ended", closing(outcome)), None);
+        }
+
         // A cause that has no words is not told, and nothing of an event
         // reaches the page as it is.
         assert_eq!(said("agent_paused", by("<script>")), "Paused");
@@ -2573,8 +2614,8 @@ mod tests {
         assert_eq!(stored(db, id).await.mode, Mode::Paper);
     }
 
-    /// ACC-004, ADM-002: another user's agent does not exist, at any
-    /// address and for an Administrator too.
+    /// ACC-004, ADM-002, SEC-003: another user's agent does not exist, at
+    /// any address, for a User and for an Administrator too.
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
     async fn another_users_agent_does_not_exist() {
@@ -2583,17 +2624,30 @@ mod tests {
         let db = &state.db;
         let (ada, account) = signed_up(&state, "ada@example.com").await;
         let (grace, other) = signed_up(&state, "grace@example.com").await;
+        let (linus, third) = signed_up(&state, "linus@example.com").await;
         let team = catalog(db).await;
         keys(&state, &account, &PROVIDERS).await;
         keys(&state, &other, &PROVIDERS).await;
+        keys(&state, &third, &PROVIDERS).await;
         let form = filled(&state, &team);
         let id = created(&state, &ada, &form).await;
         let before = stored(db, id).await;
+        assert_eq!(third.role, user::Role::User);
         let mut administrator: user::ActiveModel = other.into();
         administrator.role = Set(user::Role::Administrator);
         administrator.update(db).await.unwrap();
+        let others = [("an Administrator", &grace), ("a User", &linus)];
 
-        let pages = ["", "/edit", "/live", "/cost", "/cost/export"];
+        let pages = [
+            "",
+            "/edit",
+            "/live",
+            "/cost",
+            "/cost/export",
+            "/decisions",
+            "/experience",
+            "/prompts",
+        ];
         let actions = [
             "",
             "/duplicate",
@@ -2624,24 +2678,36 @@ mod tests {
             "+1",
             "0x1",
         ] {
-            for page in pages {
-                let path = format!("/agents/{named}{page}");
-                let (status, _, body) = get(&state, &path, Some(&grace)).await;
-                assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
-                assert!(!body.contains("Scalper"), "{path}");
-            }
-            for action in actions {
-                let path = format!("/agents/{named}{action}");
-                let (status, _, body) = post(&state, &path, Some(&grace), &sent).await;
-                assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
-                assert!(!body.contains("Scalper"), "{path}");
+            for (who, session) in others {
+                for page in pages {
+                    let path = format!("/agents/{named}{page}");
+                    let (status, _, body) = get(&state, &path, Some(session)).await;
+                    assert_eq!(status, StatusCode::NOT_FOUND, "{path} for {who}");
+                    assert!(!body.contains("Scalper"), "{path} for {who}");
+                }
+                for action in actions {
+                    let path = format!("/agents/{named}{action}");
+                    let (status, _, body) = post(&state, &path, Some(session), &sent).await;
+                    assert_eq!(status, StatusCode::NOT_FOUND, "{path} for {who}");
+                    assert!(!body.contains("Scalper"), "{path} for {who}");
+                }
             }
         }
         assert_eq!(stored(db, id).await, before);
         assert_eq!(agent::Entity::find().count(db).await.unwrap(), 1);
-        let (_, _, page) = post(&state, "/agents/stop-all", Some(&grace), &[]).await;
-        assert_eq!(page, "");
+        for (who, session) in others {
+            // Their own agents, of which there are none.
+            let (_, _, page) = post(&state, "/agents/stop-all", Some(session), &[]).await;
+            assert_eq!(page, "", "{who}");
+            let (status, _, page) = get(&state, "/agents", Some(session)).await;
+            assert_eq!(status, StatusCode::OK, "{who}");
+            assert!(!page.contains("Scalper"), "{who}: {page}");
+        }
         assert_eq!(stored(db, id).await, before);
+        // SEC-009: nothing that was refused is told as done to the agent.
+        let recorded = crate::agents::history(db, id, 100).await.unwrap();
+        let recorded: Vec<&str> = recorded.iter().map(|event| event.action.as_str()).collect();
+        assert_eq!(recorded, ["agent_created"]);
 
         // Its owner has it at every one of them.
         for page in pages {

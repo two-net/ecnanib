@@ -52,6 +52,9 @@ pub struct AppState {
     /// What the background jobs have done since the service started
     /// (ADM-001).
     pub work: Arc<health::Work>,
+    /// How many forms each client has sent of those that need no session
+    /// (SEC-004).
+    pub throttle: Arc<accounts::throttle::Throttle>,
 }
 
 fn main() -> ExitCode {
@@ -134,6 +137,7 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
         db,
         orders: Arc::default(),
         work: Arc::new(health::Work::new(Utc::now())),
+        throttle: Arc::default(),
     };
 
     // Before anything is served: an account whose address is no longer
@@ -240,8 +244,20 @@ async fn serve(
 }
 
 /// The one HTTP client for every outbound call. Adapters give it addresses
-/// from the configuration file and nothing else (SEC-006).
+/// from the configuration file and nothing else (SEC-006), and it sends
+/// nothing that is not encrypted in transit (SEC-001).
 pub fn http_client(settings: &HttpSettings) -> anyhow::Result<reqwest::Client> {
+    outbound(settings)
+        // The addresses of the configuration file are `https`. So is
+        // whatever else this client would ever be given.
+        .https_only(true)
+        .build()
+        .context("cannot build the HTTP client")
+}
+
+/// What every outbound call is made with, whatever it is sent over. A test
+/// builds the client of its local servers from this, which speak plain HTTP.
+fn outbound(settings: &HttpSettings) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .timeout(settings.timeout)
         .connect_timeout(settings.connect_timeout)
@@ -249,8 +265,13 @@ pub fn http_client(settings: &HttpSettings) -> anyhow::Result<reqwest::Client> {
         .redirect(reqwest::redirect::Policy::none())
         // Proxy settings would come from the environment (CFG-002).
         .no_proxy()
-        .build()
-        .context("cannot build the HTTP client")
+}
+
+/// The client of [`http_client`], which also speaks plain HTTP: to the
+/// local servers that stand in for the exchange and the providers in a test.
+#[cfg(test)]
+pub fn plain_http_client(settings: &HttpSettings) -> reqwest::Client {
+    outbound(settings).build().unwrap()
 }
 
 /// Logs whether the exchange answers. Never fatal: an outage at start-up is
@@ -363,6 +384,144 @@ mod tests {
         for id in ProviderId::ALL {
             assert_eq!(providers[&id].id(), id);
         }
+    }
+
+    /// SEC-001, SEC-006: the client of every outbound call sends nothing
+    /// that is not encrypted. An address that is not `https` is refused
+    /// before anything is sent to it, whoever would give the client one.
+    #[tokio::test]
+    async fn the_client_sends_nothing_in_the_clear() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let reached = Arc::new(AtomicBool::new(false));
+        let flag = reached.clone();
+        let plain = testutil::serve(axum::Router::new().fallback(move || {
+            flag.store(true, Ordering::SeqCst);
+            async { "reached" }
+        }))
+        .await;
+        assert!(plain.starts_with("http://"), "{plain}");
+
+        let client = http_client(&testutil::settings().http).unwrap();
+        for request in [
+            client.get(format!("{plain}/v1/models")),
+            client.post(format!("{plain}/v1/responses")).body("{}"),
+        ] {
+            let error = request.send().await.unwrap_err();
+            assert!(error.is_builder(), "{error:?}");
+        }
+        assert!(!reached.load(Ordering::SeqCst));
+
+        // The server is there: the client of the tests, which is the same
+        // but for this, reaches it.
+        let answer = testutil::http_client().get(&plain).send().await.unwrap();
+        assert_eq!(answer.text().await.unwrap(), "reached");
+        assert!(reached.load(Ordering::SeqCst));
+    }
+
+    /// SEC-006: the client follows no redirect, so an answer cannot lead a
+    /// call to a host that is not in the configuration file. This holds for
+    /// every adapter, since each is handed this client and builds none.
+    #[tokio::test]
+    async fn the_client_follows_no_redirect() {
+        let (base_url, reached_elsewhere) = testutil::redirecting_server().await;
+        let client = testutil::http_client();
+        for request in [
+            client.get(format!("{base_url}/v1/models")),
+            client.post(format!("{base_url}/v1/responses")).body("{}"),
+        ] {
+            let answer = request.send().await.unwrap();
+            assert_eq!(answer.status(), reqwest::StatusCode::FOUND);
+        }
+        assert!(!reached_elsewhere.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// SEC-006: outbound requests go to the exchange and provider addresses
+    /// of the configuration file, and nowhere else.
+    ///
+    /// Every call is made with the one client of [`http_client`], which an
+    /// adapter is handed, and to an address that starts with a setting. So
+    /// outside its tests the source builds no other client, opens no
+    /// connection of its own, starts no program, and holds no address.
+    ///
+    /// What is found is listed here on purpose, with the code that needs
+    /// it. A second client, or an address in the code, is never added.
+    #[test]
+    fn outbound_requests_go_to_configured_addresses_only() {
+        let sources = testutil::sources();
+        let found = |pattern: &str| {
+            let pattern = regex::Regex::new(pattern).unwrap();
+            let mut found = Vec::new();
+            for (file, code) in &sources {
+                let file = file.rsplit_once("/src/").unwrap().1;
+                // What is written about the code is not the code.
+                let code = code
+                    .lines()
+                    .filter(|line| !line.trim_start().starts_with("//"));
+                for line in code {
+                    for part in pattern.find_iter(line) {
+                        found.push((file, part.as_str().to_owned()));
+                    }
+                }
+            }
+            found.sort();
+            found
+        };
+        let listed = |found: Vec<(&str, String)>| -> Vec<(String, String)> {
+            let listed = found.into_iter();
+            listed.map(|(file, part)| (file.to_owned(), part)).collect()
+        };
+        let expected = |expected: &[(&str, &str)]| -> Vec<(String, String)> {
+            let expected = expected.iter();
+            expected
+                .map(|(file, part)| ((*file).to_owned(), (*part).to_owned()))
+                .collect()
+        };
+
+        // One client is built: here, from the settings. The other builder
+        // is the SDK's, which is given this client to send with.
+        assert_eq!(
+            listed(found(r"Client(?:Builder)?::(?:builder|new)\(")),
+            expected(&[
+                ("main.rs", "Client::builder("),
+                ("provider/claude.rs", "Client::builder("),
+            ])
+        );
+        let claude = sources
+            .iter()
+            .find(|(file, _)| file.ends_with("provider/claude.rs"));
+        let claude = &claude.unwrap().1;
+        assert!(claude.contains(".http_client(self.http.clone())"));
+        assert!(claude.contains(".base_url(self.base_url.as_str())"));
+        assert!(claude.contains(".max_redirects(0)"));
+        // Nothing asks without a client of its own making, or waits on one.
+        assert_eq!(found(r"reqwest::(?:get|blocking)\b"), []);
+
+        // The one socket is the one that the service listens on.
+        assert_eq!(
+            listed(found(
+                r"\b(?:TcpListener|TcpStream|TcpSocket|UdpSocket|UnixStream|UnixListener|UnixDatagram)::\w+"
+            )),
+            expected(&[("main.rs", "TcpListener::bind")])
+        );
+        assert_eq!(found(r"\b(?:lookup_host|to_socket_addrs)\b"), []);
+        // No other program is started, which could ask in its place.
+        assert_eq!(found(r"\bprocess::Command\b|\bCommand::new\b"), []);
+
+        // No address is written into the code: each starts with a setting.
+        let address = r#"(?i)\b(?:https?|wss?|ftp)://[\w\[]"#;
+        let written = regex::Regex::new(address).unwrap();
+        assert!(written.is_match(r#".get("https://api.binance.com/api/v3/time")"#));
+        assert!(written.is_match(r#"format!("http://[::1]:{port}")"#));
+        assert_eq!(found(address), []);
+        // What the patterns look for is found where it is.
+        assert!(!found(r"\.https_only\(true\)").is_empty());
+        let template = include_str!("../config.example.toml");
+        assert_eq!(template.matches("\"https://").count(), 6, "{template}");
+        assert!(!template.contains("http://"), "{template}");
     }
 
     #[test]

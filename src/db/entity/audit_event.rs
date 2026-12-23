@@ -1,7 +1,9 @@
 //! Audit event: actor, action and time (SEC-009, ADM-003).
 //!
 //! The trail belongs to the service, not to a user. When an account is
-//! deleted its events stay, without their actor (ACC-007).
+//! deleted its events stay, and so does the number of their actor: it is
+//! all that is left of the account, and names nobody (ACC-007). So the
+//! actor is a number and no reference to a user.
 
 use sea_orm::entity::prelude::*;
 
@@ -11,14 +13,13 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i64,
-    /// Null for the service itself, and for a deleted account.
+    /// The user who did it, by the number of their account, whether the
+    /// account still exists or not. Null for the service itself.
     pub actor_user_id: Option<i64>,
     pub action: String,
     #[sea_orm(column_type = "JsonBinary", nullable)]
     pub details: Option<Json>,
     pub occurred_at: DateTimeUtc,
-    #[sea_orm(belongs_to, from = "actor_user_id", to = "id", on_delete = "SetNull")]
-    pub actor: BelongsTo<Option<super::user::Entity>>,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

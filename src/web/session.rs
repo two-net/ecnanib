@@ -1,5 +1,11 @@
 //! Who a request comes from (ACC-002, ACC-004, ACC-006): the session cookie,
-//! and the extractors that a handler takes the signed-in user from.
+//! and the extractors that a handler takes the signed-in user from. And
+//! where it comes from (SEC-004): the address of its client.
+
+use std::{
+    convert::Infallible,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+};
 
 use axum::{
     extract::{FromRequestParts, OptionalFromRequestParts},
@@ -203,6 +209,51 @@ async fn current_user(parts: &Parts, state: &AppState) -> Result<Option<CurrentU
     }))
 }
 
+/// The header in which the proxy tells where a request comes from.
+const FORWARDED_FOR: &str = "x-forwarded-for";
+
+/// The address of the client of a request, which the forms that need no
+/// session are counted by (SEC-004).
+///
+/// The service listens on its own host only (SEC-001). So what connects to
+/// it is the proxy that terminates TLS, and the proxy tells where a request
+/// comes from: it appends the address that it saw to `X-Forwarded-For`. The
+/// last address of the header is therefore the proxy's word. Whatever stands
+/// before it is what the client sent along itself, and proves nothing.
+///
+/// A request without the header was made on the host itself, by the
+/// operator. So was one whose last address is none: nothing that a client
+/// wrote is taken in its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Client(pub IpAddr);
+
+impl Client {
+    /// The client that sent a request with these `headers`.
+    pub fn of(headers: &HeaderMap) -> Self {
+        let told = headers
+            .get_all(FORWARDED_FOR)
+            .iter()
+            .next_back()
+            .and_then(|addresses| addresses.to_str().ok())
+            .and_then(|addresses| addresses.rsplit(',').next())
+            .map(str::trim);
+        // Some proxies write the port too.
+        let address = told.and_then(|told| {
+            let with_port = || told.parse::<SocketAddr>().ok().map(|address| address.ip());
+            told.parse::<IpAddr>().ok().or_else(with_port)
+        });
+        Self(address.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)))
+    }
+}
+
+impl<S: Sync> FromRequestParts<S> for Client {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+        Ok(Self::of(&parts.headers))
+    }
+}
+
 /// A signed-in Administrator (ACC-006). A signed-in User is refused.
 ///
 /// The Administration screen is behind this, and so is every action of
@@ -264,6 +315,42 @@ mod tests {
             (vec!["__host-session=abc"], None),
         ] {
             assert_eq!(token(&cookies(&sent)), found, "{sent:?}");
+        }
+    }
+
+    /// SEC-004: the client of a request is the address that the proxy saw,
+    /// and nothing that the client wrote itself.
+    #[test]
+    fn the_client_of_a_request_is_what_the_proxy_tells() {
+        fn forwarded(lines: &[&'static str]) -> HeaderMap {
+            let lines = lines.iter().map(|line| {
+                (
+                    FORWARDED_FOR.parse().unwrap(),
+                    HeaderValue::from_static(line),
+                )
+            });
+            lines.collect::<HeaderMap>()
+        }
+        for (told, client) in [
+            (vec!["203.0.113.7"], "203.0.113.7"),
+            (vec![" 203.0.113.7 "], "203.0.113.7"),
+            // What stands before the last address is the client's own word.
+            (vec!["198.51.100.1, 203.0.113.7"], "203.0.113.7"),
+            (vec!["127.0.0.1,10.0.0.1,203.0.113.7"], "203.0.113.7"),
+            (vec!["198.51.100.1", "10.0.0.1, 203.0.113.7"], "203.0.113.7"),
+            (vec!["2001:db8::7"], "2001:db8::7"),
+            (vec!["203.0.113.7:51234"], "203.0.113.7"),
+            (vec!["[2001:db8::7]:51234"], "2001:db8::7"),
+            // No proxy: the request was made on the host itself.
+            (vec![], "127.0.0.1"),
+            // No address where the proxy writes one: nothing else is taken
+            // in its place.
+            (vec!["203.0.113.7, unknown"], "127.0.0.1"),
+            (vec!["203.0.113.7,"], "127.0.0.1"),
+            (vec![""], "127.0.0.1"),
+        ] {
+            let expected: IpAddr = client.parse().unwrap();
+            assert_eq!(Client::of(&forwarded(&told)), Client(expected), "{told:?}");
         }
     }
 

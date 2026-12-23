@@ -216,6 +216,23 @@ pub struct AccountSettings {
     pub lockout_failures: NonZeroU32,
     /// How long a locked account stays locked.
     pub lockout_minutes: NonZeroU32,
+    pub rate_limits: RateLimitSettings,
+}
+
+/// How many forms of each kind the service takes from one client address
+/// within a window, whatever they hold (SEC-004). The lockout counts the
+/// failures of one account: this counts the attempts of one client, on any
+/// account and on none.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimitSettings {
+    /// How long a window lasts.
+    pub window_minutes: NonZeroU32,
+    pub sign_in: NonZeroU32,
+    pub sign_up: NonZeroU32,
+    /// Not `reset_password`: a setting whose name ends in `password` is
+    /// taken for one where the settings are logged, and masked (LOG-004).
+    pub password_reset: NonZeroU32,
 }
 
 /// What is logged and where (LOG-002).
@@ -663,6 +680,15 @@ impl Settings {
 
     /// The rules that the type of a single value cannot express.
     fn validate(&self) -> anyhow::Result<()> {
+        // SEC-001: the service speaks plain HTTP, so it speaks it to its own
+        // host only. What crosses a network is encrypted by the proxy.
+        if !self.server.listen.ip().is_loopback() {
+            return Err(invalid(
+                "server.listen",
+                "expected a loopback address such as 127.0.0.1:8080; the service speaks plain \
+                 HTTP, to a proxy on the same host that terminates TLS",
+            ));
+        }
         filled_and_distinct("server.outbound_ips", &self.server.outbound_ips)?;
 
         let security = &self.security;
@@ -1015,21 +1041,20 @@ fn trimmed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Erro
     String::deserialize(deserializer).map(|text| text.trim().to_owned())
 }
 
-/// An `http` or `https` address, returned without a trailing slash so that
-/// adapters can append a path. It carries no credential: those have their own
-/// settings.
+/// An `https` address, returned without a trailing slash so that adapters
+/// can append a path. What is sent to the exchange and to a provider is
+/// encrypted in transit (SEC-001), so no other scheme is an address. It
+/// carries no credential: those have their own settings.
 fn base_url<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let value = String::deserialize(deserializer)?;
     match reqwest::Url::parse(&value) {
         Ok(url)
-            if matches!(url.scheme(), "http" | "https")
-                && url.username().is_empty()
-                && url.password().is_none() =>
+            if url.scheme() == "https" && url.username().is_empty() && url.password().is_none() =>
         {
             Ok(value.trim_end_matches('/').to_owned())
         }
         _ => Err(D::Error::custom(
-            "expected an http or https URL without a user name or password",
+            "expected an https URL without a user name or password",
         )),
     }
 }
@@ -1075,6 +1100,11 @@ mod tests {
         assert_eq!(settings.accounts.session_days.get(), 30);
         assert_eq!(settings.accounts.lockout_failures.get(), 5);
         assert_eq!(settings.accounts.lockout_minutes.get(), 15);
+        let rate_limits = settings.accounts.rate_limits;
+        assert_eq!(rate_limits.window_minutes.get(), 15);
+        assert_eq!(rate_limits.sign_in.get(), 30);
+        assert_eq!(rate_limits.sign_up.get(), 5);
+        assert_eq!(rate_limits.password_reset.get(), 10);
         assert_eq!(settings.logging.level.0, tracing::Level::INFO);
         assert!(settings.logging.overrides.is_empty());
         assert!(settings.logging.console.enabled);
@@ -1427,6 +1457,21 @@ mod tests {
         assert_eq!(text, testutil::config_text());
     }
 
+    /// SEC-008: the configuration file is kept out of source control, and
+    /// the template is in it.
+    #[test]
+    fn the_configuration_file_is_kept_out_of_source_control() {
+        let ignored = include_str!("../.gitignore");
+        assert!(
+            ignored.lines().any(|line| line.trim() == "/config.toml"),
+            "{ignored}"
+        );
+        assert!(
+            !ignored.lines().any(|line| line.contains("config.example")),
+            "{ignored}"
+        );
+    }
+
     #[test]
     fn unknown_setting_is_rejected() {
         let error = error_after("[logging]", "[logging]\ncolour = true");
@@ -1773,6 +1818,57 @@ mod tests {
         assert_eq!(Settings::parse(&text).unwrap().server.outbound_ips.len(), 2);
     }
 
+    /// SEC-001: the service speaks plain HTTP, so it listens on its own host
+    /// only. What reaches it from a network comes through the proxy that
+    /// terminates TLS.
+    #[test]
+    fn the_service_listens_on_its_own_host_only() {
+        let line = "listen = \"127.0.0.1:8080\"";
+        for elsewhere in [
+            "0.0.0.0:8080",
+            "192.168.1.20:8080",
+            "203.0.113.10:443",
+            "[::]:8080",
+            "[2001:db8::10]:8080",
+        ] {
+            let error = error_after(line, &format!("listen = \"{elsewhere}\""));
+            assert_names(&error, "server.listen", elsewhere);
+            assert!(error.contains("loopback"), "{error}");
+        }
+        for own in ["127.0.0.1:80", "127.0.0.2:8080", "[::1]:8080"] {
+            let text = testutil::config_text().replace(line, &format!("listen = \"{own}\""));
+            let settings = Settings::parse(&text).unwrap();
+            assert!(settings.server.listen.ip().is_loopback(), "{own}");
+        }
+    }
+
+    /// SEC-001: what is sent to the exchange and to a provider is encrypted
+    /// in transit. An address of another scheme is no address.
+    #[test]
+    fn the_exchange_and_the_providers_are_reached_over_https_only() {
+        for (address, setting) in [
+            ("https://api.binance.com", "exchange.binance.spot_url"),
+            ("https://fapi.binance.com", "exchange.binance.futures_url"),
+            ("https://api.anthropic.com", "providers.claude.base_url"),
+            (
+                "https://generativelanguage.googleapis.com",
+                "providers.gemini.base_url",
+            ),
+            ("https://api.openai.com", "providers.gpt.base_url"),
+            ("https://api.grok.com", "providers.grok.base_url"),
+        ] {
+            let plain = address.replacen("https://", "http://", 1);
+            let error = error_after(address, &plain);
+            assert_names(&error, setting, &plain);
+            assert!(error.contains("expected an https URL"), "{error}");
+
+            for other in ["ws://example.com", "example.com", ""] {
+                let error = error_after(address, other);
+                assert!(error.contains(&format!("`{setting}`")), "{error}");
+            }
+        }
+    }
+
     #[test]
     fn durations_and_counts_are_whole_and_positive() {
         for (line, key, setting) in [
@@ -1843,6 +1939,18 @@ mod tests {
                 "lockout_minutes = 15",
                 "lockout_minutes",
                 "accounts.lockout_minutes",
+            ),
+            (
+                "window_minutes = 15",
+                "window_minutes",
+                "accounts.rate_limits.window_minutes",
+            ),
+            ("sign_in = 30", "sign_in", "accounts.rate_limits.sign_in"),
+            ("sign_up = 5", "sign_up", "accounts.rate_limits.sign_up"),
+            (
+                "password_reset = 10",
+                "password_reset",
+                "accounts.rate_limits.password_reset",
             ),
         ] {
             for wrong in ["0", "-4242", "42.42", "\"4242\""] {

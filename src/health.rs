@@ -659,7 +659,7 @@ mod tests {
         assert_eq!(fresh.itself.started_at, now());
         assert_eq!(
             fresh.itself.migration.as_deref(),
-            Some("m20261223_000014_interface")
+            Some("m20261224_000015_security")
         );
         assert_eq!(fresh.itself.halt, None);
 
