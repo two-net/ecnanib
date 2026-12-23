@@ -20,7 +20,7 @@ use rust_embed::Embed;
 use serde_json::{Value, json};
 use tracing::Instrument;
 
-use self::session::CurrentUser;
+use self::session::{Account, CurrentUser};
 use crate::{AppState, config::LimitSettings, logging};
 
 mod account;
@@ -30,6 +30,7 @@ mod credentials;
 mod decisions;
 mod experience;
 mod models;
+mod notifications;
 mod orders;
 mod prompts;
 mod risk;
@@ -47,8 +48,9 @@ struct Assets;
 #[derive(Template)]
 #[template(path = "home.html")]
 struct Home<'a> {
-    /// The address of the signed-in user: every page shows it.
-    account: Option<&'a str>,
+    /// The signed-in user: every page shows their address, and how many of
+    /// their notifications are unread (NTF-001).
+    account: Option<Account<'a>>,
     /// Shown as they are configured: they are the same for every account.
     limits: &'a LimitSettings,
 }
@@ -65,6 +67,7 @@ pub fn router(state: AppState) -> Router {
         .merge(decisions::routes())
         .merge(experience::routes())
         .merge(models::routes())
+        .merge(notifications::routes())
         .merge(prompts::routes())
         .merge(risk::routes())
         // The layer added last is the outer one: a request that is refused
@@ -166,7 +169,7 @@ async fn home(
     current: Option<CurrentUser>,
 ) -> Result<Html<String>, StatusCode> {
     let page = Home {
-        account: current.as_ref().map(|current| current.user.email.as_str()),
+        account: current.as_ref().map(CurrentUser::account),
         limits: &state.settings.limits,
     };
     page.render().map(Html).map_err(|error| {
@@ -293,6 +296,7 @@ mod tests {
             assert!(body.contains(link), "`{link}` is not in:\n{body}");
         }
         assert!(!body.contains("/settings"), "{body}");
+        assert!(!body.contains("/notifications"), "{body}");
         assert!(!body.contains("/sign-out"), "{body}");
 
         for path in ["/sign-up", "/sign-in", "/reset-password"] {
@@ -433,6 +437,20 @@ mod tests {
         ] {
             let fields = [("text", "Buy everything."), ("based_on", "1")];
             let request = testutil::form(path, None, &fields);
+            let (status, headers, _) = testutil::send(state.clone(), request).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(headers[header::LOCATION], "/sign-in", "{path}");
+        }
+        // The notifications, and what marks them as read (NTF-002).
+        for path in ["/notifications", "/notifications?show=unread"] {
+            let request = testutil::page(path, None);
+            let (status, headers, body) = testutil::send(state.clone(), request).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(headers[header::LOCATION], "/sign-in", "{path}");
+            assert_eq!(body, "", "{path}");
+        }
+        for path in ["/notifications/1/read", "/notifications/read-all"] {
+            let request = testutil::form(path, None, &[("through", "1")]);
             let (status, headers, _) = testutil::send(state.clone(), request).await;
             assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
             assert_eq!(headers[header::LOCATION], "/sign-in", "{path}");

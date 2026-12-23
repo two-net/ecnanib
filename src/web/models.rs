@@ -24,7 +24,7 @@ use serde::Deserialize;
 
 use super::{
     minute, page,
-    session::{Administrator, CurrentUser},
+    session::{Account, Administrator, CurrentUser},
 };
 use crate::{
     AppState,
@@ -51,7 +51,7 @@ const TOKEN_TYPES: [(&str, &str); 4] = [
 #[derive(Template)]
 #[template(path = "models.html")]
 struct ModelsPage<'a> {
-    account: Option<&'a str>,
+    account: Option<Account<'a>>,
     notice: Option<String>,
     error: Option<String>,
     /// The page is an Administrator's: it has the outcome of each
@@ -270,7 +270,7 @@ async fn models(
     };
     let administrator = current.user.role == user::Role::Administrator;
     let view = ModelsPage {
-        account: Some(&current.user.email),
+        account: Some(current.account()),
         notice,
         error,
         administrator,
@@ -642,7 +642,7 @@ mod tests {
             ),
         ]);
         let view = ModelsPage {
-            account: Some("ada@example.com"),
+            account: Some(testutil::account("ada@example.com")),
             notice: None,
             error: None,
             administrator,

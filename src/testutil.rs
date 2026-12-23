@@ -24,6 +24,7 @@ use crate::{
     db::entity::user,
     exchange::fake::FakeExchange,
     provider::{ModelInfo, Provider, ProviderId, fake::FakeProvider},
+    web::session::Account,
 };
 
 const KEY: &str = "test-key";
@@ -215,6 +216,12 @@ pub fn user(id: i64) -> user::Model {
         created_at: exchange_time(),
         updated_at: exchange_time(),
     }
+}
+
+/// What the header of a page shows of the signed-in user with the address
+/// `email`, who has no notification unread.
+pub fn account(email: &str) -> Account<'_> {
+    Account { email, unread: 0 }
 }
 
 pub fn exchange_time() -> DateTime<Utc> {

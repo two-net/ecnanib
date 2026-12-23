@@ -12,6 +12,7 @@ use sea_orm::Select;
 use crate::{
     AppState, accounts,
     db::entity::{Owned, user},
+    notifications,
 };
 
 /// The cookie that holds the session token.
@@ -74,6 +75,17 @@ pub struct CurrentUser {
     pub user: user::Model,
     /// The token of the request's session.
     token: String,
+    /// How many of the user's notifications were unread when the request
+    /// came (NTF-002).
+    unread: u64,
+}
+
+/// What the header of every page shows of the signed-in user: who they are,
+/// and how many of their notifications are unread (NTF-001).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Account<'a> {
+    pub email: &'a str,
+    pub unread: u64,
 }
 
 impl CurrentUser {
@@ -81,10 +93,30 @@ impl CurrentUser {
         &self.token
     }
 
+    /// The user as the header of a page shows them.
+    pub fn account(&self) -> Account<'_> {
+        Account {
+            email: &self.user.email,
+            unread: self.unread,
+        }
+    }
+
     /// The rows of `E` that this user owns. A row of another user is not
     /// among them, so asking for it by its identifier finds nothing.
     pub fn find<E: Owned>(&self) -> Select<E> {
         E::owned_by(self.user.id)
+    }
+}
+
+#[cfg(test)]
+impl CurrentUser {
+    /// The signed-in `user` of a request, with no notification unread.
+    pub fn of(user: user::Model) -> Self {
+        Self {
+            user,
+            token: String::new(),
+            unread: 0,
+        }
     }
 }
 
@@ -114,20 +146,30 @@ async fn current_user(parts: &Parts, state: &AppState) -> Result<Option<CurrentU
     let Some(token) = token(&parts.headers) else {
         return Ok(None);
     };
-    match accounts::signed_in(state, token, Utc::now()).await {
-        Ok(Some(user)) => {
-            // On the request's span, so that every entry of the request
-            // carries the user (LOG-003).
-            tracing::Span::current().record("user", user.id);
-            let token = token.to_owned();
-            Ok(Some(CurrentUser { user, token }))
-        }
-        Ok(None) => Ok(None),
+    let user = match accounts::signed_in(state, token, Utc::now()).await {
+        Ok(Some(user)) => user,
+        Ok(None) => return Ok(None),
         Err(error) => {
             tracing::error!(%error, "looking up the session of a request");
-            Err(StatusCode::SERVICE_UNAVAILABLE.into_response())
+            return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
         }
-    }
+    };
+    // On the request's span, so that every entry of the request carries the
+    // user (LOG-003).
+    tracing::Span::current().record("user", user.id);
+    // Every page tells it, so it is read with the user (NTF-001).
+    let unread = match notifications::unread(&state.db, user.id).await {
+        Ok(unread) => unread,
+        Err(error) => {
+            tracing::error!(%error, "counting the unread notifications of a request's user");
+            return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        }
+    };
+    Ok(Some(CurrentUser {
+        user,
+        token: token.to_owned(),
+        unread,
+    }))
 }
 
 /// A signed-in Administrator (ACC-006). A signed-in User is refused.
@@ -218,7 +260,14 @@ mod tests {
         let current = CurrentUser {
             user: testutil::user(7),
             token: String::new(),
+            unread: 3,
         };
+        // NTF-001: what the header of a page shows of them.
+        let shown = Account {
+            email: "user-7@example.com",
+            unread: 3,
+        };
+        assert_eq!(current.account(), shown);
         let sql = |query: sea_orm::sea_query::SelectStatement| {
             DbBackend::Postgres.build(&query).to_string()
         };
@@ -249,6 +298,7 @@ mod tests {
         let current = CurrentUser {
             user: ada.user.clone(),
             token: String::new(),
+            unread: 0,
         };
 
         let agents = current.find::<agent::Entity>().all(&db).await.unwrap();

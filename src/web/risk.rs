@@ -22,7 +22,7 @@ use serde::Deserialize;
 
 use super::{
     minute, page,
-    session::{Administrator, CurrentUser},
+    session::{Account, Administrator, CurrentUser},
 };
 use crate::{
     AppState,
@@ -45,7 +45,7 @@ pub fn routes() -> Router<AppState> {
 #[derive(Template)]
 #[template(path = "risk.html")]
 struct RiskPage<'a> {
-    account: Option<&'a str>,
+    account: Option<Account<'a>>,
     notice: Option<String>,
     error: Option<String>,
     /// The page is an Administrator's: it has the forms, and tells who
@@ -225,7 +225,7 @@ async fn risk_view(
     };
     let (error, reason) = refused.unzip();
     let view = RiskPage {
-        account: Some(&current.user.email),
+        account: Some(current.account()),
         notice,
         error,
         administrator,
@@ -318,7 +318,7 @@ mod tests {
     fn rendered(administrator: bool, halt: Option<HaltView>, refused: Option<&str>) -> String {
         let settings = testutil::settings();
         let view = RiskPage {
-            account: Some("ada@example.com"),
+            account: Some(testutil::account("ada@example.com")),
             notice: None,
             error: refused.map(|_| Refusal::TooLong.to_string()),
             administrator,

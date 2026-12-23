@@ -20,12 +20,13 @@ use serde::Deserialize;
 
 use super::{
     page,
-    session::{self, CurrentUser},
+    session::{self, Account, CurrentUser},
 };
 use crate::{
     AppState,
     accounts::{self, Refusal, SignedIn},
     db::entity::{agent, credential, user},
+    notifications,
 };
 
 pub fn routes() -> Router<AppState> {
@@ -44,7 +45,7 @@ pub fn routes() -> Router<AppState> {
 #[derive(Template)]
 #[template(path = "sign_up.html")]
 struct SignUpPage<'a> {
-    account: Option<&'a str>,
+    account: Option<Account<'a>>,
     error: Option<String>,
     email: &'a str,
 }
@@ -52,7 +53,7 @@ struct SignUpPage<'a> {
 #[derive(Template)]
 #[template(path = "sign_in.html")]
 struct SignInPage<'a> {
-    account: Option<&'a str>,
+    account: Option<Account<'a>>,
     error: Option<String>,
     email: &'a str,
 }
@@ -60,7 +61,7 @@ struct SignInPage<'a> {
 #[derive(Template)]
 #[template(path = "reset_password.html")]
 struct ResetPage<'a> {
-    account: Option<&'a str>,
+    account: Option<Account<'a>>,
     error: Option<String>,
     email: &'a str,
 }
@@ -69,7 +70,7 @@ struct ResetPage<'a> {
 #[derive(Template)]
 #[template(path = "recovery_code.html")]
 struct RecoveryCodePage<'a> {
-    account: Option<&'a str>,
+    account: Option<Account<'a>>,
     /// What just happened.
     occasion: &'a str,
     code: &'a str,
@@ -78,7 +79,7 @@ struct RecoveryCodePage<'a> {
 #[derive(Template)]
 #[template(path = "settings.html")]
 struct SettingsPage<'a> {
-    account: Option<&'a str>,
+    account: Option<Account<'a>>,
     notice: Option<&'static str>,
     error: Option<String>,
     email: &'a str,
@@ -95,7 +96,7 @@ struct SettingsPage<'a> {
 #[derive(Template)]
 #[template(path = "message.html")]
 struct MessagePage<'a> {
-    account: Option<&'a str>,
+    account: Option<Account<'a>>,
     title: &'a str,
     message: &'a str,
 }
@@ -176,9 +177,9 @@ fn with_cookie(cookie: HeaderValue, mut response: Response) -> Response {
     response
 }
 
-fn recovery_code_page(email: &str, occasion: &str, code: &str) -> Response {
+fn recovery_code_page(account: Account<'_>, occasion: &str, code: &str) -> Response {
     let page_of_code = RecoveryCodePage {
-        account: Some(email),
+        account: Some(account),
         occasion,
         code,
     };
@@ -205,8 +206,13 @@ async fn sign_up(State(state): State<AppState>, Form(form): Form<SignUpForm>) ->
     .await;
     match registered.map_err(refused) {
         Ok((signed_in, recovery_code)) => {
+            // A new account has been told nothing yet.
+            let account = Account {
+                email: &signed_in.user.email,
+                unread: 0,
+            };
             let shown = recovery_code_page(
-                &signed_in.user.email,
+                account,
                 "Your account is ready, and you are signed in.",
                 recovery_code.expose(),
             );
@@ -281,8 +287,20 @@ async fn reset(State(state): State<AppState>, Form(form): Form<ResetForm>) -> Re
     .await;
     match recovered.map_err(refused) {
         Ok((signed_in, recovery_code)) => {
+            // The code is shown this once, whatever else fails: the header
+            // then tells of no unread notification.
+            let user = &signed_in.user;
+            let unread = notifications::unread(&state.db, user.id).await;
+            let unread = unread.unwrap_or_else(|error| {
+                tracing::warn!(%error, "counting the unread notifications after a reset");
+                0
+            });
+            let account = Account {
+                email: &user.email,
+                unread,
+            };
             let shown = recovery_code_page(
-                &signed_in.user.email,
+                account,
                 "Your password is changed, and you are signed in. Every other sign-in has ended. \
                  The recovery code you just used no longer works: this is your new one.",
                 recovery_code.expose(),
@@ -321,7 +339,7 @@ async fn settings(
     };
     let user = &current.user;
     let settings = SettingsPage {
-        account: Some(&user.email),
+        account: Some(current.account()),
         notice,
         error,
         email: &user.email,
@@ -389,7 +407,7 @@ async fn renew_recovery_code(
         accounts::renew_recovery_code(&state, &current.user, &form.password, Utc::now()).await;
     match renewed.map_err(refused) {
         Ok(recovery_code) => recovery_code_page(
-            &current.user.email,
+            current.account(),
             "This is your new recovery code. The one before it no longer works.",
             recovery_code.expose(),
         ),

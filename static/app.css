@@ -814,3 +814,90 @@ ul.plain small {
   max-width: 44rem;
   overflow-wrap: anywhere;
 }
+
+/* Notifications. */
+
+/* How many are unread, beside the link in the header of every page. The
+   space before the number is for what reads the text: the gap is a margin,
+   so that the link is not underlined across it. */
+.count {
+  display: inline-block;
+  box-sizing: border-box;
+  min-width: 1.5em;
+  margin-inline-start: 0.35em;
+  padding: 0 0.4em;
+  border-radius: 1em;
+  background: CanvasText;
+  color: Canvas;
+  font-size: 0.8125rem;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+  text-align: center;
+}
+
+/* Said to a screen reader, and not shown. */
+.unseen {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* How many are unread, with the button that marks them all. */
+.actions.unread-count {
+  margin: 0 0 0.5rem;
+}
+
+.notifications {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* Unread: told by its word, and by the line at its side too. */
+.notifications li {
+  padding: 0.75rem 0 0.75rem 0.75rem;
+  border-bottom: 1px solid var(--line);
+  border-inline-start: 0.25rem solid transparent;
+}
+
+.notifications li.unread {
+  border-inline-start-color: CanvasText;
+}
+
+.notifications .about {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.1rem 0.75rem;
+}
+
+.notifications time {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  opacity: 0.7;
+}
+
+.notifications .kind {
+  font-weight: 600;
+}
+
+.state.unread {
+  padding: 0 0.45rem;
+  border: 1px solid CanvasText;
+  border-radius: 0.4rem;
+  font-size: 0.8125rem;
+}
+
+.notifications p {
+  max-width: 52rem;
+  margin: 0.25rem 0 0;
+  overflow-wrap: anywhere;
+}
+
+.notifications .actions {
+  margin-top: 0.5rem;
+}

@@ -547,8 +547,11 @@ mod tests {
             testing::lines(&db, indexes).await,
             ["idx_ai_calls_agent_id_called_at"]
         );
-        let last = applied(&db).await.pop().unwrap();
-        assert_eq!(last, "m20261223_000011_cost_tracking");
+        // It is taken back with the migrations that came after it.
+        let all = applied(&db).await;
+        let last = "m20261223_000011_cost_tracking".to_owned();
+        let place = all.iter().position(|name| *name == last).unwrap();
+        let from_it_on = u32::try_from(all.len() - place).unwrap();
 
         // An agent whose cycle of the day ran in Live mode, with the summary
         // of that day and one of a day on which it did not decide.
@@ -564,7 +567,9 @@ mod tests {
         assert_eq!(testing::lines(&db, modes).await, ["paper", "paper"]);
         assert_ne!(testing::lines(&db, warned).await, ["none"]);
 
-        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        migration::Migrator::down(&db, Some(from_it_on))
+            .await
+            .unwrap();
         assert!(testing::lines(&db, columns).await.is_empty());
         assert_eq!(
             testing::lines(&db, indexes).await,
@@ -581,10 +586,69 @@ mod tests {
             testing::lines(&db, indexes).await,
             ["idx_ai_calls_agent_id_called_at"]
         );
-        assert_eq!(applied(&db).await.pop(), Some(last));
+        assert_eq!(applied(&db).await, all);
         // The mode of the cycle of the day, and none where there was none.
         assert_eq!(testing::lines(&db, modes).await, ["none", "live"]);
         assert_eq!(testing::lines(&db, warned).await, ["none"]);
+    }
+
+    /// The migration of issue #18 is taken back whole, and applied again.
+    /// The unread notifications of a user are counted by an index of what
+    /// is unread (NTF-001), and the list is read by an index of a user's
+    /// notifications in their order (NTF-002).
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_notifications_migration_is_reverted_and_applied_again() {
+        let _turn = testing::TURN.lock().await;
+        let db = testing::migrated_schema(testing::SCHEMA).await;
+        // Those that start with the user: the one on the agent stays.
+        let indexes = "SELECT indexdef FROM pg_indexes \
+                       WHERE schemaname = current_schema() \
+                         AND indexname LIKE 'idx_notifications_u%' \
+                       ORDER BY indexname";
+        let indexed = testing::lines(&db, indexes).await;
+        assert_eq!(indexed.len(), 2, "{indexed:?}");
+        assert!(
+            indexed[0].starts_with("CREATE INDEX idx_notifications_unread ")
+                && indexed[0].ends_with("(user_id, id) WHERE (read_at IS NULL)"),
+            "{indexed:?}"
+        );
+        assert!(
+            indexed[1].starts_with("CREATE INDEX idx_notifications_user_id_id ")
+                && indexed[1].ends_with("(user_id, id)"),
+            "{indexed:?}"
+        );
+        // It is taken back with the migrations that came after it.
+        let all = applied(&db).await;
+        let last = "m20261223_000012_notifications".to_owned();
+        let place = all.iter().position(|name| *name == last).unwrap();
+        let from_it_on = u32::try_from(all.len() - place).unwrap();
+
+        // A notification that a user was not shown yet.
+        let at = Utc.with_ymd_and_hms(2026, 12, 23, 9, 0, 0).unwrap();
+        testing::seed(&db, "ada", at).await;
+        let unread = "SELECT message FROM notifications WHERE read_at IS NULL";
+        let told = ["Scalper opened a long position on BTCUSDT."];
+        assert_eq!(testing::lines(&db, unread).await, told);
+
+        migration::Migrator::down(&db, Some(from_it_on))
+            .await
+            .unwrap();
+        let before = testing::lines(&db, indexes).await;
+        assert_eq!(before.len(), 1, "{before:?}");
+        assert!(
+            before[0].starts_with("CREATE INDEX idx_notifications_user_id ")
+                && before[0].ends_with("(user_id)"),
+            "{before:?}"
+        );
+        assert!(!applied(&db).await.contains(&last));
+        // What was written is as it was.
+        assert_eq!(testing::lines(&db, unread).await, told);
+
+        migrate(&db).await.unwrap();
+        assert_eq!(testing::lines(&db, indexes).await, indexed);
+        assert_eq!(applied(&db).await, all);
+        assert_eq!(testing::lines(&db, unread).await, told);
     }
 
     /// DB-003: a migration that fails is reported and leaves nothing behind,

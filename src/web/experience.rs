@@ -46,7 +46,7 @@ use super::{
     agents::owned,
     decisions::{identifier, seconds},
     page,
-    session::CurrentUser,
+    session::{Account, CurrentUser},
 };
 use crate::{
     AppState,
@@ -275,7 +275,7 @@ struct Choice {
 #[derive(Template)]
 #[template(path = "experience.html")]
 struct ExperiencePage<'a> {
-    account: Option<&'a str>,
+    account: Option<Account<'a>>,
     head: Head<'a>,
     tables: Vec<Table>,
     /// The scoring rule, as the settings make it.
@@ -289,7 +289,7 @@ struct ExperiencePage<'a> {
 #[derive(Template)]
 #[template(path = "experience_trading.html")]
 struct TradingPage<'a> {
-    account: Option<&'a str>,
+    account: Option<Account<'a>>,
     head: Head<'a>,
     tables: Vec<Table>,
     min_sample: u32,
@@ -302,7 +302,7 @@ struct TradingPage<'a> {
 #[derive(Template)]
 #[template(path = "experience_comparison.html")]
 struct ComparisonPage<'a> {
-    account: Option<&'a str>,
+    account: Option<Account<'a>>,
     head: Head<'a>,
     tables: Vec<Compared>,
     /// The scoring rule, as the settings make it.
@@ -979,7 +979,7 @@ enum Report {
 /// The page of the decisions.
 fn decisions_page<'a>(
     settings: &Settings,
-    account: &'a str,
+    account: Account<'a>,
     head: Head<'a>,
     lines: &[Line],
 ) -> ExperiencePage<'a> {
@@ -998,7 +998,7 @@ fn decisions_page<'a>(
 /// The page of the trades.
 fn trading_page<'a>(
     settings: &Settings,
-    account: &'a str,
+    account: Account<'a>,
     head: Head<'a>,
     lines: &[trading::Line],
 ) -> TradingPage<'a> {
@@ -1017,7 +1017,7 @@ fn trading_page<'a>(
 /// `trades` are the lines of the two reports by provider.
 fn comparison_page<'a>(
     settings: &Settings,
-    account: &'a str,
+    account: Account<'a>,
     head: Head<'a>,
     decisions: &[Line],
     trades: &[trading::Line],
@@ -1137,7 +1137,7 @@ async fn show(
             }
             let agent = agent.as_ref().map(|agent| (agent.id, agent.name.as_str()));
             let head = head(agent, view_asked, mode, &chosen, &pairs);
-            let (settings, account) = (&state.settings, current.user.email.as_str());
+            let (settings, account) = (&state.settings, current.account());
             let ok = StatusCode::OK;
             match &report {
                 Report::Decisions(lines) => {
@@ -1179,6 +1179,12 @@ mod tests {
     };
 
     const PASSWORD: &str = "correct horse battery";
+
+    /// The user whose pages are rendered, as their header shows them.
+    const ADA: Account<'static> = Account {
+        email: "ada@example.com",
+        unread: 0,
+    };
 
     fn decimal(text: &str) -> Decimal {
         text.parse().unwrap()
@@ -1415,7 +1421,7 @@ mod tests {
         let open = Chosen::default();
         let decisions = View::Decisions;
         let nothing = head(None, decisions, Mode::Paper, &open, &[]);
-        let empty = decisions_page(&settings, "ada@example.com", nothing, &[]);
+        let empty = decisions_page(&settings, ADA, nothing, &[]);
         let page = empty.render().unwrap();
         assert!(page.contains("<h1>Provider experience</h1>"), "{page}");
         assert!(
@@ -1467,7 +1473,7 @@ mod tests {
         let agent = Some((12, "Scalper <1>"));
         let pairs = ["BTCUSDT".to_owned()];
         let of_agent = head(agent, decisions, Mode::Live, &chosen, &pairs);
-        let narrowed = decisions_page(&settings, "ada@example.com", of_agent, &[]);
+        let narrowed = decisions_page(&settings, ADA, of_agent, &[]);
         let page = narrowed.render().unwrap();
         assert!(page.contains("<h1>Provider experience of Scalper &#60;1&#62;</h1>"));
         assert!(
@@ -1755,7 +1761,7 @@ mod tests {
         let settings = testutil::settings();
         let open = Chosen::default();
         let of = |mode: Mode, chosen: &Chosen| head(None, View::Trading, mode, chosen, &[]);
-        let empty = trading_page(&settings, "ada@example.com", of(Mode::Paper, &open), &[]);
+        let empty = trading_page(&settings, ADA, of(Mode::Paper, &open), &[]);
         let page = empty.render().unwrap();
         assert!(page.contains("<h1>Provider experience</h1>"), "{page}");
         assert!(
@@ -1783,7 +1789,7 @@ mod tests {
             days: Some(30),
             ..Chosen::default()
         };
-        let none = trading_page(&settings, "ada@example.com", of(Mode::Live, &narrowed), &[]);
+        let none = trading_page(&settings, ADA, of(Mode::Live, &narrowed), &[]);
         let page = none.render().unwrap();
         assert!(page.contains("No trade has closed in Live mode for this choice."));
         assert!(page.contains(r#"<a href="/experience/trading?mode=live">Show everything</a>"#));
@@ -1791,7 +1797,7 @@ mod tests {
         let (btc, usdt) = (Unit::Asset("BTC".to_owned()), usdt());
         let trades = [closed(&usdt, "10", 60), closed(&btc, "0.001", 60)];
         let lines = [traded_line(&trades, Some(("10", 1)), Some("1"), 0)];
-        let told = trading_page(&settings, "ada@example.com", of(Mode::Paper, &open), &lines);
+        let told = trading_page(&settings, ADA, of(Mode::Paper, &open), &lines);
         let page = told.render().unwrap();
         assert_eq!(count(&page, r#"<table class="experience">"#), 1, "{page}");
         assert!(page.contains(r#"<h2 id="strategist">Strategist</h2>"#));
@@ -1934,7 +1940,7 @@ mod tests {
             &[],
         );
         let view = ComparisonPage {
-            account: Some("ada@example.com"),
+            account: Some(ADA),
             head,
             tables,
             rule: experience::scoring::in_words(&settings.experience),
@@ -1978,7 +1984,7 @@ mod tests {
         );
         let empty = comparison_page(
             &settings,
-            "ada@example.com",
+            ADA,
             super::head(None, View::Comparison, Mode::Live, &Chosen::default(), &[]),
             &[],
             &[],

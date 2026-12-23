@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+
+{% block title %}Notifications · Ecnanib{% endblock %}
+
+{% block content %}
+    <div class="sheet wide">
+      <h1>Notifications</h1>
+      <p>What Ecnanib tells you about your agents, your positions, your keys and the models that your agents use. A notification stays unread until you mark it as read.</p>
+      <nav class="tabs" aria-label="Notifications">
+{% for tab in tabs %}
+        <a href="{{ tab.address }}"{% if tab.current %} aria-current="page"{% endif %}>{{ tab.label }}</a>
+{% endfor %}
+      </nav>
+{% if let Some(unread) = unread %}
+      <div class="actions unread-count">
+        <span>{{ unread }}</span>
+{% if let Some(through) = mark_all %}
+        <form method="post" action="/notifications/read-all">
+          <input type="hidden" name="through" value="{{ through }}">
+{% for field in fields %}
+          <input type="hidden" name="{{ field.0 }}" value="{{ field.1 }}">
+{% endfor %}
+          <button type="submit" class="small quiet">Mark all as read</button>
+        </form>
+{% endif %}
+      </div>
+{% endif %}
+{% if lines.is_empty() %}
+{% if !latest %}
+      <p>There is no earlier notification.</p>
+{% else if only_unread %}
+      <p>You have no unread notification.</p>
+{% else %}
+      <p>You have no notification yet. You are told here when a position opens or closes, when an agent is paused, is stopped or is in error, when a key is found invalid, when a model is deprecated or removed, when an AI budget or a risk limit is reached, when your records and Binance differ, and when Binance is down.</p>
+{% endif %}
+{% else %}
+      <ul class="notifications">
+{% for line in lines %}
+        <li{% if line.unread %} class="unread"{% endif %}>
+          <div class="about"><time>{{ line.at }}</time> <span class="kind">{{ line.kind }}</span>{% if line.unread %} <span class="state unread">Unread</span>{% endif %}</div>
+          <p>{{ line.message }}</p>
+{% if line.unread || line.link.is_some() %}
+          <div class="actions inline">
+{% if let Some(link) = line.link %}
+            <a href="{{ link.0 }}">{{ link.1 }}</a>
+{% endif %}
+{% if line.unread %}
+            <form method="post" action="/notifications/{{ line.id }}/read">
+{% for field in fields %}
+              <input type="hidden" name="{{ field.0 }}" value="{{ field.1 }}">
+{% endfor %}
+              <button type="submit" class="small quiet">Mark as read</button>
+            </form>
+{% endif %}
+          </div>
+{% endif %}
+        </li>
+{% endfor %}
+      </ul>
+{% endif %}
+{% if !latest || older.is_some() %}
+      <p class="pages">
+{% if !latest %}
+        <a href="{{ first }}">Latest</a>
+{% endif %}
+{% if let Some(older) = older %}
+        <a href="{{ older }}">Older</a>
+{% endif %}
+      </p>
+{% endif %}
+    </div>
+{% endblock %}

@@ -922,6 +922,38 @@ carries out a plan, `orders::run` follows and reconciles, `orders::forming`
 puts prices and quantities on their steps, and `orders::close_position`
 closes a position for its user.
 
+## Notifications
+
+The service tells a user in the interface about what needs their attention.
+A notification is written where its event happens, together with what the
+event changes.
+
+- **What is told.** A position that opens or closes. An agent that is paused
+  or stopped by the service, or enters Error. A key that is found invalid. A
+  model that a provider deprecates or removes. An AI budget at 80% and at
+  100%. A loss limit that is reached. A difference that reconciliation finds.
+  Binance going down and coming back. What a user does themselves is no
+  notification: its page says it.
+- **On every page.** The header of every page links to the Notifications
+  page, with the number of unread notifications while there are any. A
+  notification shows from the next page that the user loads: pages do not
+  update by themselves yet.
+- **The list.** The Notifications page holds every notification of the
+  account, the newest first and 50 to a page, or the unread ones alone. Each
+  tells when it was written, what it is about, and leads to where the user
+  acts on it: the agent, the Credentials page or the Models page.
+- **Read and unread.** A notification is unread until its user marks it as
+  read: that one, or all of them. Opening the page marks nothing. "Mark all
+  as read" marks what the page showed, so a notification that was written
+  since stays unread.
+- **Kept.** Notifications are not removed while the account exists. They go
+  with the account.
+
+In code, `notifications::notify` writes a notification,
+`notifications::unread` counts for the header, which `web::session::Account`
+carries to every page, and `notifications::mark_read` and
+`notifications::mark_all_read` change the read state.
+
 ## Logging
 
 The service logs with `tracing`. `[logging]` in the configuration file sets
@@ -1013,10 +1045,11 @@ service's own schema alone, but no instance may be running on the database.
 | `src/db/migration.rs`, `src/db/migration/` | The migrations that create and change the schema |
 | `src/db/retention.rs` | The job that removes records past their retention period |
 | `src/web.rs` | Web interface routes, and the refusal of requests from other sites |
-| `src/web/session.rs` | The session cookie, and the signed-in user of a request |
+| `src/web/session.rs` | The session cookie, the signed-in user of a request, and what the header of every page shows of them |
 | `src/web/account.rs` | Sign-up, sign-in, password reset and account settings pages |
 | `src/web/credentials.rs` | The Credentials page |
 | `src/web/models.rs` | The Models page, with the Administrator's synchronization and prices |
+| `src/web/notifications.rs` | The Notifications page: the list, and what marks a notification as read |
 | `src/web/agents.rs` | The agent pages: the dashboard, the editor, the page of an agent with its position, and the switch to Live |
 | `src/web/orders.rs` | What the pages show of a position, an order and a closed trade |
 | `src/web/prompts.rs` | The Prompts page, the page of a prompt with the Administrator's form, and the prompts of an agent |
@@ -1028,7 +1061,7 @@ service's own schema alone, but no instance may be running on the database.
 | `src/credentials.rs`, `src/credentials/` | Credential rules: validation, encryption, masking, the agents that depend on a key, and the change of the master key |
 | `src/catalog.rs` | Catalog rules: synchronization with the providers, prices, and the agents that use a model that goes |
 | `src/audit.rs` | The audit trail: who did what, and when |
-| `src/notifications.rs` | What the service tells a user in the interface |
+| `src/notifications.rs` | What the service tells a user in the interface, and whether the user has read it |
 | `src/scheduler.rs` | The candle clock that starts decision cycles |
 | `src/agents.rs`, `src/agents/` | Agent rules: settings and their limits, the five states and what changes them, what an agent needs to run, Live activation, the pause by an AI budget, and where agents run at each candle close |
 | `src/agents/team.rs` | Team rules: the strength of a model in a role, the recommended team, and the team that a new agent is proposed |

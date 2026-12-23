@@ -23,7 +23,10 @@ use chrono::{DateTime, Utc};
 use sea_orm::DerivePartialModel;
 use serde::Deserialize;
 
-use super::{page, session::CurrentUser};
+use super::{
+    page,
+    session::{Account, CurrentUser},
+};
 use crate::{
     AppState,
     config::Secret,
@@ -59,7 +62,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Named {
 #[derive(Template)]
 #[template(path = "credentials.html")]
 struct CredentialsPage<'a> {
-    account: Option<&'a str>,
+    account: Option<Account<'a>>,
     notice: Option<String>,
     error: Option<String>,
     /// Where the service's requests come from (KEY-008).
@@ -259,7 +262,7 @@ async fn credentials(
         })
         .collect();
     let view = CredentialsPage {
-        account: Some(&current.user.email),
+        account: Some(current.account()),
         notice,
         error,
         outbound_ips: &state.settings.server.outbound_ips,

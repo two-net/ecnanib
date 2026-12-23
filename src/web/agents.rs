@@ -44,7 +44,7 @@ use super::{
     minute,
     orders::{OrderRow, PositionView, TradeRow},
     page,
-    session::CurrentUser,
+    session::{Account, CurrentUser},
 };
 use crate::{
     AppState,
@@ -126,7 +126,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Named {
 #[derive(Template)]
 #[template(path = "agents.html")]
 struct DashboardPage<'a> {
-    account: Option<&'a str>,
+    account: Option<Account<'a>>,
     notice: Option<String>,
     error: Option<String>,
     agents: Vec<Row>,
@@ -196,7 +196,7 @@ fn allowed(state: AgentState) -> Vec<Action> {
 #[derive(Template)]
 #[template(path = "agent.html")]
 struct AgentPage<'a> {
-    account: Option<&'a str>,
+    account: Option<Account<'a>>,
     notice: Option<String>,
     error: Option<String>,
     id: i64,
@@ -270,7 +270,7 @@ struct Told {
 #[derive(Template)]
 #[template(path = "agent_editor.html")]
 struct EditorPage<'a> {
-    account: Option<&'a str>,
+    account: Option<Account<'a>>,
     error: Option<String>,
     /// The agent that is edited: its identifier and its name as stored. None
     /// for a new one.
@@ -328,7 +328,7 @@ struct ProviderChoices {
 #[derive(Template)]
 #[template(path = "agent_live.html")]
 struct LivePage<'a> {
-    account: Option<&'a str>,
+    account: Option<Account<'a>>,
     error: Option<String>,
     id: i64,
     name: &'a str,
@@ -509,7 +509,7 @@ async fn dashboard(
         Row::of(agent, spent)
     };
     let view = DashboardPage {
-        account: Some(&current.user.email),
+        account: Some(current.account()),
         notice,
         error,
         in_use: (agents.len(), limits.agents_per_user.get()),
@@ -602,7 +602,7 @@ async fn agent_view(
     let spent = costs::totals(db, agent.id, now).await?;
     let standing = budget::Standing::read(db, agent, now).await?;
     let view = AgentPage {
-        account: Some(&current.user.email),
+        account: Some(current.account()),
         notice,
         error,
         id: agent.id,
@@ -1043,7 +1043,7 @@ async fn editor(
     ];
 
     let view = EditorPage {
-        account: Some(&current.user.email),
+        account: Some(current.account()),
         error,
         editing: editing.map(|agent| (agent.id, agent.name.as_str())),
         form,
@@ -1154,7 +1154,7 @@ async fn live_view(
         Vec::new()
     };
     let view = LivePage {
-        account: Some(&current.user.email),
+        account: Some(current.account()),
         error,
         id: agent.id,
         name: &agent.name,

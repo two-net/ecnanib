@@ -31,7 +31,13 @@ use sea_orm::{ColumnTrait, DbErr, QueryFilter, prelude::Decimal};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{agents::owned, minute, orders::OrderRow, page, session::CurrentUser};
+use super::{
+    agents::owned,
+    minute,
+    orders::OrderRow,
+    page,
+    session::{Account, CurrentUser},
+};
 use crate::{
     AppState,
     agents::settings::written,
@@ -169,7 +175,7 @@ pub(super) fn seconds(milliseconds: i64) -> String {
 #[derive(Template)]
 #[template(path = "decisions.html")]
 struct DecisionsPage<'a> {
-    account: Option<&'a str>,
+    account: Option<Account<'a>>,
     agent_id: i64,
     agent_name: &'a str,
     lines: Vec<Line>,
@@ -182,7 +188,7 @@ struct DecisionsPage<'a> {
 #[derive(Template)]
 #[template(path = "decision.html")]
 struct DecisionPage<'a> {
-    account: Option<&'a str>,
+    account: Option<Account<'a>>,
     agent_id: i64,
     agent_name: &'a str,
     mode: Mode,
@@ -674,7 +680,7 @@ async fn decisions_page(
             let more = decided.len() as u64 > PAGE;
             decided.truncate(PAGE as usize);
             let view = DecisionsPage {
-                account: Some(&current.user.email),
+                account: Some(current.account()),
                 agent_id: agent.id,
                 agent_name: &agent.name,
                 older: decided.last().filter(|_| more).map(|last| last.id),
@@ -732,7 +738,7 @@ async fn decision_page(
                 .map(|finished| seconds((finished - decided.started_at).num_milliseconds()));
             let retention = &state.settings.retention;
             let view = DecisionPage {
-                account: Some(&current.user.email),
+                account: Some(current.account()),
                 agent_id: agent.id,
                 agent_name: &agent.name,
                 mode: decided.mode,

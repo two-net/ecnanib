@@ -32,7 +32,7 @@ use serde::Deserialize;
 use super::{
     agents::{Named, owned},
     minute, page,
-    session::{Administrator, CurrentUser},
+    session::{Account, Administrator, CurrentUser},
 };
 use crate::{
     AppState, agents,
@@ -94,7 +94,7 @@ fn address(definition: Definition) -> String {
 #[derive(Template)]
 #[template(path = "prompts.html")]
 struct PromptsPage<'a> {
-    account: Option<&'a str>,
+    account: Option<Account<'a>>,
     /// The page is an Administrator's: it says where a version is published.
     administrator: bool,
     roles: [Role; 4],
@@ -119,7 +119,7 @@ struct Cell {
 #[derive(Template)]
 #[template(path = "prompt.html")]
 struct PromptPage<'a> {
-    account: Option<&'a str>,
+    account: Option<Account<'a>>,
     notice: Option<String>,
     error: Option<String>,
     market: MarketType,
@@ -185,7 +185,7 @@ enum Start {
 #[derive(Template)]
 #[template(path = "agent_prompts.html")]
 struct AgentPromptsPage<'a> {
-    account: Option<&'a str>,
+    account: Option<Account<'a>>,
     id: i64,
     name: &'a str,
     market: MarketType,
@@ -340,7 +340,7 @@ impl PromptPage<'_> {
 /// `versions` are all of the definition, the latest first.
 fn prompt_view<'a>(
     risk: &RiskSettings,
-    viewer: &'a user::Model,
+    viewer: &'a CurrentUser,
     definition: Definition,
     versions: &[(prompt_version::Model, Option<user::Model>)],
     shown: Option<i32>,
@@ -356,7 +356,7 @@ fn prompt_view<'a>(
             &found?.0
         }
     };
-    let administrator = viewer.role == user::Role::Administrator;
+    let administrator = viewer.user.role == user::Role::Administrator;
     let rows = versions.iter().map(|(version, author)| VersionRow {
         number: version.version,
         at: minute(version.created_at),
@@ -399,7 +399,7 @@ fn prompt_view<'a>(
         }
     };
     Some(PromptPage {
-        account: Some(&viewer.email),
+        account: Some(viewer.account()),
         notice: None,
         error: None,
         market: definition.market,
@@ -425,7 +425,7 @@ fn prompt_view<'a>(
 /// told of experience (DXP-007, TXP-005), which `told` holds.
 fn agent_view<'a>(
     risk: &RiskSettings,
-    account: &'a str,
+    account: Account<'a>,
     agent: &'a agent::Model,
     in_force: &[prompt_version::Model],
     told: &HashMap<Role, experience::Told>,
@@ -466,7 +466,7 @@ async fn prompts_page(State(state): State<AppState>, current: CurrentUser) -> Re
         }
     };
     let view = PromptsPage {
-        account: Some(&current.user.email),
+        account: Some(current.account()),
         administrator: current.user.role == user::Role::Administrator,
         roles: Role::ALL,
         rows: rows(&numbers),
@@ -491,7 +491,7 @@ async fn prompt(
         }
     };
     let risk = &state.settings.risk;
-    let view = prompt_view(risk, &current.user, definition, &versions, shown, start);
+    let view = prompt_view(risk, current, definition, &versions, shown, start);
     let Some(view) = view else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -589,7 +589,7 @@ async fn agent_prompts_page(
     match read.await {
         Ok(Some((agent, in_force, told))) => {
             let risk = &state.settings.risk;
-            let view = agent_view(risk, &current.user.email, &agent, &in_force, &told);
+            let view = agent_view(risk, current.account(), &agent, &in_force, &told);
             page(StatusCode::OK, &view)
         }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
@@ -615,6 +615,12 @@ mod tests {
     };
 
     const PASSWORD: &str = "correct horse battery";
+
+    /// The user whose pages are rendered, as their header shows them.
+    const ADA: Account<'static> = Account {
+        email: "ada@example.com",
+        unread: 0,
+    };
 
     const STRATEGIST: Definition = Definition {
         market: MarketType::Futures,
@@ -682,12 +688,12 @@ mod tests {
         }
     }
 
-    fn administrator() -> user::Model {
-        user::Model {
+    fn administrator() -> CurrentUser {
+        CurrentUser::of(user::Model {
             email: "admin@example.com".to_owned(),
             role: user::Role::Administrator,
             ..testutil::user(7)
-        }
+        })
     }
 
     /// The versions of the Strategist's prompt for Futures 15m, the latest
@@ -704,7 +710,7 @@ mod tests {
         vec![
             (
                 version(30, STRATEGIST, 3, third, Some(7), 22),
-                Some(administrator()),
+                Some(administrator().user),
             ),
             (
                 version(20, STRATEGIST, 2, "Hold, always.", Some(8), 10),
@@ -715,7 +721,7 @@ mod tests {
     }
 
     /// The page of the Strategist's prompt, as `viewer` reads it.
-    fn rendered(viewer: &user::Model, shown: Option<i32>, start: Start) -> String {
+    fn rendered(viewer: &CurrentUser, shown: Option<i32>, start: Start) -> String {
         let risk = testutil::settings().risk;
         let view = prompt_view(&risk, viewer, STRATEGIST, &history(), shown, start);
         view.expect("the version exists").render().unwrap()
@@ -821,7 +827,7 @@ mod tests {
         numbers.remove(&missing);
         let rendered = |administrator| {
             let view = PromptsPage {
-                account: Some("ada@example.com"),
+                account: Some(ADA),
                 administrator,
                 roles: Role::ALL,
                 rows: rows(&numbers),
@@ -894,7 +900,7 @@ mod tests {
     /// versions. A User is shown nothing of its administration.
     #[test]
     fn a_user_reads_a_prompt_and_is_shown_no_form() {
-        let viewer = testutil::user(1);
+        let viewer = CurrentUser::of(testutil::user(1));
         let page = rendered(&viewer, None, Start::InForce);
         assert!(page.contains("<h1>Strategist, Futures 15m</h1>"), "{page}");
         assert!(page.contains(r#"<p class="back"><a href="/prompts">Prompts</a></p>"#));
@@ -1001,7 +1007,7 @@ mod tests {
     /// in force. A version that does not exist has no page.
     #[test]
     fn an_earlier_version_is_shown_as_replaced() {
-        let viewer = testutil::user(1);
+        let viewer = CurrentUser::of(testutil::user(1));
         let page = rendered(&viewer, Some(2), Start::InForce);
         let shown = section(&page, "prompt");
         assert!(
@@ -1220,7 +1226,7 @@ mod tests {
                 }
             })
             .collect();
-        let view = agent_view(&risk, "ada@example.com", &agent, &in_force, &HashMap::new());
+        let view = agent_view(&risk, ADA, &agent, &in_force, &HashMap::new());
         let page = view.render().unwrap();
 
         assert!(
@@ -1300,7 +1306,7 @@ mod tests {
                 trades: None,
             },
         )]);
-        let view = agent_view(&risk, "ada@example.com", &agent, &in_force, &records);
+        let view = agent_view(&risk, ADA, &agent, &in_force, &records);
         let page = view.render().unwrap();
         assert_eq!(count(&page, "## Your record"), 1, "{page}");
         let reviewer = section(&page, "risk_reviewer");
@@ -1335,7 +1341,7 @@ mod tests {
                 )
             })
             .collect();
-        let view = agent_view(&risk, "ada@example.com", &agent, &in_force, &told);
+        let view = agent_view(&risk, ADA, &agent, &in_force, &told);
         let page = view.render().unwrap();
         assert_eq!(count(&page, "## Trades and lessons"), 2, "{page}");
         for role in ["strategist", "risk_reviewer"] {
@@ -1355,7 +1361,7 @@ mod tests {
             ..agent.clone()
         };
         let none = HashMap::new();
-        let view = agent_view(&risk, "ada@example.com", &unlearned, &in_force, &none);
+        let view = agent_view(&risk, ADA, &unlearned, &in_force, &none);
         let page = view.render().unwrap();
         assert!(
             page.contains("are not told the trades of this agent or their lessons"),
@@ -1367,13 +1373,7 @@ mod tests {
             experience_in_prompts: false,
             ..agent.clone()
         };
-        let view = agent_view(
-            &risk,
-            "ada@example.com",
-            &untold,
-            &in_force,
-            &HashMap::new(),
-        );
+        let view = agent_view(&risk, ADA, &untold, &in_force, &HashMap::new());
         let page = view.render().unwrap();
         assert!(
             page.contains("The roles of this agent are not told how the stances of their models"),
@@ -1382,7 +1382,7 @@ mod tests {
         assert!(!page.contains("## Your record"), "{page}");
 
         // A prompt that is missing is told, and no service has one.
-        let view = agent_view(&risk, "ada@example.com", &agent, &[], &HashMap::new());
+        let view = agent_view(&risk, ADA, &agent, &[], &HashMap::new());
         let page = view.render().unwrap();
         assert!(
             page.contains("No prompt is stored for Futures 15m."),

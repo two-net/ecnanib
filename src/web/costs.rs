@@ -27,7 +27,7 @@ use super::{
     agents::{Named, owned},
     experience::{amount, counted, dollars_in_words},
     page,
-    session::CurrentUser,
+    session::{Account, CurrentUser},
 };
 use crate::{
     AppState, agents,
@@ -50,7 +50,7 @@ pub fn routes() -> Router<AppState> {
 #[derive(Template)]
 #[template(path = "agent_cost.html")]
 struct CostPage<'a> {
-    account: Option<&'a str>,
+    account: Option<Account<'a>>,
     id: i64,
     name: &'a str,
     /// The periods, as the columns name them.
@@ -326,7 +326,7 @@ async fn cost_page(
         let unnamed = || "A model that is no longer listed".to_owned();
         let without_mode = &report.without_mode;
         let view = CostPage {
-            account: Some(&current.user.email),
+            account: Some(current.account()),
             id: agent.id,
             name: &agent.name,
             periods: Period::ALL.map(Period::label),
