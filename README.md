@@ -51,6 +51,10 @@ leaves blank:
 Only one instance runs against a database at a time. A second instance exits
 at start-up.
 
+Stop the service with SIGINT or SIGTERM, and give it the time to stop. In
+production run it under a supervisor that starts it again when it exits: see
+[Reliability](#reliability).
+
 The service speaks plain HTTP, and only on its own host: `server.listen` is a
 loopback address, and the service does not start on another. Browsers reach it
 through [a proxy on the same host](#the-proxy) that terminates TLS.
@@ -898,8 +902,10 @@ the agent's owner, and with no other.
   entry has filled anything, the position gets its stop-loss and its
   take-profit, resting at Binance. On Spot the two are one list, of which one
   cancels the other. On Futures they are two orders that can only reduce the
-  position. A limit entry that is filled in part is cancelled for the rest,
-  and one that still rests at the next candle close is cancelled.
+  position. A limit entry that is filled in part is cancelled for the rest.
+  One that still rests when its candle closes is cancelled, whether or not a
+  cycle of the agent comes then, and so is one that rests when the service
+  stops: see [Reliability](#reliability).
 - **Futures.** Before an entry the service sets isolated margin and the
   agent's leverage for the pair. It needs the account in one-way mode, reads
   the mode, and never changes it.
@@ -916,7 +922,9 @@ the agent's owner, and with no other.
   margin and its liquidation price are read from Binance.
 - **Reconciled.** At every start, before any new order of an agent, and every
   `exchange.binance.reconcile_interval_seconds`, the records of each Live
-  agent are compared with its orders and with what the account holds. What
+  agent are compared with its orders and with what the account holds. After a
+  start nothing is sent for an agent before that, whatever comes first: a
+  pass of order following, its cycle, or its user who closes the position. What
   the agent's own orders do not explain was done outside the service: an
   order cancelled at Binance, a position reduced or closed there. It is
   recorded as external, the records are brought in line, a missing stop-loss
@@ -1062,7 +1070,7 @@ and leads to where it is done:
   `new_positions_resumed`. An event holds identifiers and counts, never an
   address, a reason or a secret. Reading a page is no action.
 
-**Service health** is on the same page, in five parts. The SRS names it
+**Service health** is on the same page, in six parts. The SRS names it
 without saying what it shows:
 
 - **External systems.** How long the database took to answer. For Binance
@@ -1089,13 +1097,20 @@ without saying what it shows:
   as hold because the deadline passed, and the time within which 95 in 100
   of the last 1,000 pages were answered. See [Performance](#performance).
   This is kept in memory, and starts anew with the service.
+- **Availability.** How much of this month and of the month before the
+  service was up, beside the 99.5% that are wanted of it, with the time it
+  was down and how much of that was announced maintenance. See
+  [Reliability](#reliability). This is read from the runs that the service
+  records in its database, so it is known across restarts.
 - **Activity.** Counts over every user: accounts and suspended ones, running
   agents, of how many the service carries, and those in Live mode, agents in
   Error, open positions and those in Live mode, and the decision cycles and
   AI calls of the last 24 hours by how they ended. The AI calls are those
   for decisions and post-trade reviews. No user and no agent is named.
-- **The service itself.** Its version, since when it runs, the migration
-  that its database schema is at, and whether new positions are halted.
+- **The service itself.** Its version, since when it runs, whether the run
+  before stopped or broke off and how long the service was down after it,
+  the migration that its database schema is at, and whether new positions
+  are halted.
 
 Health is read from the database and from what the service's own loops have
 recorded. Opening the page sends nothing to Binance or to a provider. The
@@ -1107,8 +1122,8 @@ the database answers.
 In code, `accounts::suspension` suspends, reactivates and lists,
 `agents::pause_for_suspension` pauses the agents of a suspended account,
 `health::Work` is where each job tells of a pass, `health::Performance` is
-where a cycle and a page tell how long they took, and `health::report` reads
-what the page shows.
+where a cycle and a page tell how long they took, `health::availability`
+measures the months, and `health::report` reads what the page shows.
 
 ## Interface
 
@@ -1462,6 +1477,247 @@ In code, `agents::on_candle_close` is what a candle close does,
 `exchange::binance::limits` is the gate, `health::Performance` counts, and
 `agents::Blocker::ServiceFull` refuses the agent too many.
 
+## Reliability
+
+What the SRS asks of the service when it stops, starts, breaks off or is
+down, and how the service keeps to it:
+
+| Wanted | How the service keeps to it |
+|---|---|
+| After a restart, running agents resume, missed cycles are not replayed, and positions are reconciled before any new order (REL-001) | The state of an agent is in the database, so an agent that ran runs again, from the next candle close. A close that passed while the service was down is skipped. Nothing is sent for a Live agent before its account was read |
+| The safety of an open position does not depend on the service (REL-002) | Every position has its stop-loss and its take-profit resting at Binance. A stop of the service cancels the limit entries that still rest, so that nothing else is left there |
+| A shutdown finishes or safely abandons the cycles in progress, and leaves no order unrecorded (REL-003) | A stop waits `server.shutdown_grace_seconds` for the work under way. A cycle ends as hold, unless its order was on its way: that order arrives, and is recorded. Every order is recorded before it is sent |
+| The service is available 99.5% of each month, announced maintenance aside (REL-004) | The service records its runs, and service health shows how much of this month and of the month before it was up. A background job that breaks off is started again. The SRS has not confirmed the target |
+| The database is backed up, and restore is tested (REL-005) | A procedure of whoever operates the service: [Backup and restore](#backup-and-restore) |
+
+**A start.** Before anything is served, in this order:
+
+1. The service takes the instance lock of the database. A second instance
+   exits here.
+2. It brings the schema up to date.
+3. It ends every decision cycle that the run before left running: as hold,
+   with the reason `restart`. No cycle is run again.
+4. It resumes the agents that their daily loss limit had paused, if their
+   day passed meanwhile.
+5. It records its run, and logs how long the service was down and whether
+   the run before stopped or broke off.
+
+Then its loops start. Order following makes its first pass at once, for
+every Live agent that runs, is paused or is in Error, and for every agent
+with a position or an open order. For each it asks Binance for the orders
+that were open or on their way, gives what an entry filled meanwhile its
+protective orders, cancels a limit entry whose candle has closed, and
+compares what the account holds with the records: see
+[Exchange](#exchange). The candle clock starts cycles at the next candle
+close. A close that it notices more than a minute late is skipped.
+
+Until the account of a Live agent was read, nothing is sent for it. While
+Binance cannot be asked, a pass places no stop-loss for it, its cycle opens
+nothing, and a close that its user asks for is answered with "not closed
+now".
+
+**A stop.** On SIGINT or SIGTERM:
+
+1. The web server takes no new request and answers those it has. Each loop
+   ends the pass that it is making.
+2. A decision cycle that waits for a provider ends as hold, with the reason
+   `shutdown`. One whose order is on its way to Binance waits for the
+   answer and records it. A candle close during the stop is recorded, and
+   nobody is asked.
+3. When all of that has ended, the service cancels every limit entry that
+   still rests, in Paper and in Live mode. What an entry had filled stays,
+   as a position under its protective orders.
+4. It records the end of its run, releases the instance lock and exits.
+
+Steps 1 to 3 have `server.shutdown_grace_seconds` together. Work that still
+runs then is abandoned, and step 3 is not done: the next start does it.
+Nothing is unrecorded even then. Give the supervisor 15 seconds more than
+the grace period before it kills the service. A service that is killed
+during its stop has broken off.
+
+**What a break-off leaves.** When the service is killed or its host goes
+down, nothing of a stop is done. A position is safe all the same: its
+protective orders rest at Binance and trigger there. What is left open is
+this, until the service is back:
+
+- A Live limit entry rests on at Binance. If the price reaches it meanwhile,
+  its position has no stop-loss. The first pass after the start places one,
+  and cancels the entry if its candle has closed.
+- A market entry that was filled a moment before the break-off, and whose
+  protective orders were not placed yet, is protected by the same pass.
+- An order that was on its way is recorded as pending, and Binance is asked
+  for it by its identifier.
+
+So stop the service with a signal, never with a kill, and run it under a
+supervisor that starts it again within seconds.
+
+**Background jobs.** The candle clock, order following, retention,
+experience scoring, post-trade reviews, catalog synchronization and the
+mark of the run are loops of the one process. A loop that breaks off is
+started again after 5 seconds, as it starts with the service: the log holds
+an error, and service health shows the pass as failed. One that breaks off
+again at once is left alone twice as long each time, a minute at most. When
+the web server fails or the instance lock is lost, the service stops with a
+failure, for the supervisor to start it again.
+
+**Availability.** The service measures its own:
+
+- **Runs.** Every start adds a row to `service_runs`. While the service
+  runs, it writes there every 30 seconds that it does, and a stop writes
+  its time. The service was down in the time that no run covers. A run that
+  broke off ends at its last mark, so the time down after it is counted up
+  to 30 seconds too long, never too short.
+- **A month** is a calendar month in UTC, counted from the first run of the
+  service. Service health shows the month so far and the month before.
+- **Announced maintenance** is the time down while new positions were
+  halted. That time is no part of the month that is measured.
+- **The target.** 99.5% of a month of 30 days leaves 3 hours 36 minutes.
+
+For a maintenance:
+
+1. On the Risk page, halt new positions, and say in the reason what is done
+   and until when. Every user sees the halt on the pages of their agents,
+   and reads the reason on the Risk page.
+2. Stop the service, and wait for `stopped` in its log.
+3. Do the work.
+4. Start the service, and read the log of its start and service health.
+5. Resume new positions.
+
+A stop without a halt counts as time down.
+
+The measure is taken from inside: what a proxy, a certificate or the
+network keeps from a browser is not in it. For that, ask `GET /health`
+from another host every minute. It answers 200 when the service runs and
+its database answers.
+
+A unit for systemd, as an example of a supervisor:
+
+```ini
+[Unit]
+Description=Ecnanib
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+User=ecnanib
+WorkingDirectory=/var/lib/ecnanib
+ExecStart=/usr/local/bin/ecnanib /etc/ecnanib/config.toml
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+# 15 seconds more than server.shutdown_grace_seconds.
+TimeoutStopSec=45
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The log holds what the service did about its own running:
+
+| Level | Message | When |
+|---|---|---|
+| `info` | `the service was down after a stop` | At a start, with when the run before ended and for how many seconds the service was down |
+| `warn` | `the service was down after its run before broke off` | At a start after the service was killed or its host went down |
+| `info` | `entries cancelled at the stop of the service` | At a stop that found limit entries resting, with how many, and how many are left |
+| `warn` | `an entry still rests at the stop of the service` | Binance could not be asked to cancel an entry. If it fills, its position has no stop-loss until the service is back, which then cancels the entry |
+| `warn` | `work still running after the grace period; abandoning it` | The grace period passed before the work under way had ended. The entries that rest are cancelled by the next start |
+| `error` | `a background job broke off; starting it again` | A loop panicked. One that returned logs `a background job ended by itself; starting it again` |
+| `warn` | `the service could not write that it runs` | The mark of the run could not be written to the database |
+| `info` | `stopped` | The last entry of a stop |
+
+### Backup and restore
+
+The database holds everything that the service keeps: see
+[Database](#database). Two things are backed up.
+
+- **The database.** With `pg_dump`, while the service runs: a dump is the
+  database as it was at one moment.
+- **`config.toml`.** It holds `security.master_key`. A restored database
+  is of no use without that key: the stored credentials do not open with
+  another, and the service does not start. Keep the file apart from the
+  dumps, because the two together are every user's keys.
+
+A dump holds the users' credentials in encrypted form, the hashes of their
+passwords and what they traded. Protect it like the database.
+
+```sh
+pg_dump --host=localhost --port=5432 --username=ecnanib --format=custom \
+  --file="ecnanib-$(date -u +%Y%m%dT%H%M%SZ).dump" ecnanib
+```
+
+The host, the port, the user and the database are those of `[database]`.
+The tools read the password from `~/.pgpass`, so that it is in no command.
+Take a dump every day at least, and keep the dumps on another host: what
+the service recorded after the last dump is lost with the database.
+
+**The restore test.** A backup that was never restored is not known to
+work. After every change of the schema or of the backup job, and every
+month, restore the newest dump into a scratch database, look at it, and
+drop it:
+
+```sh
+createdb --host=localhost --port=5432 --username=ecnanib ecnanib_restore_test
+pg_restore --host=localhost --port=5432 --username=ecnanib \
+  --dbname=ecnanib_restore_test --exit-on-error --single-transaction --no-owner \
+  ecnanib-20261224T060000Z.dump
+psql --host=localhost --port=5432 --username=ecnanib --dbname=ecnanib_restore_test \
+  --command="SELECT (SELECT version FROM seaql_migrations ORDER BY version DESC LIMIT 1) AS schema,
+                    (SELECT count(*) FROM users) AS users,
+                    (SELECT count(*) FROM agents) AS agents,
+                    (SELECT count(*) FROM orders) AS orders,
+                    (SELECT count(*) FROM trades) AS trades,
+                    (SELECT max(seen_at) FROM service_runs) AS last_seen"
+dropdb --host=localhost --port=5432 --username=ecnanib ecnanib_restore_test
+```
+
+The role needs the right to create a database for this. The test has
+passed when `pg_restore` ends without an error and the line that `psql`
+prints is the one of the service's own database at the time of the dump:
+`schema` is the migration that service health shows, the counts are what
+the same query counts there, and `last_seen` is within a minute before the
+dump if the service ran then. Write down when the test was made and how
+long the restore took: that is the least time a real one takes.
+
+Never start a service on the copy. It would open the users' keys and act
+on their accounts at Binance beside the real one: the instance lock holds
+for one database, not for two.
+
+**A real restore.** With the service stopped:
+
+1. Create an empty database of the name in `[database]`, and restore the
+   newest dump into it with the `pg_restore` command of the test.
+2. Put `config.toml` back, with the `security.master_key` that the dump was
+   made under.
+3. Start the service, and read the log of its start.
+
+The service then is where it was at the dump, and Binance is where it is
+now. The first pass of order following brings the two together for every
+Live agent, as after any start:
+
+- An order that the dump holds as open is asked for at Binance, and its
+  fills are recorded.
+- A position that was closed at Binance since the dump is recorded as
+  closed outside the service. Its user is told, and the agent is paused.
+- A position that was opened since the dump is one that the records do not
+  explain. On Futures its user is told, the agent is paused, and it opens
+  nothing while the position stands. On Spot the service takes it for its
+  owner's own holding. Either way its protective orders rest at Binance,
+  and its user closes it there.
+- A Paper order that rests is checked against the candles since the dump.
+
+What else was recorded after the dump is gone: decisions, costs,
+notifications, and changes to accounts, keys and settings. A user who
+changed a password since signs in with the one before. The time between
+the dump's last mark and the restore counts as time down.
+
+In code, `main::stop` is the stop and `main::kept_running` keeps a job
+running, `orders::at_stop` cancels the entries, `orders::in_line` reads the
+account first and `Desk::expire_entries` ends an entry with its candle,
+`decisions::abandon_running` ends the cycles of the run before,
+`scheduler` skips a close that is late, and `health::availability` records
+the runs and measures the months.
+
 ## Logging
 
 The service logs with `tracing`. `[logging]` in the configuration file sets
@@ -1525,6 +1781,9 @@ PostgreSQL is the only place the service keeps data.
   mode of their cycles, so that lifetime cost stays complete. The same job
   removes sessions that have expired and accounts that were deleted.
 
+Back the database up, and test that the backup restores: see
+[Backup and restore](#backup-and-restore).
+
 To change the schema, change the entity, add a migration that makes the same
 change, and list it in `src/db/migration.rs`. A migration that has been
 released is never edited. A test compares what the migrations create with
@@ -1549,7 +1808,7 @@ takes a few seconds.
 
 | Path | Holds |
 |---|---|
-| `src/main.rs` | Start-up, shutdown, the shared `AppState`, and the one HTTP client of every outbound request |
+| `src/main.rs` | Start-up, the background jobs and what keeps them running, shutdown, the shared `AppState`, and the one HTTP client of every outbound request |
 | `src/config.rs` | Settings from the configuration file |
 | `src/logging.rs` | Log entries, their outputs and the masking of secrets |
 | `src/db.rs` | Database connections and how many, the single-instance lock and start-up migration |
@@ -1575,7 +1834,7 @@ takes a few seconds.
 | `src/catalog.rs` | Catalog rules: synchronization with the providers, prices, and the agents that use a model that goes |
 | `src/audit.rs` | The audit trail: who did what, and when |
 | `src/notifications.rs` | What the service tells a user in the interface, and whether the user has read it |
-| `src/health.rs` | Service health: what each background job last did, what the service measured of its own pace, and the report that an Administrator reads |
+| `src/health.rs`, `src/health/` | Service health: what each background job last did, what the service measured of its own pace, the runs of the service and how available it was in a month, and the report that an Administrator reads |
 | `src/scheduler.rs` | The candle clock that starts decision cycles |
 | `src/agents.rs`, `src/agents/` | Agent rules: settings and their limits, the five states and what changes them, what an agent needs to run, Live activation, the pause by an AI budget, how many agents the service carries, and what a candle close does for every agent |
 | `src/agents/team.rs` | Team rules: the strength of a model in a role, the recommended team, and the team that a new agent is proposed |
@@ -1583,7 +1842,7 @@ takes a few seconds.
 | `src/decisions.rs`, `src/decisions/` | Decision cycles: the snapshot and its indicators, the order of the four roles, position sizing, the three gates before an order, and the decision record |
 | `src/experience.rs`, `src/experience/` | Provider experience. Decisions: the scoring rule, the job that scores stances after their horizon, the report, and the record that a prompt tells its model. Trading: the report of closed trades, the job that asks for post-trade reviews, and the trades and lessons that a prompt tells |
 | `src/costs.rs`, `src/costs/` | AI cost: what the calls for an agent cost in each period, for each cycle and each trade, how an AI budget is measured, and the CSV export |
-| `src/orders.rs`, `src/orders/` | Orders: carrying out a plan in Paper and Live mode, protective orders, fills and trades, the loop that follows and reconciles them, and outages |
+| `src/orders.rs`, `src/orders/` | Orders: carrying out a plan in Paper and Live mode, protective orders, fills and trades, the loop that follows and reconciles them, what a stop of the service cancels, and outages |
 | `src/risk.rs`, `src/risk/` | The Aggressive profile's safeguards: the Risk Guard, which checks a plan before an order, the two loss limits, the halt of new positions, and the rules for where an order is sent |
 | `src/exchange.rs`, `src/exchange/` | Exchange contract and the Binance adapter: market data, trading rules, orders, and Binance's request limits |
 | `src/provider.rs`, `src/provider/` | AI provider contract, the Claude, Gemini, GPT and Grok adapters, and the turns of the calls with one key |

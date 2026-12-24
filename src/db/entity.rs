@@ -37,6 +37,7 @@ pub mod prompt_version;
 pub mod provider_model;
 pub mod provider_output;
 pub mod role_assignment;
+pub mod service_run;
 pub mod session;
 pub mod snapshot;
 pub mod trade;
@@ -136,7 +137,8 @@ mod tests {
             notification,
             audit_event,
             catalog_sync,
-            halt
+            halt,
+            service_run
         )
     }
 
@@ -177,7 +179,7 @@ mod tests {
     #[test]
     fn no_table_relates_one_user_to_another() {
         let tables = defined_tables();
-        assert_eq!(tables.len(), 23);
+        assert_eq!(tables.len(), 24);
         for table in &tables {
             let users = references(table).iter().filter(|to| *to == "users").count();
             assert!(users <= 1, "{} refers to {users} users", name_of(table));
@@ -320,6 +322,7 @@ mod tests {
             .register(audit_event::Entity)
             .register(catalog_sync::Entity)
             .register(halt::Entity)
+            .register(service_run::Entity)
             .apply(&defined)
             .await
             .unwrap();
@@ -383,7 +386,8 @@ mod tests {
             notification,
             audit_event,
             catalog_sync,
-            halt
+            halt,
+            service_run
         );
 
         // Twenty significant digits survive, and the database calculates
@@ -482,6 +486,7 @@ mod tests {
                 "prompt_versions",
                 "provider_models",
                 "seaql_migrations",
+                "service_runs",
                 "users",
             ]
         );

@@ -3800,6 +3800,87 @@ pub mod tests {
         assert_eq!(desk.asked(), before);
     }
 
+    /// REL-003: a stop of the service does not break off an order that is
+    /// on its way to the exchange. Its cycle waits for the answer, records
+    /// it, and ends as it decided: no order is left in a state that the
+    /// records do not tell.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_stop_of_the_service_lets_an_order_on_its_way_arrive() {
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        let db = &desk.state.db;
+        desk.agree();
+        // The agent trades with real funds: its orders go to the exchange.
+        keys(&desk.state, &desk.ready.user, &[Service::Binance]).await;
+        let mut live: agent::ActiveModel = desk.ready.agent.clone().into();
+        live.mode = Set(agent::Mode::Live);
+        let agent = live.update(db).await.unwrap();
+        let exchange = &desk.fakes.exchange;
+        exchange.delay("place", Duration::from_millis(500));
+        let orders = async || {
+            let orders = order::Entity::find()
+                .filter(order::Column::AgentId.eq(agent.id))
+                .order_by_asc(order::Column::Id)
+                .all(db)
+                .await;
+            let orders = orders.unwrap().into_iter();
+            orders
+                .map(|order| (order.kind, order.state))
+                .collect::<Vec<_>>()
+        };
+
+        // The service is stopped while the exchange has the entry, and has
+        // not answered yet.
+        let shutdown = CancellationToken::new();
+        let stop = async {
+            let on_its_way = || {
+                let calls = exchange.calls();
+                calls.iter().any(|call| call.starts_with("place"))
+            };
+            while !on_its_way() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // It was recorded before it was sent.
+            let recorded = orders().await;
+            shutdown.cancel();
+            recorded
+        };
+        let cycles = run_due(
+            &desk.state,
+            Timeframe::H1,
+            close(),
+            close() + seconds(1),
+            &shutdown,
+        );
+        let ((), recorded) = tokio::join!(cycles, stop);
+        assert_eq!(recorded, [(order::Kind::Market, order::State::Pending)]);
+
+        // The cycle ended as it decided, and not as one that the stop
+        // interrupted.
+        let decision = desk.decision().await;
+        assert_eq!(
+            ended(&decision),
+            (Status::Completed, Some(Action::OpenLong), "approved")
+        );
+        // The answer of the exchange is recorded, and the position that the
+        // order opened is protected there (REL-002).
+        assert_eq!(
+            orders().await,
+            [
+                (order::Kind::Market, order::State::Filled),
+                (order::Kind::StopLoss, order::State::New),
+                (order::Kind::TakeProfit, order::State::New),
+            ]
+        );
+        assert!(orders::position(db, agent.id).await.unwrap().is_some());
+        let resting = exchange.resting().into_iter();
+        let resting: Vec<order::Kind> = resting.map(|held| held.kind).collect();
+        assert_eq!(resting, [order::Kind::StopLoss, order::Kind::TakeProfit]);
+        // Nothing is left for the next start to end.
+        assert_eq!(abandon_running(db, close() + hours(1)).await.unwrap(), 0);
+    }
+
     /// A decision of the agent that is recorded as running, for the candle
     /// that closed at `close`.
     pub async fn running(desk: &Desk, close: DateTime<Utc>) -> decision::Model {

@@ -955,9 +955,46 @@ impl Desk<'_> {
     /// belongs to the candle that it was decided at. What it has filled
     /// stays, as a position.
     pub async fn cancel_entries(&self, now: DateTime<Utc>) -> Result<(), Error> {
+        self.cancel_entries_that(|_| true, now).await
+    }
+
+    /// Cancels the limit entries of the agent, as the service stops
+    /// (REL-002): what rests is not left to fill with nobody there to
+    /// protect it. What an entry has filled stays, as a position.
+    ///
+    /// A market entry does not rest. One whose answer was lost is left as
+    /// it is recorded, on its way: the next start asks after it (EXC-005).
+    pub async fn cancel_resting_entries(&self, now: DateTime<Utc>) -> Result<(), Error> {
+        let rests = |order: &order::Model| order.kind == Kind::Limit;
+        self.cancel_entries_that(rests, now).await
+    }
+
+    /// Cancels the entries of the agent whose candle has closed by `now`.
+    ///
+    /// The cycle of the next candle cancels an entry
+    /// ([`Desk::cancel_entries`]). This cancels it where no such cycle
+    /// came: the agent was paused, its cycle was skipped, or the service
+    /// was down at the close, and a missed cycle is not replayed (REL-001).
+    /// What it has filled stays, as a position.
+    pub async fn expire_entries(&self, now: DateTime<Utc>) -> Result<(), Error> {
+        let timeframe = self.agent.timeframe;
+        // An entry is sent within the deadline of its cycle, which is
+        // shorter than the candle: the next close after it is the close of
+        // the candle that it was decided at.
+        let closed = |order: &order::Model| timeframe.next_close(order.created_at) <= now;
+        self.cancel_entries_that(closed, now).await
+    }
+
+    /// Cancels the entries of the agent that rest or are on their way and
+    /// that `due` says yes to, and acts on what they had filled.
+    async fn cancel_entries_that(
+        &self,
+        due: impl Fn(&order::Model) -> bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), Error> {
         let mut cancelled = false;
         for order in ledger::open_orders(self.db(), self.agent.id).await? {
-            if order.trade_id.is_none() && !order.kind.protects() {
+            if order.trade_id.is_none() && !order.kind.protects() && due(&order) {
                 self.cancel(&order, now).await?;
                 cancelled = true;
             }

@@ -6,8 +6,8 @@
 //!   the accounts here, the prompt versions on Prompts, the catalog and its
 //!   prices on Models, and the halt of new positions on Risk. Below them it
 //!   shows service health, with what the service has measured of its own
-//!   pace (PRF-001, PRF-002, PRF-004) and how many agents run of those it
-//!   carries (PRF-005).
+//!   pace (PRF-001, PRF-002, PRF-004), how much of a month it was available
+//!   (REL-004) and how many agents run of those it carries (PRF-005).
 //! - **Accounts** (`/administration/accounts`) lists the accounts, a page
 //!   at a time: all of them, the suspended ones, or those of an address. An
 //!   Administrator suspends an account there and reactivates it.
@@ -49,7 +49,10 @@ use crate::{
     catalog,
     db::entity::{catalog_sync, credential::Service, prompt_version, provider_model, user},
     decisions,
-    health::{self, Standing},
+    health::{
+        self, Standing,
+        availability::{self, Before, Month},
+    },
     notifications::PAGE,
     orders::outage::Down,
     web,
@@ -130,6 +133,9 @@ struct HealthView {
     /// What the service has measured of its own pace since it started
     /// (PRF-001, PRF-002, PRF-004).
     performance: Vec<PaceView>,
+    /// How available the service was in this month and in the month before
+    /// (REL-004).
+    availability: Vec<PaceView>,
     /// The counts over all users: what is counted, how many, and what of
     /// them is worth a note.
     activity: Vec<(&'static str, String, Option<String>)>,
@@ -291,6 +297,80 @@ fn performance(measured: &health::Measured) -> Vec<PaceView> {
     vec![started, ended, answered]
 }
 
+/// A share in hundredths of a percent, as a percentage with no more digits
+/// than it needs: "100%", "99.5%", "99.93%".
+fn percent(share: u32) -> String {
+    match (share / 100, share % 100) {
+        (whole, 0) => format!("{whole}%"),
+        (whole, part) if part % 10 == 0 => format!("{whole}.{}%", part / 10),
+        (whole, part) => format!("{whole}.{part:02}%"),
+    }
+}
+
+/// How available the service was in this month so far and in the month
+/// before, as the page shows it, beside what is wanted of it (REL-004).
+fn availability(months: &[Option<Month>; 2]) -> Vec<PaceView> {
+    let nothing = || told("waiting", "Nothing yet");
+    let view = |(name, month): (&'static str, &Option<Month>)| {
+        let wanted = format!(
+            "Available {} of the time, announced maintenance aside.",
+            percent(availability::WANTED)
+        );
+        let Some(month) = month else {
+            return PaceView {
+                name,
+                wanted,
+                state: nothing(),
+                measured: "Nothing was measured: the service had not run yet.".to_owned(),
+            };
+        };
+        let (from, until) = (minute(month.from), minute(month.until));
+        let mut measured = match month.share() {
+            Some(share) => format!("{} available from {from} to {until}.", percent(share)),
+            None => format!("From {from} to {until} all was announced maintenance."),
+        };
+        if month.down <= TimeDelta::zero() {
+            measured.push_str(" Never down.");
+        } else if month.announced <= TimeDelta::zero() {
+            measured.push_str(&format!(" Down for {}.", span(month.down)));
+        } else {
+            measured.push_str(&format!(
+                " Down for {}, of which {} while new positions were halted.",
+                span(month.down),
+                span(month.announced)
+            ));
+        }
+        PaceView {
+            name,
+            wanted,
+            state: match month.kept() {
+                None => nothing(),
+                Some(true) => told("ok", "Kept"),
+                Some(false) => told("late", "Below"),
+            },
+            measured,
+        }
+    };
+    let names = ["This month", "The month before"];
+    names.into_iter().zip(months).map(view).collect()
+}
+
+/// How the run before this one ended, in a line (REL-004).
+fn run_before(before: Option<&Before>) -> String {
+    let Some(before) = before else {
+        return "None: this is the first run that the service recorded.".to_owned();
+    };
+    let (ended, down) = (minute(before.ended_at), span(before.down));
+    if before.stopped {
+        format!("Stopped at {ended}. The service was down for {down}.")
+    } else {
+        format!(
+            "Broke off at about {ended}: the service was killed, or its host went down. The \
+             service was down for {down}."
+        )
+    }
+}
+
 impl HealthView {
     fn of(report: &health::Report) -> Self {
         let now = report.at;
@@ -434,10 +514,12 @@ impl HealthView {
             providers: report.providers.iter().map(provider).collect(),
             jobs: report.background.iter().map(job).collect(),
             performance: performance(&report.performance),
+            availability: availability(&report.availability),
             activity: counts,
             itself: vec![
                 ("Version", itself.version.to_owned()),
                 ("Running since", when(itself.started_at, now)),
+                ("The run before", run_before(itself.before.as_ref())),
                 (
                     "Database schema",
                     schema.unwrap_or_else(|| "None".to_owned()),
@@ -1466,6 +1548,7 @@ mod tests {
             },
             standing,
         };
+        let december = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
         health::Report {
             at: now(),
             database: Duration::from_millis(3),
@@ -1507,6 +1590,23 @@ mod tests {
                     slowest: Some(Duration::from_millis(1_450)),
                 },
             },
+            // December so far: down for 2 h 5 min, 1 h 30 min of it while
+            // new positions were halted. November from the first run on:
+            // down for 73 minutes of ten days, none of it announced.
+            availability: [
+                Some(Month {
+                    from: december,
+                    until: now(),
+                    down: TimeDelta::minutes(125),
+                    announced: TimeDelta::minutes(90),
+                }),
+                Some(Month {
+                    from: december - TimeDelta::days(10),
+                    until: december,
+                    down: TimeDelta::minutes(73),
+                    announced: TimeDelta::zero(),
+                }),
+            ],
             activity: Activity {
                 accounts: Counts {
                     accounts: 12,
@@ -1534,6 +1634,11 @@ mod tests {
             itself: Itself {
                 version: "0.1.0",
                 started_at: ago(90_000),
+                before: Some(Before {
+                    ended_at: ago(92_700),
+                    stopped: false,
+                    down: TimeDelta::minutes(45),
+                }),
                 migration: Some("m20261223_000013_administration".to_owned()),
                 halt: Some(halt::Model {
                     id: 1,
@@ -1661,6 +1766,111 @@ mod tests {
         }
     }
 
+    /// REL-004: service health shows how much of this month and of the month
+    /// before the service was available, beside what is wanted of it.
+    #[test]
+    fn the_page_shows_how_available_the_service_was() {
+        let wanted = "<small>Available 99.5% of the time, announced maintenance aside.</small>";
+        let page = hub(&report());
+        // 35 minutes down, unannounced, of 21 days and a half less the 90
+        // minutes that were announced.
+        let this = row(&page, "This month");
+        assert!(this.contains(wanted), "{this}");
+        assert!(
+            this.contains(r#"<span class="state ok">Kept</span>"#),
+            "{this}"
+        );
+        assert!(
+            this.contains(
+                "99.88% available from 2026-12-01 00:00 UTC to 2026-12-22 12:00 UTC. Down for \
+                 2 h 5 min, of which 1 h 30 min while new positions were halted."
+            ),
+            "{this}"
+        );
+        // 73 minutes of ten days are a minute more than is wanted.
+        let last = row(&page, "The month before");
+        assert!(last.contains(wanted), "{last}");
+        assert!(
+            last.contains(r#"<span class="state late">Below</span>"#),
+            "{last}"
+        );
+        assert!(
+            last.contains(
+                "99.49% available from 2026-11-21 00:00 UTC to 2026-12-01 00:00 UTC. Down for \
+                 1 h 13 min.</td>"
+            ),
+            "{last}"
+        );
+
+        // A service that was never down, in its first month.
+        let mut young = report();
+        let [this, last] = &mut young.availability;
+        if let Some(this) = this {
+            this.down = TimeDelta::zero();
+            this.announced = TimeDelta::zero();
+        }
+        *last = None;
+        young.itself.before = None;
+        let page = hub(&young);
+        let this = row(&page, "This month");
+        assert!(
+            this.contains(
+                "100% available from 2026-12-01 00:00 UTC to 2026-12-22 12:00 UTC. Never \
+                 down.</td>"
+            ),
+            "{this}"
+        );
+        let last = row(&page, "The month before");
+        assert!(
+            last.contains(r#"<span class="state waiting">Nothing yet</span>"#),
+            "{last}"
+        );
+        assert!(
+            last.contains("Nothing was measured: the service had not run yet."),
+            "{last}"
+        );
+        assert!(
+            page.contains(
+                "<dt>The run before</dt>\n          <dd>None: this is the first run that the \
+                 service recorded.</dd>"
+            ),
+            "{page}"
+        );
+
+        // Down throughout, and all of it announced.
+        let mut closed = report();
+        if let Some(this) = &mut closed.availability[0] {
+            this.down = this.until - this.from;
+            this.announced = this.down;
+        }
+        let page = hub(&closed);
+        let this = row(&page, "This month");
+        assert!(
+            this.contains(r#"<span class="state waiting">Nothing yet</span>"#),
+            "{this}"
+        );
+        assert!(
+            this.contains(
+                "From 2026-12-01 00:00 UTC to 2026-12-22 12:00 UTC all was announced \
+                 maintenance. Down for 21 d 12 h, of which 21 d 12 h while new positions were \
+                 halted."
+            ),
+            "{this}"
+        );
+
+        for (share, told) in [
+            (10_000, "100%"),
+            (9_950, "99.5%"),
+            (9_949, "99.49%"),
+            (9_905, "99.05%"),
+            (9_900, "99%"),
+            (5, "0.05%"),
+            (0, "0%"),
+        ] {
+            assert_eq!(percent(share), told);
+        }
+    }
+
     /// ADM-001: service health tells of the external systems, of the
     /// background work, of the activity of all users, and of the service
     /// itself.
@@ -1681,6 +1891,7 @@ mod tests {
             "external",
             "background",
             "performance",
+            "availability",
             "activity",
             "service",
         ] {
@@ -1789,6 +2000,11 @@ mod tests {
             ),
             ("Version", "0.1.0"),
             ("Running since", "2026-12-21 11:00 UTC, 1 d 1 h ago"),
+            (
+                "The run before",
+                "Broke off at about 2026-12-21 10:15 UTC: the service was killed, or its host \
+                 went down. The service was down for 45 min.",
+            ),
             ("Database schema", "m20261223_000013_administration"),
             ("New positions", "Halted since 2026-12-22 11:50 UTC"),
         ] {
@@ -1806,7 +2022,18 @@ mod tests {
         calm.markets[1].requests.paused_until = Some(now() + TimeDelta::seconds(30));
         calm.itself.halt = None;
         calm.itself.migration = None;
+        calm.itself.before = Some(Before {
+            ended_at: ago(90_060),
+            stopped: true,
+            down: TimeDelta::seconds(60),
+        });
         let page = hub(&calm);
+        assert!(
+            page.contains(
+                "<dd>Stopped at 2026-12-21 10:59 UTC. The service was down for 1 min.</dd>"
+            ),
+            "{page}"
+        );
         let spot = row(&page, "Binance Spot");
         assert!(
             spot.contains(r#"<span class="state waiting">Not asked yet</span></td>"#),
@@ -2022,6 +2249,7 @@ mod tests {
             "external",
             "background",
             "performance",
+            "availability",
             "activity",
             "service",
         ] {
@@ -2032,7 +2260,7 @@ mod tests {
             "{page}"
         );
         assert!(
-            page.contains("<dd>m20261224_000016_performance</dd>"),
+            page.contains("<dd>m20261224_000017_reliability</dd>"),
             "{page}"
         );
         assert!(page.contains("<dt>New positions</dt>\n          <dd>Open</dd>"));

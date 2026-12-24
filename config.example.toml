@@ -21,7 +21,9 @@ listen = "127.0.0.1:8080"
 # The public IP addresses that the service's outbound requests come from.
 # Users see them, so that they can restrict their Binance keys to them.
 outbound_ips = []
-# How long shutdown waits for work that is still running.
+# How long shutdown waits for work that is still running: requests, decision
+# cycles, and the cancellation of the limit entries that still rest. Give the
+# supervisor of the service 15 seconds more before it kills it.
 shutdown_grace_seconds = 30
 
 # The PostgreSQL database. The password is a secret.

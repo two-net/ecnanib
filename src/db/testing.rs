@@ -11,8 +11,8 @@ use serde_json::json;
 use super::entity::{
     agent, ai_call, ai_call_summary, ai_call_token, audit_event, catalog_sync, credential,
     decision, experience_score, halt, lesson, model_price, notification, order, order_fill,
-    prompt_version, provider_model, provider_output, role_assignment, session, snapshot, trade,
-    user,
+    prompt_version, provider_model, provider_output, role_assignment, service_run, session,
+    snapshot, trade, user,
 };
 use crate::{
     config::Settings,
@@ -104,6 +104,7 @@ pub struct Seed {
     pub audit_event: audit_event::Model,
     pub catalog_sync: catalog_sync::Model,
     pub halt: halt::Model,
+    pub service_run: service_run::Model,
 }
 
 /// Stores a user named `name` who owns nothing yet. Every time in it is `at`.
@@ -511,6 +512,16 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
     .await
     .unwrap();
 
+    let service_run = service_run::ActiveModel {
+        started_at: Set(at),
+        seen_at: Set(at),
+        stopped_at: Set(Some(at)),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap();
+
     Seed {
         user,
         session,
@@ -535,5 +546,6 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         audit_event,
         catalog_sync,
         halt,
+        service_run,
     }
 }

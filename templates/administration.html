@@ -142,6 +142,30 @@
         </div>
         <p class="hint">Cycles that start late or miss their deadline, and pages that answer slowly, are also in the log as warnings. A slow page is named there.</p>
 
+        <h3 id="availability">Availability</h3>
+        <p>How much of a month the service was up, from the runs that it records in its database: this is known across restarts. A month is a calendar month in UTC, and is measured from the first run of the service on.</p>
+        <div class="scroll" role="region" aria-label="Availability" tabindex="0">
+          <table class="functions health">
+            <thead>
+              <tr>
+                <th scope="col">Month</th>
+                <th scope="col">State</th>
+                <th scope="col">Measured</th>
+              </tr>
+            </thead>
+            <tbody>
+{% for month in health.availability %}
+              <tr>
+                <th scope="row">{{ month.name }}<small>{{ month.wanted }}</small></th>
+                <td><span class="state {{ month.state.class }}">{{ month.state.word }}</span></td>
+                <td class="why">{{ month.measured }}</td>
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <p class="hint">The service is down between two of its runs. The time down while new positions were halted counts as announced maintenance: halt them on the Risk page before a maintenance, with the reason for the users, and resume them after it. The service writes every 30 seconds that it runs, so after a run that broke off the time down is counted up to that much too long. What a proxy or the network keeps from a browser is not measured here.</p>
+
         <h3 id="activity">Activity</h3>
         <p>Counts over every user. No user and no agent is named here. The service carries as many running agents as the configuration file says: once as many run, one more is not started until another pauses or stops.</p>
         <dl>

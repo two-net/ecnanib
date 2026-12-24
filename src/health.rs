@@ -2,7 +2,7 @@
 //! is shown it.
 //!
 //! The SRS names service health and does not say what it shows. It shows
-//! five things:
+//! six things:
 //!
 //! - **External systems.** How long the database took to answer. For each
 //!   market of Binance: whether it is open, or why it is down and since
@@ -18,12 +18,17 @@
 //!   decision cycles started (PRF-001), how many their deadline ended
 //!   (PRF-002), and the time that 95 in 100 of the latest page answers
 //!   stayed within (PRF-004).
+//! - **Availability.** How much of this month and of the month before the
+//!   service was up ([`availability`]), beside the 99.5% that are wanted of
+//!   it (REL-004). It is measured from the runs that the service records in
+//!   its database, so it is known across restarts.
 //! - **Activity.** Counts over every user: accounts, running agents beside
 //!   how many the service carries (PRF-005), agents in Error, open
 //!   positions, and the decision cycles and AI calls of the last [`WINDOW`]
 //!   by how they ended.
-//! - **The service itself.** Its version, since when it runs, the schema
-//!   that its database has, and whether new positions are halted.
+//! - **The service itself.** Its version, since when it runs, how the run
+//!   before ended, the schema that its database has, and whether new
+//!   positions are halted.
 //!
 //! Everything is read from what the service knows already: its database,
 //! and what its own loops have kept in memory ([`Work`], [`Performance`],
@@ -36,7 +41,7 @@
 use std::{
     collections::VecDeque,
     num::NonZeroU32,
-    sync::{Mutex, PoisonError},
+    sync::{Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -63,6 +68,8 @@ use crate::{
     scheduler::Timeframe,
     web,
 };
+
+pub mod availability;
 
 /// How far back the activity of decision cycles and AI calls is counted.
 pub const WINDOW: TimeDelta = TimeDelta::hours(24);
@@ -213,6 +220,9 @@ impl Passes {
 #[derive(Debug)]
 pub struct Work {
     started_at: DateTime<Utc>,
+    /// The run that this service is, among those it has recorded
+    /// (REL-004), once it serves.
+    run: OnceLock<i64>,
     passes: Mutex<[Passes; Job::ALL.len()]>,
 }
 
@@ -221,6 +231,7 @@ impl Work {
     pub fn new(started_at: DateTime<Utc>) -> Self {
         Self {
             started_at,
+            run: OnceLock::new(),
             passes: Mutex::default(),
         }
     }
@@ -228,6 +239,17 @@ impl Work {
     /// Since when the service runs.
     pub fn started_at(&self) -> DateTime<Utc> {
         self.started_at
+    }
+
+    /// The service serves, as the run `run` of those it has recorded.
+    pub fn runs_as(&self, run: i64) {
+        // A service has one run.
+        let _ = self.run.set(run);
+    }
+
+    /// The run that this service is. None before it serves.
+    pub fn run(&self) -> Option<i64> {
+        self.run.get().copied()
     }
 
     /// `job` finished a pass at `now`.
@@ -467,6 +489,9 @@ pub struct Activity {
 pub struct Itself {
     pub version: &'static str,
     pub started_at: DateTime<Utc>,
+    /// How the run before this one ended, and how long the service was
+    /// down after it (REL-004). None for the first run.
+    pub before: Option<availability::Before>,
     /// The migration that was applied last: the schema that the database
     /// has (DB-003).
     pub migration: Option<String>,
@@ -486,6 +511,10 @@ pub struct Report {
     /// What the service has measured of its own pace since it started
     /// (PRF-001, PRF-002, PRF-004).
     pub performance: Measured,
+    /// How available the service was in this month so far, and in the
+    /// month before (REL-004). None for a month that nothing was measured
+    /// in.
+    pub availability: [Option<availability::Month>; 2],
     pub activity: Activity,
     pub itself: Itself,
 }
@@ -525,6 +554,10 @@ pub async fn report(state: &AppState, now: DateTime<Utc>) -> Result<Report, DbEr
         }
     };
 
+    let before = match work.run() {
+        Some(run) => availability::before(db, run).await?,
+        None => None,
+    };
     Ok(Report {
         at: now,
         database,
@@ -532,10 +565,12 @@ pub async fn report(state: &AppState, now: DateTime<Utc>) -> Result<Report, DbEr
         providers,
         background: Job::ALL.into_iter().map(background).collect(),
         performance: state.performance.measured(),
+        availability: availability::months(db, work.run(), now).await?,
         activity: activity(db, &state.settings.limits, now).await?,
         itself: Itself {
             version: env!("CARGO_PKG_VERSION"),
             started_at: work.started_at(),
+            before,
             migration: db::last_migration(db).await?,
             halt: risk::halt::current(db).await?,
         },
@@ -912,7 +947,7 @@ mod tests {
         assert_eq!(fresh.itself.started_at, now());
         assert_eq!(
             fresh.itself.migration.as_deref(),
-            Some("m20261224_000016_performance")
+            Some("m20261224_000017_reliability")
         );
         assert_eq!(fresh.itself.halt, None);
 

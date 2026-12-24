@@ -602,6 +602,8 @@ pub mod fake {
         /// How often the time was read or a market was probed: the two
         /// calls that leave no other record.
         probes: AtomicUsize,
+        /// The calls that take their time, and how long.
+        slow: Mutex<Vec<(&'static str, std::time::Duration)>>,
         book: Mutex<Book>,
     }
 
@@ -615,6 +617,7 @@ pub mod fake {
                 market_reads: Mutex::new(Vec::new()),
                 held_back: AtomicUsize::new(0),
                 probes: AtomicUsize::new(0),
+                slow: Mutex::new(Vec::new()),
                 book: Mutex::new(Book {
                     listed: Listed::Every,
                     closed: Vec::new(),
@@ -748,6 +751,25 @@ pub mod fake {
         /// lost: the caller gets `error`.
         pub fn lose_answer(&self, call: &'static str, error: ExchangeError) {
             self.arrange(call, error, true);
+        }
+
+        /// The next call named `call` takes `delay`: it is noted at once,
+        /// and carried out and answered after that. For `place` and
+        /// `cancel`.
+        pub fn delay(&self, call: &'static str, delay: std::time::Duration) {
+            self.slow.lock().unwrap().push((call, delay));
+        }
+
+        /// Waits as long as a test arranged for the next call named `call`.
+        async fn slowed(&self, call: &str) {
+            let delay = {
+                let mut slow = self.slow.lock().unwrap();
+                let next = slow.iter().position(|(slowed, _)| *slowed == call);
+                next.map(|next| slow.remove(next).1)
+            };
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
         }
 
         fn arrange(&self, call: &'static str, error: ExchangeError, carried_out: bool) {
@@ -1147,6 +1169,7 @@ pub mod fake {
                 order.quantity
             );
             let arranged = self.called(keys, "place", about);
+            self.slowed("place").await;
             if let Some((error, false)) = arranged {
                 return Err(error);
             }
@@ -1252,6 +1275,7 @@ pub mod fake {
         ) -> Result<Option<OrderState>, ExchangeError> {
             let about = order.client_order_id.clone();
             let arranged = self.called(keys, "cancel", about);
+            self.slowed("cancel").await;
             if let Some((error, false)) = arranged {
                 return Err(error);
             }

@@ -304,6 +304,7 @@ mod tests {
                 "provider_models",
                 "provider_outputs",
                 "role_assignments",
+                "service_runs",
                 "sessions",
                 "snapshots",
                 "trades",
@@ -849,10 +850,12 @@ mod tests {
                 "{indexed:?}"
             );
         }
+        // It is taken back with the migrations that came after it.
         let all = applied(&db).await;
         let last = "m20261224_000016_performance".to_owned();
-        assert_eq!(all.last(), Some(&last));
-        assert_eq!(last_migration(&db).await.unwrap(), Some(last.clone()));
+        assert_eq!(last_migration(&db).await.unwrap(), all.last().cloned());
+        let place = all.iter().position(|name| *name == last).unwrap();
+        let from_it_on = u32::try_from(all.len() - place).unwrap();
 
         // What is stored stays as it is.
         let at = Utc.with_ymd_and_hms(2026, 12, 24, 9, 0, 0).unwrap();
@@ -863,7 +866,9 @@ mod tests {
         let rows = ["1 decisions, 1 trades, 1 orders"];
         assert_eq!(testing::lines(&db, stored).await, rows);
 
-        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        migration::Migrator::down(&db, Some(from_it_on))
+            .await
+            .unwrap();
         assert!(testing::lines(&db, indexes).await.is_empty());
         assert!(!applied(&db).await.contains(&last));
         assert_eq!(testing::lines(&db, stored).await, rows);
@@ -871,6 +876,63 @@ mod tests {
         migrate(&db).await.unwrap();
         assert_eq!(testing::lines(&db, indexes).await, indexed);
         assert_eq!(applied(&db).await, all);
+        assert_eq!(testing::lines(&db, stored).await, rows);
+    }
+
+    /// The migration of issue #25 is taken back whole, and applied again.
+    /// It adds the table of the runs of the service, from which the service
+    /// tells how much of a month it was available (REL-004). Nothing else
+    /// changes.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_reliability_migration_is_reverted_and_applied_again() {
+        let _turn = testing::TURN.lock().await;
+        let db = testing::migrated_schema(testing::SCHEMA).await;
+        let runs = "service_runs".to_owned();
+        let before = testing::tables(&db).await;
+        assert!(before.contains(&runs), "{before:?}");
+        let columns = "SELECT format('%s %s%s', column_name, udt_name, \
+                         CASE WHEN is_nullable = 'YES' THEN ' null' END) \
+                       FROM information_schema.columns \
+                       WHERE table_schema = current_schema() AND table_name = 'service_runs' \
+                       ORDER BY ordinal_position";
+        let defined = [
+            "id int8",
+            "started_at timestamptz",
+            "seen_at timestamptz",
+            "stopped_at timestamptz null",
+        ];
+        assert_eq!(testing::lines(&db, columns).await, defined);
+        let all = applied(&db).await;
+        let last = "m20261224_000017_reliability".to_owned();
+        assert_eq!(all.last(), Some(&last));
+        assert_eq!(last_migration(&db).await.unwrap(), Some(last.clone()));
+
+        // What is stored beside it stays as it is.
+        let at = Utc.with_ymd_and_hms(2026, 12, 24, 9, 0, 0).unwrap();
+        testing::seed(&db, "ada", at).await;
+        let stored = "SELECT format('%s users, %s halts, %s orders', \
+                        (SELECT count(*) FROM users), (SELECT count(*) FROM halts), \
+                        (SELECT count(*) FROM orders))";
+        let rows = ["1 users, 1 halts, 1 orders"];
+        assert_eq!(testing::lines(&db, stored).await, rows);
+        let counted = "SELECT count(*)::text FROM service_runs";
+        assert_eq!(testing::lines(&db, counted).await, ["1"]);
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        let without = testing::tables(&db).await;
+        assert!(!without.contains(&runs), "{without:?}");
+        assert_eq!(without.len(), before.len() - 1);
+        assert!(!applied(&db).await.contains(&last));
+        assert_eq!(testing::lines(&db, stored).await, rows);
+
+        // Applied again, the table is there and holds no run: what the
+        // service measured before is not known any more.
+        migrate(&db).await.unwrap();
+        assert_eq!(testing::tables(&db).await, before);
+        assert_eq!(testing::lines(&db, columns).await, defined);
+        assert_eq!(applied(&db).await, all);
+        assert_eq!(testing::lines(&db, counted).await, ["0"]);
         assert_eq!(testing::lines(&db, stored).await, rows);
     }
 

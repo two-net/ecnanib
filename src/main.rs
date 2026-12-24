@@ -1,7 +1,7 @@
 //! Ecnanib: one application that serves the interface, runs the agents and
 //! schedules their decision cycles (ARC-001).
 
-use std::{collections::HashMap, path::Path, process::ExitCode, sync::Arc};
+use std::{collections::HashMap, path::Path, process::ExitCode, sync::Arc, time::Duration};
 
 use anyhow::{Context, anyhow, bail};
 use chrono::Utc;
@@ -12,6 +12,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use crate::{
     config::{HttpSettings, Settings},
     exchange::{Exchange, MarketType, binance::Binance},
+    health::Job,
     provider::{Provider, ProviderId},
 };
 
@@ -39,6 +40,21 @@ mod testutil;
 mod web;
 
 const DEFAULT_CONFIG_PATH: &str = "config.toml";
+
+/// How long a background job that broke off is left alone before it is
+/// started again. The pause doubles each time the job breaks off again
+/// soon after, up to [`RESTART_PAUSE_MOST`]: a job that breaks off at every
+/// start does not ask the exchange or a provider every few seconds.
+const RESTART_PAUSE: Duration = Duration::from_secs(5);
+
+/// The longest pause before a background job is started again. A job that
+/// ran for longer than this before it broke off starts over with
+/// [`RESTART_PAUSE`].
+const RESTART_PAUSE_MOST: Duration = Duration::from_secs(60);
+
+/// How long a stop waits for the database to take the end of the run. A
+/// stop is not held up by a database that does not answer.
+const END_WITHIN: Duration = Duration::from_secs(5);
 
 /// What every part of the application shares. Cloning is cheap.
 #[derive(Clone)]
@@ -190,6 +206,13 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("cannot listen on {address}"))?;
 
+    // From here on the service serves. It records that it does, so that it
+    // can tell how much of a month it was available (REL-004).
+    let run = health::availability::begin(&state.db, Utc::now())
+        .await
+        .context("cannot record the start of the service")?;
+    state.work.runs_as(run);
+
     let shutdown = CancellationToken::new();
     // The lock outlives everything else: it is released only when this
     // instance's work has stopped.
@@ -200,29 +223,35 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
     let tasks = TaskTracker::new();
     let server = tasks.spawn(serve(listener, state.clone(), shutdown.clone()));
     tasks.spawn(check_external_systems(state.clone()));
-    tasks.spawn(scheduler::run(
-        state.clone(),
-        shutdown.clone(),
-        tasks.clone(),
-    ));
+    // Each job runs until shutdown, and is started again if it breaks off
+    // before (REL-004).
+    let jobs = Jobs {
+        tasks: &tasks,
+        state: &state,
+        shutdown: &shutdown,
+    };
+    let clocked = tasks.clone();
+    jobs.keep(Some(Job::CandleClock), move |state, shutdown| {
+        scheduler::run(state, shutdown, clocked.clone())
+    });
     // Reconciles every agent with its venue at once (REL-001), then follows
     // the orders (EXC-007).
-    tasks.spawn(orders::run(state.clone(), shutdown.clone()));
-    tasks.spawn(db::retention::run(state.clone(), shutdown.clone()));
+    jobs.keep(Some(Job::Orders), orders::run);
+    jobs.keep(Some(Job::Retention), db::retention::run);
     // Scores the stances whose evaluation horizon has passed (DXP-002).
-    tasks.spawn(experience::run(state.clone(), shutdown.clone()));
+    jobs.keep(Some(Job::Scoring), experience::run);
     // Asks for the review of every trade that has closed (TXP-004).
-    tasks.spawn(experience::lessons::run(state.clone(), shutdown.clone()));
-    tasks.spawn(catalog::run(state.clone(), shutdown.clone()));
+    jobs.keep(Some(Job::Reviews), experience::lessons::run);
+    jobs.keep(Some(Job::Catalog), catalog::run);
+    // Writes that the service runs (REL-004).
+    jobs.keep(None, move |state, shutdown| {
+        health::availability::run(state, run, shutdown)
+    });
     tokio::spawn(cancel_on_signal(shutdown.clone()));
     tracing::info!(%address, "listening");
 
     shutdown.cancelled().await;
-    tasks.close();
-    let grace = state.settings.server.shutdown_grace;
-    if tokio::time::timeout(grace, tasks.wait()).await.is_err() {
-        tracing::warn!("work still running after the grace period; abandoning it");
-    }
+    stop(&state, &tasks).await;
 
     // Only now may another instance take over.
     release_lock.cancel();
@@ -241,6 +270,125 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
             .context("web server failed")?;
     }
     lock_held.context("instance lock task failed")?
+}
+
+/// Stops the work of the service within `server.shutdown_grace_seconds`
+/// (REL-003), and says whether all of it ended in that time.
+///
+/// - What runs in the background is waited for. A decision cycle ends as
+///   hold, unless its order was on its way: that order arrives, and is
+///   recorded. A request that is being answered is answered.
+/// - Then the entries that still rest are cancelled ([`orders::at_stop`]),
+///   so that nothing can fill while nobody is there to protect it
+///   (REL-002). The cycles have ended by then, so none sends another.
+/// - What still runs after the grace period is abandoned. Every order was
+///   recorded before it was sent, so the next start finds what became of
+///   it, and cancels an entry that still rests once its candle has closed.
+///
+/// Last, the end of the run is recorded (REL-004): a run without one broke
+/// off.
+async fn stop(state: &AppState, tasks: &TaskTracker) -> bool {
+    tasks.close();
+    let ending = async {
+        tasks.wait().await;
+        orders::at_stop(state, Utc::now()).await;
+    };
+    let grace = state.settings.server.shutdown_grace;
+    let in_time = tokio::time::timeout(grace, ending).await.is_ok();
+    if !in_time {
+        // The entries that rest are then cancelled by the next start.
+        tracing::warn!("work still running after the grace period; abandoning it");
+    }
+    if let Some(run) = state.work.run() {
+        let ended = health::availability::end(&state.db, run, Utc::now());
+        match tokio::time::timeout(END_WITHIN, ended).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "the stop of the service could not be recorded");
+            }
+            Err(_) => tracing::warn!("the stop of the service could not be recorded in time"),
+        }
+    }
+    in_time
+}
+
+/// What a background job is started with.
+struct Jobs<'a> {
+    tasks: &'a TaskTracker,
+    state: &'a AppState,
+    shutdown: &'a CancellationToken,
+}
+
+impl Jobs<'_> {
+    /// Starts the job that `start` starts, and keeps it running until
+    /// shutdown ([`kept_running`]). `job` is what service health knows it
+    /// as, if it does.
+    fn keep<F, R>(&self, job: Option<Job>, start: F)
+    where
+        F: Fn(AppState, CancellationToken) -> R + Send + 'static,
+        R: Future<Output = ()> + Send + 'static,
+    {
+        let (state, shutdown) = (self.state.clone(), self.shutdown.clone());
+        let (work, stopped) = (state.work.clone(), shutdown.clone());
+        let start = move || start(state.clone(), shutdown.clone());
+        self.tasks.spawn(kept_running(job, work, stopped, start));
+    }
+}
+
+/// Runs a background job until `shutdown`, and keeps it running (REL-004).
+///
+/// `start` starts the job, which runs until `shutdown` by itself. One that
+/// ends before, because it panicked or returned, would leave the service
+/// running without it: with no candle clock, or with nobody following the
+/// orders. So that is logged as an error, service health is told that a
+/// pass of `job` failed, and after [`RESTART_PAUSE`] the job is started
+/// again. It then begins as it does when the service starts: the clock at
+/// the next candle close, order following with a reconciliation. A job
+/// that breaks off again soon after is left alone twice as long each time,
+/// up to [`RESTART_PAUSE_MOST`].
+async fn kept_running<F, R>(
+    job: Option<Job>,
+    work: Arc<health::Work>,
+    shutdown: CancellationToken,
+    start: F,
+) where
+    F: Fn() -> R,
+    R: Future<Output = ()> + Send + 'static,
+{
+    let name = job.map_or("Availability", Job::name);
+    let mut pause = RESTART_PAUSE;
+    loop {
+        let started = tokio::time::Instant::now();
+        let ended = tokio::spawn(start()).await;
+        if shutdown.is_cancelled() {
+            if let Err(error) = ended {
+                tracing::error!(job = name, %error, "a background job broke off as the service stopped");
+            }
+            return;
+        }
+        match ended {
+            Ok(()) => {
+                tracing::error!(
+                    job = name,
+                    "a background job ended by itself; starting it again"
+                );
+            }
+            Err(error) => {
+                tracing::error!(job = name, %error, "a background job broke off; starting it again");
+            }
+        }
+        if let Some(job) = job {
+            work.failed(job, Utc::now());
+        }
+        if started.elapsed() > RESTART_PAUSE_MOST {
+            pause = RESTART_PAUSE;
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(pause) => {}
+        }
+        pause = (pause * 2).min(RESTART_PAUSE_MOST);
+    }
 }
 
 /// Serves the interface until `shutdown`. Whatever ends the server, the rest
@@ -335,10 +483,19 @@ async fn cancel_on_signal(shutdown: CancellationToken) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    use sea_orm::{ActiveModelTrait, EntityTrait, Set, prelude::Decimal};
 
     use super::*;
-    use crate::{exchange::Interval, scheduler::Timeframe};
+    use crate::{
+        db::entity::{agent, order, service_run},
+        exchange::Interval,
+        scheduler::Timeframe,
+    };
 
     /// MNT-002: every external system can be replaced by a test double, and
     /// the rest of the application reaches it only through the contract.
@@ -385,6 +542,222 @@ mod tests {
             assert_eq!(reply.text, r#"{"stance": "neutral"}"#);
             assert_eq!(fakes.providers[id].questions()[0].model, "a-model");
         }
+    }
+
+    /// REL-004: a background job that breaks off, because it panicked or
+    /// returned, is started again after a pause, and service health is
+    /// told. A stop of the service ends it.
+    #[tokio::test(start_paused = true)]
+    async fn a_background_job_that_breaks_off_is_started_again() {
+        let state = testutil::state();
+        let shutdown = CancellationToken::new();
+        let starts = Arc::new(AtomicUsize::new(0));
+        // The first start panics, the second returns though nobody stopped
+        // it, and the third runs until the service stops.
+        let (counted, stopped) = (starts.clone(), shutdown.clone());
+        let start = move || {
+            let nth = counted.fetch_add(1, Ordering::SeqCst);
+            let stopped = stopped.clone();
+            async move {
+                match nth {
+                    0 => panic!("the job breaks off"),
+                    1 => {}
+                    _ => stopped.cancelled().await,
+                }
+            }
+        };
+        let work = state.work.clone();
+        let job = Some(Job::Orders);
+        let kept = tokio::spawn(kept_running(job, work, shutdown.clone(), start));
+        let second = Duration::from_secs(1);
+
+        tokio::time::sleep(second).await;
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        let told = state.work.of(Job::Orders);
+        assert!(matches!(told.last, Some((_, true))), "{told:?}");
+        assert!(told.failed_at.is_some());
+        // No other job is told of.
+        assert_eq!(state.work.of(Job::CandleClock).last, None);
+        // It is left alone for the pause, then started again.
+        tokio::time::sleep(RESTART_PAUSE - second * 2).await;
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(second * 2).await;
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+        // It broke off again at once: it is left alone twice as long.
+        tokio::time::sleep(RESTART_PAUSE * 2 - second * 2).await;
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+        tokio::time::sleep(second * 2).await;
+        assert_eq!(starts.load(Ordering::SeqCst), 3);
+        // A job that runs is left to run.
+        tokio::time::sleep(RESTART_PAUSE * 100).await;
+        assert_eq!(starts.load(Ordering::SeqCst), 3);
+        assert!(!kept.is_finished());
+
+        shutdown.cancel();
+        kept.await.unwrap();
+        assert_eq!(starts.load(Ordering::SeqCst), 3);
+
+        // A job that breaks off at every start is left alone longer each
+        // time, and a minute at most: it starts after 0, 5, 15, 35, 75, 135
+        // and 195 seconds.
+        let shutdown = CancellationToken::new();
+        let starts = Arc::new(AtomicUsize::new(0));
+        let counted = starts.clone();
+        let start = move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async {}
+        };
+        let work = state.work.clone();
+        // One that service health does not know by name.
+        let kept = tokio::spawn(kept_running(None, work, shutdown.clone(), start));
+        tokio::time::sleep(second).await;
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(second * 133).await;
+        assert_eq!(starts.load(Ordering::SeqCst), 5);
+        tokio::time::sleep(second * 66).await;
+        assert_eq!(starts.load(Ordering::SeqCst), 7);
+        // A stop during the pause: the job is not started again.
+        shutdown.cancel();
+        kept.await.unwrap();
+        assert_eq!(starts.load(Ordering::SeqCst), 7);
+
+        // One that ends because the service stops is not started again
+        // either, and is no failure.
+        let shutdown = CancellationToken::new();
+        let starts = Arc::new(AtomicUsize::new(0));
+        let (counted, stopped) = (starts.clone(), shutdown.clone());
+        let start = move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            stopped.clone().cancelled_owned()
+        };
+        let work = Arc::new(health::Work::new(Utc::now()));
+        let job = Some(Job::Catalog);
+        let kept = tokio::spawn(kept_running(job, work.clone(), shutdown.clone(), start));
+        tokio::time::sleep(second).await;
+        shutdown.cancel();
+        kept.await.unwrap();
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(work.of(Job::Catalog).last, None);
+    }
+
+    /// A limit entry of `agent` that rests, as its cycle recorded it.
+    async fn resting_entry(state: &AppState, agent: &agent::Model, name: &str) -> order::Model {
+        let at = Utc::now();
+        order::ActiveModel {
+            user_id: Set(agent.user_id),
+            agent_id: Set(agent.id),
+            decision_id: Set(None),
+            trade_id: Set(None),
+            mode: Set(agent.mode),
+            market_type: Set(agent.market_type),
+            pair: Set(agent.pair.clone()),
+            client_order_id: Set(name.to_owned()),
+            exchange_order_id: Set(None),
+            side: Set(order::Side::Buy),
+            kind: Set(order::Kind::Limit),
+            reduce_only: Set(false),
+            quantity: Set(Decimal::new(2, 2)),
+            price: Set(Some(Decimal::from(49_900))),
+            stop_price: Set(None),
+            state: Set(order::State::New),
+            filled_quantity: Set(Decimal::ZERO),
+            average_price: Set(None),
+            external: Set(false),
+            cancel_requested_at: Set(None),
+            followed_until: Set(Some(at)),
+            stop_loss: Set(Some(Decimal::from(49_000))),
+            take_profit: Set(Some(Decimal::from(52_000))),
+            created_at: Set(at),
+            updated_at: Set(at),
+            ..Default::default()
+        }
+        .insert(&state.db)
+        .await
+        .unwrap()
+    }
+
+    async fn state_of(state: &AppState, entry: &order::Model) -> order::State {
+        let found = order::Entity::find_by_id(entry.id).one(&state.db).await;
+        found.unwrap().unwrap().state
+    }
+
+    // The test below needs the database of `config.toml`:
+    // `cargo test -- --ignored`
+
+    /// REL-003, REL-002, REL-004: a stop waits for the work that is under
+    /// way, then cancels the entries that rest, and records the end of the
+    /// run. Work that does not end within the grace period is abandoned.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_stop_ends_the_work_then_cancels_the_entries_that_rest() {
+        let _turn = db::testing::TURN.lock().await;
+        let (state, _fakes) = agents::tests::service().await;
+        let ready = agents::tests::ready(&state).await;
+        assert_eq!(ready.agent.mode, agent::Mode::Paper);
+        let run_of = async |id: i64| {
+            let found = service_run::Entity::find_by_id(id).one(&state.db).await;
+            found.unwrap().unwrap()
+        };
+
+        let started = Utc::now();
+        let run = health::availability::begin(&state.db, started)
+            .await
+            .unwrap();
+        state.work.runs_as(run);
+        assert_eq!(run_of(run).await.stopped_at, None);
+        let entry = resting_entry(&state, &ready.agent, "ecn-test-1").await;
+        // Work that is under way when the stop begins, and ends a moment
+        // later: the entry rests while it runs.
+        let tasks = TaskTracker::new();
+        let (working, resting) = (state.clone(), entry.clone());
+        let under_way = tasks.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            state_of(&working, &resting).await
+        });
+        assert!(stop(&state, &tasks).await);
+        assert_eq!(under_way.await.unwrap(), order::State::New);
+        assert_eq!(state_of(&state, &entry).await, order::State::Canceled);
+        let ended = run_of(run).await;
+        assert!(
+            ended.stopped_at.is_some_and(|at| at >= started),
+            "{ended:?}"
+        );
+        assert_eq!(ended.stopped_at, Some(ended.seen_at));
+
+        // The service starts again, with a grace period of one second, and
+        // is stopped while some of its work does not end.
+        let text =
+            agents::tests::config_with("shutdown_grace_seconds = 30", "shutdown_grace_seconds = 1");
+        let state = AppState {
+            settings: Arc::new(Settings::parse(&text).unwrap()),
+            work: Arc::new(health::Work::new(Utc::now())),
+            ..state
+        };
+        let second = health::availability::begin(&state.db, Utc::now()).await;
+        let second = second.unwrap();
+        state.work.runs_as(second);
+        let entry = resting_entry(&state, &ready.agent, "ecn-test-2").await;
+        let tasks = TaskTracker::new();
+        let endless = tasks.spawn(std::future::pending::<()>());
+        let began = std::time::Instant::now();
+        assert!(!stop(&state, &tasks).await);
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            began.elapsed()
+        );
+        endless.abort();
+        // The entry rests on: the cycles had not ended, so one of them
+        // might still have sent another.
+        assert_eq!(state_of(&state, &entry).await, order::State::New);
+        // The service stopped all the same, and says so.
+        let run_of = async |id: i64| {
+            let found = service_run::Entity::find_by_id(id).one(&state.db).await;
+            found.unwrap().unwrap()
+        };
+        assert!(run_of(second).await.stopped_at.is_some());
+        let before = health::availability::before(&state.db, second).await;
+        assert!(before.unwrap().is_some_and(|before| before.stopped));
     }
 
     #[test]

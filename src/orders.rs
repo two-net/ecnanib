@@ -28,6 +28,16 @@
 //!   placed again at every pass, and after
 //!   `risk.stop_loss_deadline_seconds` without one the position is closed.
 //!   If it cannot be closed either, the agent enters Error.
+//! - **An entry lasts one candle.** A limit entry belongs to the candle
+//!   that it was decided at. The cycle of the next candle cancels it, and
+//!   so does the follow loop where no such cycle came: the agent was
+//!   paused, its cycle was skipped, or the service was down at the close
+//!   (REL-001). What it has filled stays, as a position.
+//! - **Nothing rests unwatched.** An entry gets its protective orders when
+//!   the service sees it fill. So when the service stops, it cancels every
+//!   limit entry that still rests ([`at_stop`], REL-002, REL-003): what is
+//!   left on the exchange then is positions under their protective orders,
+//!   which need no service.
 //! - **Followed.** [`run`] reads the open Live orders every
 //!   `exchange.binance.follow_interval_seconds`, with their fills and fees
 //!   (EXC-007, EXC-010), and checks the resting Paper orders once a minute
@@ -35,7 +45,10 @@
 //!   candles that closed while the service was down.
 //! - **Reconciled.** At start-up, before any new order of an agent, and
 //!   every `exchange.binance.reconcile_interval_seconds`, the records are
-//!   compared with the account ([`reconcile`], REL-001). What the agent's
+//!   compared with the account ([`reconcile`], REL-001). Whatever is done
+//!   for a Live agent first after a start, a pass of the follow loop, its
+//!   cycle or a close that its user asks for, reads the account before it
+//!   sends anything ([`in_line`]). What the agent's
 //!   own orders do not explain is recorded as external, the records are
 //!   brought in line, the user is notified and the agent is paused
 //!   (EXC-007, EXC-008). A position on the pair that its orders do not
@@ -127,9 +140,10 @@ pub enum Error {
 pub struct Trading {
     /// One task at a time works on the orders of an agent.
     turns: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
-    /// The Live agents whose records were reconciled with the exchange
-    /// since the service started (REL-001).
-    reconciled: Mutex<HashSet<i64>>,
+    /// The Live agents whose records were compared with their account
+    /// since the service started (REL-001), each with whether the two were
+    /// in line then.
+    reconciled: Mutex<HashMap<i64, bool>>,
     /// What each agent's user was told that could not be brought in line,
     /// so that it is told once.
     told: Mutex<HashMap<i64, String>>,
@@ -160,18 +174,24 @@ impl Trading {
         turn.lock_owned().await
     }
 
+    /// Whether the records of the agent were found in line with its
+    /// account, the last time the two were compared since the service
+    /// started.
     fn is_reconciled(&self, agent_id: i64) -> bool {
-        held(&self.reconciled).contains(&agent_id)
+        held(&self.reconciled).get(&agent_id) == Some(&true)
     }
 
-    /// Notes whether the records of the agent are in line with its venue.
+    /// Whether the account of the agent was read since the service
+    /// started, whatever was found: before that, nothing is sent for the
+    /// agent (REL-001).
+    fn was_read(&self, agent_id: i64) -> bool {
+        held(&self.reconciled).contains_key(&agent_id)
+    }
+
+    /// Notes that the records of the agent were compared with its account,
+    /// and whether they are in line with it.
     fn reconciled(&self, agent_id: i64, in_line: bool) {
-        let mut reconciled = held(&self.reconciled);
-        if in_line {
-            reconciled.insert(agent_id);
-        } else {
-            reconciled.remove(&agent_id);
-        }
+        held(&self.reconciled).insert(agent_id, in_line);
     }
 
     fn was_told(&self, agent_id: i64, what: &str) -> bool {
@@ -224,6 +244,36 @@ impl Trading {
     }
 }
 
+/// Whether the agent at `desk` trades on an account that was not read since
+/// the service started.
+fn unread(desk: &desk::Desk<'_>) -> bool {
+    desk.is_live() && !desk.state.orders.was_read(desk.agent.id)
+}
+
+/// Brings the records of the agent at `desk` in line with its venue, before
+/// anything else is done for it. Returns whether it found what the agent's
+/// own orders do not explain.
+///
+/// REL-001: a Live agent whose account was not read since the service
+/// started is reconciled, whatever is to be done for it, so that no order
+/// of it is sent before. Otherwise its orders are followed, or it is
+/// reconciled because the pass is `thorough`.
+///
+/// Then an entry whose candle has closed is cancelled: the cycle that would
+/// have cancelled it did not come, and a missed cycle is not replayed
+/// (REL-001).
+async fn in_line(desk: &desk::Desk<'_>, thorough: bool, now: DateTime<Utc>) -> Result<bool, Error> {
+    let found = if thorough || unread(desk) {
+        reconcile::reconcile(desk, now).await?
+    } else {
+        let followed = desk.follow(now).await?;
+        reconcile::report(desk, &followed.differences, now).await?;
+        !followed.differences.is_empty()
+    };
+    desk.expire_entries(now).await?;
+    Ok(found)
+}
+
 /// Brings the records of `agent` in line with its venue before its cycle
 /// decides, so that the cycle sees the position as it is (DEC-002), and
 /// cancels a limit entry that still rests from an earlier candle. What it
@@ -238,8 +288,7 @@ pub async fn before_cycle(
     trading.listed(agent.market_type, &agent.pair, listing);
     let _turn = trading.turn(agent.id).await;
     let work = async |desk: &desk::Desk<'_>| {
-        let followed = desk.follow(now).await?;
-        reconcile::report(desk, &followed.differences, now).await?;
+        in_line(desk, false, now).await?;
         desk.cancel_entries(now).await?;
         desk.watch(false, now).await
     };
@@ -266,13 +315,7 @@ pub async fn carry_out(
     let _turn = trading.turn(agent.id).await;
     let unreconciled = agent.mode == agent::Mode::Live && !trading.is_reconciled(agent.id);
     let work = async |desk: &desk::Desk<'_>| {
-        let found = if unreconciled {
-            reconcile::reconcile(desk, now).await?
-        } else {
-            let followed = desk.follow(now).await?;
-            reconcile::report(desk, &followed.differences, now).await?;
-            !followed.differences.is_empty()
-        };
+        let found = in_line(desk, unreconciled, now).await?;
         // A difference pauses the agent (EXC-007): it opens nothing now. A
         // position is still closed or adjusted, as decided.
         let opens = plan.direction.is_some() && plan.size.is_some();
@@ -371,8 +414,14 @@ async fn close_now(
     let work = async |desk: &desk::Desk<'_>| {
         // What the venue did meanwhile comes first: the position may be
         // closed already.
-        if let Err(error) = desk.follow(now).await {
+        if let Err(error) = in_line(desk, false, now).await {
             tracing::warn!(user, agent = id, %error, "the orders could not be followed before a close");
+            // REL-001: after a start nothing is sent for an agent before
+            // its account was read, a close neither. What the account holds
+            // of the position is what the close would sell.
+            if unread(desk) {
+                return Ok(Closing::Unavailable);
+            }
         }
         desk.close(trade::ExitReason::User, None, now).await
     };
@@ -430,8 +479,9 @@ pub async fn closed_trades(
 /// - At the start and every `exchange.binance.reconcile_interval_seconds`:
 ///   every agent is reconciled with its venue (REL-001).
 ///
-/// A pass that is being made when the service stops is finished: every
-/// order of it is recorded before it is sent (REL-003).
+/// A pass that is being made when the service stops is finished for the
+/// agents that it is attending to: every order of it is recorded before it
+/// is sent (REL-003). Then [`at_stop`] cancels the entries that still rest.
 pub async fn run(state: AppState, shutdown: CancellationToken) {
     let settings = &state.settings.exchange.binance;
     let reconcile_every = settings.reconcile_interval;
@@ -581,12 +631,9 @@ async fn attend(
     };
     let _turn = trading.turn(agent.id).await;
     let work = async |desk: &desk::Desk<'_>| {
-        if thorough {
-            reconcile::reconcile(desk, now).await?;
-        } else {
-            let followed = desk.follow(now).await?;
-            reconcile::report(desk, &followed.differences, now).await?;
-        }
+        // REL-001: the first pass after a start reconciles, whichever it is.
+        let thorough = thorough || unread(desk);
+        in_line(desk, thorough, now).await?;
         // ADM-001: nothing opens for a suspended account. Its agents are
         // paused, so no cycle of theirs cancels a limit entry that still
         // rests: it is cancelled here. What it has filled stays, as a
@@ -616,6 +663,149 @@ async fn attend(
         Err(error) => {
             tracing::warn!(user, agent = id, %error, "the orders of an agent could not be followed");
         }
+    }
+}
+
+/// What a stop of the service did for the limit entries that rested.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Stopped {
+    /// How many limit entries rested or were on their way when the service
+    /// stopped.
+    pub entries: u64,
+    /// How many of them still do: they could not be cancelled.
+    pub left: u64,
+}
+
+/// The limit entries of the agent `agent_id` that rest or are on their way.
+async fn resting_entries(
+    db: &impl ConnectionTrait,
+    agent_id: i64,
+) -> Result<Vec<order::Model>, DbErr> {
+    let open = ledger::open_orders(db, agent_id).await?;
+    let entry = |order: &order::Model| order.trade_id.is_none() && order.kind == order::Kind::Limit;
+    Ok(open.into_iter().filter(entry).collect())
+}
+
+/// What the service does for the orders when it stops (REL-002, REL-003):
+/// it cancels every limit entry that still rests, in Paper and in Live
+/// mode.
+///
+/// A position gets its protective orders when the service sees its entry
+/// fill. An entry that rested on while the service is down could fill with
+/// nobody to protect it. So none rests on: what an entry has filled by now
+/// stays, as a position under its protective orders, and the rest of it is
+/// cancelled. What is left on the exchange needs no service (REL-002).
+///
+/// A market entry does not rest. One whose answer was lost is left as it is
+/// recorded, on its way, and the next start asks after it (EXC-005).
+///
+/// The cycles have ended when this is called, so no entry is sent after it.
+/// An entry that cannot be cancelled now, because the exchange cannot be
+/// asked, is logged. Its cancellation is recorded, and is asked for again
+/// when the service starts.
+pub async fn at_stop(state: &AppState, now: DateTime<Utc>) -> Stopped {
+    let db = &state.db;
+    let read = async {
+        let ids: Vec<i64> = order::Entity::find()
+            .select_only()
+            .column(order::Column::AgentId)
+            .filter(order::Column::State.is_in(order::State::OPEN))
+            .filter(order::Column::TradeId.is_null())
+            .filter(order::Column::Kind.eq(order::Kind::Limit))
+            .into_tuple()
+            .all(db)
+            .await?;
+        let ids: HashSet<i64> = ids.into_iter().collect();
+        agent::Entity::find()
+            .filter(agent::Column::Id.is_in(ids))
+            .order_by_asc(agent::Column::Id)
+            .all(db)
+            .await
+    };
+    let agents = match read.await {
+        Ok(agents) => agents,
+        Err(error) => {
+            tracing::error!(%error, "reading the entries that rest at the stop of the service");
+            return Stopped::default();
+        }
+    };
+    let mut stopped = Stopped::default();
+    for some in agents.chunks(AT_ONCE) {
+        let mut attended = JoinSet::new();
+        for agent in some {
+            attended.spawn(stop_entries(state.clone(), agent.clone(), now));
+        }
+        while let Some(done) = attended.join_next().await {
+            match done {
+                Ok(of_agent) => {
+                    stopped.entries += of_agent.entries;
+                    stopped.left += of_agent.left;
+                }
+                Err(error) => {
+                    tracing::error!(%error, "cancelling the entries of an agent broke off");
+                }
+            }
+        }
+    }
+    if stopped.entries > 0 {
+        let (entries, left) = (stopped.entries, stopped.left);
+        // LOG-005.
+        tracing::info!(
+            entries,
+            left,
+            "entries cancelled at the stop of the service"
+        );
+    }
+    stopped
+}
+
+/// Cancels the limit entries of `agent` that rest, as the service stops.
+async fn stop_entries(state: AppState, agent: agent::Model, now: DateTime<Utc>) -> Stopped {
+    let trading = &state.orders;
+    let (user, id, market) = (agent.user_id, agent.id, agent.market_type);
+    let _turn = trading.turn(id).await;
+    let entries = match resting_entries(&state.db, id).await {
+        Ok(entries) => entries.len() as u64,
+        Err(error) => {
+            tracing::error!(user, agent = id, %error, "reading the entries of an agent");
+            return Stopped::default();
+        }
+    };
+    if entries == 0 {
+        // A cycle or a pass that ended meanwhile has dealt with them.
+        return Stopped::default();
+    }
+    let exchange = state.exchange.as_ref();
+    let cancelled = async {
+        let listing = trading.listing(exchange, market, &agent.pair).await?;
+        let work = async |desk: &desk::Desk<'_>| {
+            // What an entry has filled by now is found first, and protected.
+            if let Err(error) = in_line(desk, false, now).await {
+                tracing::warn!(user, agent = id, %error, "the orders could not be followed before the stop");
+            }
+            desk.cancel_resting_entries(now).await?;
+            desk.watch(false, now).await
+        };
+        desk::at_desk(&state, &agent, &listing, now, work).await
+    };
+    if let Err(error) = cancelled.await {
+        tracing::warn!(user, agent = id, %error, "the entries of an agent could not be cancelled at the stop");
+    }
+    let left = resting_entries(&state.db, id).await.unwrap_or_default();
+    for order in &left {
+        // LOG-005: if it fills, its position has no stop-loss until the
+        // service is back.
+        tracing::warn!(
+            user,
+            agent = id,
+            order = order.id,
+            mode = ?agent.mode,
+            "an entry still rests at the stop of the service"
+        );
+    }
+    Stopped {
+        entries,
+        left: left.len() as u64,
     }
 }
 
@@ -2181,6 +2371,346 @@ mod tests {
             assert_eq!(floor.position().await, None, "{mode:?}");
             assert_eq!(states().await, [(Kind::Limit, State::Canceled)], "{mode:?}");
         }
+    }
+
+    /// REL-002, REL-003: when the service stops, no entry rests on. What an
+    /// entry has filled by then is a position under its protective orders,
+    /// and the rest of it is cancelled. An entry that cannot be cancelled
+    /// is cancelled when the service starts again, and what it filled
+    /// meanwhile is protected then.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_stop_of_the_service_cancels_the_entries_that_rest() {
+        let _turn = testing::TURN.lock().await;
+        let mut floor = floor(MarketType::Futures, agent::Mode::Live).await;
+        let start = floor.start;
+        let quantity = decimal("0.02");
+        let limit = open(Direction::Long, Some("49900"), ("49000", "52000"), "0.02");
+        let rests = [(Kind::Limit, Some(decimal("49900")), quantity)];
+        let unreachable = || ExchangeError::Unavailable("HTTP 503".to_owned());
+
+        // Nothing rests: a stop finds nothing to do, and asks nobody.
+        let calls = floor.fakes.exchange.calls().len();
+        assert_eq!(at_stop(&floor.state, start).await, Stopped::default());
+        assert_eq!(floor.fakes.exchange.calls().len(), calls);
+
+        // An entry rests when the service stops: it is cancelled.
+        assert_eq!(floor.carry_out(&limit, start).await, Outcome::Done);
+        assert_eq!(floor.resting(), rests);
+        let stopped = at_stop(&floor.state, start + seconds(30)).await;
+        assert_eq!(
+            stopped,
+            Stopped {
+                entries: 1,
+                left: 0
+            }
+        );
+        assert!(floor.resting().is_empty());
+        assert_eq!(
+            floor.told_of_orders().await,
+            [(Kind::Limit, State::Canceled, quantity)]
+        );
+        assert_eq!(floor.position().await, None);
+        // The service cancelled it itself: when it starts again, that is no
+        // difference from the exchange.
+        floor.restart();
+        floor.reconcile(start + seconds(60)).await;
+        assert_eq!(floor.agent_state().await, agent::State::Running);
+        assert!(floor.audited("reconciliation_difference").await.is_empty());
+
+        // The exchange cannot be asked to cancel the next one: it rests on,
+        // and its cancellation is recorded as asked for.
+        let second = start + seconds(120);
+        assert_eq!(floor.carry_out(&limit, second).await, Outcome::Done);
+        floor.fakes.exchange.fail("cancel", unreachable());
+        let stopped = at_stop(&floor.state, second + seconds(30)).await;
+        assert_eq!(
+            stopped,
+            Stopped {
+                entries: 1,
+                left: 1
+            }
+        );
+        assert_eq!(floor.resting(), rests);
+        let entry = floor.orders().await.pop().unwrap();
+        assert_eq!(entry.state, State::New);
+        assert_eq!(entry.cancel_requested_at, Some(second + seconds(30)));
+        // While the service is down, the price reaches it in part. The
+        // first pass after the start cancels the rest, and protects what
+        // was filled (RSK-004).
+        floor.restart();
+        let part = decimal("0.008");
+        let exchange = &floor.fakes.exchange;
+        exchange.fill_part(&entry.client_order_id, part, decimal("49900"), second);
+        let cancels = floor.called("cancel");
+        floor.follow(second + seconds(300)).await;
+        assert_eq!(floor.called("cancel"), cancels + 1);
+        let position = floor.position().await.unwrap();
+        assert_eq!(
+            (position.quantity, position.entry_price),
+            (part, decimal("49900"))
+        );
+        assert_eq!(
+            floor.resting(),
+            [
+                (Kind::StopLoss, Some(decimal("49000")), part),
+                (Kind::TakeProfit, Some(decimal("52000")), part),
+            ]
+        );
+        let entry = floor.orders().await.remove(1);
+        assert_eq!(
+            (entry.state, entry.filled_quantity),
+            (State::Canceled, part)
+        );
+        assert_eq!(floor.agent_state().await, agent::State::Running);
+        assert!(floor.audited("reconciliation_difference").await.is_empty());
+
+        // A stop leaves a position and its protective orders as they are:
+        // they need no service (REL-002).
+        let calls = floor.fakes.exchange.calls().len();
+        let third = second + seconds(600);
+        assert_eq!(at_stop(&floor.state, third).await, Stopped::default());
+        assert_eq!(floor.fakes.exchange.calls().len(), calls);
+        assert_eq!(floor.resting().len(), 2);
+
+        // An entry that is filled in part when the service stops, and that
+        // the service has not seen filled: the rest is cancelled, and what
+        // is filled is protected before the service is gone.
+        let floor = self::floor(MarketType::Futures, agent::Mode::Live).await;
+        let start = floor.start;
+        assert_eq!(floor.carry_out(&limit, start).await, Outcome::Done);
+        let entry = floor.orders().await.remove(0);
+        let exchange = &floor.fakes.exchange;
+        exchange.fill_part(&entry.client_order_id, part, decimal("49900"), start);
+        let stopped = at_stop(&floor.state, start + seconds(30)).await;
+        assert_eq!(
+            stopped,
+            Stopped {
+                entries: 1,
+                left: 0
+            }
+        );
+        assert_eq!(floor.position().await.unwrap().quantity, part);
+        assert_eq!(
+            floor.resting(),
+            [
+                (Kind::StopLoss, Some(decimal("49000")), part),
+                (Kind::TakeProfit, Some(decimal("52000")), part),
+            ]
+        );
+
+        // A market entry does not rest. One whose answer was lost when the
+        // service stops stays as it is recorded, on its way: the next start
+        // asks after it (EXC-005).
+        let floor = self::floor(MarketType::Futures, agent::Mode::Live).await;
+        let start = floor.start;
+        let long = open(Direction::Long, None, ("49000", "52000"), "0.02");
+        let exchange = &floor.fakes.exchange;
+        exchange.lose_answer("place", ExchangeError::Timeout);
+        exchange.fail("order", unreachable());
+        assert_eq!(floor.carry_out(&long, start).await, Outcome::Done);
+        let on_its_way = [(Kind::Market, State::Pending, quantity)];
+        assert_eq!(floor.told_of_orders().await, on_its_way);
+        let calls = exchange.calls().len();
+        let stopped = at_stop(&floor.state, start + seconds(5)).await;
+        assert_eq!(stopped, Stopped::default());
+        assert_eq!(exchange.calls().len(), calls);
+        assert_eq!(floor.told_of_orders().await, on_its_way);
+
+        // EXC-011: a Paper entry is cancelled as well. The price that
+        // reaches it while the service is down opens no position.
+        let floor = self::floor(MarketType::Futures, agent::Mode::Paper).await;
+        let start = floor.start;
+        let at = |minutes: i64| start + TimeDelta::minutes(minutes);
+        let short = open(Direction::Short, Some("50500"), ("51000", "49000"), "0.02");
+        assert_eq!(
+            floor.carry_out(&short, start + seconds(2)).await,
+            Outcome::Done
+        );
+        let stopped = at_stop(&floor.state, start + seconds(30)).await;
+        assert_eq!(
+            stopped,
+            Stopped {
+                entries: 1,
+                left: 0
+            }
+        );
+        assert_eq!(
+            floor.told_of_orders().await,
+            [(Kind::Limit, State::Canceled, quantity)]
+        );
+        floor.minutes(vec![minute(at(1), ["50400", "50600", "50300", "50550"])]);
+        floor.follow(at(3)).await;
+        assert_eq!(floor.position().await, None);
+        assert!(floor.fakes.exchange.calls().is_empty());
+    }
+
+    /// REL-001: a limit entry belongs to the candle that it was decided
+    /// at. Where no cycle of the next candle cancels it, because the
+    /// service was down at the close or the cycle did not come, the follow
+    /// loop does. A missed cycle is not replayed, and its entry does not
+    /// rest on either.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn an_entry_does_not_outlive_its_candle() {
+        let _turn = testing::TURN.lock().await;
+        let limit = open(Direction::Long, Some("49900"), ("49000", "52000"), "0.02");
+        let quantity = decimal("0.02");
+        for mode in [agent::Mode::Live, agent::Mode::Paper] {
+            let mut floor = floor(MarketType::Futures, mode).await;
+            let start = floor.start;
+            let live = mode == agent::Mode::Live;
+            // The candle of the agent closes 40 minutes after the start.
+            let close = Timeframe::H1.next_close(start);
+            assert_eq!(close, start + TimeDelta::minutes(40));
+            let states = async |floor: &Floor| {
+                let orders = floor.orders().await.into_iter();
+                orders
+                    .map(|order| (order.kind, order.state))
+                    .collect::<Vec<_>>()
+            };
+
+            // Within its candle the entry rests.
+            let decided = start + seconds(2);
+            assert_eq!(floor.carry_out(&limit, decided).await, Outcome::Done);
+            floor.follow(close - seconds(1)).await;
+            assert_eq!(
+                states(&floor).await,
+                [(Kind::Limit, State::New)],
+                "{mode:?}"
+            );
+            // The candle closes, and no cycle comes: the next pass cancels
+            // the entry.
+            floor.follow(close).await;
+            assert_eq!(
+                states(&floor).await,
+                [(Kind::Limit, State::Canceled)],
+                "{mode:?}"
+            );
+            assert!(floor.resting().is_empty(), "{mode:?}");
+            assert_eq!(floor.position().await, None, "{mode:?}");
+            // That is nothing that its user must be told.
+            assert_eq!(floor.agent_state().await, agent::State::Running);
+            assert!(floor.audited("reconciliation_difference").await.is_empty());
+            assert!(floor.notified().await.is_empty(), "{mode:?}");
+
+            // The service breaks off with an entry resting, and is down
+            // when its candle closes. The first pass after the start
+            // cancels the entry, whichever pass it is.
+            let second = close + seconds(2);
+            assert_eq!(floor.carry_out(&limit, second).await, Outcome::Done);
+            floor.restart();
+            let back = Timeframe::H1.next_close(second) + TimeDelta::minutes(7);
+            floor.follow(back).await;
+            assert_eq!(
+                states(&floor).await[1..],
+                [(Kind::Limit, State::Canceled)],
+                "{mode:?}"
+            );
+            assert!(floor.resting().is_empty(), "{mode:?}");
+            assert_eq!(floor.agent_state().await, agent::State::Running);
+            assert!(floor.audited("reconciliation_difference").await.is_empty());
+            // One of the candle that has not closed rests on after a
+            // restart.
+            let third = back + seconds(2);
+            assert_eq!(floor.carry_out(&limit, third).await, Outcome::Done);
+            floor.restart();
+            floor.follow(third + seconds(5)).await;
+            floor.reconcile(third + seconds(10)).await;
+            assert_eq!(
+                states(&floor).await[2..],
+                [(Kind::Limit, State::New)],
+                "{mode:?}"
+            );
+            assert_eq!(floor.resting().len(), usize::from(live), "{mode:?}");
+            let entry = floor.orders().await.pop().unwrap();
+            assert_eq!(entry.quantity, quantity);
+        }
+    }
+
+    /// REL-001: after a restart the account of an agent is read before
+    /// anything is sent for it, whatever comes first: a pass of the follow
+    /// loop, its cycle, or its user who closes the position. While the
+    /// account cannot be read, nothing is sent.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn after_a_restart_the_account_is_read_before_anything_is_sent() {
+        let _turn = testing::TURN.lock().await;
+        let mut floor = floor(MarketType::Futures, agent::Mode::Live).await;
+        let start = floor.start;
+        let quantity = decimal("0.02");
+        let long = open(Direction::Long, None, ("49000", "52000"), "0.02");
+        let unreachable = || ExchangeError::Unavailable("HTTP 503".to_owned());
+        assert_eq!(floor.carry_out(&long, start).await, Outcome::Done);
+        assert_eq!(floor.resting().len(), 2);
+        assert_eq!(floor.called("holding"), 1);
+        // The account was read: a pass follows the orders, and reads it no
+        // more.
+        floor.follow(start + seconds(5)).await;
+        assert_eq!(floor.called("holding"), 1);
+
+        // The service starts again. Meanwhile the stop-loss of the position
+        // was cancelled on Binance, and the position was closed there.
+        floor.restart();
+        let exchange = &floor.fakes.exchange;
+        for order in exchange.resting() {
+            exchange.cancel_outside(&order.client_order_id);
+        }
+        exchange.holds(MarketType::Futures, "BTCUSDT", nothing());
+        // What was sent so far: orders, protective orders, cancellations.
+        let sent = |floor: &Floor| ["place", "protect", "cancel"].map(|call| floor.called(call));
+        let before = sent(&floor);
+
+        // The account cannot be read. A pass of the follow loop finds the
+        // stop-loss gone, and places none for a position that it has not
+        // seen on the account.
+        let second = start + seconds(600);
+        exchange.fail("holding", unreachable());
+        floor.follow(second).await;
+        assert_eq!(floor.called("holding"), 2);
+        assert_eq!(sent(&floor), before);
+        assert!(floor.position().await.is_some());
+        // The cycle of the agent: nothing either.
+        exchange.fail("holding", unreachable());
+        let (state, agent, listing) = (&floor.state, &floor.agent, &floor.listing);
+        let followed = before_cycle(state, agent, listing, second + seconds(5)).await;
+        assert!(matches!(followed, Err(Error::Exchange(_))), "{followed:?}");
+        assert_eq!(floor.called("holding"), 3);
+        assert_eq!(sent(&floor), before);
+        // Its user closes the position: it is not closed now, and no order
+        // is sent that would sell what the account may not hold.
+        exchange.fail("holding", unreachable());
+        let third = second + seconds(10);
+        let closing = close_position(state, floor.user.id, agent.id, third);
+        assert_eq!(closing.await.unwrap(), Closing::Unavailable);
+        assert_eq!(floor.called("holding"), 4);
+        assert_eq!(sent(&floor), before);
+        assert!(floor.position().await.is_some());
+
+        // The account can be read: the position is found closed, and is
+        // recorded so. Nothing is placed for it.
+        let fourth = second + seconds(15);
+        let closing = close_position(state, floor.user.id, agent.id, fourth);
+        assert_eq!(closing.await.unwrap(), Closing::NoPosition);
+        assert_eq!(floor.called("holding"), 5);
+        assert_eq!(sent(&floor), before);
+        assert_eq!(floor.position().await, None);
+        let closed = floor.trade().await;
+        assert_eq!(closed.exit_reason, Some(ExitReason::External));
+        assert_eq!(closed.quantity, quantity);
+        // EXC-007, EXC-008: its user is told, and the agent is paused.
+        assert_eq!(floor.agent_state().await, agent::State::Paused);
+        let audited = floor.audited("reconciliation_difference").await;
+        assert_eq!(audited.len(), 1);
+        let differences = &audited[0].details.as_ref().unwrap()["differences"];
+        let differences = differences.as_array().unwrap();
+        assert!(
+            differences.contains(&json!("position_closed")),
+            "{differences:?}"
+        );
+        // Read once: the next pass follows the orders.
+        floor.follow(fourth + seconds(5)).await;
+        assert_eq!(floor.called("holding"), 5);
     }
 
     /// Service health is told of every pass: of order following, and of
