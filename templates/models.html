@@ -11,7 +11,7 @@
 {% if let Some(error) = error %}
       <p class="error" role="alert">{{ error }}</p>
 {% endif %}
-      <p>The models that Claude, Gemini, GPT and Grok offer, as each provider lists them. An agent decides with the models you choose for it, with your own key for their provider.</p>
+      <p>The models that {{ crate::provider::in_words("and") }} offer, as each provider lists them. An agent decides with the models you choose for it, with your own key for their provider.</p>
       <p>A price is in US dollars for one million tokens. A model marked <strong>Unpriced</strong> has no price for its input or for its output: what a call to it costs is unknown.</p>
 {% if administrator %}
       <form method="post" action="/models/synchronize">

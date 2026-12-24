@@ -406,6 +406,104 @@ mod tests {
             .unwrap();
     }
 
+    /// MNT-001: a level at 0 or below is no price, whichever level it is
+    /// and whatever the others are. Of two levels on the wrong side, the
+    /// stop-loss is told.
+    #[test]
+    fn a_level_that_is_no_price_is_told_before_its_side() {
+        for (direction, entry, stop_loss, take_profit) in [
+            // Below the entry, as the stop-loss of a long is.
+            (Direction::Long, "100", "0", "110"),
+            (Direction::Long, "100", "-5", "110"),
+            // Below the entry, as the take-profit of a short is.
+            (Direction::Short, "100", "105", "-1"),
+            (Direction::Short, "-100", "105", "90"),
+            // And on the wrong side as well.
+            (Direction::Long, "100", "95", "0"),
+            (Direction::Short, "100", "0", "90"),
+        ] {
+            let levels = levels(direction, entry, stop_loss, take_profit);
+            assert_eq!(levels.check(), Err(WrongLevels::NotAPrice), "{levels:?}");
+            let sized = size(decimal("1000"), decimal("2"), 5, &levels, fine());
+            assert_eq!(sized, Err(WrongLevels::NotAPrice), "{levels:?}");
+        }
+        let both = levels(Direction::Long, "100", "101", "99");
+        assert_eq!(both.check(), Err(WrongLevels::StopLoss));
+        let both = levels(Direction::Short, "100", "99", "101");
+        assert_eq!(both.check(), Err(WrongLevels::StopLoss));
+        // A take-profit at the entry wins nothing.
+        let flat = levels(Direction::Short, "100", "105", "100");
+        assert_eq!(flat.check(), Err(WrongLevels::TakeProfit));
+        assert!(flat.stop_loses() && !flat.target_wins());
+    }
+
+    /// MNT-001: a quantity is never below nothing, whatever the capital and
+    /// the risk are: a position that cannot be sized is none.
+    #[test]
+    fn a_quantity_is_never_below_nothing() {
+        let long = levels(Direction::Long, "50000", "49500", "51500");
+        let short = levels(Direction::Short, "50000", "50500", "48500");
+        for (allocated, risk) in [
+            ("1000", "0"),
+            ("1000", "-2"),
+            ("-1000", "2"),
+            ("-1000", "-2"),
+            ("0", "0"),
+        ] {
+            for levels in [&long, &short] {
+                for step in [fine(), decimal("0.001"), Decimal::ZERO] {
+                    let size = size(decimal(allocated), decimal(risk), 5, levels, step).unwrap();
+                    let told = format!("{allocated} at {risk}%, in steps of {step}");
+                    assert_eq!(size.quantity, Decimal::ZERO, "{told}");
+                    assert_eq!(size.notional, Decimal::ZERO, "{told}");
+                    assert_eq!(size.margin, Decimal::ZERO, "{told}");
+                    assert_eq!(size.risk_amount, Decimal::ZERO, "{told}");
+                }
+            }
+        }
+        // The least that is risked makes the least position: one step.
+        let least = size(decimal("1000"), decimal("0.05"), 5, &long, decimal("0.001")).unwrap();
+        assert_eq!(least.quantity, decimal("0.001"));
+        let less = size(
+            decimal("1000"),
+            decimal("0.049"),
+            5,
+            &long,
+            decimal("0.001"),
+        )
+        .unwrap();
+        assert_eq!(less.quantity, Decimal::ZERO);
+    }
+
+    /// MNT-001, DB-006: an amount and a ratio are told to eight decimal
+    /// places, and without the zeros that end a fraction.
+    #[test]
+    fn an_amount_is_told_to_eight_places() {
+        // 1% of 1000 is 10, and the stop is 1 below the entry: 10, worth
+        // 1000. A third of it is the margin at 3x.
+        let long = levels(Direction::Long, "100", "99", "103");
+        let third = size(decimal("1000"), decimal("1"), 3, &long, fine()).unwrap();
+        assert_eq!(third.notional, decimal("1000"));
+        assert_eq!(third.margin, decimal("333.33333333"));
+        // Two thirds, with the last place rounded.
+        let thin = levels(Direction::Long, "100", "97", "102");
+        assert_eq!(thin.reward_to_risk().unwrap(), decimal("0.66666667"));
+        // 2.50% of 1000.0 over a distance of 2.50.
+        let wordy = levels(Direction::Short, "100.00", "102.50", "95.000");
+        let size = size(decimal("1000.0"), decimal("2.50"), 4, &wordy, fine()).unwrap();
+        let written = size.to_json();
+        for (name, value) in [
+            ("quantity", "10"),
+            ("notional", "1000"),
+            ("margin", "250"),
+            ("risk_amount", "25"),
+            ("risk_per_trade_percent", "2.5"),
+            ("reward_to_risk", "2"),
+        ] {
+            assert_eq!(written[name], value, "{name}");
+        }
+    }
+
     /// DEC-002: about where a leveraged position is liquidated.
     #[test]
     fn a_leveraged_position_has_an_estimated_liquidation_price() {

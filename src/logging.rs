@@ -234,7 +234,9 @@ struct Redactor {
 /// The shapes of a credential in text, each with what replaces it. In order:
 /// a bearer token; the user part of a URL; a header that holds a credential,
 /// to the end of its line; and a `name=value` or `name: value` pair with a
-/// secret name, as in a query string, a header dump or JSON.
+/// secret name, as in a query string, a header dump or JSON. A value that
+/// is quoted inside something, as `Some("…")` and `b"…"` are when a value
+/// is logged in its `Debug` form, is taken with what it is in.
 static SHAPES: LazyLock<[(Regex, &str); 4]> = LazyLock::new(|| {
     let names = |list: &[&str]| {
         let names: Vec<String> = list
@@ -249,8 +251,8 @@ static SHAPES: LazyLock<[(Regex, &str); 4]> = LazyLock::new(|| {
         .collect();
     let quoted = r#""(?:[^"\\]|\\.)*"|'[^']*'"#;
     let pair = |names: String, unquoted: &str| {
-        let pattern =
-            format!(r#"(?i)([a-z0-9_.-]*(?:{names})["']?\s*[=:]\s*)(?:{quoted}|{unquoted})"#);
+        let value = format!("(?:{quoted}|{unquoted}(?:{quoted})?)");
+        let pattern = format!(r#"(?i)([a-z0-9_.-]*(?:{names})["']?\s*[=:]\s*){value}"#);
         Regex::new(&pattern).expect("the pattern is valid")
     };
     let rule = |pattern: &str| Regex::new(pattern).expect("the pattern is valid");
@@ -264,15 +266,31 @@ static SHAPES: LazyLock<[(Regex, &str); 4]> = LazyLock::new(|| {
 
 impl Redactor {
     fn new(secrets: Vec<String>) -> Self {
-        let mut secrets: Vec<String> = secrets
-            .iter()
-            .map(|secret| secret.trim().to_owned())
-            .filter(|secret| secret.chars().count() >= SHORTEST_SECRET)
-            .collect();
-        // Longest first, so that a secret which contains another is masked whole.
-        secrets.sort_by_key(|secret| Reverse(secret.len()));
-        secrets.dedup();
-        Self { secrets }
+        let mut searched = Vec::new();
+        for secret in &secrets {
+            let secret = secret.trim();
+            if secret.chars().count() < SHORTEST_SECRET {
+                continue;
+            }
+            // A value that is logged in its `Debug` form, or inside JSON, has
+            // its quotes and backslashes escaped: the secret is searched for
+            // as it is written there too.
+            let escaped = format!("{secret:?}");
+            let escaped = &escaped[1..escaped.len() - 1];
+            if escaped != secret {
+                searched.push(escaped.to_owned());
+            }
+            searched.push(secret.to_owned());
+        }
+        // Longest first, so that a secret which contains another is masked
+        // whole. Equal ones lie together, and are one.
+        searched.sort_by(|one, other| {
+            Reverse(one.len())
+                .cmp(&Reverse(other.len()))
+                .then_with(|| one.cmp(other))
+        });
+        searched.dedup();
+        Self { secrets: searched }
     }
 
     /// Whether a property of this name holds a secret.
@@ -1112,6 +1130,237 @@ mod tests {
         assert_eq!(redactor.text("12345678-and-more, 123456789"), "***, ***9");
     }
 
+    /// LOG-004, MNT-001: a configuration secret is taken as the file writes
+    /// it: without the space around it, counted in characters, and once.
+    #[test]
+    fn a_configuration_secret_is_searched_for_as_it_is_written() {
+        let redactor = Redactor::new(vec![
+            "  padded-secret\n".into(),
+            "same-secret-1".into(),
+            "diff-secret-2".into(),
+            "same-secret-1".into(),
+            "padded-secret".into(),
+            // Seven characters in fourteen bytes, and eight.
+            "ééééééé".into(),
+            "éééééééé".into(),
+        ]);
+        assert_eq!(
+            redactor.secrets,
+            [
+                "éééééééé",
+                "diff-secret-2",
+                "padded-secret",
+                "same-secret-1"
+            ]
+        );
+        assert_eq!(redactor.text("ééééééé, [padded-secret]"), "ééééééé, [***]");
+        assert_eq!(redactor.text("ééééééééé"), "***é");
+    }
+
+    /// LOG-004, MNT-001: a configuration secret that holds a quote or a
+    /// backslash is masked where a value is logged in its `Debug` form or
+    /// inside JSON, which write them escaped.
+    #[test]
+    fn a_configuration_secret_is_masked_as_it_is_escaped() {
+        let secret = r#"pa"ss\word-123"#;
+        let redactor = Redactor::new(vec![secret.to_owned()]);
+        assert_eq!(redactor.text(secret), MASK);
+        assert_eq!(redactor.text(&format!("{secret:?}")), r#""***""#);
+        assert_eq!(
+            redactor.text(&format!("{:?}", Some(secret))),
+            r#"Some("***")"#
+        );
+        let body = serde_json::json!({ "note": secret, "tried": 3 }).to_string();
+        assert_eq!(redactor.text(&body), r#"{"note":"***","tried":3}"#);
+        // A secret without them is searched for once.
+        assert_eq!(Redactor::new(vec!["plain-secret".into()]).secrets.len(), 1);
+
+        for line in both_formats(&[secret], || {
+            let error = std::io::Error::other(format!("no sign-in with {secret}"));
+            tracing::error!(
+                %error,
+                failure = ?error,
+                tried = ?secret,
+                given = ?(Some(secret), [secret]),
+                "start failed with {secret:?}"
+            );
+        }) {
+            assert!(!line.contains("word-123"), "{line}");
+            assert!(line.contains("start failed"), "{line}");
+        }
+    }
+
+    /// LOG-004, MNT-001: the module that an entry names is redacted like
+    /// its message. A library names its module as it likes.
+    #[test]
+    fn the_module_of_an_entry_is_redacted() {
+        for line in both_formats(&["sk-catalog-1234"], || {
+            tracing::info!(target: "library::sk-catalog-1234", "asked");
+        }) {
+            assert!(!line.contains("sk-catalog-1234"), "{line}");
+            assert!(line.contains("library::***"), "{line}");
+        }
+        for line in both_formats(&[], || {
+            tracing::info!(target: "https://two:hunter2@example.com", "asked");
+        }) {
+            assert!(!line.contains("hunter2"), "{line}");
+        }
+    }
+
+    /// LOG-004, MNT-001: a value that is recorded on a span after the span
+    /// was made is redacted like every other: by its name, as a secret of
+    /// the configuration file, and by its shape.
+    #[test]
+    fn a_value_recorded_on_a_span_later_is_redacted() {
+        use tracing::field::Empty;
+        for line in both_formats(&["sk-catalog-1234"], || {
+            let span = tracing::info_span!("call", note = Empty, url = Empty, token = Empty);
+            span.record("note", "asked with sk-catalog-1234");
+            span.record("url", "https://two:hunter2@example.com/?api_key=hunter2");
+            span.record("token", "hunter2");
+            let _span = span.entered();
+            tracing::info!("asked");
+        }) {
+            assert!(!line.contains("sk-catalog-1234"), "{line}");
+            assert!(!line.contains("hunter2"), "{line}");
+            assert!(line.contains("asked with ***"), "{line}");
+            assert!(
+                line.contains("https://***@example.com/?api_key=***"),
+                "{line}"
+            );
+        }
+    }
+
+    /// LOG-004, MNT-001: an entry is redacted once, before any output has
+    /// it. So every output writes the same, whatever its format.
+    #[test]
+    fn every_output_writes_the_redacted_entry() {
+        let lines: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::default();
+        let output = |format| {
+            let kept = lines.clone();
+            Output {
+                format,
+                color: false,
+                write: Box::new(move |line| kept.lock().unwrap().push(line.to_owned())),
+            }
+        };
+        let outputs = vec![output(LogFormat::Text), output(LogFormat::Json)];
+        let secrets = vec!["sk-catalog-1234".to_owned()];
+        let subscriber = subscriber(&settings(Level::INFO), secrets, outputs);
+        with_default(subscriber, || {
+            let _span = tracing::info_span!("call", session_token = "hunter2-span").entered();
+            tracing::warn!(
+                password = "hunter2-plain",
+                url = "https://two:hunter2@example.com",
+                "asked with sk-catalog-1234"
+            );
+        });
+        let lines = lines.lock().unwrap().clone();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("asked with ***"), "{}", lines[0]);
+        let entry: Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(entry["message"], "asked with ***");
+        assert_eq!(entry["password"], MASK);
+        for line in &lines {
+            assert!(!line.contains("hunter2"), "{line}");
+            assert!(!line.contains("sk-catalog-1234"), "{line}");
+        }
+    }
+
+    /// The named values of every log statement and span of the service,
+    /// outside its tests: the file of each, and its name. A value that is
+    /// put into the message is named by what is written for it.
+    fn logged_names() -> Vec<(String, String)> {
+        let statement =
+            Regex::new(r"tracing::(?:trace|debug|info|warn|error)(?:_span)?!\(").unwrap();
+        let recorded = Regex::new(r#"\.record\(\s*"([^"]+)""#).unwrap();
+        let mut names = Vec::new();
+        let mut statements = 0;
+        for (file, code) in testutil::sources() {
+            let file = file.rsplit_once("/src/").unwrap().1.to_owned();
+            for found in statement.find_iter(&code) {
+                statements += 1;
+                for part in parts(&code[found.end()..]) {
+                    let part = part.trim();
+                    // The message, or the name of a span.
+                    if part.is_empty() || part.starts_with('"') {
+                        continue;
+                    }
+                    let name = match part.split_once('=') {
+                        Some((name, value)) if !value.starts_with('=') => name,
+                        _ => part,
+                    };
+                    let name = name.trim().trim_start_matches(['%', '?']);
+                    names.push((file.clone(), name.to_owned()));
+                }
+            }
+            for found in recorded.captures_iter(&code) {
+                names.push((file.clone(), found[1].to_owned()));
+            }
+        }
+        assert!(statements > 200, "{statements}");
+        names
+    }
+
+    /// What a macro is given, up to the bracket that closes it, in the
+    /// parts that its commas make. Text in quotes is passed over.
+    fn parts(given: &str) -> Vec<String> {
+        let (mut parts, mut part) = (Vec::new(), String::new());
+        let (mut depth, mut quoted, mut escaped) = (0, false, false);
+        for character in given.chars() {
+            if quoted {
+                quoted = escaped || character != '"';
+                escaped = !escaped && character == '\\';
+            } else {
+                match character {
+                    '"' => quoted = true,
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' if depth == 0 => break,
+                    ')' | ']' | '}' => depth -= 1,
+                    ',' if depth == 0 => {
+                        parts.push(std::mem::take(&mut part));
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            part.push(character);
+        }
+        parts.push(part);
+        parts
+    }
+
+    /// LOG-004, MNT-001: no log statement of the service names a value as a
+    /// secret is named. A secret is not given to the log at all, and what
+    /// is given is not masked for its name alone.
+    ///
+    /// What is found is listed here on purpose, with the code that needs it.
+    #[test]
+    fn no_log_statement_names_a_value_as_a_secret_is_named() {
+        assert_eq!(
+            parts(r#"user, agent = id, %error, at = ?(1, [2, 3]), "a, b) {}", count) more"#),
+            [
+                "user",
+                " agent = id",
+                " %error",
+                " at = ?(1, [2, 3])",
+                r#" "a, b) {}""#,
+                " count"
+            ]
+        );
+        let names = logged_names();
+        let named = |name: &str| names.iter().any(|(_, known)| known == name);
+        for name in ["error", "user", "agent", "correlation_id", "provider"] {
+            assert!(named(name), "{name}");
+        }
+        let masked: Vec<&(String, String)> = names
+            .iter()
+            .filter(|(_, name)| Redactor::is_secret(name))
+            .collect();
+        let none: [&(String, String); 0] = [];
+        assert_eq!(masked, none);
+    }
+
     /// LOG-004: the common shapes of a credential in text are masked.
     #[test]
     fn a_credential_is_masked_by_its_shape() {
@@ -1166,6 +1415,18 @@ mod tests {
                 r#"{"authorization": "Bearer hunter2", "accept": "*/*"}"#,
                 r#"{"authorization": ***, "accept": "*/*"}"#,
             ),
+            // A value in its `Debug` form: quoted inside what holds it.
+            (
+                r#"Form { email: "two@example.com", password: Some("hunter2") }"#,
+                r#"Form { email: "two@example.com", password: ***) }"#,
+            ),
+            (r#"token=b"hunter2" user=two"#, "token=*** user=two"),
+            (
+                r#"api_key: Ok(Some("hun\"ter2")), model: "x""#,
+                r#"api_key: ***)), model: "x""#,
+            ),
+            (r#"cookie: Some("hunter2")"#, "cookie: ***)"),
+            (r#"secret=abc"hunter2" next"#, "secret=*** next"),
         ] {
             assert_eq!(redactor.text(text), masked);
         }
@@ -1209,9 +1470,10 @@ mod tests {
             assert!(!line.contains("7, 7"), "{line}");
             assert!(!line.contains("BwcHBwcH"), "{line}");
             // The password, the master key, the key before it (here none,
-            // which is not told either), the sign-up code and four catalog
-            // keys.
-            assert_eq!(line.matches(MASK).count(), 8, "{line}");
+            // which is not told either), the sign-up code and the catalog
+            // key of each provider.
+            let providers = crate::provider::ProviderId::ALL.len();
+            assert_eq!(line.matches(MASK).count(), 4 + providers, "{line}");
             assert!(line.contains("localhost"), "{line}");
         }
     }

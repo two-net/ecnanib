@@ -2320,8 +2320,10 @@ pub mod tests {
     };
 
     // Keys of the shape that the services give out. None opens anything.
-    const BINANCE_KEY: &str = "vmPUZE6mv9SD5VNHk4HlWFsOr6aKE2zvsw0MuIgwCIPy6utIco14y7Ju91duEh8A";
-    const BINANCE_SECRET: &str = "NhqPtmdSJYdKjVHjA7PZj4Mge3R5YNiP1e3UZjInClVN65XAbvqqM6A7H5fATj0j";
+    pub const BINANCE_KEY: &str =
+        "vmPUZE6mv9SD5VNHk4HlWFsOr6aKE2zvsw0MuIgwCIPy6utIco14y7Ju91duEh8A";
+    pub const BINANCE_SECRET: &str =
+        "NhqPtmdSJYdKjVHjA7PZj4Mge3R5YNiP1e3UZjInClVN65XAbvqqM6A7H5fATj0j";
     pub const PROVIDER_KEY: &str = "sk-test-0123456789abcdefghijklmnopqrstuv";
 
     /// The services whose models hold the roles of [`catalog`], in the order
@@ -5034,8 +5036,12 @@ pub mod tests {
             by_the_limit(agent, "running"),
             by_the_limit(&other, "paused"),
         ];
-        assert_eq!(audited(db).await[events..], expected);
-        let told = notified(db).await;
+        // The two are attended to at once, and either may be the first.
+        let mut written = audited(db).await[events..].to_vec();
+        written.sort_by_key(|event| event.3["agent"].as_i64());
+        assert_eq!(written, expected);
+        let mut told = notified(db).await;
+        told.sort_by_key(|told| told.0);
         assert_eq!(told.len(), 2);
         assert_eq!(
             told[0],

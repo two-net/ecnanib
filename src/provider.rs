@@ -4,6 +4,21 @@
 //! protocol, authentication and error conventions stay in its own module.
 //! A model list carries what the catalog holds of a model (CAT-001), and
 //! [`Provider::ask`] is the one call that a decision makes (DEC-004).
+//!
+//! # The providers
+//!
+//! A provider is named in its adapter and in [`with_providers`], the list
+//! below, and nowhere else in the code (MNT-003). Its identifier, its key
+//! among the credentials, its section of the configuration file and what
+//! the pages say of it follow from the list. To add a provider:
+//!
+//! - write its adapter in a module of its own, `src/provider/<name>.rs`,
+//!   which implements [`Provider`] and [`Adapter`],
+//! - declare the module here and give it a line in the list,
+//! - give it a `[providers.<name>]` section in the configuration file.
+//!
+//! A model is not named in the code at all: an adapter passes on what its
+//! provider lists, and the catalog holds it.
 
 use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
@@ -12,7 +27,7 @@ use reqwest::StatusCode;
 use sea_orm::{DeriveActiveEnum, EnumIter, prelude::Decimal};
 use serde::{Deserialize, de::DeserializeOwned};
 
-use crate::config::{ProvidersSettings, Secret};
+use crate::config::{ProviderSettings, ProvidersSettings, Secret};
 
 pub mod claude;
 pub mod gemini;
@@ -21,31 +36,130 @@ pub mod grok;
 pub mod limits;
 mod responses;
 
-/// In the configuration file and in the database a provider is written as it
-/// is displayed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, EnumIter, DeriveActiveEnum)]
-#[serde(rename_all = "lowercase")]
-#[sea_orm(rs_type = "String", db_type = "Text", rename_all = "lowercase")]
-pub enum ProviderId {
-    Claude,
-    Gemini,
-    Gpt,
-    Grok,
+/// The providers of the service (TEAM-001), in the order a page shows them:
+/// each by its name in the code, and by the module and the type of its
+/// adapter. The module's name is how the configuration file and the
+/// database write the provider.
+///
+/// `$then` is a macro that is handed the list. That is how
+/// [`crate::db::entity::credential::Service`] has a key for each provider.
+macro_rules! with_providers {
+    ($then:ident) => {
+        $then! {
+            Claude: claude::Claude,
+            Gemini: gemini::Gemini,
+            Gpt: gpt::Gpt,
+            Grok: grok::Grok,
+        }
+    };
+}
+pub(crate) use with_providers;
+
+/// What an adapter says of its provider beside its calls, and how it is
+/// made. With [`Provider`], this is all that a new provider has to be.
+pub trait Adapter: Provider + Sized + 'static {
+    /// The provider as a person reads it.
+    const NAME: &'static str;
+    /// The company that gives out its keys.
+    const ISSUER: &'static str;
+
+    /// The adapter that asks at the address of `settings`, with `http`.
+    /// `timeout` is the limit for one call, for an adapter that does not
+    /// leave it to `http`.
+    fn new(settings: &ProviderSettings, http: reqwest::Client, timeout: Duration) -> Self;
 }
 
+/// What follows from the list of [`with_providers`].
+macro_rules! declare {
+    ($($id:ident: $module:ident::$adapter:ident),+ $(,)?) => {
+        /// In the configuration file and in the database a provider is
+        /// written as [`ProviderId::slug`] writes it.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, EnumIter, DeriveActiveEnum)]
+        #[serde(rename_all = "lowercase")]
+        #[sea_orm(rs_type = "String", db_type = "Text", rename_all = "lowercase")]
+        pub enum ProviderId {
+            $($id),+
+        }
+
+        /// How many providers there are.
+        const COUNT: usize = [$(stringify!($id)),+].len();
+
+        impl ProviderId {
+            /// In the order a page shows them.
+            pub const ALL: [Self; COUNT] = [$(Self::$id),+];
+
+            /// Every provider as [`Self::slug`] writes it, in the same order.
+            pub const SLUGS: [&'static str; COUNT] = [$(stringify!($module)),+];
+
+            /// The provider as the configuration file, the database and a
+            /// log entry write it.
+            pub fn slug(self) -> &'static str {
+                match self {
+                    $(Self::$id => stringify!($module)),+
+                }
+            }
+
+            /// The provider as a person reads it.
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Self::$id => <$module::$adapter as Adapter>::NAME),+
+                }
+            }
+
+            /// The company that a user gets a key of the provider from.
+            pub fn issuer(self) -> &'static str {
+                match self {
+                    $(Self::$id => <$module::$adapter as Adapter>::ISSUER),+
+                }
+            }
+        }
+
+        /// Every provider adapter, by provider. `timeout` is the limit for
+        /// one call.
+        pub fn all(
+            settings: &ProvidersSettings,
+            timeout: Duration,
+            http: &reqwest::Client,
+        ) -> HashMap<ProviderId, Arc<dyn Provider>> {
+            let adapters: [Arc<dyn Provider>; COUNT] = [
+                $(Arc::new(<$module::$adapter as Adapter>::new(
+                    settings.get(ProviderId::$id),
+                    http.clone(),
+                    timeout,
+                ))),+
+            ];
+            adapters
+                .into_iter()
+                .map(|adapter| (adapter.id(), adapter))
+                .collect()
+        }
+    };
+}
+with_providers!(declare);
+
 impl ProviderId {
-    /// In the order a page shows them.
-    pub const ALL: [Self; 4] = [Self::Claude, Self::Gemini, Self::Gpt, Self::Grok];
+    /// The provider that `slug` names, if it names one.
+    pub fn named(slug: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|provider| provider.slug() == slug)
+    }
 }
 
 impl fmt::Display for ProviderId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Claude => "claude",
-            Self::Gemini => "gemini",
-            Self::Gpt => "gpt",
-            Self::Grok => "grok",
-        })
+        f.write_str(self.slug())
+    }
+}
+
+/// The providers as a sentence names them, the last one after `last`:
+/// "A, B, C and D" or "A, B, C or D".
+pub fn in_words(last: &str) -> String {
+    let names = ProviderId::ALL.map(ProviderId::name);
+    match names.split_last() {
+        Some((only, [])) => (*only).to_owned(),
+        Some((end, first)) => format!("{} {last} {end}", first.join(", ")),
+        None => String::new(),
     }
 }
 
@@ -238,24 +352,6 @@ pub trait Provider: Send + Sync {
     /// Asks a model of the provider one question, with the user's `key`,
     /// and waits for the whole answer or for `question.timeout`.
     async fn ask(&self, key: &Secret, question: &Question<'_>) -> Result<Reply, ProviderError>;
-}
-
-/// Every provider adapter, by provider. `timeout` is the limit for one call.
-pub fn all(
-    settings: &ProvidersSettings,
-    timeout: Duration,
-    http: &reqwest::Client,
-) -> HashMap<ProviderId, Arc<dyn Provider>> {
-    let adapters: [Arc<dyn Provider>; 4] = [
-        Arc::new(claude::Claude::new(&settings.claude, http.clone(), timeout)),
-        Arc::new(gemini::Gemini::new(&settings.gemini, http.clone())),
-        Arc::new(gpt::Gpt::new(&settings.gpt, http.clone())),
-        Arc::new(grok::Grok::new(&settings.grok, http.clone())),
-    ];
-    adapters
-        .into_iter()
-        .map(|adapter| (adapter.id(), adapter))
-        .collect()
 }
 
 /// Sends `request` and decodes the JSON body of a successful response.
@@ -548,6 +644,172 @@ mod tests {
         assert_eq!(with_a_key, ProviderId::ALL);
         assert_eq!(Service::iter().count(), 5);
         assert_eq!(Role::ALL.len(), ProviderId::ALL.len());
+    }
+
+    /// MNT-003: a provider is written one way: the name of its adapter's
+    /// module is its name in the configuration file, in the database, in a
+    /// log entry and among the credentials. Its adapter says how a person
+    /// reads it, and who gives out its keys.
+    #[test]
+    fn a_provider_is_written_one_way() {
+        assert_eq!(ProviderId::iter().collect::<Vec<_>>(), ProviderId::ALL);
+        for (provider, slug) in ProviderId::ALL.into_iter().zip(ProviderId::SLUGS) {
+            assert_eq!(provider.slug(), slug);
+            assert_eq!(provider.to_value(), slug);
+            assert_eq!(provider.to_string(), slug);
+            assert_eq!(ProviderId::named(slug), Some(provider));
+            // As `[initial_roles]` of the configuration file names it.
+            let read: ProviderId = serde_json::from_value(slug.into()).unwrap();
+            assert_eq!(read, provider);
+
+            let service = Service::from(provider);
+            assert_eq!(service.provider(), Some(provider));
+            assert_eq!(service.slug(), slug);
+            assert_eq!(service.to_value(), slug);
+            assert_eq!(service.to_string(), provider.name());
+            for told in [provider.name(), provider.issuer()] {
+                assert!(!told.is_empty() && told == told.trim(), "{provider}");
+            }
+        }
+        for unknown in ["", "Claude", "claude ", "binance", "1"] {
+            assert_eq!(ProviderId::named(unknown), None, "{unknown}");
+        }
+        // No two are written the same.
+        let distinct = |written: fn(ProviderId) -> &'static str| {
+            let written: std::collections::HashSet<&str> =
+                ProviderId::ALL.into_iter().map(written).collect();
+            written.len()
+        };
+        assert_eq!(distinct(ProviderId::slug), ProviderId::ALL.len());
+        assert_eq!(distinct(ProviderId::name), ProviderId::ALL.len());
+
+        // What a page says of all of them.
+        assert_eq!(in_words("and"), "Claude, Gemini, GPT and Grok");
+        assert_eq!(in_words("or"), "Claude, Gemini, GPT or Grok");
+    }
+
+    /// The code outside its tests, a line at a time, without what is
+    /// written about it: of every file of `src`, and of the pages, the
+    /// styles and the script.
+    fn code() -> Vec<(String, String)> {
+        let mut lines = Vec::new();
+        for (file, code) in testutil::sources() {
+            let file = file.rsplit_once("/src/").unwrap().1;
+            let code = code
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"));
+            lines.extend(code.map(|line| (file.to_owned(), line.to_owned())));
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for folder in ["templates", "static"] {
+            let mut files: Vec<_> = std::fs::read_dir(root.join(folder))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            files.sort();
+            assert!(!files.is_empty(), "{folder}");
+            for path in files {
+                let file = format!("{folder}/{}", path.file_name().unwrap().display());
+                let text = std::fs::read_to_string(&path).unwrap();
+                lines.extend(text.lines().map(|line| (file.clone(), line.to_owned())));
+            }
+        }
+        lines
+    }
+
+    /// Whether `file` is part of the adapters: this file, with the list,
+    /// and the modules under it.
+    fn of_the_adapters(file: &str) -> bool {
+        file == "provider.rs" || file.starts_with("provider/")
+    }
+
+    /// MNT-003: adding a provider takes changes only inside a new adapter.
+    ///
+    /// A provider is named in its adapter and in the list of this file, and
+    /// nowhere else in the code: not in the configuration, not among the
+    /// credentials, not on a page. Everything else goes by [`ProviderId`]
+    /// and by what the list gives it. So the code outside the adapters holds
+    /// no provider's name: not as the code writes it, not as the file and
+    /// the database write it, not as a person reads it, and not the name of
+    /// who gives out its keys.
+    ///
+    /// The names that are looked for come from the list, so a provider that
+    /// is added is held to this as the four are.
+    #[test]
+    fn a_provider_is_named_only_in_its_adapter() {
+        let mut names = Vec::new();
+        for provider in ProviderId::ALL {
+            names.extend([
+                format!("{provider:?}"),
+                provider.slug().to_owned(),
+                provider.name().to_owned(),
+                provider.issuer().to_owned(),
+            ]);
+        }
+        names.sort();
+        names.dedup();
+        let names: Vec<String> = names.iter().map(|name| regex::escape(name)).collect();
+        let named = regex::Regex::new(&format!(r"\b(?:{})\b", names.join("|"))).unwrap();
+        // What the pattern looks for is found where it is.
+        for line in [
+            "Service::Gpt => Some(\"OpenAI\"),",
+            "pub gemini: ProviderSettings,",
+            "<p>The models that Claude, Gemini, GPT and Grok offer.</p>",
+            "ProviderId::Grok => &self.grok,",
+        ] {
+            assert!(named.is_match(line), "{line}");
+        }
+        assert!(!named.is_match("let provider = configuration.initial_roles.get(role);"));
+
+        let code = code();
+        let found: Vec<(&str, &str)> = code
+            .iter()
+            .filter(|(file, _)| !of_the_adapters(file))
+            .filter(|(_, line)| named.is_match(line))
+            .map(|(file, line)| (file.as_str(), line.trim()))
+            .collect();
+        assert_eq!(found, [], "a provider is named outside its adapter");
+        // The adapters are among what was read, and they do name them.
+        let adapters = code.iter().filter(|(file, _)| of_the_adapters(file));
+        assert!(adapters.filter(|(_, line)| named.is_match(line)).count() >= 4 * 4);
+    }
+
+    /// MNT-003: adding a model takes no code change.
+    ///
+    /// No model is named in the code, in an adapter either: an adapter
+    /// passes on what its provider lists (CAT-001), the catalog holds it,
+    /// and a question names its model by the identifier that the catalog
+    /// has. So nothing in the code is written like a model's identifier:
+    /// the name of its provider, a dash, and what tells it apart.
+    #[test]
+    fn no_model_is_named_in_the_code() {
+        let families = ProviderId::SLUGS.join("|");
+        let model = regex::Regex::new(&format!(r"(?i)\b(?:{families})-[a-z0-9]")).unwrap();
+        for line in [
+            "default_model: \"claude-test-1\".to_owned(),",
+            "if model.starts_with(\"GPT-5\") {",
+            "<option>gemini-2.5-pro</option>",
+            "const FAST: &str = \"grok-4-fast\";",
+        ] {
+            assert!(model.is_match(line), "{line}");
+        }
+        assert!(!model.is_match("let gpt = &fakes.providers[&ProviderId::Gpt];"));
+
+        let code = code();
+        assert!(code.iter().any(|(file, _)| of_the_adapters(file)));
+        let found: Vec<(&str, &str)> = code
+            .iter()
+            .filter(|(_, line)| model.is_match(line))
+            .map(|(file, line)| (file.as_str(), line.trim()))
+            .collect();
+        assert_eq!(found, [], "a model is named in the code");
+        // Nor does the template of the configuration file propose one.
+        let template = include_str!("../config.example.toml");
+        assert_eq!(
+            template.matches("default_model = \"\"").count(),
+            ProviderId::ALL.len()
+        );
+        assert!(!model.is_match(template), "{template}");
     }
 
     /// A role has one name in the database, in the configuration file and in

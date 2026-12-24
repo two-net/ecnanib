@@ -1,11 +1,13 @@
 //! GPT adapter (OpenAI API).
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use serde::Deserialize;
 
 use super::{
-    ModelInfo, Provider, ProviderError, ProviderId, Question, Reply, fetch_json, responses,
-    token_type,
+    Adapter, ModelInfo, Provider, ProviderError, ProviderId, Question, Reply, fetch_json,
+    responses, token_type,
 };
 use crate::config::{ProviderSettings, Secret};
 
@@ -14,8 +16,12 @@ pub struct Gpt {
     http: reqwest::Client,
 }
 
-impl Gpt {
-    pub fn new(settings: &ProviderSettings, http: reqwest::Client) -> Self {
+impl Adapter for Gpt {
+    const NAME: &'static str = "GPT";
+    const ISSUER: &'static str = "OpenAI";
+
+    /// The limit for one call is the one that `http` keeps.
+    fn new(settings: &ProviderSettings, http: reqwest::Client, _timeout: Duration) -> Self {
         Self {
             base_url: settings.base_url.clone(),
             http,
@@ -131,7 +137,7 @@ impl Provider for Gpt {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, time::Duration};
+    use std::collections::HashMap;
 
     use axum::{
         Json, Router,
@@ -341,6 +347,7 @@ mod tests {
         Gpt::new(
             &testutil::provider_settings(&base_url),
             testutil::http_client(),
+            testutil::settings().http.timeout,
         )
     }
 
@@ -411,6 +418,7 @@ mod tests {
         let gpt = Gpt::new(
             &testutil::provider_settings(&base_url),
             testutil::http_client(),
+            testutil::settings().http.timeout,
         );
         let result = gpt.list_models(&testutil::key()).await;
         assert!(result.is_err(), "{result:?}");

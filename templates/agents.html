@@ -23,7 +23,7 @@
         <ol class="steps">
           <li{% if guide.next() == 1 %} aria-current="step"{% endif %}>
             <strong>Store a key of an AI provider.</strong> <span class="state {{ guide.stands(1).0 }}">{{ guide.stands(1).1 }}</span>
-            <p>An agent decides with your own keys for Claude, Gemini, GPT and Grok. One key is enough to begin. With a key for each, every role of an agent has a provider of its own.{% if let Some(keys) = guide.keys %} You hold a valid key for {{ keys }}.{% endif %}</p>
+            <p>An agent decides with your own keys for {{ crate::provider::in_words("and") }}. One key is enough to begin. With a key for each, every role of an agent has a provider of its own.{% if let Some(keys) = guide.keys %} You hold a valid key for {{ keys }}.{% endif %}</p>
             <p><a href="/credentials">{% if guide.keys.is_some() %}Store another key{% else %}Store a key{% endif %}</a></p>
           </li>
           <li{% if guide.next() == 2 %} aria-current="step"{% endif %}>

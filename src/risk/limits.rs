@@ -305,6 +305,54 @@ mod tests {
         assert_eq!(standing.drawdown_percent(&broke), Decimal::ONE_HUNDRED);
     }
 
+    /// RSK-006, MNT-001: an agent that has lost nothing has reached no
+    /// limit, though it has no capital. And a share is told to four decimal
+    /// places, while a limit is compared as an amount: what reads as the
+    /// limit is not yet the limit.
+    #[test]
+    fn nothing_lost_reaches_no_limit_and_a_share_is_told_rounded() {
+        let limits = testutil::settings().risk;
+        let now = at(22, 14, 30);
+        for capital in ["0", "-100"] {
+            let broke = agent::Model {
+                allocated_capital: decimal(capital),
+                ..futures()
+            };
+            let nothing = Standing::default();
+            assert!(!nothing.daily_loss_reached(&broke, &limits), "{capital}");
+            assert!(!nothing.max_drawdown_reached(&broke, &limits), "{capital}");
+            let won = Standing::of(closed(&[(at(22, 9, 0), "5")]), now, None);
+            assert!(!won.daily_loss_reached(&broke, &limits), "{capital}");
+            assert!(!won.max_drawdown_reached(&broke, &limits), "{capital}");
+            // Whatever it lost is all it had.
+            let lost = Standing::of(closed(&[(at(22, 9, 0), "-0.01")]), now, None);
+            assert!(lost.daily_loss_reached(&broke, &limits), "{capital}");
+            assert!(lost.max_drawdown_reached(&broke, &limits), "{capital}");
+            assert_eq!(lost.loss_today_percent(&broke), Decimal::ONE_HUNDRED);
+        }
+
+        // Of 1000.
+        let agent = futures();
+        let standing = Standing {
+            loss_today: decimal("1.23456"),
+            drawdown: decimal("1.23444"),
+        };
+        assert_eq!(standing.loss_today_percent(&agent), decimal("0.1235"));
+        assert_eq!(standing.drawdown_percent(&agent), decimal("0.1234"));
+        // A zero that ends a share is not written.
+        let half = Standing {
+            loss_today: decimal("5.000"),
+            drawdown: decimal("12.5"),
+        };
+        assert_eq!(half.loss_today_percent(&agent).to_string(), "0.5");
+        assert_eq!(half.drawdown_percent(&agent).to_string(), "1.25");
+        // 59.999999 of 1000 reads as 6%, and is less than the 60 of the
+        // limit.
+        let nearly = Standing::of(closed(&[(at(22, 9, 0), "-59.999999")]), now, None);
+        assert_eq!(nearly.loss_today_percent(&agent), decimal("6"));
+        assert!(!nearly.daily_loss_reached(&agent, &limits));
+    }
+
     /// RSK-006, MNT-001: the drawdown is the fall from the highest point of
     /// the results so far.
     #[test]

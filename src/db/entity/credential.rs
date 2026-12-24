@@ -46,40 +46,49 @@ pub struct Model {
 
 impl ActiveModelBehavior for ActiveModel {}
 
-/// What the credential opens: the exchange or one of the providers (KEY-001).
-///
-/// In the address of a page a service is written as the database stores it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumIter, DeriveActiveEnum)]
-#[sea_orm(rs_type = "String", db_type = "Text", rename_all = "snake_case")]
-pub enum Service {
-    Binance,
-    Claude,
-    Gemini,
-    Gpt,
-    Grok,
+/// A key for the exchange, and one for each provider of
+/// [`crate::provider::with_providers`]: the list there is the one place
+/// that names a provider (MNT-003).
+macro_rules! service {
+    ($($provider:ident: $module:ident::$adapter:ident),+ $(,)?) => {
+        /// What the credential opens: the exchange or one of the providers
+        /// (KEY-001).
+        ///
+        /// In the address of a page a service is written as the database
+        /// stores it.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumIter, DeriveActiveEnum)]
+        #[sea_orm(rs_type = "String", db_type = "Text", rename_all = "lowercase")]
+        pub enum Service {
+            Binance,
+            $($provider),+
+        }
+
+        impl Service {
+            /// In the order a page shows them.
+            pub const ALL: [Self; 1 + ProviderId::ALL.len()] =
+                [Self::Binance, $(Self::$provider),+];
+
+            /// The provider whose key this is. Binance is none.
+            pub fn provider(self) -> Option<ProviderId> {
+                match self {
+                    Self::Binance => None,
+                    $(Self::$provider => Some(ProviderId::$provider)),+
+                }
+            }
+        }
+
+        impl From<ProviderId> for Service {
+            fn from(provider: ProviderId) -> Self {
+                match provider {
+                    $(ProviderId::$provider => Self::$provider),+
+                }
+            }
+        }
+    };
 }
+crate::provider::with_providers!(service);
 
 impl Service {
-    /// In the order a page shows them.
-    pub const ALL: [Self; 5] = [
-        Self::Binance,
-        Self::Claude,
-        Self::Gemini,
-        Self::Gpt,
-        Self::Grok,
-    ];
-
-    /// The provider whose key this is. Binance is none.
-    pub fn provider(self) -> Option<ProviderId> {
-        match self {
-            Self::Binance => None,
-            Self::Claude => Some(ProviderId::Claude),
-            Self::Gemini => Some(ProviderId::Gemini),
-            Self::Gpt => Some(ProviderId::Gpt),
-            Self::Grok => Some(ProviderId::Grok),
-        }
-    }
-
     /// The service that `slug` names, if it names one.
     pub fn named(slug: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|service| service.slug() == slug)
@@ -87,12 +96,9 @@ impl Service {
 
     /// The service as the database and the address of a page write it.
     pub fn slug(self) -> &'static str {
-        match self {
-            Self::Binance => "binance",
-            Self::Claude => "claude",
-            Self::Gemini => "gemini",
-            Self::Gpt => "gpt",
-            Self::Grok => "grok",
+        match self.provider() {
+            None => "binance",
+            Some(provider) => provider.slug(),
         }
     }
 }
@@ -100,24 +106,10 @@ impl Service {
 /// The service as a person reads it.
 impl fmt::Display for Service {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Binance => "Binance",
-            Self::Claude => "Claude",
-            Self::Gemini => "Gemini",
-            Self::Gpt => "GPT",
-            Self::Grok => "Grok",
+        f.write_str(match self.provider() {
+            None => "Binance",
+            Some(provider) => provider.name(),
         })
-    }
-}
-
-impl From<ProviderId> for Service {
-    fn from(provider: ProviderId) -> Self {
-        match provider {
-            ProviderId::Claude => Self::Claude,
-            ProviderId::Gemini => Self::Gemini,
-            ProviderId::Gpt => Self::Gpt,
-            ProviderId::Grok => Self::Grok,
-        }
     }
 }
 

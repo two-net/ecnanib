@@ -643,8 +643,9 @@ pub async fn apply_master_key(state: &AppState, now: DateTime<Utc>) -> Result<u6
     )
     .await?;
     transaction.commit().await?;
+    // Not named `credentials`: a value of that name is a secret to the log.
     tracing::info!(
-        credentials = count,
+        count,
         "stored credentials encrypted again with `security.master_key`; \
          `security.previous_master_key` can be emptied now"
     );
@@ -976,12 +977,16 @@ mod tests {
 
     use super::*;
     use crate::{
-        config::Settings,
+        config::{LogFormat, LogLevel, Settings},
         db::{entity::audit_event, testing},
         exchange::fake::{Answer as ExchangeAnswer, TRADING},
+        logging,
         provider::{Role, fake::Answer as ProviderAnswer},
         testutil::{self, Fakes},
     };
+
+    /// What the log writes for a secret.
+    const MASKED: &str = "***";
 
     const KEY: &str = "vmPUZE6mv9SD5VNHk4HlWFsOr6aKE2zvsw0MuIgwCIPy6utIco14y7Ju91duEh8A";
     const SECRET: &str = "NhqPtmdSJYdKjVHjA7PZj4Mge3R5YNiP1e3UZjInClVN65XAbvqqM6A7H5fATj0j";
@@ -1141,6 +1146,216 @@ mod tests {
             let error = Plain::decode(service, bytes).unwrap_err().to_string();
             assert_eq!(error, format!("the stored {service} key has not its form"));
         }
+    }
+
+    /// A credential as a row of the database holds it: `plain`, sealed with
+    /// `key` for the user `user_id`.
+    fn row(key: &MasterKey, user_id: i64, service: Service, plain: &[u8]) -> credential::Model {
+        let binding = Binding { user_id, service };
+        let sealed = cipher::seal(key, binding, plain).unwrap();
+        credential::Model {
+            id: 1,
+            user_id,
+            service,
+            ciphertext: sealed.ciphertext,
+            nonce: sealed.nonce,
+            masked: "…".to_owned(),
+            validation_state: ValidationState::Valid,
+            validated_at: Some(now()),
+            spot_trading: None,
+            futures_trading: None,
+            ip_restricted: None,
+            one_way: None,
+            created_at: now(),
+            updated_at: now(),
+        }
+    }
+
+    /// The credential `stored`, as a service in `state` reads it.
+    async fn opened(
+        state: &AppState,
+        stored: &credential::Model,
+    ) -> Result<(String, String), Error> {
+        let parts = async |plain: &Plain| match plain {
+            Plain::Exchange(keys) => (
+                keys.key.expose().to_owned(),
+                keys.secret.expose().to_owned(),
+            ),
+            Plain::Provider(key) => (key.expose().to_owned(), String::new()),
+        };
+        with_keys(state, stored, parts).await
+    }
+
+    /// KEY-002, KEY-005, MNT-001: a stored credential is given to a call in
+    /// the clear only as it was stored: under the master key of the
+    /// configuration file, for its user and its service. Otherwise the call
+    /// is not made, and what is told names no part of the credential.
+    #[tokio::test]
+    async fn a_stored_credential_opens_only_as_it_was_stored() {
+        let state = testutil::state();
+        let master_key = &state.settings.security.master_key;
+        let keys = binance_keys(KEY, SECRET).encode().unwrap();
+        let stored = row(master_key, 7, Binance, &keys);
+        assert!(!holds(&stored.ciphertext, KEY) && !holds(&stored.ciphertext, SECRET));
+        let read = opened(&state, &stored).await.unwrap();
+        assert_eq!(read, (KEY.to_owned(), SECRET.to_owned()));
+        let key = Plain::Provider(secret(PROVIDER_KEY)).encode().unwrap();
+        let of_provider = row(master_key, 7, Service::Claude, &key);
+        let read = opened(&state, &of_provider).await.unwrap();
+        assert_eq!(read, (PROVIDER_KEY.to_owned(), String::new()));
+
+        // Why the call was not made with `stored` in `state`.
+        let unopened = async |state: &AppState, stored: &credential::Model| {
+            let called = std::cell::Cell::new(false);
+            let result = with_keys(state, stored, async |_| called.set(true)).await;
+            assert!(!called.get(), "the call was made");
+            let error = result.unwrap_err();
+            let told = format!("{error} {error:?}");
+            for part in [KEY, SECRET, PROVIDER_KEY, "hunter2"] {
+                assert!(!told.contains(part), "{told}");
+            }
+            error
+        };
+        let another = |change: fn(&mut credential::Model)| {
+            let mut row = stored.clone();
+            change(&mut row);
+            row
+        };
+        // The master key of another service, or of an earlier day.
+        let elsewhere = restarted(&state, [5; 32], None);
+        let mut closed = vec![unopened(&elsewhere, &stored).await];
+        // The row of another user, or for another service: a value that
+        // was copied onto another row.
+        closed.push(unopened(&state, &another(|row| row.user_id = 8)).await);
+        closed.push(unopened(&state, &another(|row| row.service = Service::Claude)).await);
+        closed.push(unopened(&state, &another(|row| row.service = Service::Grok)).await);
+        // A value or a nonce that was changed, cut or swapped.
+        closed.push(unopened(&state, &another(|row| row.ciphertext[0] ^= 1)).await);
+        closed.push(unopened(&state, &another(|row| row.nonce[0] ^= 1)).await);
+        closed.push(unopened(&state, &another(|row| row.nonce.truncate(11))).await);
+        closed.push(unopened(&state, &another(|row| row.ciphertext.truncate(40))).await);
+        let swapped = credential::Model {
+            nonce: of_provider.nonce.clone(),
+            ..stored.clone()
+        };
+        closed.push(unopened(&state, &swapped).await);
+        for error in &closed {
+            assert!(
+                matches!(error, Error::Cipher(CipherError::Open)),
+                "{error:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                "credential cipher: the stored value does not open with this key"
+            );
+        }
+
+        // What opens and is not a credential of the service.
+        for (service, plain) in [
+            (Binance, b"not json: hunter2".as_slice()),
+            (Binance, br#"{"key":"hunter2"}"#.as_slice()),
+            (Binance, br#"{"secret":"hunter2"}"#.as_slice()),
+            (
+                Service::Gpt,
+                br#"{"key":"hunter2","secret":"hunter2"}"#.as_slice(),
+            ),
+            (Service::Gpt, br#"{"key":null}"#.as_slice()),
+            (Service::Gpt, b"\xff\xfe hunter2".as_slice()),
+        ] {
+            let error = unopened(&state, &row(master_key, 7, service, plain)).await;
+            assert!(matches!(error, Error::Internal(_)), "{error:?}");
+            assert_eq!(
+                error.to_string(),
+                format!("the stored {service} key has not its form")
+            );
+        }
+    }
+
+    /// KEY-004, MNT-001: where a key could not be checked, the log names the
+    /// user and the failure, and holds no part of the key: at the most
+    /// verbose level, and though the log does not know the key as a secret.
+    #[tokio::test]
+    async fn a_key_that_could_not_be_checked_reaches_no_log() {
+        let (state, fakes) = testutil::state_with_fakes();
+        let mut settings = testutil::settings().logging;
+        settings.level = LogLevel(tracing::Level::TRACE);
+        let (subscriber, lines) = logging::testing::capture(&settings, LogFormat::Json, &[]);
+        // The test runs on one thread, so this covers every call.
+        let _logging = tracing::subscriber::set_default(subscriber);
+        let keys = binance_keys(KEY, SECRET);
+        let unreadable = || ExchangeError::Unavailable("HTTP 503".to_owned());
+        let checks = async || {
+            // The exchange does not answer.
+            fakes.exchange.answer(ExchangeAnswer::Unreachable);
+            let verdict = validate(&state, 7, Binance, &keys, now()).await.unwrap();
+            assert_eq!(verdict, Verdict::Unknown);
+            // It accepts the key, and does not tell the position mode.
+            fakes.exchange.answer(ExchangeAnswer::Permissions(TRADING));
+            fakes.exchange.fail("one_way_mode", unreadable());
+            let verdict = validate(&state, 7, Binance, &keys, now()).await.unwrap();
+            let access = Access {
+                key: TRADING,
+                one_way: None,
+            };
+            assert_eq!(verdict, Verdict::Valid(Some(access)));
+            // It rejects the key: that is told to the user, and not logged.
+            fakes.exchange.answer(ExchangeAnswer::Rejected);
+            let verdict = validate(&state, 7, Binance, &keys, now()).await.unwrap();
+            assert_eq!(verdict, Verdict::Invalid(Refusal::Rejected(Binance)));
+        };
+        // Once to make the places that log known, and once more.
+        checks().await;
+        tracing::callsite::rebuild_interest_cache();
+        let before = lines.all().len();
+        checks().await;
+
+        let entries = lines.json().split_off(before);
+        let told: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry["message"].as_str().unwrap(), &entry["user"]))
+            .collect();
+        let user = json!(7);
+        assert_eq!(
+            told,
+            [
+                ("the exchange could not be asked about a key", &user),
+                ("the position mode of a key could not be read", &user),
+            ]
+        );
+        assert_eq!(entries[0]["error"], "exchange unavailable: HTTP 503");
+        // The exchange was given the key each time, and the log never.
+        let given = (KEY.to_owned(), SECRET.to_owned());
+        assert!(fakes.exchange.asked_with().contains(&given));
+        for line in lines.all() {
+            for part in [
+                KEY,
+                SECRET,
+                &KEY[..8],
+                &SECRET[..8],
+                &KEY[56..],
+                &SECRET[56..],
+            ] {
+                assert!(!line.contains(part), "{line}");
+            }
+        }
+    }
+
+    /// KEY-003, MNT-001: the masked form is made of the API key. Of a secret
+    /// key nothing is ever shown.
+    #[test]
+    fn the_masked_form_is_made_of_the_api_key() {
+        let keys = binance_keys(KEY, SECRET);
+        assert_eq!(keys.key().expose(), KEY);
+        let masked = mask(keys.key().expose());
+        assert_eq!(masked, "vmPU…Eh8A");
+        for shown in masked.split('…') {
+            assert!(!SECRET.contains(shown), "{shown}");
+        }
+        let provider = Plain::Provider(secret(PROVIDER_KEY));
+        assert_eq!(provider.key().expose(), PROVIDER_KEY);
+        // The two parts the other way round: still of the first.
+        let turned = binance_keys(SECRET, KEY);
+        assert_eq!(mask(turned.key().expose()), "NhqP…Tj0j");
     }
 
     /// KEY-006, KEY-007: Binance is asked what a key may do. A key must be
@@ -1389,21 +1604,6 @@ mod tests {
     async fn stored(db: &DatabaseConnection, user_id: i64, service: Service) -> credential::Model {
         let found = find(db, user_id, service).await.unwrap();
         found.expect("the credential is stored")
-    }
-
-    /// The credential `stored`, as a service in `state` reads it.
-    async fn opened(
-        state: &AppState,
-        stored: &credential::Model,
-    ) -> Result<(String, String), Error> {
-        let parts = async |plain: &Plain| match plain {
-            Plain::Exchange(keys) => (
-                keys.key.expose().to_owned(),
-                keys.secret.expose().to_owned(),
-            ),
-            Plain::Provider(key) => (key.expose().to_owned(), String::new()),
-        };
-        with_keys(state, stored, parts).await
     }
 
     /// What the user was notified of by this module, in a fixed order: the
@@ -2439,5 +2639,96 @@ mod tests {
         let last = stored(db, ada.user.id, Binance).await;
         assert_eq!(opened(&again, &last).await.unwrap(), keys);
         assert_eq!(audited(db, None).await.len(), 2);
+    }
+
+    /// KEY-010, MNT-001: a start after a change of the master key encrypts
+    /// again what the key before holds, and nothing else. A credential that
+    /// was stored with the new key already is left as it is.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_new_master_key_leaves_what_it_opens_already() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _fakes) = service().await;
+        let db = &state.db;
+        let ada = user(db, "ada").await;
+        let bob = user(db, "bob").await;
+        save_binance(&state, &ada, KEY, SECRET, now())
+            .await
+            .unwrap();
+        save_provider(&state, &bob, ProviderId::Gemini, PROVIDER_KEY)
+            .await
+            .unwrap();
+        // The service ran with the new key for a while, and the start that
+        // would have encrypted the others again did not come to its end.
+        let rotated = restarted(&state, [8; 32], Some(testutil::MASTER_KEY));
+        save_provider(&rotated, &ada, ProviderId::Claude, PROVIDER_KEY)
+            .await
+            .unwrap();
+        save_binance(&rotated, &bob, OTHER_KEY, OTHER_SECRET, now())
+            .await
+            .unwrap();
+        let all = || async {
+            let rows = credential::Entity::find().order_by_asc(credential::Column::Id);
+            rows.all(db).await.unwrap()
+        };
+        let before = all().await;
+        let under_the_new_key = [false, false, true, true];
+        for (row, new) in before.iter().zip(under_the_new_key) {
+            assert_eq!(opened(&rotated, row).await.is_ok(), new, "{}", row.service);
+            assert_eq!(opened(&state, row).await.is_ok(), !new, "{}", row.service);
+        }
+
+        assert_eq!(apply_master_key(&rotated, later()).await.unwrap(), 2);
+        let after = all().await;
+        for ((old, new), was_new) in before.iter().zip(&after).zip(under_the_new_key) {
+            if was_new {
+                assert_eq!(new, old);
+            } else {
+                assert_ne!(new.nonce, old.nonce);
+                assert_eq!(new.updated_at, later());
+                assert_eq!(
+                    opened(&rotated, new).await.unwrap(),
+                    opened(&state, old).await.unwrap()
+                );
+            }
+        }
+        let read = [
+            (KEY, SECRET),
+            (PROVIDER_KEY, ""),
+            (PROVIDER_KEY, ""),
+            (OTHER_KEY, OTHER_SECRET),
+        ];
+        for (row, (key, secret_key)) in after.iter().zip(read) {
+            let opened = opened(&rotated, row).await.unwrap();
+            assert_eq!(opened, (key.to_owned(), secret_key.to_owned()));
+        }
+        assert_eq!(
+            audited(db, None).await,
+            [(
+                "credentials_reencrypted".to_owned(),
+                json!({ "credentials": 2 })
+            )]
+        );
+        // Once the key before is emptied, every one of them opens.
+        let settled = restarted(&state, [8; 32], None);
+        assert_eq!(apply_master_key(&settled, later()).await.unwrap(), 0);
+        assert_eq!(all().await, after);
+
+        // LOG-004: the log tells how many were encrypted again, as a number.
+        // A value named `credentials` would be masked as a secret is.
+        let logging = testutil::settings().logging;
+        let (subscriber, lines) = logging::testing::capture(&logging, LogFormat::Json, &[]);
+        let _logging = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let once_more = restarted(&state, [9; 32], Some([8; 32]));
+        assert_eq!(apply_master_key(&once_more, later()).await.unwrap(), 4);
+        let entries = lines.json();
+        let told = |entry: &&Value| {
+            let message = entry["message"].as_str().unwrap_or_default();
+            message.starts_with("stored credentials encrypted again")
+        };
+        let told = entries.iter().find(told).expect("the change is logged");
+        assert_eq!(told["count"], 4, "{told}");
+        assert!(!told.to_string().contains(MASKED), "{told}");
     }
 }

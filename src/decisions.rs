@@ -2173,8 +2173,8 @@ pub mod tests {
         agents::{
             Submitted,
             tests::{
-                PROVIDER_KEY, PROVIDERS, Ready, catalog, closed_trade, form, keys, now,
-                service_with, set_state,
+                BINANCE_KEY, BINANCE_SECRET, PROVIDER_KEY, PROVIDERS, Ready, catalog, closed_trade,
+                form, keys, now, service_with, set_state,
             },
         },
         config::{LogFormat, RiskSettings, Secret, Settings},
@@ -2182,10 +2182,10 @@ pub mod tests {
             entity::{model_price, notification, user},
             testing,
         },
-        exchange::TradingRules,
+        exchange::{Listing, TradingRules},
         health,
         provider::{
-            ProviderId,
+            ModelInfo, ProviderId,
             fake::{FakeProvider, Fault, TOKENS},
             token_type,
         },
@@ -2640,6 +2640,153 @@ pub mod tests {
         settle(&agent, &long(), &reduced, planned.clone(), seen);
     }
 
+    /// EXC-003, MNT-001: the prices of a proposal are brought to the price
+    /// step of the pair before the position is sized, each to the side that
+    /// risks no more than was proposed. So the Risk Guard finds nothing off
+    /// its step in a plan of the system, and the size is that of the levels
+    /// that are ordered.
+    #[test]
+    fn a_proposal_off_the_steps_is_formed_before_it_is_sized() {
+        let agent = futures();
+        let limits = testutil::settings().risk;
+        let (price, rules) = (decimal("50100"), steps());
+        let guarded = |position: Option<&trade::Model>, plan: &Plan| {
+            let facts = Facts {
+                position,
+                resting_stop_loss: position.map(|_| decimal("48500")),
+                rules: Some(&rules),
+                ..facts(&agent, &limits, price)
+            };
+            let verdict = risk::guard(&facts, plan);
+            let broken = verdict.refusals.iter().map(|refusal| refusal.rule);
+            broken.collect::<Vec<_>>()
+        };
+        let levels = |plan: &Plan| {
+            let told = [plan.entry_price, plan.stop_loss, plan.take_profit];
+            told.map(|price| price.map(|price| price.to_string()))
+        };
+        let some = |prices: [&str; 3]| prices.map(|price| Some(price.to_owned()));
+
+        // A long: the entry and the take-profit go down, the stop-loss up.
+        let long = proposal(
+            MarketType::Futures,
+            json!({
+                "action": "open_long", "entry_type": "limit", "entry_price": "50000.07",
+                "stop_loss": "49499.93", "take_profit": "51500.09", "leverage": 5
+            }),
+        );
+        let plan = plan_of(&agent, &long, None, price, &rules)
+            .unwrap()
+            .unwrap();
+        assert_eq!(levels(&plan), some(["50000", "49500", "51500"]));
+        // 20 over the 500 of the levels that are ordered. Over the 500.14
+        // that were proposed, it would be a step less.
+        let size = plan.size.as_ref().unwrap();
+        assert_eq!(size.quantity, decimal("0.04"));
+        assert_eq!(size.risk_amount, decimal("20"));
+        assert_eq!(size.reward_to_risk, decimal("3"));
+        assert_eq!(guarded(None, &plan), [""; 0]);
+
+        // A short: the entry and the take-profit go up, the stop-loss down.
+        let short = proposal(
+            MarketType::Futures,
+            json!({
+                "action": "open_short", "entry_type": "limit", "entry_price": "50199.93",
+                "stop_loss": "50700.09", "take_profit": "48699.91", "leverage": 5
+            }),
+        );
+        let plan = plan_of(&agent, &short, None, price, &rules)
+            .unwrap()
+            .unwrap();
+        assert_eq!(levels(&plan), some(["50200", "50700", "48700"]));
+        let size = plan.size.as_ref().unwrap();
+        assert_eq!(size.quantity, decimal("0.04"));
+        assert_eq!(size.reward_to_risk, decimal("3"));
+        assert_eq!(guarded(None, &plan), [""; 0]);
+
+        // The orders of a position that is held, by its direction.
+        let moved = proposal(
+            MarketType::Futures,
+            json!({ "action": "adjust", "stop_loss": "48600.03", "take_profit": "51000.07" }),
+        );
+        let held = position(&agent, Direction::Long);
+        let plan = plan_of(&agent, &moved, Some(&held), price, &rules)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (plan.stop_loss, plan.take_profit),
+            (Some(decimal("48600.1")), Some(decimal("51000")))
+        );
+        assert_eq!(guarded(Some(&held), &plan), [""; 0]);
+        let sold = position(&agent, Direction::Short);
+        let moved = proposal(
+            MarketType::Futures,
+            json!({ "action": "adjust", "stop_loss": "50400.07", "take_profit": "48000.03" }),
+        );
+        let plan = plan_of(&agent, &moved, Some(&sold), price, &rules)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (plan.stop_loss, plan.take_profit),
+            (Some(decimal("50400")), Some(decimal("48000.1")))
+        );
+
+        // As they were proposed, the guard would refuse them.
+        let raw = Plan {
+            stop_loss: Some(decimal("48600.03")),
+            take_profit: Some(decimal("51000.07")),
+            ..plan
+        };
+        assert_eq!(
+            guarded(Some(&held), &raw),
+            [risk::rule::TRADING_RULES, risk::rule::TRADING_RULES]
+        );
+    }
+
+    /// DEC-008, RSK-002, MNT-001: a risk that is reduced until the least
+    /// quantity of the pair is more than it carries leaves no position. The
+    /// Risk Guard refuses the plan, and the cycle holds.
+    #[test]
+    fn a_risk_reduced_to_no_quantity_opens_nothing() {
+        let agent = futures();
+        let limits = testutil::settings().risk;
+        let (price, rules) = (decimal("50100"), steps());
+        let planned = plan_of(&agent, &long(), None, price, &rules);
+        let facts = Facts {
+            rules: Some(&rules),
+            ..facts(&agent, &limits, price)
+        };
+        let settled = |reduced: &str| {
+            let review = review(output::APPROVE_REDUCED, Some(reduced));
+            let guard = |plan: &Plan| risk::guard(&facts, plan);
+            settle(&agent, &long(), &review, planned.clone(), guard)
+        };
+        // 0.05% of 1000 is 0.5, which over 500 is one quantity step.
+        let least = settled("0.05");
+        assert_eq!(
+            told(&least),
+            (Status::Completed, Some(Action::OpenLong), Reason::Approved)
+        );
+        let size = least.plan.unwrap().size.unwrap();
+        assert_eq!(size.quantity, decimal("0.001"));
+        // Less than that is no position.
+        let none = settled("0.04");
+        assert_eq!(
+            told(&none),
+            (Status::Completed, Some(Action::Hold), Reason::RiskGuard)
+        );
+        let size = none.plan.as_ref().unwrap().size.as_ref().unwrap();
+        assert_eq!(size.quantity, Decimal::ZERO);
+        let verdict = none.risk_guard.as_ref().unwrap();
+        let refusals = verdict.refusals.iter();
+        let broken: Vec<&str> = refusals.map(|refusal| refusal.rule).collect();
+        assert_eq!(broken, [risk::rule::PLAN], "{verdict:?}");
+        assert_eq!(
+            verdict.refusals[0].detail,
+            "The plan has no quantity: at its prices, the agent's capital carries no position."
+        );
+    }
+
     /// DEC-014: every way a cycle ends is written one way, and is told to
     /// the user in a sentence.
     #[test]
@@ -2961,9 +3108,10 @@ pub mod tests {
         names
     }
 
-    /// DEC-001, DEC-002, DEC-006, DEC-009, DEC-013: at a candle close a
-    /// running agent takes a snapshot, asks its four roles in order and
-    /// records all of it. Nothing is ordered.
+    /// DEC-001, DEC-002, DEC-006, DEC-009, DEC-013, MNT-002: at a candle
+    /// close a running agent takes a snapshot, asks its four roles in order
+    /// and records all of it. The whole cycle runs on the two test doubles:
+    /// nothing outside the service is asked.
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
     async fn a_cycle_asks_the_four_roles_in_order_and_records_everything() {
@@ -3277,6 +3425,358 @@ pub mod tests {
         assert_eq!(
             before.iter().map(|d| d.id).collect::<Vec<_>>(),
             [decided[0].id]
+        );
+    }
+
+    /// What the Strategist of a Futures agent proposes: [`PROPOSAL`] at the
+    /// agent's leverage (PRM-003).
+    fn proposal_at(leverage: u32) -> String {
+        let leverage = format!(r#""leverage": {leverage}, "action""#);
+        PROPOSAL.replace(r#""action""#, &leverage)
+    }
+
+    /// The rules that the Risk Guard of `decision` found broken.
+    fn broken(decision: &decision::Model) -> Vec<&str> {
+        let guard = decision.risk_guard.as_ref().expect("the guard was asked");
+        let refusals = guard["refusals"].as_array().unwrap().iter();
+        assert_eq!(guard["passed"], refusals.len() == 0, "{guard}");
+        refusals
+            .map(|refusal| refusal["rule"].as_str().unwrap())
+            .collect()
+    }
+
+    /// MNT-002: a whole cycle of an agent that trades with real funds on
+    /// Futures runs on the two test doubles, from the candle close to the
+    /// orders that protect the position. Nothing outside the service is
+    /// asked: the state of a test holds the doubles and the database, and
+    /// nothing that could ask.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_live_cycle_on_futures_runs_on_the_test_doubles() {
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        let db = &desk.state.db;
+        desk.agree();
+        desk.role(Role::Strategist).always(&proposal_at(5));
+        keys(&desk.state, &desk.ready.user, &[Service::Binance]).await;
+        let mut live: agent::ActiveModel = desk.ready.agent.clone().into();
+        live.market_type = Set(MarketType::Futures);
+        live.mode = Set(agent::Mode::Live);
+        let agent = live.update(db).await.unwrap();
+        let exchange = &desk.fakes.exchange;
+        // Storing the key asked the exchange about it.
+        let (stored, keyed) = (exchange.calls().len(), exchange.asked_with().len());
+
+        desk.run(close(), seconds(2)).await;
+
+        // The four roles were asked once, each by its model and with the
+        // key of the user (DEC-006).
+        assert_eq!(desk.asked(), [1, 1, 1, 1]);
+        for (fake, model) in desk.roles().into_iter().zip(&desk.ready.team) {
+            let asked = &fake.questions()[0];
+            assert_eq!(asked.model, model.model_id);
+            assert_eq!(asked.key, PROVIDER_KEY);
+            assert!(asked.prompt.contains("Futures 1H"), "{}", asked.prompt);
+        }
+        let decision = desk.decision().await;
+        assert_eq!(decision.mode, agent::Mode::Live);
+        assert_eq!(
+            ended(&decision),
+            (Status::Completed, Some(Action::OpenLong), "approved")
+        );
+        // DEC-003: sized by the system. 2% of 1000 over the distance from
+        // 50001.5 to 49000, and a fifth of its value as margin.
+        let size = &decision.final_decision.as_ref().unwrap()["plan"]["size"];
+        assert_eq!(size["quantity"], "0.019");
+        assert_eq!(size["leverage"], 5);
+        assert_eq!(size["notional"], "950.0285");
+        assert_eq!(size["margin"], "190.0057");
+        // RSK-002: and passed by the Risk Guard.
+        assert_eq!(broken(&decision), [""; 0]);
+
+        // EXC-006: the exchange was asked for the position mode, and told
+        // the margin and the leverage, before the entry was sent. The
+        // position was protected after it (RSK-004).
+        assert_eq!(exchange.prepared(), [("BTCUSDT".to_owned(), 5)]);
+        let calls = exchange.calls()[stored..].to_vec();
+        let index = |call: &str| calls.iter().position(|made| made.starts_with(call));
+        assert!(index("holding").is_some(), "{calls:?}");
+        assert!(index("holding") < index("one_way_mode"), "{calls:?}");
+        assert!(
+            index("one_way_mode") < index("prepare_futures"),
+            "{calls:?}"
+        );
+        assert!(index("prepare_futures") < index("place"), "{calls:?}");
+        assert!(index("place") < index("protect"), "{calls:?}");
+        let entry = "place futures BTCUSDT Buy Market 0.019".to_owned();
+        assert!(calls.contains(&entry), "{calls:?}");
+        // EXC-002: each of them with the key of the agent's owner.
+        let with = exchange.asked_with()[keyed..].to_vec();
+        assert_eq!(with.len(), calls.len());
+        let owner = (BINANCE_KEY.to_owned(), BINANCE_SECRET.to_owned());
+        assert!(with.iter().all(|given| *given == owner));
+
+        // DEC-013: the orders are recorded with the decision, as the
+        // exchange holds them.
+        let orders = record(db, &decision).await.unwrap().orders;
+        let quantity = decimal("0.019");
+        let told: Vec<_> = orders
+            .iter()
+            .map(|order| (order.kind, order.side, order.state, order.quantity))
+            .collect();
+        let (buy, sell) = (order::Side::Buy, order::Side::Sell);
+        assert_eq!(
+            told,
+            [
+                (order::Kind::Market, buy, order::State::Filled, quantity),
+                (order::Kind::StopLoss, sell, order::State::New, quantity),
+                (order::Kind::TakeProfit, sell, order::State::New, quantity),
+            ]
+        );
+        for order in &orders {
+            assert_eq!(order.mode, agent::Mode::Live);
+            let held = exchange.held(&order.client_order_id);
+            assert_eq!(order.exchange_order_id, Some(held.state.exchange_order_id));
+        }
+        let resting: Vec<_> = exchange
+            .resting()
+            .into_iter()
+            .map(|held| (held.kind, held.price, held.reduce_only))
+            .collect();
+        assert_eq!(
+            resting,
+            [
+                (order::Kind::StopLoss, Some(decimal("49000")), true),
+                (order::Kind::TakeProfit, Some(decimal("52000")), true),
+            ]
+        );
+        let position = orders::position(db, agent.id).await.unwrap().unwrap();
+        assert_eq!(
+            (position.mode, position.direction, position.quantity),
+            (agent::Mode::Live, Direction::Long, quantity)
+        );
+        // Filled by the exchange, at its price.
+        assert_eq!(position.entry_price, decimal("50001.5"));
+        assert_eq!(
+            exchange.held_quantity(MarketType::Futures, "BTCUSDT"),
+            quantity
+        );
+    }
+
+    /// MNT-003, CAT-001: a model that a provider lists for the first time
+    /// decides. The catalog takes it in at a synchronization, an
+    /// Administrator gives it a price, its user gives it a role, and the
+    /// provider is asked for it by the identifier that it listed it under.
+    /// No code names the model: `provider::tests` holds the code to that.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_model_that_a_provider_lists_for_the_first_time_decides() {
+        const NEW: &str = "orchid-7-preview";
+        let _turn = testing::TURN.lock().await;
+        // The operator has a key for the model list of the provider.
+        let lists = ProviderId::Gpt;
+        let desk = desk_with(&testutil::config_with_catalog_keys(&[lists])).await;
+        let db = &desk.state.db;
+        let Ready { user, team, agent } = &desk.ready;
+        let strategist = desk.role(Role::Strategist);
+        assert_eq!(team[2].provider, lists);
+
+        // CAT-002: the provider lists its model of before, and a new one,
+        // of which it tells the identifier and a name.
+        let listed = |id: &str, name: &str| ModelInfo {
+            id: id.to_owned(),
+            display_name: name.to_owned(),
+            ..Default::default()
+        };
+        strategist.list(vec![
+            listed(&team[2].model_id, &team[2].display_name),
+            listed(NEW, "Orchid 7 (preview)"),
+        ]);
+        let synchronized = catalog::synchronize(&desk.state, None, close() - hours(3)).await;
+        let outcomes: HashMap<_, _> = synchronized.unwrap().into_iter().collect();
+        let catalog::Outcome::Synchronized(changes) = &outcomes[&lists] else {
+            panic!("{outcomes:?}");
+        };
+        assert_eq!(
+            (changes.listed, changes.added, changes.removed),
+            (2, 1, 0),
+            "{changes:?}"
+        );
+        // It was asked with the key of the operator, and not with a user's.
+        let with = strategist.asked_with();
+        assert_eq!(with.last(), Some(&testutil::catalog_key(lists)));
+        let new = provider_model::Entity::find()
+            .filter(provider_model::Column::ModelId.eq(NEW))
+            .one(db)
+            .await
+            .unwrap()
+            .expect("the catalog holds the model");
+        assert_eq!(
+            (new.provider, new.status, new.display_name.as_str()),
+            (lists, provider_model::Status::Active, "Orchid 7 (preview)")
+        );
+
+        // CAT-004: the list told no price, so an Administrator gives one.
+        let administrator = testing::account(db, "grace", now()).await;
+        for (token_type, usd) in [(token_type::INPUT, "4"), (token_type::OUTPUT, "20")] {
+            let priced = close() - hours(1);
+            catalog::set_price(&desk.state, &administrator, new.id, token_type, usd, priced)
+                .await
+                .unwrap();
+        }
+        // TEAM-002: and the user gives the model the Strategist's role.
+        let submitted = Submitted {
+            strategist: new.id.to_string(),
+            ..form(&desk.state, team)
+        };
+        agents::save(&desk.state, user, agent.id, &submitted, now())
+            .await
+            .unwrap();
+
+        desk.agree();
+        desk.run(close(), seconds(2)).await;
+
+        let decision = desk.decision().await;
+        assert_eq!(
+            ended(&decision),
+            (Status::Completed, Some(Action::OpenLong), "approved")
+        );
+        // The provider was asked for the model as it named it.
+        let asked = strategist.questions();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].model, NEW);
+        // COST-001, COST-002: the call is recorded for the model, at its
+        // price: 1000 tokens at 4 and 200 at 20, for a million each.
+        let kept = record(db, &decision).await.unwrap();
+        let call = &kept.roles[2].calls[0].call;
+        assert_eq!(
+            (call.provider, call.provider_model_id),
+            (lists, Some(new.id))
+        );
+        assert_eq!(call.cost, Some(decimal("0.008")));
+        // TXP-001: and the position that it proposed is attributed to it.
+        let position = orders::position(db, agent.id).await.unwrap().unwrap();
+        assert_eq!(position.strategist_model_id, Some(new.id));
+    }
+
+    /// MNT-001, RSK-002, RSK-004: the Risk Guard of a cycle is told the
+    /// position that the agent holds and the stop-loss that rests for it. A
+    /// stop-loss that moves closer to the entry is moved, though the
+    /// position risks more than the agent may now. One that moves away is
+    /// held to the agent's risk per trade, and stays where it is.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_cycle_moves_the_orders_of_a_position_within_the_rules() {
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        let db = &desk.state.db;
+        let agent = &desk.ready.agent;
+        desk.agree();
+        // Long 0.019 from 50026.50075, with the stop-loss at 49000.
+        desk.run(close(), seconds(2)).await;
+        let opened = orders::position(db, agent.id).await.unwrap().unwrap();
+        assert_eq!(opened.stop_loss, Some(decimal("49000")));
+        // Its user lowers the risk of a trade to 1%: 10 of the 1000.
+        let mut cautious: agent::ActiveModel = agent.clone().into();
+        cautious.risk_per_trade_percent = Set(decimal("1"));
+        cautious.update(db).await.unwrap();
+        let moved = |stop_loss: &str| {
+            let said = json!({
+                "stance": "bullish", "confidence": 0.65, "rationale": "The trend holds.",
+                "action": "adjust", "stop_loss": stop_loss, "take_profit": "52000"
+            });
+            said.to_string()
+        };
+        let resting = async || {
+            let orders = order::Entity::find()
+                .filter(order::Column::AgentId.eq(agent.id))
+                .filter(order::Column::State.eq(order::State::New))
+                .order_by_asc(order::Column::Id)
+                .all(db)
+                .await;
+            let orders = orders.unwrap().into_iter();
+            let mut resting: Vec<_> = orders.map(|order| (order.kind, order.stop_price)).collect();
+            resting.sort_by_key(|(kind, _)| *kind == order::Kind::TakeProfit);
+            resting
+        };
+
+        // At 49500 the position loses 0.019 × 526.50075, which is more than
+        // 10. The stop-loss rests further away, so this takes risk away.
+        desk.role(Role::Strategist).always(&moved("49500"));
+        desk.candle(close() + hours(1));
+        desk.run(close() + hours(1), seconds(2)).await;
+        let decided = desk.decisions().await;
+        assert_eq!(
+            ended(&decided[1]),
+            (Status::Completed, Some(Action::Adjust), "approved")
+        );
+        assert_eq!(broken(&decided[1]), [""; 0]);
+        let position = orders::position(db, agent.id).await.unwrap().unwrap();
+        assert_eq!(position.id, opened.id);
+        assert_eq!(position.stop_loss, Some(decimal("49500")));
+        let protected = [
+            (order::Kind::StopLoss, Some(decimal("49500"))),
+            (order::Kind::TakeProfit, Some(decimal("52000"))),
+        ];
+        assert_eq!(resting().await, protected);
+
+        // At 49400 it is further from the entry than it rests now, and the
+        // position would lose more than the agent risks on a trade.
+        desk.role(Role::Strategist).always(&moved("49400"));
+        desk.candle(close() + hours(2));
+        desk.run(close() + hours(2), seconds(2)).await;
+        let decided = desk.decisions().await;
+        assert_eq!(
+            ended(&decided[2]),
+            (Status::Completed, Some(Action::Hold), "risk_guard")
+        );
+        assert_eq!(
+            decided[2].final_decision.as_ref().unwrap()["proposed"],
+            "adjust"
+        );
+        assert_eq!(broken(&decided[2]), ["risk_per_trade"]);
+        let position = orders::position(db, agent.id).await.unwrap().unwrap();
+        assert_eq!(position.stop_loss, Some(decimal("49500")));
+        assert_eq!(resting().await, protected);
+    }
+
+    /// MNT-001, EXC-012: the Risk Guard of a cycle is told what the
+    /// exchange lists. On a pair that it does not trade now, the four roles
+    /// agree and nothing is opened.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn nothing_is_opened_on_a_pair_that_the_exchange_does_not_trade_now() {
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        let db = &desk.state.db;
+        desk.agree();
+        let suspended = Listing {
+            trading: false,
+            ..crate::exchange::fake::listing("BTCUSDT")
+        };
+        desk.fakes.exchange.listed(Some(suspended));
+
+        desk.run(close(), seconds(2)).await;
+        let decision = desk.decision().await;
+        assert_eq!(
+            ended(&decision),
+            (Status::Completed, Some(Action::Hold), "risk_guard")
+        );
+        let decided = decision.final_decision.as_ref().unwrap();
+        assert_eq!(decided["proposed"], "open_long");
+        assert_eq!(decided["verdict"], "approve");
+        assert_eq!(broken(&decision), ["exchange"]);
+        assert_eq!(order::Entity::find().count(db).await.unwrap(), 0);
+
+        // It trades the pair again, and the next cycle opens.
+        let listed = crate::exchange::fake::listing("BTCUSDT");
+        desk.fakes.exchange.listed(Some(listed));
+        desk.candle(close() + hours(1));
+        desk.run(close() + hours(1), seconds(2)).await;
+        let decided = desk.decisions().await;
+        assert_eq!(
+            ended(&decided[1]),
+            (Status::Completed, Some(Action::OpenLong), "approved")
         );
     }
 

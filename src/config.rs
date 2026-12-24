@@ -9,7 +9,7 @@
 //! environment (CFG-002).
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     fs::File,
     hash::Hash,
@@ -23,7 +23,10 @@ use std::{
 use anyhow::{Context, anyhow, bail};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use sea_orm::{prelude::Decimal, sqlx::postgres::PgSslMode};
-use serde::{Deserialize, Deserializer, de::Error as _};
+use serde::{
+    Deserialize, Deserializer,
+    de::{Error as _, MapAccess, Visitor},
+};
 use zeroize::Zeroize;
 
 use crate::{
@@ -395,23 +398,54 @@ pub struct PaperSettings {
     pub funding: bool,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The settings of each provider: `[providers.<name>]`, a section for every
+/// provider of the service and for nothing else. Which providers there are
+/// is not said here: [`ProviderId`] says it (MNT-003).
+#[derive(Debug)]
 pub struct ProvidersSettings {
-    pub claude: ProviderSettings,
-    pub gemini: ProviderSettings,
-    pub gpt: ProviderSettings,
-    pub grok: ProviderSettings,
+    /// In the order of [`ProviderId::ALL`].
+    sections: Vec<(ProviderId, ProviderSettings)>,
 }
 
 impl ProvidersSettings {
     pub fn get(&self, id: ProviderId) -> &ProviderSettings {
-        match id {
-            ProviderId::Claude => &self.claude,
-            ProviderId::Gemini => &self.gemini,
-            ProviderId::Gpt => &self.gpt,
-            ProviderId::Grok => &self.grok,
+        let section = self.sections.iter().find(|(provider, _)| *provider == id);
+        // A file that lacks the section of a provider is not read at all.
+        &section.expect("every provider has its section").1
+    }
+}
+
+impl<'de> Deserialize<'de> for ProvidersSettings {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Sections;
+
+        impl<'de> Visitor<'de> for Sections {
+            type Value = ProvidersSettings;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a section for each provider")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut read = HashMap::new();
+                while let Some(name) = map.next_key::<String>()? {
+                    let Some(provider) = ProviderId::named(&name) else {
+                        return Err(A::Error::unknown_field(&name, &ProviderId::SLUGS));
+                    };
+                    read.insert(provider, map.next_value::<ProviderSettings>()?);
+                }
+                let mut sections = Vec::with_capacity(ProviderId::ALL.len());
+                for provider in ProviderId::ALL {
+                    let Some(section) = read.remove(&provider) else {
+                        return Err(A::Error::missing_field(provider.slug()));
+                    };
+                    sections.push((provider, section));
+                }
+                Ok(ProvidersSettings { sections })
+            }
         }
+
+        deserializer.deserialize_map(Sections)
     }
 }
 
@@ -705,13 +739,7 @@ impl Settings {
         ];
         secrets.extend(security.previous_master_key.as_ref().map(as_written));
         secrets.extend(
-            [
-                &providers.claude,
-                &providers.gemini,
-                &providers.gpt,
-                &providers.grok,
-            ]
-            .map(|provider| provider.catalog_api_key.expose().to_owned()),
+            ProviderId::ALL.map(|id| providers.get(id).catalog_api_key.expose().to_owned()),
         );
         secrets
     }
@@ -1450,8 +1478,11 @@ mod tests {
             1,
         );
         let providers = Settings::parse(&text).unwrap().providers;
-        assert_eq!(providers.claude.default_model, "claude-test-1");
-        assert_eq!(providers.gemini.default_model, "");
+        assert_eq!(
+            providers.get(ProviderId::Claude).default_model,
+            "claude-test-1"
+        );
+        assert_eq!(providers.get(ProviderId::Gemini).default_model, "");
 
         let error = error_after("default_model = \"\"", "default_model = 424242");
         assert_names(&error, "providers.claude.default_model", "424242");
@@ -1622,6 +1653,40 @@ mod tests {
         assert_eq!(error, "missing field `server`");
     }
 
+    /// MNT-003: the file has a section for each provider of the service,
+    /// and for nothing else. Which providers there are is not written
+    /// here: the settings are read by the list of the providers.
+    #[test]
+    fn every_provider_has_its_section_and_nothing_else_has_one() {
+        let settings = testutil::settings();
+        for provider in ProviderId::ALL {
+            let section = settings.providers.get(provider);
+            assert!(section.base_url.starts_with("https://"), "{provider}");
+        }
+
+        // Each section in its turn is taken out of the file.
+        for provider in ProviderId::ALL {
+            let text = testutil::config_text();
+            let from = text.find(&format!("[providers.{provider}]")).unwrap();
+            let after = from + text[from..].find("\n\n").unwrap();
+            let without = format!("{}{}", &text[..from], &text[after..]);
+            let error = Settings::parse(&without).unwrap_err().to_string();
+            assert_eq!(
+                error,
+                format!("setting `providers`: missing field `{provider}`")
+            );
+        }
+
+        let more = "[providers.hunter2]\nbase_url = \"https://example.com\"\n\
+                    catalog_api_key = \"\"\ndefault_model = \"\"\n\n[catalog]";
+        let error = error_after("[catalog]", more);
+        assert!(error.starts_with("setting `providers"), "{error}");
+        assert!(error.contains("unknown field"), "{error}");
+        for provider in ProviderId::ALL {
+            assert!(error.contains(&format!("`{provider}`")), "{error}");
+        }
+    }
+
     #[test]
     fn a_syntax_error_is_located() {
         let error = Settings::parse("[server]\nlisten = \n")
@@ -1704,7 +1769,7 @@ mod tests {
         assert_eq!(settings.security.master_key.expose(), &testutil::MASTER_KEY);
         // LOG-004: it is a secret like the key it stood for.
         let secrets = settings.secrets();
-        assert_eq!(secrets.len(), 8);
+        assert_eq!(secrets.len(), 4 + ProviderId::ALL.len());
         assert!(
             secrets.contains(&other.trim_end_matches('=').to_owned()),
             "{secrets:?}"
@@ -1852,8 +1917,98 @@ mod tests {
             "{secrets:?}"
         );
         // One for each secret setting: the password, the key, the sign-up
-        // code, four providers.
-        assert_eq!(secrets.len(), 7);
+        // code, and the catalog key of each provider.
+        assert_eq!(secrets.len(), 3 + ProviderId::ALL.len());
+    }
+
+    /// LOG-004, MNT-001: the list of the secrets is whole. With every
+    /// secret of the file set, each is listed, and there are as many as the
+    /// settings hold values of a secret type: a secret setting that is added
+    /// and not listed fails here.
+    #[test]
+    fn every_secret_setting_is_among_the_secrets() {
+        let previous = BASE64_STANDARD.encode([9; 32]);
+        let text = testutil::config_with_catalog_keys(&ProviderId::ALL).replace(
+            "previous_master_key = \"\"",
+            &format!("previous_master_key = \"{previous}\""),
+        );
+        let settings = Settings::parse(&text).unwrap();
+        let secrets = settings.secrets();
+        for provider in ProviderId::ALL {
+            let key = testutil::catalog_key(provider);
+            assert_eq!(
+                settings.providers.get(provider).catalog_api_key.expose(),
+                key
+            );
+            assert!(secrets.contains(&key), "{provider}: {secrets:?}");
+        }
+        let master_key = BASE64_STANDARD.encode(testutil::MASTER_KEY);
+        for secret in [
+            "change-me",
+            testutil::SIGN_UP_CODE,
+            master_key.trim_end_matches('='),
+            previous.trim_end_matches('='),
+        ] {
+            assert!(secrets.contains(&secret.to_owned()), "{secrets:?}");
+        }
+        // Each once, and none of them empty.
+        let different: HashSet<&String> = secrets.iter().collect();
+        assert_eq!(different.len(), secrets.len(), "{secrets:?}");
+        assert!(secrets.iter().all(|secret| !secret.trim().is_empty()));
+
+        // As the settings are shown, a secret tells its type and no more.
+        let shown = format!("{settings:?}");
+        let held = shown.matches("Secret(***)").count() + shown.matches("MasterKey(***)").count();
+        assert_eq!(secrets.len(), held, "{shown}");
+        for secret in &secrets {
+            assert!(!shown.contains(secret.as_str()), "{shown}");
+        }
+    }
+
+    /// LOG-004, MNT-001: a secret cannot be written out by mistake. Neither
+    /// type can be displayed or serialized: its value is reached through
+    /// `expose` alone, and shown as `***`.
+    #[test]
+    fn a_secret_can_be_neither_displayed_nor_serialized() {
+        // Whether a type implements a trait, as the compiler sees it: the
+        // method of `Yes` is found first, where the type has the trait.
+        macro_rules! implements {
+            ($type:ty: $($bound:tt)+) => {{
+                struct Probe<T>(std::marker::PhantomData<T>);
+                // One of the two is not used, whichever the answer is.
+                #[allow(dead_code)]
+                trait No {
+                    fn implements(&self) -> bool {
+                        false
+                    }
+                }
+                impl<T> No for &Probe<T> {}
+                #[allow(dead_code)]
+                trait Yes {
+                    fn implements(&self) -> bool {
+                        true
+                    }
+                }
+                impl<T: $($bound)+> Yes for Probe<T> {}
+                (&Probe::<$type>(std::marker::PhantomData)).implements()
+            }};
+        }
+        // The probe tells one from the other.
+        assert!(implements!(String: fmt::Display));
+        assert!(implements!(String: serde::Serialize));
+        assert!(!implements!(Vec<u8>: fmt::Display));
+        assert!(implements!(Secret: fmt::Debug));
+        assert!(implements!(MasterKey: fmt::Debug));
+
+        assert!(!implements!(Secret: fmt::Display));
+        assert!(!implements!(Secret: serde::Serialize));
+        assert!(!implements!(MasterKey: fmt::Display));
+        assert!(!implements!(MasterKey: serde::Serialize));
+        // The settings that hold them are not serialized either.
+        assert!(!implements!(Settings: serde::Serialize));
+        assert!(!implements!(ProviderSettings: serde::Serialize));
+        assert!(!implements!(crate::exchange::ApiKeys: serde::Serialize));
+        assert!(!implements!(crate::exchange::ApiKeys: fmt::Display));
     }
 
     #[test]
@@ -2379,7 +2534,10 @@ mod tests {
         let text =
             testutil::config_text().replace("https://api.openai.com", "https://api.openai.com/");
         let settings = Settings::parse(&text).unwrap();
-        assert_eq!(settings.providers.gpt.base_url, "https://api.openai.com");
+        assert_eq!(
+            settings.providers.get(ProviderId::Gpt).base_url,
+            "https://api.openai.com"
+        );
     }
 
     #[test]

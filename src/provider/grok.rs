@@ -1,13 +1,15 @@
 //! Grok adapter (xAI API).
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use reqwest::StatusCode;
 use sea_orm::prelude::Decimal;
 use serde::Deserialize;
 
 use super::{
-    ModelInfo, Provider, ProviderError, ProviderId, Question, Reply, TokenPrice, fetch_json,
-    responses, token_type,
+    Adapter, ModelInfo, Provider, ProviderError, ProviderId, Question, Reply, TokenPrice,
+    fetch_json, responses, token_type,
 };
 use crate::config::{ProviderSettings, Secret};
 
@@ -20,8 +22,12 @@ pub struct Grok {
     http: reqwest::Client,
 }
 
-impl Grok {
-    pub fn new(settings: &ProviderSettings, http: reqwest::Client) -> Self {
+impl Adapter for Grok {
+    const NAME: &'static str = "Grok";
+    const ISSUER: &'static str = "xAI";
+
+    /// The limit for one call is the one that `http` keeps.
+    fn new(settings: &ProviderSettings, http: reqwest::Client, _timeout: Duration) -> Self {
         Self {
             base_url: settings.base_url.clone(),
             http,
@@ -253,6 +259,7 @@ mod tests {
         Grok::new(
             &testutil::provider_settings(&base_url),
             testutil::http_client(),
+            testutil::settings().http.timeout,
         )
     }
 

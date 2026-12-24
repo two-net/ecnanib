@@ -13,7 +13,7 @@ use anthropic::{
 use async_trait::async_trait;
 
 use super::{
-    MAX_OUTPUT_TOKENS, ModelInfo, Provider, ProviderError, ProviderId, Question, Reply,
+    Adapter, MAX_OUTPUT_TOKENS, ModelInfo, Provider, ProviderError, ProviderId, Question, Reply,
     status_error, token_type, tokens_by_type,
 };
 use crate::config::{ProviderSettings, Secret};
@@ -32,17 +32,22 @@ pub struct Claude {
     timeout: Duration,
 }
 
-impl Claude {
+impl Adapter for Claude {
+    const NAME: &'static str = "Claude";
+    const ISSUER: &'static str = "Anthropic";
+
     /// `timeout` is the limit for one call. The SDK keeps its own, so the
     /// shared client's limit is repeated to it.
-    pub fn new(settings: &ProviderSettings, http: reqwest::Client, timeout: Duration) -> Self {
+    fn new(settings: &ProviderSettings, http: reqwest::Client, timeout: Duration) -> Self {
         Self {
             base_url: settings.base_url.clone(),
             http,
             timeout,
         }
     }
+}
 
+impl Claude {
     /// An SDK client for one call, which may take `timeout`. It is cheap:
     /// the connection pool is the shared one. `Client::builder()` reads no
     /// environment variable, so the key and the address come from the

@@ -1787,6 +1787,72 @@ there. `the_interface_is_in_english` holds the pages and the script to the
 one language, and `a_new_user_creates_and_starts_a_paper_agent_by_what_the_pages_say`
 goes the way of a new user by the links and the forms of the pages alone.
 
+## Maintainability
+
+The parts that guard money and secrets are held by tests. The exchange and
+every provider can be replaced by a test double. A new model needs no change
+of the code, and a new provider is one adapter.
+
+- **What is tested.** `cargo test` runs these without a database and without
+  an external call:
+  - The Risk Guard, in `src/risk.rs` and `src/risk/`. Every rule refuses a
+    plan of its own, and a rule that is added without its plan fails a test.
+    The limits are tried at the limit and a step to either side of it.
+  - Position sizing, in `src/decisions/sizing.rs` and `src/decisions.rs`:
+    the size by the risk, the cap at the allocated capital, the steps of the
+    pair, and levels that are no position.
+  - Credential encryption, in `src/credentials/cipher.rs` and
+    `src/credentials.rs`: the cipher against its specification, a stored
+    value as another implementation of the cipher wrote it, what does not
+    open, and the change of the master key.
+  - Log redaction, in `src/logging.rs` and `src/config.rs`: by the name of a
+    property, by the secrets of the configuration file and by shape, in both
+    formats. A secret setting that is added and not listed for the redaction
+    fails a test, and so does a log statement that names a value as a secret
+    is named.
+
+  The tests that need the database run the same parts where they meet: a
+  cycle with its Risk Guard, a key on its way through the pages with the log
+  at `trace`.
+- **Test doubles.** `exchange::fake::FakeExchange` stands in for Binance and
+  `provider::fake::FakeProvider` for each provider. A test says what they
+  answer and reads what they were asked. `testutil::state_with_fakes()` gives
+  a state that holds them, the database, and nothing that could ask anything
+  else. A whole decision cycle runs on them, from the candle close to the
+  orders that protect the position: on paper, and with real funds on Futures.
+- **A new model** needs no change of the code. The next synchronization
+  takes it into the catalog: see [Models](#models). If its provider's list
+  tells no price, an Administrator gives it one. To propose it to new agents,
+  name it as `default_model` of its provider in the configuration file.
+- **A new provider** is an adapter:
+  1. Write `src/provider/<name>.rs`. Its type implements `Provider`, which is
+     the calls, and `Adapter`, which is the name of the provider, who gives
+     out its keys, and how it is made from its settings.
+  2. In `src/provider.rs`, declare the module and add its line to the list
+     of the providers.
+  3. Give it a `[providers.<name>]` section in the configuration file.
+
+  Everything else follows the list: the settings, the services that a key is
+  stored for, the Credentials page, and what the pages say of the providers.
+  The requirements fix the providers at four, and one test says so: a fifth
+  provider changes that test too.
+
+In code, each of these is held by a test that reads the source of the
+service, and lists what it finds:
+
+| Test | Holds |
+|---|---|
+| `every_rule_refuses_a_plan_of_its_own`, `the_rules_keep_their_names` in `src/risk.rs` | Every rule of the Risk Guard has its plan and keeps its name |
+| `every_secret_setting_is_among_the_secrets` in `src/config.rs` | Every secret setting is known to the redaction |
+| `no_log_statement_names_a_value_as_a_secret_is_named` in `src/logging.rs` | No value is given to the log under the name of a secret |
+| `agent_logic_reaches_the_exchange_and_the_providers_through_the_contracts_only` in `src/main.rs` | Outside the adapters, nothing names an adapter or asks over HTTP |
+| `a_provider_is_named_only_in_its_adapter`, `no_model_is_named_in_the_code` in `src/provider.rs` | No provider is named outside `src/provider.rs` and `src/provider/`, and no model anywhere |
+
+`a_live_cycle_on_futures_runs_on_the_test_doubles` and
+`a_model_that_a_provider_lists_for_the_first_time_decides` in
+`src/decisions.rs` are the cycle on the doubles and the way of a new model.
+They need the database.
+
 ## Logging
 
 The service logs with `tracing`. `[logging]` in the configuration file sets
@@ -1807,9 +1873,9 @@ what is logged and where.
 - **Secrets.** Credentials, passwords, session tokens and the master key are
   masked as `***` before an entry reaches an output. A property is masked if
   its name ends in a word such as `password`, `token` or `key`. Every secret of
-  the configuration file is masked wherever it appears. So are a bearer token,
-  the user part of a URL, and the value of a `name=value` pair with such a
-  name.
+  the configuration file is masked wherever it appears, also where its quotes
+  and backslashes are written escaped. So are a bearer token, the user part
+  of a URL, and the value of a `name=value` pair with such a name.
 - **Prompts and provider outputs** are logged at `debug` only. At `debug` the
   files hold them in full, so protect the files like the database.
 
@@ -1873,6 +1939,10 @@ One of them is the capacity test of [Performance](#performance):
 `cargo test -- --ignored one_instance_carries`. It starts 250 agents and
 takes a few seconds.
 
+Some tests read the source of the service and fail on what must not be
+there, such as a provider that is named outside its adapter. Each lists what
+it finds: see [Maintainability](#maintainability).
+
 ## Layout
 
 | Path | Holds |
@@ -1914,9 +1984,10 @@ takes a few seconds.
 | `src/orders.rs`, `src/orders/` | Orders: carrying out a plan in Paper and Live mode, protective orders, fills and trades, the loop that follows and reconciles them, what a stop of the service cancels, and outages |
 | `src/risk.rs`, `src/risk/` | The Aggressive profile's safeguards: the Risk Guard, which checks a plan before an order, the two loss limits, the halt of new positions, and the rules for where an order is sent |
 | `src/exchange.rs`, `src/exchange/` | Exchange contract and the Binance adapter: market data, trading rules, orders, and Binance's request limits |
-| `src/provider.rs`, `src/provider/` | AI provider contract, the Claude, Gemini, GPT and Grok adapters, and the turns of the calls with one key |
+| `src/provider.rs`, `src/provider/` | AI provider contract, the list of the providers, the Claude, Gemini, GPT and Grok adapters, and the turns of the calls with one key |
 | `templates/` | Pages, compiled into the binary |
 | `static/app.css`, `static/app.js` | The styles, in Dark and in Light, in colors that are measured, with every movement in their last section. The one script: local times, live updates, the mark of what changed, the line of a page on its way and the current screen in the header. Compiled into the binary |
 
 Agent logic uses the exchange and the providers only through the two contracts.
-A provider's protocol and quirks stay inside its adapter.
+A provider's protocol and quirks stay inside its adapter, and so does its
+name: see [Maintainability](#maintainability).

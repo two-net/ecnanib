@@ -3845,6 +3845,10 @@ mod tests {
         );
         assert_eq!(leads(&page, "Store a key"), "/credentials");
         assert!(!page.contains(TO_EDITOR), "{page}");
+        // The providers, as their list names them.
+        let keys = "<p>An agent decides with your own keys for Claude, Gemini, GPT and Grok. One \
+                    key is enough to begin.";
+        assert!(page.contains(keys), "{page}");
         assert!(page.contains("needs no Binance key"), "{page}");
         assert_eq!(count(&page, r#" aria-current="step""#), 1, "{page}");
 

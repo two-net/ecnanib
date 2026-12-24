@@ -265,6 +265,138 @@ mod tests {
         );
     }
 
+    /// KEY-002, MNT-001: a stored value as it lies in the database, so that
+    /// what one version of the service stored opens in the next: AES-256-GCM
+    /// under the master key, the value followed by its tag, and its owner
+    /// and service authenticated with it in these words.
+    #[test]
+    fn the_form_of_a_stored_value_is_kept() {
+        const BOUND: &[u8] = b"ecnanib:credential:v1:7:binance";
+        let cipher = Aes256Gcm::new(key(7).expose().into());
+        // What `seal` writes, the cipher opens when it is given the words.
+        let sealed = seal(&key(7), binding(), SECRET).unwrap();
+        let nonce: [u8; NONCE_LENGTH] = sealed.nonce.clone().try_into().unwrap();
+        let stored = Payload {
+            msg: &sealed.ciphertext,
+            aad: BOUND,
+        };
+        assert_eq!(cipher.decrypt(&nonce.into(), stored).unwrap(), SECRET);
+
+        // One value as it was stored, from another implementation of the
+        // cipher (OpenSSL): the key of 32 bytes of 7, a nonce of 12 of 3.
+        let nonce = [3; NONCE_LENGTH];
+        let written = hex(
+            "4797cd62344b3b6f0925202e8e23d23cdc0ed3db81a3a34816bfe5d2878026\
+             3368e3308a5145432a273b0d994986a0",
+        );
+        let opened = open(&key(7), binding(), &written, &nonce).unwrap();
+        assert_eq!(opened.as_slice(), SECRET);
+        assert_eq!(encrypt(&key(7), &nonce, BOUND, SECRET).unwrap(), written);
+
+        // With other words, or none, it is another value.
+        for other in [
+            &b""[..],
+            b"ecnanib:credential:v2:7:binance",
+            b"ecnanib:credential:v1:70:binance",
+            b"ecnanib:credential:v1:7:Binance",
+            b"ecnanib:credential:v1:7:binance ",
+        ] {
+            let by_hand = encrypt(&key(7), &nonce, other, SECRET).unwrap();
+            let opened = open(&key(7), binding(), &by_hand, &nonce);
+            assert_eq!(opened.map(|plain| plain.to_vec()), Err(CipherError::Open));
+        }
+    }
+
+    /// KEY-002, MNT-001: a value opens whole, with its own nonce, and not
+    /// otherwise. Whatever its bytes are, and however many.
+    #[test]
+    fn a_value_opens_at_its_own_length_and_with_its_own_nonce() {
+        let sealed = seal(&key(7), binding(), SECRET).unwrap();
+        let opens = |ciphertext: &[u8], nonce: &[u8]| {
+            open(&key(7), binding(), ciphertext, nonce).map(|plain| plain.to_vec())
+        };
+        let refused = Err(CipherError::Open);
+        // Less than a tag, a tag without its value, and a value without the
+        // end of its tag.
+        for length in [1, 15, 16, 17, SECRET.len(), SECRET.len() + 15] {
+            let cut = &sealed.ciphertext[..length];
+            assert_eq!(opens(cut, &sealed.nonce), refused, "{length}");
+        }
+        // More than was stored, at either end.
+        let mut longer = sealed.ciphertext.clone();
+        longer.push(0);
+        assert_eq!(opens(&longer, &sealed.nonce), refused);
+        longer.pop();
+        longer.insert(0, 0);
+        assert_eq!(opens(&longer, &sealed.nonce), refused);
+        // The nonce of another value, which is as good a nonce.
+        let other = seal(&key(7), binding(), SECRET).unwrap();
+        assert_eq!(opens(&sealed.ciphertext, &other.nonce), refused);
+        assert_eq!(opens(&other.ciphertext, &sealed.nonce), refused);
+        assert_eq!(opens(&other.ciphertext, &other.nonce), Ok(SECRET.to_vec()));
+
+        // Bytes that are no text, and many of them.
+        let every: Vec<u8> = (0..=255).cycle().take(70_000).collect();
+        let sealed = seal(&key(7), binding(), &every).unwrap();
+        assert_eq!(sealed.ciphertext.len(), every.len() + 16);
+        assert_eq!(opens(&sealed.ciphertext, &sealed.nonce), Ok(every));
+    }
+
+    /// KEY-010, MNT-001: a change of the master key, as the cipher sees it.
+    /// A value that the key before opens is sealed again under the new key,
+    /// with a nonce of its own, and the key before opens it no more.
+    #[test]
+    fn a_value_is_sealed_again_under_a_new_key() {
+        let (before, new) = (key(7), key(8));
+        let opens = |key: &MasterKey, sealed: &Sealed| {
+            open(key, binding(), &sealed.ciphertext, &sealed.nonce).map(|plain| plain.to_vec())
+        };
+        let refused = Err(CipherError::Open);
+        let stored = seal(&before, binding(), SECRET).unwrap();
+        let plain = open(&before, binding(), &stored.ciphertext, &stored.nonce).unwrap();
+        let again = seal(&new, binding(), &plain).unwrap();
+        assert_ne!(again.nonce, stored.nonce);
+        assert_ne!(again.ciphertext, stored.ciphertext);
+        assert_eq!(opens(&new, &again), Ok(SECRET.to_vec()));
+        assert_eq!(opens(&before, &again), refused);
+        // What was stored before is as it was, until it is replaced.
+        assert_eq!(opens(&before, &stored), Ok(SECRET.to_vec()));
+        assert_eq!(opens(&new, &stored), refused);
+        // The new nonce does not open the value of before, under any key.
+        let crossed = Sealed {
+            ciphertext: stored.ciphertext.clone(),
+            nonce: again.nonce.clone(),
+        };
+        assert_eq!(opens(&before, &crossed), refused);
+        assert_eq!(opens(&new, &crossed), refused);
+    }
+
+    /// KEY-004, MNT-001: what the cipher says when it fails tells nothing of
+    /// a value or a key, and not which of them was wrong.
+    #[test]
+    fn a_failure_of_the_cipher_tells_nothing() {
+        assert_eq!(
+            CipherError::Open.to_string(),
+            "the stored value does not open with this key"
+        );
+        assert_eq!(
+            CipherError::Seal.to_string(),
+            "the value cannot be encrypted"
+        );
+        let random = CipherError::Random("the source is not ready".to_owned());
+        assert_eq!(
+            random.to_string(),
+            "no random bytes for a nonce: the source is not ready"
+        );
+        // A key shows nothing of itself, and a binding no more than whose
+        // the value is.
+        assert_eq!(format!("{:?}", key(7)), "MasterKey(***)");
+        assert_eq!(
+            format!("{:?}", binding()),
+            "Binding { user_id: 7, service: Binance }"
+        );
+    }
+
     /// The owner and the service are part of what is authenticated.
     #[test]
     fn a_binding_names_its_user_and_service() {

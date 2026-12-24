@@ -658,6 +658,10 @@ mod tests {
     fn a_user_is_shown_the_catalog_and_nothing_of_its_administration() {
         let page = rendered(false);
         assert!(page.contains(r#"<a href="/models">Models</a>"#), "{page}");
+        // The providers, as their list names them.
+        let offered = "<p>The models that Claude, Gemini, GPT and Grok offer, as each provider \
+                       lists them.";
+        assert!(page.contains(offered), "{page}");
 
         // CAT-006: the time of the last synchronization that succeeded.
         let claude = section(&page, Claude);

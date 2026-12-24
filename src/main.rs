@@ -544,6 +544,80 @@ mod tests {
         }
     }
 
+    /// MNT-002: agent logic reaches the exchange and the providers through
+    /// the two contracts, and in no other way. So the test doubles of a
+    /// state stand in for all of it, and a decision cycle that runs on them
+    /// makes no external call.
+    ///
+    /// Outside the adapters and this file, the code names no adapter and
+    /// asks nothing itself: it has what `AppState` holds, a `dyn Exchange`
+    /// and a `dyn Provider` for each provider. The adapters are made in one
+    /// place, at start-up.
+    ///
+    /// What is found is listed here on purpose, with the code that needs it.
+    #[test]
+    fn agent_logic_reaches_the_exchange_and_the_providers_through_the_contracts_only() {
+        let sources = testutil::sources();
+        // The adapters, with the list of the providers, and this file,
+        // which makes them and the client they ask with.
+        let of_an_adapter = |file: &str| {
+            let folders = ["provider/", "exchange/binance/"];
+            ["main.rs", "provider.rs", "exchange/binance.rs"].contains(&file)
+                || folders.iter().any(|folder| file.starts_with(folder))
+        };
+        let found = |pattern: &str, among: &dyn Fn(&str) -> bool| {
+            let pattern = regex::Regex::new(pattern).unwrap();
+            let mut found = Vec::new();
+            for (file, code) in &sources {
+                let file = file.rsplit_once("/src/").unwrap().1;
+                if !among(file) {
+                    continue;
+                }
+                // What is written about the code is not the code.
+                let code = code
+                    .lines()
+                    .filter(|line| !line.trim_start().starts_with("//"));
+                for line in code {
+                    for part in pattern.find_iter(line) {
+                        found.push((file.to_owned(), part.as_str().to_owned()));
+                    }
+                }
+            }
+            found.sort();
+            found
+        };
+        let elsewhere = |file: &str| !of_an_adapter(file);
+        let none: [(String, String); 0] = [];
+
+        // Nothing asks over HTTP but an adapter. The one use of the library
+        // reads an address of the configuration file, and sends nothing.
+        let url = ("config.rs".to_owned(), "reqwest::Url::parse".to_owned());
+        assert_eq!(found(r"\breqwest(?:::\w+)*", &elsewhere), [url]);
+        // No adapter is named: not the exchange's, and not a provider's,
+        // by the module that the list of the providers gives it.
+        assert_eq!(found(r"\bbinance::|\bBinance::", &elsewhere), none);
+        let modules = ProviderId::SLUGS.join("|");
+        assert_eq!(found(&format!(r"\b(?:{modules})::"), &elsewhere), none);
+        assert_eq!(found(r"\bprovider::all\b", &elsewhere), none);
+        // The contracts themselves, and the doubles in them, are among what
+        // was read.
+        let contract = |file: &str| file == "exchange.rs";
+        assert!(!found(r"\bpub trait Exchange\b", &contract).is_empty());
+        assert!(!found(r"\bimpl Exchange for FakeExchange\b", &contract).is_empty());
+
+        // The adapters are made once, here, and nowhere else.
+        let here = |file: &str| file == "main.rs";
+        assert_eq!(found(r"\bBinance::new\(", &here).len(), 1);
+        assert_eq!(found(r"\bprovider::all\(", &here).len(), 1);
+        let anywhere = |_: &str| true;
+        assert_eq!(found(r"\bBinance::new\(", &anywhere).len(), 1);
+        assert_eq!(found(r"\bprovider::all\(", &anywhere).len(), 1);
+        // What the patterns look for is found where it is.
+        let adapter = |file: &str| of_an_adapter(file) && file != "main.rs";
+        assert!(!found(r"\breqwest(?:::\w+)*", &adapter).is_empty());
+        assert!(!found(&format!(r"\b(?:{modules})::"), &adapter).is_empty());
+    }
+
     /// REL-004: a background job that breaks off, because it panicked or
     /// returned, is started again after a pause, and service health is
     /// told. A stop of the service ends it.

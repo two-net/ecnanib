@@ -208,6 +208,30 @@ mod tests {
         assert_eq!(checked(&format!("{longest}é")), Err(Refusal::TooLong));
     }
 
+    /// RSK-008, MNT-001: an Administrator is told in words why nothing was
+    /// halted or resumed.
+    #[test]
+    fn a_refusal_says_why() {
+        let said = |refusal: Refusal| refusal.to_string();
+        assert_eq!(
+            said(Refusal::AlreadyHalted),
+            "New positions are halted already."
+        );
+        assert_eq!(said(Refusal::NotHalted), "New positions are not halted.");
+        assert_eq!(
+            said(Refusal::TooLong),
+            "The reason is too long: 300 characters at most."
+        );
+        assert_eq!(
+            said(Refusal::NotText),
+            "The reason holds a character that cannot be seen, such as a control character. Type \
+             it again without it."
+        );
+        // As the page shows it: the refusal itself, with nothing before it.
+        let shown = Error::Refused(Refusal::NotHalted).to_string();
+        assert_eq!(shown, said(Refusal::NotHalted));
+    }
+
     /// RSK-008, ADM-001, ADM-003: an Administrator halts new positions and
     /// resumes them. Each is recorded, and neither is done twice.
     #[tokio::test]

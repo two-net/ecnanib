@@ -39,6 +39,7 @@ use crate::{
         agent,
         credential::{self, Service, ValidationState},
     },
+    provider::ProviderId,
 };
 
 pub fn routes() -> Router<AppState> {
@@ -109,13 +110,7 @@ struct ServiceView {
 /// The company that a user gets the key of `service` from: an AI provider
 /// is known by the name of its models, and its key is had from its maker.
 fn issuer(service: Service) -> Option<&'static str> {
-    match service {
-        Service::Binance => None,
-        Service::Claude => Some("Anthropic"),
-        Service::Gemini => Some("Google"),
-        Service::Gpt => Some("OpenAI"),
-        Service::Grok => Some("xAI"),
-    }
+    service.provider().map(ProviderId::issuer)
 }
 
 /// All that a page shows of a stored credential (KEY-003).
@@ -397,7 +392,7 @@ mod tests {
             fake::{Answer as ExchangeAnswer, TRADING},
         },
         logging,
-        provider::{ProviderId, fake::Answer as ProviderAnswer},
+        provider::fake::Answer as ProviderAnswer,
         testutil::{self, Fakes},
     };
 

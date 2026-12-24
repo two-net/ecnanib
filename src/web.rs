@@ -1723,6 +1723,10 @@ mod tests {
             .map(|step| page.find(step).unwrap_or_else(|| panic!("{step}: {page}")))
             .collect();
         assert!(places.is_sorted(), "{places:?}");
+        // The providers, as their list names them.
+        let keys = "Your agents decide with your own key for Claude, Gemini, GPT or Grok. One is \
+                    enough to begin.";
+        assert!(page.contains(keys), "{page}");
         assert!(page.contains("sends no order to Binance"), "{page}");
 
         let page = written(Some(testutil::account("ada@example.com")));

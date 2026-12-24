@@ -178,4 +178,57 @@ mod tests {
         };
         assert!(!stop_loss_overdue(&closed, &[], after(3600), &limits));
     }
+
+    /// RSK-004, MNT-001: a stop-loss that is recorded and not yet known to
+    /// be accepted protects nothing. The one that rests is found among the
+    /// other orders of the agent, whatever their order.
+    #[test]
+    fn only_a_stop_loss_that_rests_protects_a_position() {
+        let limits = testutil::settings().risk;
+        let agent = agent(MarketType::Futures, Timeframe::H1);
+        let position = position(&agent, Direction::Long);
+        let after = |seconds: i64| position.opened_at + TimeDelta::seconds(seconds);
+        let resting = stop_loss(&agent);
+
+        // It is being sent, or its answer was lost (REL-003).
+        let pending = order::Model {
+            state: order::State::Pending,
+            ..resting.clone()
+        };
+        let sent = std::slice::from_ref(&pending);
+        assert_eq!(resting_stop_loss(&position, sent), None);
+        assert!(!stop_loss_overdue(&position, sent, after(10), &limits));
+        assert!(stop_loss_overdue(&position, sent, after(11), &limits));
+
+        // The entry, a stop-loss that was moved, the take-profit and the
+        // stop-loss of another position are not it.
+        let other = |id: i64, change: fn(&mut order::Model)| {
+            let mut order = order::Model {
+                id,
+                client_order_id: format!("ecn-{id}"),
+                ..resting.clone()
+            };
+            change(&mut order);
+            order
+        };
+        let mut orders = vec![
+            other(4, |order| {
+                order.kind = order::Kind::Market;
+                order.state = order::State::Filled;
+            }),
+            other(5, |order| order.state = order::State::Canceled),
+            other(6, |order| order.kind = order::Kind::TakeProfit),
+            other(7, |order| order.trade_id = Some(4)),
+            other(8, |order| order.trade_id = None),
+            pending,
+        ];
+        assert_eq!(resting_stop_loss(&position, &orders), None);
+        assert!(stop_loss_overdue(&position, &orders, after(11), &limits));
+        orders.push(resting.clone());
+        for _ in 0..orders.len() {
+            orders.rotate_left(1);
+            assert_eq!(resting_stop_loss(&position, &orders), Some(&resting));
+            assert!(!stop_loss_overdue(&position, &orders, after(3600), &limits));
+        }
+    }
 }

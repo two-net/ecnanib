@@ -1,13 +1,15 @@
 //! Gemini adapter (Google Generative Language API).
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::json;
 
 use super::{
-    MAX_OUTPUT_TOKENS, ModelInfo, Provider, ProviderError, ProviderId, Question, Reply, fetch_json,
-    token_type, tokens_by_type,
+    Adapter, MAX_OUTPUT_TOKENS, ModelInfo, Provider, ProviderError, ProviderId, Question, Reply,
+    fetch_json, token_type, tokens_by_type,
 };
 use crate::config::{ProviderSettings, Secret};
 
@@ -26,8 +28,12 @@ pub struct Gemini {
     http: reqwest::Client,
 }
 
-impl Gemini {
-    pub fn new(settings: &ProviderSettings, http: reqwest::Client) -> Self {
+impl Adapter for Gemini {
+    const NAME: &'static str = "Gemini";
+    const ISSUER: &'static str = "Google";
+
+    /// The limit for one call is the one that `http` keeps.
+    fn new(settings: &ProviderSettings, http: reqwest::Client, _timeout: Duration) -> Self {
         Self {
             base_url: settings.base_url.clone(),
             http,
@@ -461,6 +467,7 @@ mod tests {
         Gemini::new(
             &testutil::provider_settings(&base_url),
             testutil::http_client(),
+            testutil::settings().http.timeout,
         )
     }
 
@@ -469,6 +476,7 @@ mod tests {
         Gemini::new(
             &testutil::provider_settings(&base_url),
             testutil::http_client(),
+            testutil::settings().http.timeout,
         )
     }
 
@@ -507,6 +515,7 @@ mod tests {
         let gemini = Gemini::new(
             &testutil::provider_settings(&base_url),
             testutil::http_client(),
+            testutil::settings().http.timeout,
         );
         let result = gemini.list_models(&testutil::key()).await;
         assert!(

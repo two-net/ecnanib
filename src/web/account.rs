@@ -1048,6 +1048,150 @@ mod tests {
         assert!(gone.deleted_at.is_some());
     }
 
+    /// LOG-004, ACC-001, MNT-001: a password, a recovery code, the sign-up
+    /// code and a session token are in no entry of the log, at the most
+    /// verbose level and though the log does not know them as secrets:
+    /// through sign-up, sign-in, a change and a reset of the password, a new
+    /// recovery code and the claim of the Administrator role, and where
+    /// each of them is refused.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_password_and_a_code_reach_no_log() {
+        const RESET_PASSWORD: &str = "battery staple correct";
+        const WRONG_CODE: &str = "wrong-recovery-code-0123";
+        const WRONG_SIGN_UP_CODE: &str = "wrong-code-wrong-code";
+        let _turn = testing::TURN.lock().await;
+        let email = "ada@example.com";
+        let state = service().await;
+        // The same service, once the operator has listed the address as an
+        // Administrator's.
+        let listed = testutil::config_text().replace(
+            "emails = [\"admin@example.com\"]",
+            "emails = [\"admin@example.com\", \"ada@example.com\"]",
+        );
+        let listed = AppState {
+            settings: Arc::new(Settings::parse(&listed).unwrap()),
+            ..state.clone()
+        };
+
+        // Everything is logged, and nothing here is a secret that the log
+        // would know to mask.
+        let mut settings = testutil::settings().logging;
+        settings.level = LogLevel(tracing::Level::TRACE);
+        let (subscriber, lines) = logging::testing::capture(&settings, LogFormat::Json, &[]);
+        // The test runs on one thread, so this covers every request.
+        let _logging = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+
+        let mut requests = 0;
+        let mut sent =
+            async |state: &AppState, path: &str, token: Option<&str>, fields: &[(&str, &str)]| {
+                requests += 1;
+                let (status, headers, body) = post(state, path, token, fields).await;
+                (status, testutil::session_token(&headers), body)
+            };
+        let (ok, refused) = (StatusCode::OK, StatusCode::UNPROCESSABLE_ENTITY);
+        let done = StatusCode::SEE_OTHER;
+
+        // Sign-up, and once more with the same address.
+        let fields = [("email", email), ("password", PASSWORD)];
+        let (status, first, body) = sent(&state, "/sign-up", None, &fields).await;
+        assert_eq!(status, ok, "{body}");
+        let (first, first_code) = (first.unwrap(), shown_code(&body));
+        let fields = [("email", email), ("password", OTHER_PASSWORD)];
+        assert_eq!(sent(&state, "/sign-up", None, &fields).await.0, refused);
+        // Sign-in.
+        let fields = [("email", email), ("password", WRONG_PASSWORD)];
+        assert_eq!(sent(&state, "/sign-in", None, &fields).await.0, refused);
+        let fields = [("email", email), ("password", PASSWORD)];
+        let (status, second, _) = sent(&state, "/sign-in", None, &fields).await;
+        assert_eq!(status, done);
+        let second = second.unwrap();
+        let token = Some(second.as_str());
+        // A change of the password.
+        let fields = [
+            ("current_password", WRONG_PASSWORD),
+            ("new_password", OTHER_PASSWORD),
+        ];
+        assert_eq!(
+            sent(&state, "/settings/password", token, &fields).await.0,
+            refused
+        );
+        let fields = [
+            ("current_password", PASSWORD),
+            ("new_password", OTHER_PASSWORD),
+        ];
+        assert_eq!(
+            sent(&state, "/settings/password", token, &fields).await.0,
+            done
+        );
+        // A new recovery code.
+        let fields = [("password", PASSWORD)];
+        let (status, ..) = sent(&state, "/settings/recovery-code", token, &fields).await;
+        assert_eq!(status, refused);
+        let fields = [("password", OTHER_PASSWORD)];
+        let (status, _, body) = sent(&state, "/settings/recovery-code", token, &fields).await;
+        assert_eq!(status, ok, "{body}");
+        let second_code = shown_code(&body);
+        // The claim of the Administrator role.
+        let fields = [("sign_up_code", WRONG_SIGN_UP_CODE)];
+        let (status, ..) = sent(&listed, "/settings/administrator", token, &fields).await;
+        assert_eq!(status, refused);
+        let fields = [("sign_up_code", testutil::SIGN_UP_CODE)];
+        let (status, ..) = sent(&listed, "/settings/administrator", token, &fields).await;
+        assert_eq!(status, done);
+        // A reset of the password.
+        let fields = [
+            ("email", email),
+            ("recovery_code", WRONG_CODE),
+            ("password", RESET_PASSWORD),
+        ];
+        assert_eq!(
+            sent(&state, "/reset-password", None, &fields).await.0,
+            refused
+        );
+        let fields = [
+            ("email", email),
+            ("recovery_code", second_code.as_str()),
+            ("password", RESET_PASSWORD),
+        ];
+        let (status, third, body) = sent(&state, "/reset-password", None, &fields).await;
+        assert_eq!(status, ok, "{body}");
+        let (third, third_code) = (third.unwrap(), shown_code(&body));
+        assert_eq!(sent(&state, "/sign-out", Some(&third), &[]).await.0, done);
+
+        // Every request was logged, and what happened to the account too.
+        let entries = lines.json();
+        let served = |entry: &&serde_json::Value| entry["message"] == "request served";
+        assert_eq!(entries.iter().filter(served).count(), requests);
+        let audited = |action: &str| entries.iter().any(|entry| entry["action"] == action);
+        assert!(audited("sign_in") && audited("sign_out"), "{entries:?}");
+        let secrets = [
+            PASSWORD,
+            OTHER_PASSWORD,
+            WRONG_PASSWORD,
+            RESET_PASSWORD,
+            WRONG_CODE,
+            WRONG_SIGN_UP_CODE,
+            testutil::SIGN_UP_CODE,
+            &first_code,
+            &second_code,
+            &third_code,
+            &first,
+            &second,
+            &third,
+            email,
+        ];
+        for line in lines.all() {
+            for secret in secrets {
+                // As it is, and as a form sends it.
+                for written in [secret.to_owned(), secret.replace(' ', "+")] {
+                    assert!(!line.contains(&written), "{written}: {line}");
+                }
+            }
+        }
+    }
+
     /// LOG-003: the entries of a signed-in user's request carry the user.
     /// UI-003: times are told in the user's local time zone, with the
     /// option to tell them in UTC. The choice is the account's: every page

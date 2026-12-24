@@ -217,7 +217,11 @@ pub struct Facts<'a> {
 }
 
 /// Checks `plan` against `facts` (RSK-002). Every rule that the plan breaks
-/// is in the verdict, in the order of the table above.
+/// is in the verdict, in the order that the rules are checked in. That is
+/// the order of the table above, but for two things: a stop-loss or a
+/// take-profit that is missing is found before one on the wrong side, and
+/// `plan` between the two, before the rules that are checked on the levels
+/// and the size.
 ///
 /// Fixed program logic: the same facts and the same plan give the same
 /// verdict, and nothing else is read.
@@ -372,7 +376,7 @@ fn within_trading_rules(
     let steps = [rules.price_step, rules.quantity_step];
     if steps.iter().any(|step| *step <= Decimal::ZERO) || rules.min_order_value < Decimal::ZERO {
         let detail = "The exchange's trading rules for the pair cannot be used: a step is not \
-                      above zero.";
+                      above zero, or the least value of an order is below zero.";
         return found.refuse(rule::TRADING_RULES, detail);
     }
     for (name, price) in prices {
@@ -1780,12 +1784,451 @@ mod tests {
         assert_eq!(guard(&case.facts(), &plan), verdict);
     }
 
+    /// The rules as this file declares them, in their order: each by its
+    /// name in the code and by the name that a refusal carries.
+    fn declared() -> Vec<(String, String)> {
+        let source = include_str!("risk.rs");
+        let from = source
+            .find("pub mod rule {")
+            .expect("the rules are declared");
+        let to = from + source[from..].find("\n}\n").expect("their module ends");
+        let rule = regex::Regex::new(r#"pub const (\w+): &str = "(\w+)";"#).unwrap();
+        rule.captures_iter(&source[from..to])
+            .map(|found| (found[1].to_owned(), found[2].to_owned()))
+            .collect()
+    }
+
+    /// MNT-001, RSK-002: every rule of the Risk Guard refuses a plan of its
+    /// own. For each rule that is declared there is a plan here that breaks
+    /// it and no other, so a rule that is added without its case fails.
+    #[test]
+    fn every_rule_refuses_a_plan_of_its_own() {
+        let futures = Case::futures;
+        let spot = || Case::of(MarketType::Spot);
+        let sound = futures().open(Direction::Long, "49500", "51500");
+        assert_eq!(futures().broken(&sound), NONE);
+        let lost = |loss_today: &str, drawdown: &str| Standing {
+            loss_today: decimal(loss_today),
+            drawdown: decimal(drawdown),
+        };
+        let with = |change: fn(&mut Plan)| {
+            let mut plan = sound.clone();
+            change(&mut plan);
+            plan
+        };
+        let over_limit = agent::Model {
+            daily_loss_percent: decimal("20"),
+            ..futures().agent
+        };
+
+        let cases: Vec<(&str, Case, Plan)> = vec![
+            (
+                rule::HALTED,
+                Case {
+                    halted: true,
+                    ..futures()
+                },
+                sound.clone(),
+            ),
+            (
+                rule::EXCHANGE,
+                Case {
+                    exchange_open: false,
+                    ..futures()
+                },
+                sound.clone(),
+            ),
+            // 6% and 25% of the 1000 that the agent was allocated.
+            (
+                rule::DAILY_LOSS,
+                Case {
+                    standing: lost("60", "0"),
+                    ..futures()
+                },
+                sound.clone(),
+            ),
+            (
+                rule::MAX_DRAWDOWN,
+                Case {
+                    standing: lost("0", "250"),
+                    ..futures()
+                },
+                sound.clone(),
+            ),
+            // A daily loss limit of 20%, where the service allows 15% at
+            // most.
+            (
+                rule::SETTINGS,
+                Case {
+                    agent: over_limit,
+                    ..futures()
+                },
+                sound.clone(),
+            ),
+            (
+                rule::CONFIDENCE,
+                Case {
+                    confidence: decimal("0.5"),
+                    ..futures()
+                },
+                sound.clone(),
+            ),
+            // Orders to move, and no position that has any.
+            (rule::POSITION, futures(), adjust("48700", "51000")),
+            (
+                rule::SPOT_SHORT,
+                spot(),
+                spot().open(Direction::Short, "50500", "48500"),
+            ),
+            (
+                rule::STOP_LOSS,
+                futures(),
+                with(|plan| plan.stop_loss = None),
+            ),
+            (
+                rule::TAKE_PROFIT,
+                futures(),
+                with(|plan| plan.take_profit = None),
+            ),
+            // 500 to win for 500 to lose, below the agent's 1.2.
+            (
+                rule::REWARD_TO_RISK,
+                futures(),
+                futures().open(Direction::Long, "49500", "50500"),
+            ),
+            // Twice the quantity that the risk carries: 40 at the stop-loss.
+            (
+                rule::RISK_PER_TRADE,
+                futures(),
+                with(|plan| plan.size.as_mut().unwrap().quantity = decimal("0.08")),
+            ),
+            (
+                rule::LEVERAGE,
+                futures(),
+                futures().open_at(Direction::Long, None, "49500", "51500", 6),
+            ),
+            // 300 is free, and the position ties up 400.
+            (
+                rule::CAPITAL,
+                Case {
+                    committed: decimal("700"),
+                    ..futures()
+                },
+                sound.clone(),
+            ),
+            // At 5x the position is liquidated about 10000 away, and its
+            // stop-loss is 8000 away: more than 75% of that.
+            (
+                rule::LIQUIDATION,
+                futures(),
+                futures().open(Direction::Long, "42000", "60000"),
+            ),
+            (
+                rule::TRADING_RULES,
+                Case {
+                    rules: None,
+                    ..futures()
+                },
+                sound.clone(),
+            ),
+            (rule::PLAN, futures(), with(|plan| plan.entry_price = None)),
+        ];
+        for (rule, case, plan) in &cases {
+            assert_eq!(case.broken(plan), [*rule], "{rule}");
+        }
+        // Every rule that is declared has its case, in the order of the
+        // rules.
+        let tested: Vec<&str> = cases.iter().map(|(rule, ..)| *rule).collect();
+        let declared: Vec<String> = declared().into_iter().map(|(_, name)| name).collect();
+        assert_eq!(tested, declared);
+    }
+
+    /// RSK-003: the least confidence and the least reward-to-risk ratio of
+    /// the service hold for an agent that is set below them. Its setting is
+    /// refused, and the plan is held to the limit of the service.
+    #[test]
+    fn the_floors_of_the_service_hold_for_an_agent_set_below_them() {
+        let sound = Case::futures().open(Direction::Long, "49500", "51500");
+        // The service lets no agent act on less than 0.5.
+        let trusting = |confidence: &str| Case {
+            agent: agent::Model {
+                min_confidence: decimal("0.4"),
+                ..Case::futures().agent
+            },
+            confidence: decimal(confidence),
+            ..Case::futures()
+        };
+        let below = trusting("0.45");
+        assert_eq!(below.broken(&sound), [rule::SETTINGS, rule::CONFIDENCE]);
+        assert_eq!(
+            guard(&below.facts(), &sound).refusals[1].detail,
+            "The Strategist's confidence is 0.45, below the agent's minimum of 0.5."
+        );
+        assert_eq!(trusting("0.5").broken(&sound), [rule::SETTINGS]);
+
+        // And none open for less than it risks.
+        let eager = Case {
+            agent: agent::Model {
+                min_reward_to_risk: decimal("0.5"),
+                ..Case::futures().agent
+            },
+            ..Case::futures()
+        };
+        let thin = eager.open(Direction::Long, "49500", "50400");
+        assert_eq!(eager.broken(&thin), [rule::SETTINGS, rule::REWARD_TO_RISK]);
+        assert_eq!(
+            guard(&eager.facts(), &thin).refusals[1].detail,
+            "The reward-to-risk ratio is 0.8, below the agent's minimum of 1."
+        );
+        let even = eager.open(Direction::Long, "49500", "50500");
+        assert_eq!(eager.broken(&even), [rule::SETTINGS]);
+    }
+
+    /// RSK-003: each setting of an agent that is outside the limits in
+    /// force refuses an order, whichever it is. A close is not refused.
+    #[test]
+    fn every_setting_outside_the_limits_refuses() {
+        let sound = Case::futures().open(Direction::Long, "49500", "51500");
+        let set = |change: fn(&mut agent::Model)| {
+            let mut case = Case::futures();
+            change(&mut case.agent);
+            case
+        };
+        let (settings, risk, capital) = (rule::SETTINGS, rule::RISK_PER_TRADE, rule::CAPITAL);
+        for (name, case, broken) in [
+            // Without capital the plan risks more than nothing, and ties up
+            // more than is free.
+            (
+                "capital",
+                set(|agent| agent.allocated_capital = Decimal::ZERO),
+                vec![settings, risk, capital],
+            ),
+            (
+                "risk per trade",
+                set(|agent| agent.risk_per_trade_percent = Decimal::ZERO),
+                vec![settings, risk],
+            ),
+            // No leverage is read as 1x, and the plan has 5x.
+            (
+                "leverage",
+                set(|agent| agent.leverage = 0),
+                vec![settings, rule::LEVERAGE],
+            ),
+            (
+                "daily loss",
+                set(|agent| agent.daily_loss_percent = decimal("20")),
+                vec![settings],
+            ),
+            (
+                "maximum drawdown",
+                set(|agent| agent.max_drawdown_percent = decimal("60")),
+                vec![settings],
+            ),
+            (
+                "reward to risk",
+                set(|agent| agent.min_reward_to_risk = decimal("0.9")),
+                vec![settings],
+            ),
+            (
+                "confidence",
+                set(|agent| agent.min_confidence = decimal("1.5")),
+                vec![settings, rule::CONFIDENCE],
+            ),
+        ] {
+            assert_eq!(case.broken(&sound), broken, "{name}");
+            assert_eq!(case.broken(&close()), NONE, "{name}");
+        }
+    }
+
+    /// RSK-004: a stop-loss at the current price would be hit as soon as a
+    /// limit entry is filled. It is refused at the price, and passes a step
+    /// away from it.
+    #[test]
+    fn a_stop_loss_at_the_current_price_is_hit_at_once() {
+        let case = Case::futures();
+        let long = |stop_loss| case.open_at(Direction::Long, Some("50800"), stop_loss, "52500", 5);
+        assert_eq!(case.broken(&long("50000")), [rule::STOP_LOSS]);
+        assert!(case.detail(&long("50000")).contains("hit at once"));
+        assert_eq!(case.broken(&long("49999.9")), NONE);
+        let short =
+            |stop_loss| case.open_at(Direction::Short, Some("49200"), stop_loss, "47500", 5);
+        assert_eq!(case.broken(&short("50000")), [rule::STOP_LOSS]);
+        assert!(case.detail(&short("50000")).contains("hit at once"));
+        assert_eq!(case.broken(&short("50000.1")), NONE);
+    }
+
+    /// RSK-005: only a Futures position is held to its liquidation price.
+    /// The same levels pass on Spot, where nothing is liquidated, and are
+    /// refused on Futures, with no leverage too.
+    #[test]
+    fn only_a_futures_position_is_held_to_its_liquidation_price() {
+        // An order of 5 is taken, so that the small position is one.
+        let rules = TradingRules {
+            min_order_value: decimal("1"),
+            ..Case::futures().rules.unwrap()
+        };
+        let spot = Case {
+            rules: Some(rules.clone()),
+            ..Case::of(MarketType::Spot)
+        };
+        // A stop-loss 40000 below an entry at 50000: 80% of the way to
+        // nothing, where 75% is allowed.
+        let far = spot.open(Direction::Long, "10000", "100000");
+        assert_eq!(spot.broken(&far), NONE);
+        let futures = Case {
+            rules: Some(rules),
+            ..Case::futures()
+        };
+        let far = futures.open_at(Direction::Long, None, "10000", "100000", 1);
+        assert_eq!(futures.broken(&far), [rule::LIQUIDATION]);
+
+        // And so for a stop-loss that is moved away from the entry.
+        let agent = Case::of(MarketType::Spot).agent;
+        let on_spot = Case {
+            position: Some(position(&agent, Direction::Long)),
+            price: decimal("49000"),
+            ..Case::of(MarketType::Spot)
+        };
+        let away = adjust("10000", "51000");
+        assert_eq!(on_spot.broken(&away), [rule::RISK_PER_TRADE]);
+        let on_futures = Case {
+            resting_stop_loss: None,
+            ..Case::holding(Direction::Long)
+        };
+        assert_eq!(
+            on_futures.broken(&away),
+            [rule::RISK_PER_TRADE, rule::LIQUIDATION]
+        );
+    }
+
+    /// RSK-004: a short may always tighten its stop-loss, as a long may:
+    /// one that moves no further above the entry than it rests now adds no
+    /// risk, however much the position risks already.
+    #[test]
+    fn a_short_tightens_its_stop_loss_whatever_it_risks() {
+        // Short 0.04 from 49000, with a stop-loss resting 8000 above: it
+        // loses 320, far more than the agent's 2%, and lies beyond what the
+        // liquidation price allows.
+        let case = Case {
+            resting_stop_loss: Some(decimal("57000")),
+            ..Case::holding(Direction::Short)
+        };
+        assert_eq!(case.broken(&adjust("57000", "47000")), NONE);
+        assert_eq!(case.broken(&adjust("53000", "47000")), NONE);
+        // A step further away, it is held to what an entry is held to.
+        assert_eq!(
+            case.broken(&adjust("57000.1", "47000")),
+            [rule::RISK_PER_TRADE, rule::LIQUIDATION]
+        );
+        // And so is the same stop-loss where none rests.
+        let unprotected = Case {
+            resting_stop_loss: None,
+            ..Case::holding(Direction::Short)
+        };
+        assert_eq!(
+            unprotected.broken(&adjust("57000", "47000")),
+            [rule::RISK_PER_TRADE, rule::LIQUIDATION]
+        );
+    }
+
+    /// RSK-002: trading rules with a least order value below zero cannot be
+    /// used, and a position whose quantity is off the quantity step has no
+    /// order moved.
+    #[test]
+    fn trading_rules_are_checked_at_their_edges() {
+        let valued = |min_order_value: &str| Case {
+            rules: Some(TradingRules {
+                min_order_value: decimal(min_order_value),
+                ..Case::futures().rules.unwrap()
+            }),
+            ..Case::futures()
+        };
+        let sound = Case::futures().open(Direction::Long, "49500", "51500");
+        assert_eq!(valued("0").broken(&sound), NONE);
+        assert_eq!(valued("-1").broken(&sound), [rule::TRADING_RULES]);
+        assert_eq!(
+            valued("-1").detail(&sound),
+            "The exchange's trading rules for the pair cannot be used: a step is not above zero, \
+             or the least value of an order is below zero."
+        );
+
+        // 0.04 is held, and the pair now trades in steps of 0.03.
+        let holding = Case {
+            rules: Some(TradingRules {
+                quantity_step: decimal("0.03"),
+                ..Case::futures().rules.unwrap()
+            }),
+            ..Case::holding(Direction::Long)
+        };
+        let moved = adjust("48700", "51000");
+        assert_eq!(holding.broken(&moved), [rule::TRADING_RULES]);
+        assert_eq!(
+            holding.detail(&moved),
+            "The quantity of 0.04 is not a multiple of the quantity step of the pair, which is \
+             0.03."
+        );
+        assert_eq!(holding.broken(&close()), NONE);
+    }
+
+    /// RSK-002, DEC-013: the refusals of a verdict come in the order that
+    /// the rules are checked in. A part that the plan lacks is named before
+    /// the rules that are checked on the levels and the size, and after a
+    /// stop-loss that is missing.
+    #[test]
+    fn refusals_come_in_the_order_the_rules_are_checked_in() {
+        let case = Case {
+            halted: true,
+            rules: None,
+            ..Case::futures()
+        };
+        // No direction, 500 to win for 500 to lose, and 6x.
+        let mut plan = case.open_at(Direction::Long, None, "49500", "50500", 6);
+        plan.direction = None;
+        assert_eq!(
+            case.broken(&plan),
+            [
+                rule::HALTED,
+                rule::PLAN,
+                rule::REWARD_TO_RISK,
+                rule::LEVERAGE,
+                rule::TRADING_RULES,
+            ]
+        );
+        plan.stop_loss = None;
+        assert_eq!(
+            case.broken(&plan),
+            [
+                rule::HALTED,
+                rule::STOP_LOSS,
+                rule::PLAN,
+                rule::LEVERAGE,
+                rule::TRADING_RULES,
+            ]
+        );
+    }
+
+    /// DEC-013: a short at the market, as a decision record holds its plan.
+    #[test]
+    fn a_short_is_recorded_as_one() {
+        let short = Case::futures().open(Direction::Short, "50500", "48500");
+        let recorded = short.to_json();
+        assert_eq!(recorded["direction"], "short");
+        assert_eq!(recorded["entry_type"], "market");
+        assert_eq!(recorded["entry_price"], "50000");
+        assert_eq!(recorded["stop_loss"], "50500");
+        assert_eq!(recorded["take_profit"], "48500");
+        assert_eq!(recorded["size"]["quantity"], "0.04");
+        let limit = Case::futures().open_at(Direction::Short, Some("50200"), "50700", "49000", 5);
+        assert_eq!(limit.to_json()["entry_type"], "limit");
+    }
+
     /// The names of the rules are kept in decision records, and stay as
     /// they are.
     #[test]
     fn the_rules_keep_their_names() {
         let names = [
             rule::HALTED,
+            rule::EXCHANGE,
             rule::DAILY_LOSS,
             rule::MAX_DRAWDOWN,
             rule::SETTINGS,
@@ -1806,6 +2249,7 @@ mod tests {
             names,
             [
                 "halted",
+                "exchange",
                 "daily_loss",
                 "max_drawdown",
                 "settings",
@@ -1823,5 +2267,13 @@ mod tests {
                 "plan",
             ]
         );
+        // Every rule that is declared is among them, by the name of its
+        // constant: a new rule is added here, and its name is kept.
+        let declared = declared();
+        assert_eq!(declared.len(), names.len());
+        for ((constant, name), kept) in declared.iter().zip(names) {
+            assert_eq!(name, kept);
+            assert_eq!(constant.to_lowercase(), kept);
+        }
     }
 }
