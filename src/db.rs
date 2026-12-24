@@ -30,6 +30,12 @@ const APPLICATION_NAME: &str = "ecnanib";
 /// "ECNANIB" in ASCII. Every instance asks PostgreSQL for the same advisory lock.
 const INSTANCE_LOCK_KEY: i64 = 0x45_43_4E_41_4E_49_42;
 
+/// The advisory lock that a transaction takes before it lets an agent run,
+/// so that the running agents are counted by one at a time (PRF-005). It is
+/// another than the lock of the instance, which the service holds for as
+/// long as it runs.
+pub const RUNNING_AGENTS_LOCK_KEY: i64 = INSTANCE_LOCK_KEY + 1;
+
 const LOCK_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// A lock session that does not answer within this time counts as lost.
@@ -70,6 +76,9 @@ async fn connect_with(
     settings: &DatabaseSettings,
 ) -> anyhow::Result<DatabaseConnection> {
     let pool = PgPoolOptions::new()
+        // PRF-004: as many as the configuration file says. The driver's own
+        // number is 10, whatever the service has to carry.
+        .max_connections(settings.max_connections.get())
         .acquire_timeout(settings.connect_timeout)
         .connect_with(options)
         .await
@@ -752,10 +761,12 @@ mod tests {
                       AND t.relname = 'audit_events'";
         let none: [&str; 0] = [];
         assert_eq!(testing::lines(&db, keys).await, none);
+        // It is taken back with the migrations that came after it.
         let all = applied(&db).await;
         let last = "m20261224_000015_security".to_owned();
-        assert_eq!(all.last(), Some(&last));
-        assert_eq!(last_migration(&db).await.unwrap(), Some(last.clone()));
+        assert_eq!(last_migration(&db).await.unwrap(), all.last().cloned());
+        let place = all.iter().position(|name| *name == last).unwrap();
+        let from_it_on = u32::try_from(all.len() - place).unwrap();
 
         // An event of an account that is gone, one of an account that is
         // there, and one of the service itself.
@@ -778,7 +789,9 @@ mod tests {
         ];
         assert_eq!(testing::lines(&db, actors).await, kept);
 
-        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        migration::Migrator::down(&db, Some(from_it_on))
+            .await
+            .unwrap();
         assert_eq!(
             testing::lines(&db, keys).await,
             ["fk_audit_events_actor_user_id n"]
@@ -804,6 +817,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(testing::lines(&db, actors).await, emptied);
+    }
+
+    /// The migration of issue #24 is taken back whole, and applied again.
+    /// It adds the indexes that a page and the work of a candle close read
+    /// by (PRF-001, PRF-004): the decisions of an agent in the order of the
+    /// timeline, the one of them that still runs, the open positions and
+    /// the orders by their state. No row changes.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_performance_migration_is_reverted_and_applied_again() {
+        let _turn = testing::TURN.lock().await;
+        let db = testing::migrated_schema(testing::SCHEMA).await;
+        let indexes = "SELECT indexdef FROM pg_indexes \
+                       WHERE schemaname = current_schema() \
+                         AND indexname IN ('idx_decisions_agent_id_id', \
+                           'idx_decisions_agent_id_status', 'idx_orders_state', \
+                           'idx_trades_open') \
+                       ORDER BY indexname";
+        let indexed = testing::lines(&db, indexes).await;
+        assert_eq!(indexed.len(), 4, "{indexed:?}");
+        for (index, starts, ends) in [
+            (0, "idx_decisions_agent_id_id", "(agent_id, id)"),
+            (1, "idx_decisions_agent_id_status", "(agent_id, status)"),
+            (2, "idx_orders_state", "(state)"),
+            (3, "idx_trades_open", "(agent_id) WHERE (closed_at IS NULL)"),
+        ] {
+            assert!(
+                indexed[index].starts_with(&format!("CREATE INDEX {starts} "))
+                    && indexed[index].ends_with(ends),
+                "{indexed:?}"
+            );
+        }
+        let all = applied(&db).await;
+        let last = "m20261224_000016_performance".to_owned();
+        assert_eq!(all.last(), Some(&last));
+        assert_eq!(last_migration(&db).await.unwrap(), Some(last.clone()));
+
+        // What is stored stays as it is.
+        let at = Utc.with_ymd_and_hms(2026, 12, 24, 9, 0, 0).unwrap();
+        testing::seed(&db, "ada", at).await;
+        let stored = "SELECT format('%s decisions, %s trades, %s orders', \
+                        (SELECT count(*) FROM decisions), (SELECT count(*) FROM trades), \
+                        (SELECT count(*) FROM orders))";
+        let rows = ["1 decisions, 1 trades, 1 orders"];
+        assert_eq!(testing::lines(&db, stored).await, rows);
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        assert!(testing::lines(&db, indexes).await.is_empty());
+        assert!(!applied(&db).await.contains(&last));
+        assert_eq!(testing::lines(&db, stored).await, rows);
+
+        migrate(&db).await.unwrap();
+        assert_eq!(testing::lines(&db, indexes).await, indexed);
+        assert_eq!(applied(&db).await, all);
+        assert_eq!(testing::lines(&db, stored).await, rows);
     }
 
     /// DB-003: a migration that fails is reported and leaves nothing behind,

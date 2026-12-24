@@ -6,6 +6,17 @@
 //! - **Once a candle.** At every candle close, [`run_due`] starts one cycle
 //!   for each running agent of that timeframe (DEC-001). Agents on the same
 //!   market and pair share one read of the market data (PRF-003).
+//! - **Started at once.** The cycles of a close are all started before any
+//!   of them reads the market or asks a role, several at a time, so that
+//!   each has started within [`START_WITHIN`] of the close (PRF-001). How
+//!   long each took to start is measured and told in service health, and a
+//!   close whose cycles started late is logged as a warning.
+//! - **Spread.** A call waits for its turn with the user's key
+//!   (`provider::limits`), so the agents of one user do not all ask a
+//!   provider in the same instant. A market read that the exchange adapter
+//!   holds back, to stay within the request limit of Binance, is made again
+//!   every [`HELD_BACK_PAUSE`] (PRF-003). Both waits end with the deadline,
+//!   as every wait of a cycle does (PRF-002).
 //! - **Never two at once.** A cycle that finds the one before it still
 //!   running is recorded as skipped (DEC-012).
 //! - **Snapshot first.** The cycle assembles the [`snapshot`] and stores it
@@ -71,6 +82,9 @@
 //!
 //! A cycle is given the time it starts at, so that a test decides it. What
 //! passes after that is measured.
+//!
+//! How each cycle stood with its deadline when its record was written is
+//! measured too (PRF-002), in `health::Performance`.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -103,7 +117,7 @@ use crate::{
         snapshot as snapshot_row,
         trade::{self, Direction},
     },
-    exchange::{MarketType, TradingRules},
+    exchange::{ExchangeError, MarketType, TradingRules},
     experience, logging,
     orders::{self, forming},
     prompts::{
@@ -126,9 +140,27 @@ use snapshot::{Holdings, MarketData};
 /// call that timed out has waited already, and is made again at once.
 const RETRY_PAUSE: Duration = Duration::from_secs(1);
 
+/// How long after its candle close a decision cycle has started at the
+/// latest (PRF-001). A cycle has started when its record is written: from
+/// then on it stands in the timeline, and nothing but its own work lies
+/// before its decision.
+pub const START_WITHIN: TimeDelta = TimeDelta::seconds(5);
+
+/// How long a cycle waits before it reads the market data again, after the
+/// exchange adapter held the read back to stay within the request limit of
+/// Binance (PRF-003, EXC-009). The limit counts by the minute, so the pairs
+/// that one minute has no room for are read in the next.
+const HELD_BACK_PAUSE: Duration = Duration::from_secs(3);
+
 /// How long after its deadline a cycle may still be writing its record. One
 /// that is recorded as running after that is not running.
 const OVERDUE: TimeDelta = TimeDelta::seconds(60);
+
+/// How long after its deadline the record of a cycle is written without a
+/// warning (PRF-002). The deadline ends every wait of a cycle, and what is
+/// left then takes a moment: the record, or an order that was on its way,
+/// which the deadline does not break off (REL-003).
+const LATE_RECORD: TimeDelta = TimeDelta::seconds(5);
 
 /// How many decisions a page of the timeline holds.
 pub const PAGE: u64 = 50;
@@ -680,20 +712,22 @@ pub async fn run_due(
             return;
         }
     };
+    // PRF-001: every cycle is started before any of them does its work.
+    let begun = begin_all(state, due, close, clock).await;
     // Agents on one market and pair read the same market data: once.
-    let mut together: BTreeMap<(&'static str, String), Vec<agent::Model>> = BTreeMap::new();
-    for agent in due {
+    let mut together: BTreeMap<(&'static str, String), Vec<Begun>> = BTreeMap::new();
+    for (agent, decision) in begun {
         let shared = (agent.market_type.slug(), agent.pair.clone());
-        together.entry(shared).or_default().push(agent);
+        together.entry(shared).or_default().push((agent, decision));
     }
     let mut pairs = JoinSet::new();
-    for agents in together.into_values() {
+    for begun in together.into_values() {
         let limits = Limits {
             clock,
             deadline: close + state.settings.decision.deadline_seconds.get(timeframe),
             shutdown: shutdown.clone(),
         };
-        pairs.spawn(decide_together(state.clone(), agents, close, limits));
+        pairs.spawn(decide_together(state.clone(), begun, close, limits));
     }
     while let Some(ended) = pairs.join_next().await {
         if let Err(error) = ended {
@@ -702,46 +736,83 @@ pub async fn run_due(
     }
 }
 
-/// Runs the cycles of `agents`, which are on one market, pair and
-/// timeframe.
-async fn decide_together(
-    state: AppState,
-    agents: Vec<agent::Model>,
+/// An agent and the decision that its cycle works on.
+type Begun = (agent::Model, decision::Model);
+
+/// Starts the cycles of `due` for the candle that closed at `close`
+/// (PRF-001): several at a time, as many as the work of a candle close may
+/// attend to at once (`AppState::at_close`). Returns those that started, in
+/// the order of their agents.
+///
+/// How long after the close each of them started is measured, and the close
+/// is logged: as a warning if one started later than [`START_WITHIN`].
+async fn begin_all(
+    state: &AppState,
+    due: Vec<agent::Model>,
     close: DateTime<Utc>,
-    limits: Limits,
-) {
-    let Some(first) = agents.first() else {
-        return;
+    clock: Clock,
+) -> Vec<Begun> {
+    let Some(timeframe) = due.first().map(|agent| agent.timeframe) else {
+        return Vec::new();
     };
-    let (market, pair, timeframe) = (first.market_type, first.pair.clone(), first.timeframe);
+    let mut starting = JoinSet::new();
+    for agent in due {
+        let state = state.clone();
+        starting.spawn(async move {
+            // Never closed.
+            let _turn = state.at_close.acquire().await.ok()?;
+            match begin(&state, &agent, close, clock.now()).await {
+                // When its record is written, the cycle has started.
+                Ok(Some(decision)) => Some((agent, decision, clock.now() - close)),
+                Ok(None) => None,
+                Err(error) => {
+                    let (user, agent) = (agent.user_id, agent.id);
+                    tracing::error!(user, agent, %error, "a decision cycle could not start");
+                    None
+                }
+            }
+        });
+    }
     let mut begun = Vec::new();
-    for agent in agents {
-        match begin(&state, &agent, close, limits.clock.now()).await {
-            Ok(Some(decision)) => begun.push((agent, decision)),
+    let (mut late, mut slowest) = (0_u32, TimeDelta::zero());
+    while let Some(started) = starting.join_next().await {
+        match started {
+            Ok(Some((agent, decision, after_close))) => {
+                state.performance.cycle_started(after_close);
+                if after_close > START_WITHIN {
+                    late += 1;
+                }
+                slowest = slowest.max(after_close);
+                begun.push((agent, decision));
+            }
             Ok(None) => {}
             Err(error) => {
-                let (user, agent) = (agent.user_id, agent.id);
-                tracing::error!(user, agent, %error, "a decision cycle could not start");
+                tracing::error!(%error, %timeframe, "starting a decision cycle broke off")
             }
         }
     }
-    if begun.is_empty() {
-        return;
+    begun.sort_by_key(|(agent, _)| agent.id);
+    let (started, slowest_ms) = (begun.len(), slowest.num_milliseconds());
+    if late > 0 {
+        // LOG-005, PRF-001.
+        tracing::warn!(
+            %timeframe, %close, started, late, slowest_ms,
+            "decision cycles started late after their candle close"
+        );
+    } else if started > 0 {
+        tracing::info!(%timeframe, %close, started, slowest_ms, "decision cycles started");
     }
+    begun
+}
 
-    let exchange = state.exchange.as_ref();
-    let pauses = &snapshot::FRESH_PAUSES;
-    let read = MarketData::read(exchange, market, &pair, timeframe, close, pauses);
-    let read = match limits.bound(Duration::MAX, read).await {
-        Ok(Some(Ok(data))) => Ok(data),
-        Ok(Some(Err(error))) => {
-            // LOG-005.
-            tracing::warn!(market = market.slug(), pair, %error, "market data could not be read");
-            Err(Ending::failed(Reason::NoSnapshot))
-        }
-        Ok(None) | Err(Halt::Deadline) => Err(Halt::Deadline.ending()),
-        Err(Halt::Shutdown) => Err(Halt::Shutdown.ending()),
+/// Runs the cycles of `begun`, whose agents are on one market, pair and
+/// timeframe.
+async fn decide_together(state: AppState, begun: Vec<Begun>, close: DateTime<Utc>, limits: Limits) {
+    let Some((first, _)) = begun.first() else {
+        return;
     };
+    let (market, pair, timeframe) = (first.market_type, first.pair.clone(), first.timeframe);
+    let read = read_market(&state, market, &pair, timeframe, close, &limits).await;
     let read = Arc::new(read);
 
     let mut cycles = JoinSet::new();
@@ -776,6 +847,62 @@ async fn decide_together(
                 cycle.finish(Ending::failed(Reason::Internal)).await;
             };
             ended.instrument(span.clone()).await;
+        }
+    }
+}
+
+/// Reads the market data that the cycles of one market, pair and timeframe
+/// share, for the candle that closed at `close`. Or says how they end,
+/// because there is none.
+///
+/// A read that the exchange adapter holds back, to stay within the request
+/// limit of Binance, is made again every [`HELD_BACK_PAUSE`] until the
+/// deadline (PRF-003): with many pairs at one close, those that one minute
+/// of the limit has no room for are read in the next.
+async fn read_market(
+    state: &AppState,
+    market: MarketType,
+    pair: &str,
+    timeframe: Timeframe,
+    close: DateTime<Utc>,
+    limits: &Limits,
+) -> Result<MarketData, Ending> {
+    let exchange = state.exchange.as_ref();
+    let pauses = &snapshot::FRESH_PAUSES;
+    let mut held_back = false;
+    let halted = |halt: Halt, held_back: bool| {
+        if held_back && halt == Halt::Deadline {
+            // LOG-005.
+            tracing::warn!(
+                market = market.slug(),
+                pair,
+                "market data was held back by the request limit until the deadline"
+            );
+        }
+        halt.ending()
+    };
+    loop {
+        let read = MarketData::read(exchange, market, pair, timeframe, close, pauses);
+        let error = match limits.bound(Duration::MAX, read).await {
+            Ok(Some(Ok(data))) => return Ok(data),
+            Ok(Some(Err(error))) => error,
+            Ok(None) => return Err(halted(Halt::Deadline, held_back)),
+            Err(halt) => return Err(halted(halt, held_back)),
+        };
+        if !matches!(error, ExchangeError::RateLimited) {
+            // LOG-005.
+            tracing::warn!(market = market.slug(), pair, %error, "market data could not be read");
+            return Err(Ending::failed(Reason::NoSnapshot));
+        }
+        held_back = true;
+        tracing::debug!(
+            market = market.slug(),
+            pair,
+            "market data is held back by the request limit: read again after a pause"
+        );
+        let pause = tokio::time::sleep(HELD_BACK_PAUSE);
+        if let Err(halt) = limits.bound(Duration::MAX, pause).await {
+            return Err(halted(halt, held_back));
         }
     }
 }
@@ -996,6 +1123,20 @@ impl Cycle {
             Ok(true) => tracing::info!(status, action, reason, "decision made"),
             Ok(false) => tracing::warn!(reason, "the decision was ended before its cycle was"),
             Err(error) => tracing::error!(%error, reason, "the decision could not be recorded"),
+        }
+        // PRF-002: how the cycle stood with its deadline, now that its
+        // record is written.
+        let after_deadline = self.limits.clock.now() - self.limits.deadline;
+        let by_deadline = ending.reason == Reason::Deadline;
+        self.state
+            .performance
+            .cycle_ended(by_deadline, after_deadline);
+        if after_deadline > LATE_RECORD {
+            tracing::warn!(
+                reason,
+                after_deadline_ms = after_deadline.num_milliseconds(),
+                "the record of a decision cycle was written late after its deadline"
+            );
         }
     }
 
@@ -1250,6 +1391,13 @@ impl Cycle {
             if let Some(halt) = self.limits.halted() {
                 break Err(Stopped::Halted(halt));
             }
+            // PRF-003: the calls with one key are spaced. The wait is the
+            // cycle's and no call's: the limit of a call counts from when
+            // it is made.
+            let turn = self.state.keys.turn(seat.credential.id);
+            if let Err(halt) = self.limits.bound(Duration::MAX, turn).await {
+                break Err(Stopped::Halted(halt));
+            }
             // COST-006: no call past a budget.
             if let Some(kind) = self.over_budget() {
                 break Err(Stopped::OverBudget(kind));
@@ -1269,6 +1417,11 @@ impl Cycle {
             let replied = self.call(seat, &question).await;
             let took = started.elapsed();
             calls += 1;
+            if let Ok(replied) = &replied {
+                // PRF-003: a refusal for asking too often holds the calls
+                // with the key back.
+                self.state.keys.told(seat.credential.id, replied);
+            }
             let failure = match replied {
                 Err(halt) => {
                     // The call was made, whatever became of it.
@@ -2011,22 +2164,26 @@ pub async fn record(
 
 #[cfg(test)]
 pub mod tests {
+    use axum::http::StatusCode;
     use sea_orm::PaginatorTrait;
 
     use super::*;
     use crate::{
+        accounts,
         agents::{
             Submitted,
             tests::{
-                PROVIDERS, Ready, catalog, closed_trade, form, keys, now, service_with, set_state,
+                PROVIDER_KEY, PROVIDERS, Ready, catalog, closed_trade, form, keys, now,
+                service_with, set_state,
             },
         },
-        config::RiskSettings,
+        config::{LogFormat, RiskSettings, Secret, Settings},
         db::{
             entity::{model_price, notification, user},
             testing,
         },
         exchange::TradingRules,
+        health,
         provider::{
             ProviderId,
             fake::{FakeProvider, Fault, TOKENS},
@@ -3250,9 +3407,13 @@ pub mod tests {
         let market_analyst = desk.role(Role::MarketAnalyst);
         market_analyst.fail(Fault::TimedOut);
         market_analyst.fail(Fault::TimedOut);
-        // A provider that refuses for now is left alone for a moment.
+        // A provider that refuses a key for asking too often is not asked
+        // with that key for a while (PRF-003).
         desk.role(Role::Strategist).fail(Fault::Limited);
         desk.run(close(), seconds(1)).await;
+        let strategist = desk.role(Role::Strategist).questions();
+        let apart = strategist[1].at - strategist[0].at;
+        assert!(apart >= crate::provider::limits::FIRST_PAUSE, "{apart:?}");
         let decision = desk.decision().await;
         assert_eq!(
             ended(&decision),
@@ -4280,5 +4441,454 @@ pub mod tests {
         assert_eq!(seated[1].output, None);
         assert_eq!(seated[1].model.as_ref(), Some(&team[1]));
         assert_eq!(seated[0].score.as_ref().unwrap().stance, Some(Bullish));
+    }
+
+    /// PRF-001, PRF-002: the cycles of a candle close are all started before
+    /// any of them has an answer, and how they started and ended is
+    /// measured. A close whose cycles start late is logged as a warning.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_cycles_of_a_close_are_started_first_and_measured() {
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        let (state, db) = (&desk.state, &desk.state.db);
+        let Ready { user, team, .. } = &desk.ready;
+        desk.agree();
+        for (name, pair) in [
+            ("Second", "BTCUSDT"),
+            ("Third", "ETHUSDT"),
+            ("Fourth", "SOLUSDT"),
+        ] {
+            let submitted = Submitted {
+                name: name.to_owned(),
+                pair: pair.to_owned(),
+                ..form(state, team)
+            };
+            let made = agents::create(state, user, &submitted, now())
+                .await
+                .unwrap();
+            set_state(db, &made, agent::State::Running).await;
+        }
+        // The providers take a moment over an answer.
+        for fake in desk.roles() {
+            fake.delay(Duration::from_millis(200));
+        }
+        let logging = testutil::settings().logging;
+        let (subscriber, lines) = logging::testing::capture(&logging, LogFormat::Json, &[]);
+        // The test runs on one thread, so this covers every cycle.
+        let _logging = tracing::subscriber::set_default(subscriber);
+        let all = || async {
+            let decided = decision::Entity::find().order_by_asc(decision::Column::Id);
+            decided.all(db).await.unwrap()
+        };
+
+        // The service comes to the close a second after it.
+        desk.run(close(), seconds(1)).await;
+        let decided = all().await;
+        assert_eq!(decided.len(), 4);
+        let first_end = decided.iter().filter_map(|decision| decision.finished_at);
+        let first_end = first_end.min().unwrap();
+        for decision in &decided {
+            assert_eq!(decision.status, Status::Completed, "{decision:?}");
+            let after_close = decision.started_at - close();
+            assert!(
+                after_close >= seconds(1) && after_close < START_WITHIN,
+                "{after_close}"
+            );
+            assert!(decision.started_at < first_end, "{decision:?}");
+        }
+        let measured = state.performance.measured();
+        assert_eq!((measured.starts.cycles, measured.starts.late), (4, 0));
+        let slowest = measured.starts.slowest.unwrap();
+        assert!(slowest >= seconds(1) && slowest < START_WITHIN, "{slowest}");
+        let in_time = health::Ends {
+            cycles: 4,
+            by_deadline: 0,
+            latest: None,
+        };
+        assert_eq!(measured.ends, in_time);
+        // Make the places that log known to the subscriber of this test:
+        // see `entries_of_a_request_carry_its_correlation_identifier`.
+        tracing::callsite::rebuild_interest_cache();
+        let before = lines.all().len();
+
+        // It comes to the next close six seconds late.
+        let next = close() + hours(1);
+        desk.candle(next);
+        desk.run(next, seconds(6)).await;
+        let measured = state.performance.measured();
+        assert_eq!((measured.starts.cycles, measured.starts.late), (8, 4));
+        let slowest = measured.starts.slowest.unwrap();
+        assert!(slowest >= seconds(6) && slowest < seconds(11), "{slowest}");
+        let entries = lines.json().split_off(before);
+        let late: Vec<_> = entries
+            .iter()
+            .filter(|entry| {
+                entry["message"] == "decision cycles started late after their candle close"
+            })
+            .collect();
+        assert_eq!(late.len(), 1, "{entries:?}");
+        assert_eq!(late[0]["level"], "WARN");
+        assert_eq!(late[0]["timeframe"], "1H");
+        assert_eq!(
+            (&late[0]["started"], &late[0]["late"]),
+            (&json!(4), &json!(4))
+        );
+        assert!(
+            late[0]["slowest_ms"].as_i64().unwrap() >= 6_000,
+            "{}",
+            late[0]
+        );
+
+        // The cycles of a third close are still asking when their deadline
+        // comes: they end as hold, and that is counted.
+        let deadline = state.settings.decision.deadline_seconds.get(Timeframe::H1);
+        let deadline = TimeDelta::from_std(deadline).unwrap();
+        let third = close() + hours(2);
+        desk.candle(third);
+        for fake in desk.roles() {
+            fake.delay(Duration::from_secs(30));
+        }
+        desk.run(third, deadline - TimeDelta::milliseconds(1_200))
+            .await;
+        let decided = all().await;
+        assert_eq!(decided.len(), 12);
+        for decision in &decided[8..] {
+            assert_eq!(
+                ended(decision),
+                (Status::Failed, Some(Action::Hold), "deadline")
+            );
+        }
+        let ends = state.performance.measured().ends;
+        assert_eq!((ends.cycles, ends.by_deadline), (12, 4));
+        // Each record was written just after its deadline.
+        let latest = ends.latest.unwrap();
+        assert!(
+            latest > TimeDelta::zero() && latest < LATE_RECORD,
+            "{latest}"
+        );
+    }
+
+    /// PRF-003: the calls with one key start one after the other, as far
+    /// apart as the configuration file says. The agents of one user ask a
+    /// provider with the same key, and another user's key waits for none of
+    /// them.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_calls_with_one_key_are_spaced() {
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        // 300 calls a minute: one every 200 ms.
+        let text =
+            agents::tests::config_with("key_calls_per_minute = 60", "key_calls_per_minute = 300");
+        let state = testutil::with_settings(desk.state.clone(), Settings::parse(&text).unwrap());
+        let (state, db) = (&state, &state.db);
+        let Ready { user, team, .. } = &desk.ready;
+        desk.agree();
+        // A second agent of the user, and one of another user, who has keys
+        // of their own.
+        let other_pair = Submitted {
+            name: "Second".to_owned(),
+            pair: "ETHUSDT".to_owned(),
+            ..form(state, team)
+        };
+        let second = agents::create(state, user, &other_pair, now())
+            .await
+            .unwrap();
+        set_state(db, &second, agent::State::Running).await;
+        let linus = testing::account(db, "linus", now()).await;
+        let own_key = Secret::new("sk-test-of-linus-0123456789abcdefghijkl");
+        for service in PROVIDERS {
+            credentials::save(state, &linus, service, &own_key, &Secret::new(""), now())
+                .await
+                .unwrap();
+        }
+        let third = agents::create(state, &linus, &form(state, team), now())
+            .await
+            .unwrap();
+        set_state(db, &third, agent::State::Running).await;
+
+        let shutdown = CancellationToken::new();
+        run_due(
+            state,
+            Timeframe::H1,
+            close(),
+            close() + seconds(1),
+            &shutdown,
+        )
+        .await;
+
+        let spacing = state.settings.decision.call_spacing();
+        assert_eq!(spacing, Duration::from_millis(200));
+        for fake in desk.roles() {
+            let asked = fake.questions();
+            assert_eq!(asked.len(), 3, "{}", fake.id);
+            let with = |key: &str| -> Vec<Instant> {
+                let with_key = asked.iter().filter(|asked| asked.key == key);
+                with_key.map(|asked| asked.at).collect()
+            };
+            let (ada, linus) = (with(PROVIDER_KEY), with(own_key.expose()));
+            assert_eq!((ada.len(), linus.len()), (2, 1), "{}", fake.id);
+            // The second call with the key left a turn after the first. A
+            // call is made a moment after its turn has come.
+            let apart = ada[1] - ada[0];
+            assert!(apart >= spacing - Duration::from_millis(50), "{apart:?}");
+            assert!(apart < spacing * 4, "{apart:?}");
+            // The other user's call did not wait for that turn.
+            assert!(linus[0] < ada[1], "{}", fake.id);
+        }
+        let decided = decision::Entity::find().all(db).await.unwrap();
+        assert_eq!(decided.len(), 3);
+        for decision in &decided {
+            assert_eq!(
+                ended(decision),
+                (Status::Completed, Some(Action::OpenLong), "approved")
+            );
+        }
+    }
+
+    /// PRF-003: market data that the exchange adapter holds back, to stay
+    /// within the request limit of the exchange, is read again, and the
+    /// cycle decides. Held back until the deadline, the cycle holds.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn market_data_that_is_held_back_is_read_again() {
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        desk.agree();
+
+        desk.fakes.exchange.hold_back(1);
+        let started = Instant::now();
+        desk.run(close(), seconds(1)).await;
+        assert!(
+            started.elapsed() >= HELD_BACK_PAUSE,
+            "{:?}",
+            started.elapsed()
+        );
+        let decision = desk.decision().await;
+        assert_eq!(
+            ended(&decision),
+            (Status::Completed, Some(Action::OpenLong), "approved")
+        );
+        let own = |read: &String| read == "candles 1H spot BTCUSDT";
+        assert_eq!(desk.reads().iter().filter(|read| own(read)).count(), 2);
+
+        // Held back for as long as the cycle has: it ends by its deadline,
+        // and says so.
+        let deadline = &desk.state.settings.decision.deadline_seconds;
+        let deadline = TimeDelta::from_std(deadline.get(Timeframe::H1)).unwrap();
+        let next = close() + hours(1);
+        desk.candle(next);
+        desk.fakes.exchange.hold_back(usize::MAX);
+        desk.run(next, deadline - TimeDelta::milliseconds(1_200))
+            .await;
+        desk.fakes.exchange.hold_back(0);
+        let held = desk.decisions().await.pop().unwrap();
+        assert_eq!(
+            ended(&held),
+            (Status::Failed, Some(Action::Hold), "deadline")
+        );
+        // Nobody was asked for it.
+        assert_eq!(desk.asked(), [1; 4]);
+    }
+
+    /// PRF-001 to PRF-005: one instance carries as many running agents as
+    /// the configuration file says, at a candle close that all of them
+    /// share, with the settings of the template.
+    ///
+    /// 50 users run five agents each on the 15m timeframe, which has the
+    /// shortest deadline, on Spot and on Futures, with an AI budget and
+    /// automatic role assignment. Each provider takes a moment over an
+    /// answer, and pages are asked for all the while.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn one_instance_carries_the_running_agents_of_a_candle_close() {
+        const USERS: usize = 50;
+        const PAIRS: usize = 20;
+        /// How many of the users have pages open.
+        const WATCHING: usize = 5;
+        let _turn = testing::TURN.lock().await;
+        let (state, fakes) = service_with(&testutil::config_text()).await;
+        // As after a start: the calls with a key are spaced as the file
+        // says.
+        let state = testutil::with_settings(state, testutil::settings());
+        let db = &state.db;
+        let limits = &state.settings.limits;
+        let each = usize::try_from(limits.running_agents_per_user.get()).unwrap();
+        let most = usize::try_from(limits.running_agents.get()).unwrap();
+        assert_eq!((each, most), (5, 250));
+        assert_eq!(USERS * each, most);
+
+        prompts::apply_builtin(db, now()).await.unwrap();
+        let team = catalog(db).await;
+        let market = snapshot::tests::market(Timeframe::M15, close());
+        fakes.exchange.market(Some(market));
+        let roles = {
+            use ProviderId::{Claude, Gemini, Gpt, Grok};
+            [Gemini, Grok, Gpt, Claude].map(|id| fakes.providers[&id].clone())
+        };
+        for (fake, said) in roles.iter().zip([ANALYSIS, SENTIMENT, PROPOSAL, APPROVAL]) {
+            fake.always(said);
+            fake.delay(Duration::from_millis(150));
+        }
+        // On Futures a proposal names its leverage (PRM-003).
+        let with_leverage = PROPOSAL.replace(r#""action""#, r#""leverage": 3, "action""#);
+        roles[2].always_where(r#""market":"futures""#, &with_leverage);
+
+        // Each user has keys of their own, and starts as many agents as an
+        // account may run.
+        let mut watching = Vec::new();
+        for number in 0..USERS {
+            let (user, token) = if number < WATCHING {
+                let email = format!("user-{number}@example.com");
+                let registered =
+                    accounts::register(&state, &email, "correct horse battery", "", Utc::now());
+                let (signed_in, _) = registered.await.unwrap();
+                (signed_in.user, Some(signed_in.token))
+            } else {
+                let user = testing::account(db, &format!("user-{number}"), now()).await;
+                (user, None)
+            };
+            let key = Secret::new(format!("sk-test-{number:03}-0123456789abcdefghijklmnopqr"));
+            for service in PROVIDERS {
+                credentials::save(&state, &user, service, &key, &Secret::new(""), now())
+                    .await
+                    .unwrap();
+            }
+            for place in 0..each {
+                let count = number * each + place;
+                let market = if count % 2 == 0 { "spot" } else { "futures" };
+                let submitted = Submitted {
+                    name: format!("Agent {place}"),
+                    market_type: market.to_owned(),
+                    pair: format!("C{:02}USDT", count % PAIRS),
+                    timeframe: "15m".to_owned(),
+                    daily_ai_budget: "50".to_owned(),
+                    automatic_roles: "yes".to_owned(),
+                    ..form(&state, &team)
+                };
+                let agent = agents::create(&state, &user, &submitted, now())
+                    .await
+                    .unwrap();
+                agents::act(&state, &user, agent.id, agents::Action::Start, now())
+                    .await
+                    .unwrap();
+                if let (0, Some(token)) = (place, &token) {
+                    watching.push((token.expose().to_owned(), agent.id));
+                }
+            }
+        }
+        // PRF-005: the service is full, and one more agent is not started.
+        let late = testing::account(db, "late", now()).await;
+        keys(&state, &late, &PROVIDERS).await;
+        let one_more = agents::create(&state, &late, &form(&state, &team), now())
+            .await
+            .unwrap();
+        let refused = agents::act(&state, &late, one_more.id, agents::Action::Start, now()).await;
+        let full = agents::Blocker::ServiceFull(250);
+        assert!(
+            matches!(
+                &refused,
+                Err(agents::Error::Refused(agents::Refusal::Blocked(blockers)))
+                    if blockers.as_slice() == std::slice::from_ref(&full)
+            ),
+            "{refused:?}"
+        );
+
+        // The users who watch ask for their pages again and again: the
+        // Dashboard, an agent, its timeline and the notifications.
+        let closed = CancellationToken::new();
+        let mut watchers = JoinSet::new();
+        for (token, agent) in watching {
+            let (state, closed) = (state.clone(), closed.clone());
+            let pages = [
+                "/agents".to_owned(),
+                format!("/agents/{agent}"),
+                format!("/agents/{agent}/decisions"),
+                "/notifications".to_owned(),
+            ];
+            watchers.spawn(async move {
+                let mut asked = 0_u64;
+                for path in pages.iter().cycle() {
+                    if closed.is_cancelled() {
+                        break;
+                    }
+                    let request = testutil::page(path, Some(&token));
+                    let (status, _, body) = testutil::send(state.clone(), request).await;
+                    assert_eq!(status, StatusCode::OK, "{path}: {body}");
+                    asked += 1;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                asked
+            });
+        }
+
+        // The candle closes, and the service comes to it a moment later.
+        let came = close() + TimeDelta::milliseconds(200);
+        let shutdown = CancellationToken::new();
+        agents::on_candle_close(state.clone(), Timeframe::M15, close(), came, shutdown).await;
+        closed.cancel();
+        let mut asked = 0;
+        while let Some(watcher) = watchers.join_next().await {
+            asked += watcher.unwrap();
+        }
+
+        // PRF-001: every cycle started within five seconds of the close.
+        // PRF-002: every cycle decided, before its deadline.
+        let decided = decision::Entity::find().all(db).await.unwrap();
+        assert_eq!(decided.len(), most);
+        let deadline = state.settings.decision.deadline_seconds.get(Timeframe::M15);
+        let deadline = close() + TimeDelta::from_std(deadline).unwrap();
+        for decision in &decided {
+            let after_close = decision.started_at - close();
+            assert!(after_close < START_WITHIN, "{after_close}");
+            assert_eq!(
+                ended(decision),
+                (Status::Completed, Some(Action::OpenLong), "approved")
+            );
+            let finished = decision.finished_at.unwrap();
+            assert!(finished < deadline, "{finished}");
+        }
+        let measured = state.performance.measured();
+        let (starts, ends) = (measured.starts, measured.ends);
+        assert_eq!((starts.cycles, starts.late), (250, 0), "{starts:?}");
+        assert!(starts.slowest.unwrap() < START_WITHIN, "{starts:?}");
+        let in_time = health::Ends {
+            cycles: 250,
+            by_deadline: 0,
+            latest: None,
+        };
+        assert_eq!(ends, in_time);
+
+        // PRF-003: the market data of a pair was read once for all the
+        // agents on it, and the calls with one key left a turn apart.
+        let reads = fakes.exchange.market_reads();
+        let own = |read: &&String| read.starts_with("candles 15m ");
+        assert_eq!(reads.iter().filter(own).count(), PAIRS);
+        let spacing = state.settings.decision.call_spacing();
+        assert_eq!(spacing, Duration::from_secs(1));
+        for fake in &roles {
+            let mut by_key: HashMap<String, Vec<Instant>> = HashMap::new();
+            for asked in fake.questions() {
+                by_key.entry(asked.key).or_default().push(asked.at);
+            }
+            assert_eq!(by_key.len(), USERS, "{}", fake.id);
+            for times in by_key.values_mut() {
+                assert_eq!(times.len(), each, "{}", fake.id);
+                times.sort();
+                for pair in times.windows(2) {
+                    // A call is made a moment after its turn has come.
+                    let apart = pair[1] - pair[0];
+                    assert!(apart >= spacing - Duration::from_millis(200), "{apart:?}");
+                }
+            }
+        }
+
+        // PRF-004: 95 in 100 pages were answered within a second.
+        let pages = measured.pages;
+        assert_eq!(pages.answers, asked);
+        assert!(asked >= 100, "{pages:?}");
+        let most_took = pages.percentile_95.unwrap();
+        assert!(most_took < crate::web::ANSWER_WITHIN, "{pages:?}");
     }
 }

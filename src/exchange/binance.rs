@@ -216,19 +216,26 @@ impl Binance {
         }
     }
 
-    /// Sends `request` to the host of `market` when its gate lets it
+    /// Sends a request to the host of `market` when its gate lets it
     /// (EXC-009), and tells the gate what came back.
+    ///
+    /// `request` makes the request when its turn has come, and not before:
+    /// a signed request says when it was made, and Binance refuses one that
+    /// is older than [`RECV_WINDOW_MS`]. At a candle close a request may
+    /// wait in line for longer than that (PRF-003).
     async fn send(
         &self,
         market: MarketType,
         class: Class,
         weight: u32,
-        request: reqwest::RequestBuilder,
+        request: impl FnOnce() -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, ExchangeError> {
         let (_, gate) = self.host(market);
-        let _permit = gate.admit(class, weight).await?;
-        let response = request.send().await.map_err(transport_error)?;
-        gate.observe(response.status(), response.headers());
+        let turn = gate.admit(class, weight).await?;
+        // A request that gets no answer ends its turn without one, and the
+        // gate counts it as sent.
+        let response = request().send().await.map_err(transport_error)?;
+        turn.answered(response.status(), response.headers());
         Ok(response)
     }
 
@@ -241,7 +248,7 @@ impl Binance {
         query: &[(&str, String)],
     ) -> Result<T, Failed> {
         let (host, _) = self.host(market);
-        let request = self.http.get(format!("{host}{path}")).query(query);
+        let request = || self.http.get(format!("{host}{path}")).query(query);
         let response = self.send(market, Class::Read, weight, request).await?;
         let status = response.status();
         if status.is_success() {
@@ -296,22 +303,25 @@ impl Binance {
         let mut api_key =
             HeaderValue::from_str(keys.key.expose()).map_err(|_| ExchangeError::Auth)?;
         api_key.set_sensitive(true);
-        let mut query = String::new();
-        for (name, value) in parameters {
-            query.push_str(&format!("{name}={}&", encoded(value)));
-        }
-        query.push_str(&format!(
-            "recvWindow={RECV_WINDOW_MS}&timestamp={}",
-            Utc::now().timestamp_millis()
-        ));
-        // What is signed is what is sent, character for character.
-        let signature = sign(&keys.secret, &query);
         let (host, _) = self.host(market);
-        let url = format!("{host}{path}?{query}&signature={signature}");
-        let request = self
-            .http
-            .request(method, url)
-            .header(API_KEY_HEADER, api_key);
+        // Made when the gate lets the request go: the time that it says it
+        // was made at is the time it leaves.
+        let request = || {
+            let mut query = String::new();
+            for (name, value) in parameters {
+                query.push_str(&format!("{name}={}&", encoded(value)));
+            }
+            query.push_str(&format!(
+                "recvWindow={RECV_WINDOW_MS}&timestamp={}",
+                Utc::now().timestamp_millis()
+            ));
+            // What is signed is what is sent, character for character.
+            let signature = sign(&keys.secret, &query);
+            let url = format!("{host}{path}?{query}&signature={signature}");
+            self.http
+                .request(method, url)
+                .header(API_KEY_HEADER, api_key)
+        };
         let response = self.send(market, class, weight, request).await?;
         let status = response.status();
         if status.is_success() {

@@ -49,4 +49,6 @@ opt-level = 3
 
 [dev-dependencies]
 log = "0.4.35"
+# The clock of a test that waits: a turn, a pause (PRF-003).
+tokio = { version = "1.55.0", features = ["test-util"] }
 tower = { version = "0.5.3", features = ["util"] }

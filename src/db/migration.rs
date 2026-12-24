@@ -25,6 +25,7 @@ mod m20261223_000012_notifications;
 mod m20261223_000013_administration;
 mod m20261223_000014_interface;
 mod m20261224_000015_security;
+mod m20261224_000016_performance;
 
 pub struct Migrator;
 
@@ -47,6 +48,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261223_000013_administration::Migration),
             Box::new(m20261223_000014_interface::Migration),
             Box::new(m20261224_000015_security::Migration),
+            Box::new(m20261224_000016_performance::Migration),
         ]
     }
 }

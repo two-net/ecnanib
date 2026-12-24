@@ -5,7 +5,9 @@
 //!   tells in a line how it stands, and leads to the page where it is done:
 //!   the accounts here, the prompt versions on Prompts, the catalog and its
 //!   prices on Models, and the halt of new positions on Risk. Below them it
-//!   shows service health.
+//!   shows service health, with what the service has measured of its own
+//!   pace (PRF-001, PRF-002, PRF-004) and how many agents run of those it
+//!   carries (PRF-005).
 //! - **Accounts** (`/administration/accounts`) lists the accounts, a page
 //!   at a time: all of them, the suspended ones, or those of an address. An
 //!   Administrator suspends an account there and reactivates it.
@@ -46,9 +48,11 @@ use crate::{
     },
     catalog,
     db::entity::{catalog_sync, credential::Service, prompt_version, provider_model, user},
+    decisions,
     health::{self, Standing},
     notifications::PAGE,
     orders::outage::Down,
+    web,
 };
 
 const ADMINISTRATION: &str = "/administration";
@@ -123,6 +127,9 @@ struct HealthView {
     markets: Vec<MarketView>,
     providers: Vec<ProviderView>,
     jobs: Vec<JobView>,
+    /// What the service has measured of its own pace since it started
+    /// (PRF-001, PRF-002, PRF-004).
+    performance: Vec<PaceView>,
     /// The counts over all users: what is counted, how many, and what of
     /// them is worth a note.
     activity: Vec<(&'static str, String, Option<String>)>,
@@ -184,6 +191,104 @@ struct JobView {
     state: Told,
     /// When a pass last failed, if one has since the service started.
     failed: Option<String>,
+}
+
+/// Something that the service measures of its own pace, beside what is
+/// wanted of it.
+struct PaceView {
+    name: &'static str,
+    wanted: String,
+    state: Told,
+    measured: String,
+}
+
+/// A short time in words: in milliseconds below a second, "88 ms", and to
+/// a tenth of a second from there on, "1.2 s".
+fn briefly(length: TimeDelta) -> String {
+    let milliseconds = length.num_milliseconds().max(0);
+    if milliseconds < 1_000 {
+        return format!("{milliseconds} ms");
+    }
+    format!("{}.{} s", milliseconds / 1_000, milliseconds % 1_000 / 100)
+}
+
+/// What the service has measured of its own pace, as the page shows it.
+fn performance(measured: &health::Measured) -> Vec<PaceView> {
+    let nothing = || told("waiting", "Nothing yet");
+    let health::Measured {
+        starts,
+        ends,
+        pages,
+    } = measured;
+
+    let within = decisions::START_WITHIN.num_seconds();
+    let started = PaceView {
+        name: "Decision cycles start",
+        wanted: format!("Within {within} s of the candle close."),
+        state: match (starts.cycles, starts.late) {
+            (0, _) => nothing(),
+            (_, 0) => told("ok", "In time"),
+            _ => told("late", "Late"),
+        },
+        measured: match starts.slowest {
+            Some(slowest) if starts.cycles > 0 => format!(
+                "{} started, {} later than that. The slowest started {} after its close.",
+                starts.cycles,
+                starts.late,
+                briefly(slowest)
+            ),
+            _ => "No cycle has started.".to_owned(),
+        },
+    };
+
+    let mut told_of_ends = format!(
+        "{} ended, {} of them as hold because the deadline passed.",
+        ends.cycles, ends.by_deadline
+    );
+    if let Some(latest) = ends.latest {
+        told_of_ends.push_str(&format!(
+            " The latest record was written {} after its deadline.",
+            briefly(latest)
+        ));
+    }
+    let ended = PaceView {
+        name: "Decision cycles end",
+        wanted: "Within the deadline of the timeframe.".to_owned(),
+        state: match (ends.cycles, ends.by_deadline) {
+            (0, _) => nothing(),
+            (_, 0) => told("ok", "In time"),
+            _ => told("late", "Deadline missed"),
+        },
+        measured: match ends.cycles {
+            0 => "No cycle has ended.".to_owned(),
+            _ => told_of_ends,
+        },
+    };
+
+    let limit = web::ANSWER_WITHIN;
+    let answered = PaceView {
+        name: "Pages answer",
+        wanted: format!("95 in 100 within {} s.", limit.as_secs()),
+        state: match pages.percentile_95 {
+            None => nothing(),
+            Some(took) if took <= limit => told("ok", "In time"),
+            Some(_) => told("late", "Slow"),
+        },
+        measured: match (pages.percentile_95, pages.slowest) {
+            (Some(most), Some(slowest)) => format!(
+                "95 in 100 of the last {} within {} ms, the slowest in {} ms. {} of {} since the \
+                 start took longer than {} s.",
+                pages.latest,
+                most.as_millis(),
+                slowest.as_millis(),
+                pages.slow,
+                pages.answers,
+                limit.as_secs()
+            ),
+            _ => "No page has been asked for.".to_owned(),
+        },
+    };
+    vec![started, ended, answered]
 }
 
 impl HealthView {
@@ -279,8 +384,12 @@ impl HealthView {
                 (suspended > 0).then(|| format!("{suspended} suspended")),
             ),
             (
+                // PRF-005: beside how many the service carries.
                 "Running agents",
-                activity.agents_running.to_string(),
+                format!(
+                    "{} of {}",
+                    activity.agents_running, activity.agents_running_most
+                ),
                 live(activity.agents_running_live),
             ),
             (
@@ -324,6 +433,7 @@ impl HealthView {
             markets: report.markets.iter().map(market).collect(),
             providers: report.providers.iter().map(provider).collect(),
             jobs: report.background.iter().map(job).collect(),
+            performance: performance(&report.performance),
             activity: counts,
             itself: vec![
                 ("Version", itself.version.to_owned()),
@@ -887,7 +997,10 @@ mod tests {
             testing,
         },
         exchange::{MarketType, RequestStanding},
-        health::{Activity, Background, Calls, Cycles, Itself, Job, Market, Passes, Provider},
+        health::{
+            Activity, Background, Calls, Cycles, Ends, Itself, Job, Market, Measured, Pages,
+            Passes, Provider, Starts,
+        },
         orders::outage,
         provider::ProviderId,
         testutil,
@@ -1375,12 +1488,32 @@ mod tests {
                 job(Job::Catalog, Some((3_600, true)), Standing::Failed),
                 job(Job::Retention, None, Standing::NotYet),
             ],
+            performance: Measured {
+                starts: Starts {
+                    cycles: 240,
+                    late: 0,
+                    slowest: Some(TimeDelta::milliseconds(1_260)),
+                },
+                ends: Ends {
+                    cycles: 238,
+                    by_deadline: 3,
+                    latest: Some(TimeDelta::milliseconds(40)),
+                },
+                pages: Pages {
+                    answers: 5_400,
+                    slow: 2,
+                    latest: 1_000,
+                    percentile_95: Some(Duration::from_millis(180)),
+                    slowest: Some(Duration::from_millis(1_450)),
+                },
+            },
             activity: Activity {
                 accounts: Counts {
                     accounts: 12,
                     suspended: 1,
                 },
                 agents_running: 5,
+                agents_running_most: 250,
                 agents_running_live: 2,
                 agents_in_error: 0,
                 positions_open: 3,
@@ -1429,6 +1562,105 @@ mod tests {
         page.render().unwrap()
     }
 
+    /// PRF-001, PRF-002, PRF-004: service health tells what the service has
+    /// measured of its own pace, beside what is wanted of it.
+    #[test]
+    fn the_page_shows_what_the_service_measured_of_its_pace() {
+        let page = hub(&report());
+        let starts = row(&page, "Decision cycles start");
+        assert!(
+            starts.contains("<small>Within 5 s of the candle close.</small>"),
+            "{starts}"
+        );
+        assert!(
+            starts.contains(r#"<span class="state ok">In time</span>"#),
+            "{starts}"
+        );
+        assert!(
+            starts.contains(
+                "240 started, 0 later than that. The slowest started 1.2 s after its close."
+            ),
+            "{starts}"
+        );
+        let ends = row(&page, "Decision cycles end");
+        assert!(
+            ends.contains(r#"<span class="state late">Deadline missed</span>"#),
+            "{ends}"
+        );
+        assert!(
+            ends.contains(
+                "238 ended, 3 of them as hold because the deadline passed. The latest record \
+                 was written 40 ms after its deadline."
+            ),
+            "{ends}"
+        );
+        let pages = row(&page, "Pages answer");
+        assert!(
+            pages.contains("<small>95 in 100 within 1 s.</small>"),
+            "{pages}"
+        );
+        assert!(
+            pages.contains(r#"<span class="state ok">In time</span>"#),
+            "{pages}"
+        );
+        assert!(
+            pages.contains(
+                "95 in 100 of the last 1000 within 180 ms, the slowest in 1450 ms. 2 of 5400 \
+                 since the start took longer than 1 s."
+            ),
+            "{pages}"
+        );
+
+        // Late starts, and slow pages.
+        let mut slow = report();
+        slow.performance.starts.late = 7;
+        slow.performance.starts.slowest = Some(TimeDelta::milliseconds(8_950));
+        slow.performance.ends.by_deadline = 0;
+        slow.performance.ends.latest = None;
+        slow.performance.pages.percentile_95 = Some(Duration::from_millis(1_001));
+        let page = hub(&slow);
+        let starts = row(&page, "Decision cycles start");
+        assert!(
+            starts.contains(r#"<span class="state late">Late</span>"#),
+            "{starts}"
+        );
+        assert!(
+            starts.contains("7 later than that. The slowest started 8.9 s after its close."),
+            "{starts}"
+        );
+        let ends = row(&page, "Decision cycles end");
+        assert!(
+            ends.contains(r#"<span class="state ok">In time</span>"#),
+            "{ends}"
+        );
+        assert!(
+            ends.contains("238 ended, 0 of them as hold because the deadline passed.</td>"),
+            "{ends}"
+        );
+        let pages = row(&page, "Pages answer");
+        assert!(
+            pages.contains(r#"<span class="state late">Slow</span>"#),
+            "{pages}"
+        );
+
+        // A service that has just started has measured nothing.
+        let mut fresh = report();
+        fresh.performance = Measured::default();
+        let page = hub(&fresh);
+        for (name, measured) in [
+            ("Decision cycles start", "No cycle has started."),
+            ("Decision cycles end", "No cycle has ended."),
+            ("Pages answer", "No page has been asked for."),
+        ] {
+            let pace = row(&page, name);
+            assert!(
+                pace.contains(r#"<span class="state waiting">Nothing yet</span>"#),
+                "{pace}"
+            );
+            assert!(pace.contains(measured), "{pace}");
+        }
+    }
+
     /// ADM-001: service health tells of the external systems, of the
     /// background work, of the activity of all users, and of the service
     /// itself.
@@ -1445,7 +1677,13 @@ mod tests {
             page.contains("As it was at 2026-12-22 12:00 UTC."),
             "{page}"
         );
-        for part in ["external", "background", "activity", "service"] {
+        for part in [
+            "external",
+            "background",
+            "performance",
+            "activity",
+            "service",
+        ] {
             assert_eq!(count(&page, &format!(r#"<h3 id="{part}">"#)), 1, "{part}");
         }
         assert!(page.contains("Database: Answered in 3 ms."), "{page}");
@@ -1538,7 +1776,7 @@ mod tests {
         // Counts over all users.
         for (label, value) in [
             ("Accounts", "12 <small>1 suspended</small>"),
-            ("Running agents", "5 <small>2 Live</small>"),
+            ("Running agents", "5 of 250 <small>2 Live</small>"),
             ("Agents in Error", "0"),
             ("Open positions", "3"),
             (
@@ -1780,7 +2018,13 @@ mod tests {
             assert!(function.contains(stands), "{name}: {function}");
             assert!(function.contains(link), "{name}: {function}");
         }
-        for part in ["external", "background", "activity", "service"] {
+        for part in [
+            "external",
+            "background",
+            "performance",
+            "activity",
+            "service",
+        ] {
             assert_eq!(count(&page, &format!(r#"<h3 id="{part}">"#)), 1, "{part}");
         }
         assert!(
@@ -1788,7 +2032,7 @@ mod tests {
             "{page}"
         );
         assert!(
-            page.contains("<dd>m20261224_000015_security</dd>"),
+            page.contains("<dd>m20261224_000016_performance</dd>"),
             "{page}"
         );
         assert!(page.contains("<dt>New positions</dt>\n          <dd>Open</dd>"));

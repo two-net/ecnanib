@@ -20,7 +20,10 @@ reach it with a browser. There is no client, extension or app to install.
 - **Fair use.** `[limits]` sets how many agents an account may have, and how
   many of them may run at a time. The two values are the same for every
   account, Administrators included, and nothing raises them for one account.
-  Set them by what the host can carry. The home page shows them.
+  `limits.running_agents` is how many agents the service runs over all
+  accounts: once as many run, one more is started or resumed when another
+  pauses or stops. Set the three by what the host can carry: see
+  [Performance](#performance). The home page shows them.
 
 ## Run it
 
@@ -508,7 +511,9 @@ the four roles of the agent, and records what they said and what came of it.
   of the pair. On Futures also the mark price, the funding rate and the
   agent's leverage. The service computes the indicators, over the candles of
   the snapshot and sixty before them. Agents on the same market and pair
-  share one read of the market. Every role is given the whole snapshot.
+  share one read of the market. A read that Binance's request limit holds
+  back is made again every few seconds, until the deadline. Every role is
+  given the whole snapshot.
   Before it is taken, the agent's orders are read once more, so that a cycle
   sees the position as it is, and a limit entry that still rests from the
   candle before is cancelled.
@@ -538,11 +543,21 @@ the four roles of the agent, and records what they said and what came of it.
   The price had moved too far for a market entry, Binance declined the order
   or could not be asked, the records were not reconciled with Binance yet,
   or the agent was paused or stopped while its cycle ran.
+- **Started at once.** At a candle close the cycles of all its agents are
+  started first, several at a time, and then they decide. A cycle has
+  started when its record is written, within 5 seconds of the close.
+- **In turn with a key.** The calls with one key of a user start
+  `60 / decision.key_calls_per_minute` seconds apart, so the agents of one
+  user do not all ask a provider in the same instant. A provider that
+  refuses a key for asking too often is not asked with it for 10 seconds,
+  and for twice as long after each further refusal in a row, up to a
+  minute. See [Performance](#performance).
 - **Bounded.** `decision.call_timeout_seconds` limits one call, and a call
   that failed is made again `decision.call_retries` times. A cycle ends
-  within `decision.deadline_seconds` of the candle close. A call that fails
-  for good, a missed deadline and a stop of the service each end the cycle as
-  hold.
+  within `decision.deadline_seconds` of the candle close: the wait for a
+  turn with a key and the wait for market data end with it too. A call that
+  fails for good, a missed deadline and a stop of the service each end the
+  cycle as hold.
 - **Within the AI budget.** After each call the agent is held to its
   [AI budgets](#ai-cost). Once a call has used one up, the agent is paused
   and the cycle asks no further role: the answers that it paid for are kept,
@@ -569,6 +584,7 @@ A provider's refusal of a user's key marks the key as invalid, pauses the
 agents that depend on it and tells the user.
 
 In code, `decisions::run_due` runs the cycles of a candle close,
+`provider::limits` gives a call its turn with a key,
 `decisions::snapshot` takes the snapshot, `decisions::sizing` sizes a
 position, `prompts::output::checked` checks an answer, `decisions::settle`
 tells what a cycle ends as, `risk::guard` is the Risk Guard, and
@@ -917,11 +933,15 @@ the agent's owner, and with no other.
   `[exchange.binance.fees]`, and with `paper.funding` a Futures position pays
   and receives funding at the rates that Binance published.
 - **Request limits.** Every request passes one gate for its host. The gate
-  learns the limit that Binance publishes and how much of it is used. It
-  holds routine reads back before the limit is reached, so that what is left
-  serves the orders, waits as long as Binance says after a refusal, and sends
+  learns the limit that Binance publishes and how much of it is used, and
+  counts what is on its way beside that. It holds routine reads back once
+  80% of the minute is used, so that what is left serves the orders, which
+  go until 95%. It waits as long as Binance says after a refusal, and sends
   nothing during a ban. At a candle close it spreads the requests of many
-  agents.
+  agents: eight reads are on their way to a host at a time, and orders have
+  eight places of their own, so that a stop-loss does not wait behind market
+  data. A request is signed when its turn has come, not when it joins the
+  line.
 - **Outage and maintenance.** Each market is asked every 15 seconds whether
   it is open. It is down when Binance reports a maintenance, or after three
   failures in a row. While it is down no position is opened there, and
@@ -1042,7 +1062,7 @@ and leads to where it is done:
   `new_positions_resumed`. An event holds identifiers and counts, never an
   address, a reason or a secret. Reading a page is no action.
 
-**Service health** is on the same page, in four parts. The SRS names it
+**Service health** is on the same page, in five parts. The SRS names it
 without saying what it shows:
 
 - **External systems.** How long the database took to answer. For Binance
@@ -1063,11 +1083,17 @@ without saying what it shows:
   provider could not be read. What goes wrong for one agent or one trade
   fails no pass, and is in the log. This is kept in memory, and starts anew
   with the service.
+- **Performance.** What the service has measured of its own pace since it
+  started: how many decision cycles started and how many of them later than
+  5 seconds after their candle close, how many ended and how many of them
+  as hold because the deadline passed, and the time within which 95 in 100
+  of the last 1,000 pages were answered. See [Performance](#performance).
+  This is kept in memory, and starts anew with the service.
 - **Activity.** Counts over every user: accounts and suspended ones, running
-  agents and those in Live mode, agents in Error, open positions and those in
-  Live mode, and the decision cycles and AI calls of the last 24 hours by how
-  they ended. The AI calls are those for decisions and post-trade reviews. No
-  user and no agent is named.
+  agents, of how many the service carries, and those in Live mode, agents in
+  Error, open positions and those in Live mode, and the decision cycles and
+  AI calls of the last 24 hours by how they ended. The AI calls are those
+  for decisions and post-trade reviews. No user and no agent is named.
 - **The service itself.** Its version, since when it runs, the migration
   that its database schema is at, and whether new positions are halted.
 
@@ -1080,7 +1106,8 @@ the database answers.
 
 In code, `accounts::suspension` suspends, reactivates and lists,
 `agents::pause_for_suspension` pauses the agents of a suspended account,
-`health::Work` is where each job tells of a pass, and `health::report` reads
+`health::Work` is where each job tells of a pass, `health::Performance` is
+where a cycle and a page tell how long they took, and `health::report` reads
 what the page shows.
 
 ## Interface
@@ -1344,6 +1371,97 @@ location / {
 }
 ```
 
+## Performance
+
+One instance carries 250 running agents, with the settings of the template.
+The SRS asks for five things and leaves their targets open. These are the
+targets the service is built and tested to:
+
+| Wanted | How the service keeps to it |
+|---|---|
+| A decision cycle starts within 5 seconds of its candle close | The candle clock wakes at the close. What it does first for every agent (the daily loss resume, the two loss limits, the AI budgets, automatic roles) and the start of the cycles are done for several agents at a time. A cycle has started when its record is written |
+| A cycle ends within its deadline | `decision.deadline_seconds`: 90 seconds for 15m, 300 for the other timeframes. Every wait of a cycle ends with the deadline, and the cycle then ends as hold |
+| Provider and exchange calls are spread | The calls with one key take turns, and every request to Binance passes the gate of its host: see below |
+| Pages answer within 1 second, 95 in 100 | The candle close leaves connections to the database for the pages, and what the pages look up most has an index |
+| One instance carries the target number of running agents | `limits.running_agents`, 250 in the template. The service refuses to start or resume one more |
+
+**Spreading the calls.** Many agents share a candle close: all of them the
+quarter hour, and all of a timeframe each of its closes.
+
+- **AI providers.** A provider limits the calls of a key, and a key is one
+  user's. So the calls with one key start
+  `60 / decision.key_calls_per_minute` seconds apart, whichever agent or
+  post-trade review they are for: one a second in the template. When a
+  provider answers that a key asks too often, nothing is sent with that key
+  for 10 seconds, then 20, then 40, and at most a minute, until the provider
+  answers a call with it again. A cycle waits for its turn within its
+  deadline. Keys of different users do not wait for each other.
+- **Binance.** Binance counts the requests of an address, whoever's key
+  they carry, so the limit is the service's. Agents on the same market and
+  pair share one read of the market at a close. The [gate](#exchange) lets
+  eight reads at a time go to a host, and holds reads back once 80% of the
+  minute is used. A market read that it holds back is made again every 3
+  seconds until the deadline, so the pairs that one minute has no room for
+  are read in the next.
+
+**What is measured.** Service health on the
+[Administration](#administration) page shows, since the start of the
+service: the cycles that started and how many started late, the cycles that
+ended and how many the deadline ended, and the time within which 95 in 100
+of the last 1,000 pages were answered. A page is every answer to a browser
+but the files of the interface and `GET /health`. The log holds the same as
+entries:
+
+| Level | Message | When |
+|---|---|---|
+| `info` | `decision cycles started` | At every candle close with a cycle, with how many started and the slowest start |
+| `warn` | `decision cycles started late after their candle close` | A cycle started later than 5 seconds after its close |
+| `warn` | `the record of a decision cycle was written late after its deadline` | A record was written more than 5 seconds after the deadline |
+| `warn` | `market data was held back by the request limit until the deadline` | The request limit of Binance left no room for a pair in time |
+| `warn` | `a provider refuses a key for asking too often: calls with it wait` | A provider answered 429 for a key |
+| `warn` | `request served slowly` | A page took longer than 1 second, with its path and its time |
+
+**What the host needs.**
+
+- **Database connections.** `database.max_connections` is how many the
+  service keeps at most, beside the one that holds the instance lock. At a
+  candle close, what is done for every agent before its cycle decides takes
+  half of them at most, so that a page finds one meanwhile. The PostgreSQL
+  server must allow one more than the setting.
+- **Open files.** A call that is on its way to a provider holds a
+  connection of its own, and at most two calls of a cycle are on their way
+  at a time. That is up to 500 connections with 250 running agents, beside
+  those to Binance, to the database and from the proxy. Give the account of
+  the service an open-file limit of 4096 or more: the default of many
+  systems is 1024, and less on macOS.
+- **Live positions and the request limit.** Every
+  `exchange.binance.follow_interval_seconds` the service reads each open
+  Live order: the two protective orders of a position weigh 8 on Spot and 2
+  on Futures. At 5 seconds that is 96 of a minute's limit for a Spot
+  position and 24 for a Futures one, out of the 80% that reads may use.
+  Service health shows the limit that Binance publishes for each market and
+  how much of the minute is used. When that stays high, raise the interval.
+  A position is safe meanwhile: its stop-loss and take-profit rest at
+  Binance. Paper agents send no signed request.
+- **More agents.** To carry more than the template, raise
+  `limits.running_agents` and `database.max_connections` together, and read
+  the Performance part of service health after a quarter hour under the new
+  load.
+
+A test runs the whole of it against the database: 50 accounts with five
+running agents each on the 15m timeframe, on Spot and on Futures, with an
+AI budget and automatic roles, providers that take a moment to answer, and
+pages that are asked for all the while. It asserts that every cycle started
+within 5 seconds and decided before its deadline, that the calls with one
+key were a turn apart, that 95 in 100 pages were answered within a second,
+and that agent 251 is not started.
+
+In code, `agents::on_candle_close` is what a candle close does,
+`decisions::START_WITHIN` and `web::ANSWER_WITHIN` are the two times,
+`provider::limits` spaces the calls with a key,
+`exchange::binance::limits` is the gate, `health::Performance` counts, and
+`agents::Blocker::ServiceFull` refuses the agent too many.
+
 ## Logging
 
 The service logs with `tracing`. `[logging]` in the configuration file sets
@@ -1423,6 +1541,10 @@ The database tests work in schemas of their own, `ecnanib_test` and
 `ecnanib_test_entities`, which they drop and create again. They leave the
 service's own schema alone, but no instance may be running on the database.
 
+One of them is the capacity test of [Performance](#performance):
+`cargo test -- --ignored one_instance_carries`. It starts 250 agents and
+takes a few seconds.
+
 ## Layout
 
 | Path | Holds |
@@ -1430,7 +1552,7 @@ service's own schema alone, but no instance may be running on the database.
 | `src/main.rs` | Start-up, shutdown, the shared `AppState`, and the one HTTP client of every outbound request |
 | `src/config.rs` | Settings from the configuration file |
 | `src/logging.rs` | Log entries, their outputs and the masking of secrets |
-| `src/db.rs` | Database connection, the single-instance lock and start-up migration |
+| `src/db.rs` | Database connections and how many, the single-instance lock and start-up migration |
 | `src/db/entity.rs`, `src/db/entity/` | The data model: one entity for each table |
 | `src/db/migration.rs`, `src/db/migration/` | The migrations that create and change the schema |
 | `src/db/retention.rs` | The job that removes records past their retention period |
@@ -1453,9 +1575,9 @@ service's own schema alone, but no instance may be running on the database.
 | `src/catalog.rs` | Catalog rules: synchronization with the providers, prices, and the agents that use a model that goes |
 | `src/audit.rs` | The audit trail: who did what, and when |
 | `src/notifications.rs` | What the service tells a user in the interface, and whether the user has read it |
-| `src/health.rs` | Service health: what each background job last did, and the report that an Administrator reads |
+| `src/health.rs` | Service health: what each background job last did, what the service measured of its own pace, and the report that an Administrator reads |
 | `src/scheduler.rs` | The candle clock that starts decision cycles |
-| `src/agents.rs`, `src/agents/` | Agent rules: settings and their limits, the five states and what changes them, what an agent needs to run, Live activation, the pause by an AI budget, and where agents run at each candle close |
+| `src/agents.rs`, `src/agents/` | Agent rules: settings and their limits, the five states and what changes them, what an agent needs to run, Live activation, the pause by an AI budget, how many agents the service carries, and what a candle close does for every agent |
 | `src/agents/team.rs` | Team rules: the strength of a model in a role, the recommended team, and the team that a new agent is proposed |
 | `src/prompts.rs`, `src/prompts/` | Prompt rules: the thirty-two definitions and their versions, the built-in texts, what every prompt states, and the format of an answer with its check |
 | `src/decisions.rs`, `src/decisions/` | Decision cycles: the snapshot and its indicators, the order of the four roles, position sizing, the three gates before an order, and the decision record |
@@ -1464,7 +1586,7 @@ service's own schema alone, but no instance may be running on the database.
 | `src/orders.rs`, `src/orders/` | Orders: carrying out a plan in Paper and Live mode, protective orders, fills and trades, the loop that follows and reconciles them, and outages |
 | `src/risk.rs`, `src/risk/` | The Aggressive profile's safeguards: the Risk Guard, which checks a plan before an order, the two loss limits, the halt of new positions, and the rules for where an order is sent |
 | `src/exchange.rs`, `src/exchange/` | Exchange contract and the Binance adapter: market data, trading rules, orders, and Binance's request limits |
-| `src/provider.rs`, `src/provider/` | AI provider contract and the Claude, Gemini, GPT and Grok adapters |
+| `src/provider.rs`, `src/provider/` | AI provider contract, the Claude, Gemini, GPT and Grok adapters, and the turns of the calls with one key |
 | `templates/` | Pages, compiled into the binary |
 | `static/app.css`, `static/app.js` | The styles, in Dark and in Light, with every movement in their last section. The one script: local times, live updates, the mark of what changed, the line of a page on its way and the current screen in the header. Compiled into the binary |
 

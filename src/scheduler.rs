@@ -125,7 +125,8 @@ fn at_close(
         return;
     }
     for timeframe in closing_at(boundary) {
-        let closed = agents::on_candle_close(state.clone(), timeframe, boundary, shutdown.clone());
+        let closed =
+            agents::on_candle_close(state.clone(), timeframe, boundary, now, shutdown.clone());
         tasks.spawn(closed);
     }
     // How the cycles end is on record, each with its decision.

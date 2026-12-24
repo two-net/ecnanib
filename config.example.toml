@@ -35,6 +35,11 @@ password = "change-me"
 ssl_mode = "prefer"
 # How long start-up waits for the database to accept a connection.
 connect_timeout_seconds = 10
+# How many connections the service keeps to the database at most, beside the
+# one that holds the instance lock. What a candle close does for every agent
+# before its cycle decides (the checks, and starting the cycle) takes half of
+# them at most, so that a page finds one meanwhile. At least 4.
+max_connections = 20
 
 [security]
 # The key that encrypts stored credentials (secret): 32 random bytes in
@@ -179,6 +184,13 @@ call_timeout_seconds = 40
 # How many times a call that failed (timeout, rate limit, provider
 # unavailable) is made again. After that the cycle ends as hold. 0 for never.
 call_retries = 1
+# How many calls a minute the service starts with one user's key for one
+# provider, evenly spaced: 60 is one a second. So the agents of a user that
+# share a candle close do not all ask in the same instant. Set it at or below
+# what the lowest plan of a provider allows a key. When a provider refuses a
+# key for asking too often, nothing is sent with that key for 10 seconds, and
+# for twice as long after each refusal in a row, up to a minute.
+key_calls_per_minute = 60
 
 # The deadline of one decision cycle, in seconds, by the agent's timeframe. A
 # cycle that misses its deadline ends as hold. A deadline must be shorter than
@@ -271,6 +283,11 @@ market_entry_max_move_percent = 0.5
 [limits]
 agents_per_user = 10
 running_agents_per_user = 5
+# How many agents run at the same time over all accounts: what one instance
+# carries. One more is not started or resumed until another pauses or stops.
+# Set it by what the host, the database and the limits of Binance carry: see
+# Performance in the README. Not below running_agents_per_user.
+running_agents = 250
 
 # How long high-volume records are kept, in days, before a scheduled job
 # removes them. AI call records are first summarized by day, so that lifetime

@@ -6,6 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use axum::{
@@ -16,6 +17,7 @@ use axum::{
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use chrono::{DateTime, Utc};
 use sea_orm::DatabaseConnection;
+use tokio::sync::Semaphore;
 use tower::ServiceExt;
 
 use crate::{
@@ -24,7 +26,7 @@ use crate::{
     db::entity::user,
     exchange::fake::FakeExchange,
     health,
-    provider::{ModelInfo, Provider, ProviderId, fake::FakeProvider},
+    provider::{ModelInfo, Provider, ProviderId, fake::FakeProvider, limits::Keys},
     web::session::Account,
 };
 
@@ -289,6 +291,17 @@ impl Fakes {
     }
 }
 
+/// `state` as it is after a start with `settings`: what is made from the
+/// settings at start-up is made anew.
+pub fn with_settings(state: AppState, settings: Settings) -> AppState {
+    AppState {
+        at_close: Arc::new(Semaphore::new(settings.database.at_a_close())),
+        keys: Arc::new(Keys::new(settings.decision.call_spacing())),
+        settings: Arc::new(settings),
+        ..state
+    }
+}
+
 /// Application state with test doubles for every external system and no
 /// database connection.
 pub fn state() -> AppState {
@@ -313,14 +326,20 @@ pub fn state_with_fakes() -> (AppState, Fakes) {
         .iter()
         .map(|(id, fake)| (*id, fake.clone() as Arc<dyn Provider>))
         .collect::<HashMap<_, _>>();
+    let settings = settings();
     let state = AppState {
-        settings: Arc::new(settings()),
+        at_close: Arc::new(Semaphore::new(settings.database.at_a_close())),
+        // Tests that ask one after the other do not wait for a turn: those
+        // that are about the spacing set it (`with_settings`).
+        keys: Arc::new(Keys::new(Duration::ZERO)),
+        settings: Arc::new(settings),
         db: DatabaseConnection::default(),
         exchange: exchange.clone(),
         providers: Arc::new(providers),
         orders: Arc::default(),
         work: Arc::new(health::Work::new(exchange_time())),
         throttle: Arc::default(),
+        performance: Arc::default(),
     };
     let fakes = Fakes {
         exchange,

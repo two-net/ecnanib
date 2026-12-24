@@ -50,6 +50,11 @@
 //! `experience::lessons` after each post-trade review: all with
 //! [`apply_ai_budgets`].
 //!
+//! The service carries a number of running agents over all accounts
+//! (PRF-005), which the configuration file holds. Once as many run, one more
+//! is not started or resumed until another pauses or stops: [`blockers`]
+//! says so to whoever asks, as it does of an account's own limit.
+//!
 //! An account that an Administrator suspends runs nothing (ADM-001): the
 //! service pauses its running agents with [`pause_for_suspension`], and
 //! starts and resumes none while it is suspended. They stay paused when the
@@ -92,7 +97,7 @@ use std::{
     fmt,
 };
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait,
     QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
@@ -100,6 +105,7 @@ use sea_orm::{
     sea_query::{ExprTrait, LockType, OnConflict},
 };
 use serde_json::{Value, json};
+use tokio::{task::JoinSet, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 pub use self::settings::{Invalid, Settings, Submitted};
@@ -109,12 +115,15 @@ use crate::{
         self,
         budget::{self, Level},
     },
-    db::entity::{
-        Owned,
-        agent::{self, Mode, State},
-        audit_event,
-        credential::{self, Service, ValidationState},
-        notification, provider_model, role_assignment, trade, user,
+    db::{
+        self,
+        entity::{
+            Owned,
+            agent::{self, Mode, State},
+            audit_event,
+            credential::{self, Service, ValidationState},
+            notification, provider_model, role_assignment, trade, user,
+        },
     },
     decisions,
     exchange::MarketType,
@@ -165,13 +174,22 @@ const ACCOUNT_SUSPENDED: &str = "account_suspended";
 /// - An agent with automatic role assignment gets the team that its
 ///   measurements recommend (TEAM-007), so that its cycle decides with it.
 ///
+/// Each of these attends to its agents several at a time ([`attend`]), so
+/// that the cycles start within their time however many agents share the
+/// close (PRF-001).
+///
+/// `now` is the time the service came to the close at. A cycle is told that
+/// time and what passed here since, so that it knows how long after its
+/// candle close it starts, and how long it has until its deadline.
 /// `shutdown` ends the cycles that still run (REL-003).
 pub async fn on_candle_close(
     state: AppState,
     timeframe: Timeframe,
     close_time: DateTime<Utc>,
+    now: DateTime<Utc>,
     shutdown: CancellationToken,
 ) {
+    let came = Instant::now();
     tracing::info!(%timeframe, %close_time, "candle close");
     let resumed = resume_after_daily_loss(&state, Some(timeframe), close_time).await;
     if resumed > 0 {
@@ -189,7 +207,46 @@ pub async fn on_candle_close(
     if reassigned > 0 {
         tracing::info!(%timeframe, reassigned, "teams reassigned automatically");
     }
-    decisions::run_due(&state, timeframe, close_time, Utc::now(), &shutdown).await;
+    let passed = TimeDelta::from_std(came.elapsed()).unwrap_or(TimeDelta::MAX);
+    let now = now.checked_add_signed(passed).unwrap_or(now);
+    decisions::run_due(&state, timeframe, close_time, now, &shutdown).await;
+}
+
+/// Attends to each of `agents` with `work`, several at a time, and returns
+/// how many `work` said yes of.
+///
+/// As many are attended to at once as the work of a candle close may
+/// (`AppState::at_close`): enough for the cycles of a close to start within
+/// their time (PRF-001), and few enough for a page to find a connection to
+/// the database meanwhile (PRF-004). The agents of one user still wait for
+/// each other, by the account that each transaction holds.
+///
+/// One agent's failure holds up no other: `work` logs its own.
+async fn attend<W, F>(state: &AppState, agents: Vec<agent::Model>, work: W) -> u64
+where
+    W: Fn(AppState, agent::Model) -> F + Clone + Send + 'static,
+    F: Future<Output = bool> + Send + 'static,
+{
+    let mut attending = JoinSet::new();
+    for agent in agents {
+        let (state, work) = (state.clone(), work.clone());
+        attending.spawn(async move {
+            // Never closed.
+            let Ok(_turn) = state.at_close.clone().acquire_owned().await else {
+                return false;
+            };
+            work(state, agent).await
+        });
+    }
+    let mut yes = 0;
+    while let Some(attended) = attending.join_next().await {
+        match attended {
+            Ok(true) => yes += 1,
+            Ok(false) => {}
+            Err(error) => tracing::error!(%error, "attending to an agent broke off"),
+        }
+    }
+    yes
 }
 
 /// What changes the state of an agent (AGT-001, AGT-004).
@@ -284,6 +341,9 @@ pub enum Blocker {
     /// As many agents of the user run as an account may have. Holds the
     /// limit.
     TooManyRunning(u32),
+    /// As many agents run, over all accounts, as the service carries
+    /// (PRF-005). Holds how many that is.
+    ServiceFull(u32),
     /// Another Live agent of the user trades the pair on the market
     /// (AGT-009). Holds its name.
     SamePair {
@@ -337,6 +397,11 @@ impl fmt::Display for Blocker {
                 f,
                 "The limit of running agents for an account is {limit}, and yours is reached. \
                  Pause or stop one first."
+            ),
+            Self::ServiceFull(most) => write!(
+                f,
+                "The service carries {most} running agents over all accounts, and as many run \
+                 now. Try again later."
             ),
             Self::SamePair { name, market, pair } => write!(
                 f,
@@ -760,6 +825,7 @@ pub async fn act(
         if account.suspended_at.is_some() {
             return Err(Refusal::NoAccount.into());
         }
+        hold_places(&transaction).await?;
         let blockers = blockers(&transaction, &state.settings, &agent, now).await?;
         if !blockers.is_empty() {
             return Err(Refusal::Blocked(blockers).into());
@@ -1020,18 +1086,17 @@ pub async fn reassign_automatically(
             return 0;
         }
     };
-    let mut reassigned = 0;
-    for agent in agents {
-        match reassign_as_measured(state, &agent, now).await {
-            Ok(true) => reassigned += 1,
-            Ok(false) => {}
+    let reassign = move |state: AppState, agent: agent::Model| async move {
+        match reassign_as_measured(&state, &agent, now).await {
+            Ok(reassigned) => reassigned,
             Err(error) => {
                 let (user, agent) = (agent.user_id, agent.id);
                 tracing::warn!(user, agent, %error, "automatic role assignment failed");
+                false
             }
         }
-    }
-    reassigned
+    };
+    attend(state, agents, reassign).await
 }
 
 /// Applies what the measurements recommend for `agent`, if they recommend
@@ -1153,6 +1218,7 @@ async fn reassign(
 ///   Paper agent sends no order and reads only public data (EXC-002).
 /// - Its settings are within the limits as they are now.
 /// - Fewer agents of its owner run than an account may have.
+/// - Fewer agents run over all accounts than the service carries (PRF-005).
 /// - No other Live agent of its owner trades its pair on its market. A user
 ///   has one Binance key, so those two would share it (AGT-009).
 /// - It has not reached its daily loss limit in the UTC day of `now`, and
@@ -1229,6 +1295,16 @@ pub async fn blockers(
         .await?;
     if running >= u64::from(limit) {
         blockers.push(Blocker::TooManyRunning(limit));
+    }
+    // PRF-005: what one instance carries, over all accounts.
+    let most = configuration.limits.running_agents.get();
+    let running = agent::Entity::find()
+        .filter(agent::Column::Id.ne(agent.id))
+        .filter(agent::Column::State.eq(State::Running))
+        .count(db)
+        .await?;
+    if running >= u64::from(most) {
+        blockers.push(Blocker::ServiceFull(most));
     }
 
     if live {
@@ -1458,8 +1534,7 @@ pub async fn hold_to_loss_limits(
             return 0;
         }
     };
-    let mut held = 0;
-    for agent in agents {
+    let hold = move |state: AppState, agent: agent::Model| async move {
         let (user, id) = (agent.user_id, agent.id);
         // Most have reached nothing: they are not held up for that.
         let reached = match Standing::read(&state.db, &agent, now).await {
@@ -1470,25 +1545,26 @@ pub async fn hold_to_loss_limits(
             }
             Err(error) => {
                 tracing::warn!(user, agent = id, %error, "reading the losses of an agent failed");
-                continue;
+                return false;
             }
         };
         if !reached {
-            continue;
+            return false;
         }
-        match apply_loss_limits(state, user, id, now).await {
-            Ok(Some(_)) => held += 1,
-            Ok(None) => {}
+        match apply_loss_limits(&state, user, id, now).await {
+            Ok(held) => held.is_some(),
             // The agent changed meanwhile. The next candle close looks again.
             Err(Error::Refused(refusal)) => {
                 tracing::debug!(user, agent = id, %refusal, "loss limits not applied");
+                false
             }
             Err(error) => {
                 tracing::warn!(user, agent = id, %error, "applying the loss limits failed");
+                false
             }
         }
-    }
-    held
+    };
+    attend(state, agents, hold).await
 }
 
 /// Holds the agent `agent_id` of the user `user_id` to its loss limits
@@ -1593,22 +1669,22 @@ pub async fn resume_after_daily_loss(
             return 0;
         }
     };
-    let mut resumed = 0;
-    for agent in agents {
+    let resume = move |state: AppState, agent: agent::Model| async move {
         let (user, id) = (agent.user_id, agent.id);
-        match resume_when_due(state, user, id, now).await {
-            Ok(true) => resumed += 1,
-            Ok(false) => {}
+        match resume_when_due(&state, user, id, now).await {
+            Ok(resumed) => resumed,
             // The agent, or its account, changed meanwhile.
             Err(Error::Refused(refusal)) => {
                 tracing::debug!(user, agent = id, %refusal, "not resumed after its daily loss");
+                false
             }
             Err(error) => {
                 tracing::warn!(user, agent = id, %error, "resuming after a daily loss failed");
+                false
             }
         }
-    }
-    resumed
+    };
+    attend(state, agents, resume).await
 }
 
 /// Resumes the agent `agent_id` of the user `user_id`, if the daily loss
@@ -1633,6 +1709,7 @@ async fn resume_when_due(
     if agent.state != State::Paused || !due {
         return Ok(false);
     }
+    hold_places(&transaction).await?;
     let in_the_way = blockers(&transaction, &state.settings, &agent, now).await?;
     if in_the_way.is_empty() {
         let change = Change {
@@ -1709,22 +1786,22 @@ pub async fn hold_to_ai_budgets(state: &AppState, timeframe: Timeframe, now: Dat
             return 0;
         }
     };
-    let mut paused = 0;
-    for agent in agents {
+    let hold = move |state: AppState, agent: agent::Model| async move {
         let (user, id) = (agent.user_id, agent.id);
-        match apply_ai_budgets(state, user, id, now).await {
-            Ok(budgeted) if budgeted.paused => paused += 1,
-            Ok(_) => {}
+        match apply_ai_budgets(&state, user, id, now).await {
+            Ok(budgeted) => budgeted.paused,
             // The agent, or its account, changed meanwhile.
             Err(Error::Refused(refusal)) => {
                 tracing::debug!(user, agent = id, %refusal, "AI budgets not applied");
+                false
             }
             Err(error) => {
                 tracing::warn!(user, agent = id, %error, "applying the AI budgets failed");
+                false
             }
         }
-    }
-    paused
+    };
+    attend(state, agents, hold).await
 }
 
 /// Holds the agent `agent_id` of the user `user_id` to its AI budgets
@@ -1960,6 +2037,22 @@ async fn hold_account(db: &impl ConnectionTrait, user_id: i64) -> Result<user::M
         .one(db)
         .await?;
     account.ok_or_else(|| Refusal::NoAccount.into())
+}
+
+/// Holds the places of the running agents until the transaction ends
+/// (PRF-005): of two agents that are started at the same moment, the second
+/// counts the first, so they do not both take the last place that the
+/// service has.
+///
+/// Whatever lets an agent run takes this before it counts ([`blockers`]),
+/// and after the account and the agent.
+async fn hold_places(db: &impl ConnectionTrait) -> Result<(), DbErr> {
+    let lock = format!(
+        "SELECT pg_advisory_xact_lock({})",
+        db::RUNNING_AGENTS_LOCK_KEY
+    );
+    db.execute_unprepared(&lock).await?;
+    Ok(())
 }
 
 /// Holds the agent `agent_id` of the user `user_id` until the transaction
@@ -2229,7 +2322,7 @@ pub mod tests {
     // Keys of the shape that the services give out. None opens anything.
     const BINANCE_KEY: &str = "vmPUZE6mv9SD5VNHk4HlWFsOr6aKE2zvsw0MuIgwCIPy6utIco14y7Ju91duEh8A";
     const BINANCE_SECRET: &str = "NhqPtmdSJYdKjVHjA7PZj4Mge3R5YNiP1e3UZjInClVN65XAbvqqM6A7H5fATj0j";
-    const PROVIDER_KEY: &str = "sk-test-0123456789abcdefghijklmnopqrstuv";
+    pub const PROVIDER_KEY: &str = "sk-test-0123456789abcdefghijklmnopqrstuv";
 
     /// The services whose models hold the roles of [`catalog`], in the order
     /// of the roles.
@@ -3268,6 +3361,200 @@ pub mod tests {
         let too_many = vec![Blocker::TooManyRunning(1)];
         assert_eq!(refusal(refused), Refusal::Blocked(too_many));
         assert_eq!(in_use(db, user).await, (2, 1));
+    }
+
+    /// PRF-005: no more agents run, over all accounts, than the service
+    /// carries. One more is not started or resumed, by its user or by the
+    /// service, until another pauses or stops.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn no_more_agents_run_than_the_service_carries() {
+        let _turn = testing::TURN.lock().await;
+        let text = config_with("running_agents_per_user = 5", "running_agents_per_user = 2")
+            .replace("running_agents = 250", "running_agents = 2");
+        let (state, _) = service_with(&text).await;
+        let db = &state.db;
+        let ready = ready(&state).await;
+        let (user, first) = (&ready.user, &ready.agent);
+        let grace = testing::account(db, "grace", now()).await;
+        keys(&state, &grace, &PROVIDERS).await;
+        let hers = another(&state, &ready, &grace, "Hers").await;
+        let also_hers = another(&state, &ready, &grace, "Also hers").await;
+        let full = || Refusal::Blocked(vec![Blocker::ServiceFull(2)]);
+        assert_eq!(
+            Blocker::ServiceFull(2).to_string(),
+            "The service carries 2 running agents over all accounts, and as many run now. Try \
+             again later."
+        );
+
+        act(&state, user, first.id, Action::Start, now())
+            .await
+            .unwrap();
+        act(&state, &grace, hers.id, Action::Start, now())
+            .await
+            .unwrap();
+        // Each account has room, and the service has none.
+        let refused = act(&state, &grace, also_hers.id, Action::Start, now()).await;
+        assert_eq!(refusal(refused), full());
+        assert_eq!(state_of(db, &also_hers).await, State::Draft);
+        // An agent that runs is not in its own way.
+        let running = reload(db, first).await;
+        let found = blockers(db, &state.settings, &running, now())
+            .await
+            .unwrap();
+        assert_eq!(found, []);
+
+        // One pauses: another may run. Then the first does not resume.
+        act(&state, user, first.id, Action::Pause, now())
+            .await
+            .unwrap();
+        act(&state, &grace, also_hers.id, Action::Start, now())
+            .await
+            .unwrap();
+        let refused = act(&state, user, first.id, Action::Resume, now()).await;
+        assert_eq!(refusal(refused), full());
+        assert_eq!(state_of(db, first).await, State::Paused);
+
+        // Nor does the service resume it, when the day of its daily loss
+        // limit has passed. Its user is told why.
+        let mut held: agent::ActiveModel = reload(db, first).await.into();
+        held.paused_until = Set(Some(now()));
+        held.update(db).await.unwrap();
+        assert_eq!(resume_after_daily_loss(&state, None, later()).await, 0);
+        let stays = reload(db, first).await;
+        assert_eq!((stays.state, stays.paused_until), (State::Paused, None));
+        let told = notified(db).await.pop().unwrap();
+        assert_eq!(
+            (told.0, told.1),
+            (Some(first.id), notification::Event::AgentPaused)
+        );
+        assert!(
+            told.2.ends_with(
+                "it cannot run as it is. The service carries 2 running agents over all \
+                 accounts, and as many run now. Try again later."
+            ),
+            "{}",
+            told.2
+        );
+
+        // One stops: there is room again.
+        act(&state, &grace, hers.id, Action::Stop, now())
+            .await
+            .unwrap();
+        act(&state, user, first.id, Action::Resume, now())
+            .await
+            .unwrap();
+        let running = agent::Entity::find().filter(agent::Column::State.eq(State::Running));
+        assert_eq!(running.count(db).await.unwrap(), 2);
+    }
+
+    /// PRF-005: two agents of two users that are started at the same moment
+    /// do not both take the last place that the service has.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn starts_at_the_same_moment_do_not_pass_what_the_service_carries() {
+        let _turn = testing::TURN.lock().await;
+        let text = config_with("running_agents_per_user = 5", "running_agents_per_user = 1")
+            .replace("running_agents = 250", "running_agents = 1");
+        let (state, _) = service_with(&text).await;
+        let db = &state.db;
+        let ready = ready(&state).await;
+        let (user, first) = (&ready.user, &ready.agent);
+        let grace = testing::account(db, "grace", now()).await;
+        keys(&state, &grace, &PROVIDERS).await;
+        let hers = another(&state, &ready, &grace, "Hers").await;
+
+        for _ in 0..5 {
+            let (one, other) = tokio::join!(
+                act(&state, user, first.id, Action::Start, now()),
+                act(&state, &grace, hers.id, Action::Start, now()),
+            );
+            let (started, refused) = match (one, other) {
+                (Ok(started), refused @ Err(_)) | (refused @ Err(_), Ok(started)) => {
+                    (started, refused)
+                }
+                (one, other) => panic!("{one:?}, {other:?}"),
+            };
+            assert_eq!(started.state, State::Running);
+            let full = vec![Blocker::ServiceFull(1)];
+            assert_eq!(refusal(refused), Refusal::Blocked(full));
+            let running = agent::Entity::find().filter(agent::Column::State.eq(State::Running));
+            assert_eq!(running.count(db).await.unwrap(), 1);
+            // Again, from the start.
+            let owner = if started.user_id == user.id {
+                user
+            } else {
+                &grace
+            };
+            act(&state, owner, started.id, Action::Stop, now())
+                .await
+                .unwrap();
+        }
+    }
+
+    /// PRF-001, PRF-004: the work of a candle close attends to its agents
+    /// several at a time, and to no more than half of the connections to
+    /// the database serve.
+    #[tokio::test(start_paused = true)]
+    async fn a_candle_close_attends_to_several_agents_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let state = testutil::state();
+        assert_eq!(state.settings.database.at_a_close(), 10);
+        let agent = |id: i64| agent::Model {
+            id,
+            user_id: 7,
+            name: format!("Agent {id}"),
+            market_type: MarketType::Spot,
+            pair: "BTCUSDT".to_owned(),
+            timeframe: Timeframe::H1,
+            mode: Mode::Paper,
+            allocated_capital: Decimal::from(1_000),
+            risk_per_trade_percent: Decimal::from(2),
+            leverage: 5,
+            daily_loss_percent: Decimal::from(6),
+            max_drawdown_percent: Decimal::from(25),
+            min_reward_to_risk: Decimal::from(2),
+            min_confidence: Decimal::from(1),
+            daily_ai_budget: None,
+            monthly_ai_budget: None,
+            daily_budget_warned_at: None,
+            monthly_budget_warned_at: None,
+            automatic_roles: false,
+            experience_in_prompts: true,
+            lessons_in_prompts: true,
+            state: State::Running,
+            archived_at: None,
+            paused_until: None,
+            drawdown_from: None,
+            created_at: now(),
+            updated_at: now(),
+        };
+        let agents: Vec<agent::Model> = (1..=25).map(agent).collect();
+        let at_once = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let work = {
+            let (at_once, most) = (at_once.clone(), most.clone());
+            move |_: AppState, agent: agent::Model| {
+                let (at_once, most) = (at_once.clone(), most.clone());
+                async move {
+                    let now = at_once.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    at_once.fetch_sub(1, Ordering::SeqCst);
+                    // One of them breaks off, which holds up no other.
+                    assert_ne!(agent.id, 13, "the work on one agent breaks off");
+                    agent.id % 2 == 0
+                }
+            }
+        };
+        let started = Instant::now();
+        let yes = attend(&state, agents, work).await;
+        // Twelve of the 25 have an even number.
+        assert_eq!(yes, 12);
+        assert_eq!(most.load(Ordering::SeqCst), 10);
+        // Ten at a time, a second each: three seconds, and not 25.
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(3));
     }
 
     /// AGT-008: a user stops all of their agents with one action.
@@ -4341,7 +4628,7 @@ pub mod tests {
 
         // The scheduler calls this at the close of a candle of one day.
         let shutdown = CancellationToken::new();
-        on_candle_close(state.clone(), Timeframe::D1, at(24), shutdown).await;
+        on_candle_close(state.clone(), Timeframe::D1, at(24), Utc::now(), shutdown).await;
         assert_eq!(models_of(db, &daily).await, exchanged);
         assert_eq!(reload(db, &daily).await.updated_at, at(24));
         // DEC-001: and the agent of that timeframe decided, with the team
@@ -4825,14 +5112,21 @@ pub mod tests {
         closed_trade(db, &agent, at(1), "-75").await;
 
         let shutdown = CancellationToken::new();
-        on_candle_close(state.clone(), Timeframe::H1, at(2), shutdown.clone()).await;
+        on_candle_close(
+            state.clone(),
+            Timeframe::H1,
+            at(2),
+            Utc::now(),
+            shutdown.clone(),
+        )
+        .await;
         assert_eq!(state_of(db, &agent).await, State::Paused);
         let decided = decisions::timeline(db, agent.id, None, 10).await.unwrap();
         assert!(decided.is_empty(), "{decided:?}");
 
         // Every timeframe has a close at midnight UTC.
         let midnight = midnight_after();
-        on_candle_close(state.clone(), Timeframe::H1, midnight, shutdown).await;
+        on_candle_close(state.clone(), Timeframe::H1, midnight, Utc::now(), shutdown).await;
         assert_eq!(state_of(db, &agent).await, State::Running);
         let decided = decisions::timeline(db, agent.id, None, 10).await.unwrap();
         assert_eq!(decided.len(), 1);
@@ -5288,14 +5582,28 @@ pub mod tests {
         called(db, agent, at(1), Some("3.5")).await;
 
         let shutdown = CancellationToken::new();
-        on_candle_close(state.clone(), Timeframe::H1, at(2), shutdown.clone()).await;
+        on_candle_close(
+            state.clone(),
+            Timeframe::H1,
+            at(2),
+            Utc::now(),
+            shutdown.clone(),
+        )
+        .await;
         assert_eq!(state_of(db, agent).await, State::Paused);
         let decided = decisions::timeline(db, agent.id, None, 10).await.unwrap();
         assert!(decided.is_empty(), "{decided:?}");
 
         // Every timeframe has a close at midnight UTC.
         let midnight = midnight_after();
-        on_candle_close(state.clone(), Timeframe::H1, midnight, shutdown.clone()).await;
+        on_candle_close(
+            state.clone(),
+            Timeframe::H1,
+            midnight,
+            Utc::now(),
+            shutdown.clone(),
+        )
+        .await;
         assert_eq!(state_of(db, agent).await, State::Paused);
         let decided = decisions::timeline(db, agent.id, None, 10).await.unwrap();
         assert!(decided.is_empty(), "{decided:?}");
@@ -5305,7 +5613,7 @@ pub mod tests {
             .await
             .unwrap();
         let next = midnight + TimeDelta::hours(1);
-        on_candle_close(state.clone(), Timeframe::H1, next, shutdown).await;
+        on_candle_close(state.clone(), Timeframe::H1, next, Utc::now(), shutdown).await;
         assert_eq!(state_of(db, agent).await, State::Running);
         let decided = decisions::timeline(db, agent.id, None, 10).await.unwrap();
         assert_eq!(decided.len(), 1);

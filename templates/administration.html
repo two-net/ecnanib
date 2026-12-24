@@ -118,8 +118,32 @@
           </table>
         </div>
 
+        <h3 id="performance">Performance</h3>
+        <p>What the service has measured of its own pace since it started. A cycle has started when its record is written. The deadline of a cycle is that of its timeframe in the configuration file, and a cycle that misses it ends as hold. The pages are those that a user asks for and the forms that a user sends: the files of the interface are not counted.</p>
+        <div class="scroll" role="region" aria-label="Performance" tabindex="0">
+          <table class="functions health">
+            <thead>
+              <tr>
+                <th scope="col">Measure</th>
+                <th scope="col">State</th>
+                <th scope="col">Measured</th>
+              </tr>
+            </thead>
+            <tbody>
+{% for pace in health.performance %}
+              <tr>
+                <th scope="row">{{ pace.name }}<small>{{ pace.wanted }}</small></th>
+                <td><span class="state {{ pace.state.class }}">{{ pace.state.word }}</span></td>
+                <td class="why">{{ pace.measured }}</td>
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <p class="hint">Cycles that start late or miss their deadline, and pages that answer slowly, are also in the log as warnings. A slow page is named there.</p>
+
         <h3 id="activity">Activity</h3>
-        <p>Counts over every user. No user and no agent is named here.</p>
+        <p>Counts over every user. No user and no agent is named here. The service carries as many running agents as the configuration file says: once as many run, one more is not started until another pauses or stops.</p>
         <dl>
 {% for count in health.activity %}
           <dt>{{ count.0 }}</dt>

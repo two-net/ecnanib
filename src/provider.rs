@@ -18,6 +18,7 @@ pub mod claude;
 pub mod gemini;
 pub mod gpt;
 pub mod grok;
+pub mod limits;
 mod responses;
 
 /// In the configuration file and in the database a provider is written as it
@@ -340,6 +341,8 @@ pub mod fake {
         /// Its place among the questions to every test double of the
         /// process: a later question has a higher number.
         pub order: u64,
+        /// When it came.
+        pub at: tokio::time::Instant,
         pub key: String,
         pub model: String,
         pub prompt: String,
@@ -362,6 +365,9 @@ pub mod fake {
         scripted: Mutex<VecDeque<Result<Reply, Fault>>>,
         /// The answer to a question once nothing is scripted.
         standing: Mutex<Option<Result<Reply, Fault>>>,
+        /// The answers to the questions whose data holds a text, before
+        /// the standing one.
+        standing_where: Mutex<Vec<(String, Reply)>>,
         delay: Mutex<Duration>,
         questions: Mutex<Vec<Asked>>,
     }
@@ -375,6 +381,7 @@ pub mod fake {
                 asked_with: Mutex::new(Vec::new()),
                 scripted: Mutex::new(VecDeque::new()),
                 standing: Mutex::new(None),
+                standing_where: Mutex::new(Vec::new()),
                 delay: Mutex::new(Duration::ZERO),
                 questions: Mutex::new(Vec::new()),
             }
@@ -405,6 +412,13 @@ pub mod fake {
         /// The answer to every question once nothing else is scripted.
         pub fn always(&self, text: &str) {
             *self.standing.lock().unwrap() = Some(Ok(Self::reply(text)));
+        }
+
+        /// The answer to every question whose data holds `part`, once
+        /// nothing else is scripted: before the answer of [`Self::always`].
+        pub fn always_where(&self, part: &str, text: &str) {
+            let answer = (part.to_owned(), Self::reply(text));
+            self.standing_where.lock().unwrap().push(answer);
         }
 
         /// How long the provider takes over an answer from now on.
@@ -462,6 +476,7 @@ pub mod fake {
         async fn ask(&self, key: &Secret, question: &Question<'_>) -> Result<Reply, ProviderError> {
             self.questions.lock().unwrap().push(Asked {
                 order: ORDER.fetch_add(1, Ordering::SeqCst),
+                at: tokio::time::Instant::now(),
                 key: key.expose().to_owned(),
                 model: question.model.to_owned(),
                 prompt: question.prompt.to_owned(),
@@ -477,7 +492,15 @@ pub mod fake {
             }
             tokio::time::sleep(delay).await;
             let scripted = self.scripted.lock().unwrap().pop_front();
-            let answer = scripted.or_else(|| self.standing.lock().unwrap().clone());
+            let standing = || {
+                let by_data = self.standing_where.lock().unwrap();
+                let fits = by_data
+                    .iter()
+                    .find(|(part, _)| question.data.contains(part));
+                let fits = fits.map(|(_, reply)| Ok(reply.clone()));
+                fits.or_else(|| self.standing.lock().unwrap().clone())
+            };
+            let answer = scripted.or_else(standing);
             match answer {
                 Some(Ok(reply)) => Ok(reply),
                 Some(Err(Fault::Rejected)) => Err(ProviderError::Auth),

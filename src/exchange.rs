@@ -597,6 +597,8 @@ pub mod fake {
         /// `None` while the market data cannot be read.
         market: Mutex<Option<Market>>,
         market_reads: Mutex<Vec<String>>,
+        /// How many of the next reads of market data are held back.
+        held_back: AtomicUsize,
         /// How often the time was read or a market was probed: the two
         /// calls that leave no other record.
         probes: AtomicUsize,
@@ -611,6 +613,7 @@ pub mod fake {
                 asked_with: Mutex::new(Vec::new()),
                 market: Mutex::new(None),
                 market_reads: Mutex::new(Vec::new()),
+                held_back: AtomicUsize::new(0),
                 probes: AtomicUsize::new(0),
                 book: Mutex::new(Book {
                     listed: Listed::Every,
@@ -636,6 +639,13 @@ pub mod fake {
         /// market data cannot be read.
         pub fn market(&self, market: Option<Market>) {
             *self.market.lock().unwrap() = market;
+        }
+
+        /// The next `reads` reads of market data are held back, as the
+        /// adapter holds a read back to stay within the request limit of
+        /// the exchange (EXC-009).
+        pub fn hold_back(&self, reads: usize) {
+            self.held_back.store(reads, Ordering::Relaxed);
         }
 
         /// The price of every pair from now on. The market data must be set.
@@ -667,6 +677,13 @@ pub mod fake {
         ) -> Result<Market, ExchangeError> {
             let read = format!("{what} {} {pair}", market.slug());
             self.market_reads.lock().unwrap().push(read);
+            let held_back = |left: usize| left.checked_sub(1);
+            let held = self
+                .held_back
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, held_back);
+            if held.is_ok() {
+                return Err(ExchangeError::RateLimited);
+            }
             let market = self.market.lock().unwrap().clone();
             market.ok_or_else(|| ExchangeError::Unavailable("HTTP 503".to_owned()))
         }

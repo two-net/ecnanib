@@ -332,8 +332,13 @@ async fn review(
         tracing::error!("the stored key for a review could not be opened");
         return Ok(Reviewed::Waits);
     }
-    if shutdown.is_cancelled() {
-        return Ok(Reviewed::Waits);
+    // PRF-003: the review waits for its turn with the key, as the calls of
+    // a decision cycle do. It asks with the key that the cycles of its user
+    // ask with.
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => return Ok(Reviewed::Waits),
+        () = state.keys.turn(key.id) => {}
     }
 
     let (prompt, data) = (prompt(), record_of(trade, &stances).to_string());
@@ -445,6 +450,9 @@ async fn hold_to_budgets(state: &AppState, agent: &agent::Model, now: DateTime<U
 /// One call to the provider of `model`, with the user's key (KEY-005). It
 /// ends by the limit of the question, whatever the adapter does, and at
 /// once when `shutdown` is requested.
+///
+/// `provider::limits` is told what became of it: a refusal for asking too
+/// often holds the calls with the key back (PRF-003).
 async fn ask(
     state: &AppState,
     key: &credential::Model,
@@ -462,10 +470,10 @@ async fn ask(
             "the stored key is not a provider's".to_owned(),
         )),
     });
-    tokio::select! {
+    let replied = tokio::select! {
         biased;
         () = shutdown.cancelled() => {
-            Err(ProviderError::Unavailable("the service is shutting down".to_owned()))
+            return Err(ProviderError::Unavailable("the service is shutting down".to_owned()));
         }
         asked = tokio::time::timeout(question.timeout, asking) => match asked {
             Err(_) => Err(ProviderError::Timeout),
@@ -477,7 +485,9 @@ async fn ask(
                 ))
             }
         },
-    }
+    };
+    state.keys.told(key.id, &replied);
+    replied
 }
 
 /// KEY-009: the provider refused the key. Every running agent that depends

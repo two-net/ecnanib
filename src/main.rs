@@ -6,7 +6,7 @@ use std::{collections::HashMap, path::Path, process::ExitCode, sync::Arc};
 use anyhow::{Context, anyhow, bail};
 use chrono::Utc;
 use sea_orm::DatabaseConnection;
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::Semaphore};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
@@ -55,6 +55,15 @@ pub struct AppState {
     /// How many forms each client has sent of those that need no session
     /// (SEC-004).
     pub throttle: Arc<accounts::throttle::Throttle>,
+    /// How many agents a candle close attends to at a time before their
+    /// cycles decide (PRF-001): half of the connections to the database, so
+    /// that a page finds one meanwhile (PRF-004).
+    pub at_close: Arc<Semaphore>,
+    /// When the calls with each key for an AI provider start (PRF-003).
+    pub keys: Arc<provider::limits::Keys>,
+    /// What the service has measured of its own pace since it started
+    /// (PRF-001, PRF-002, PRF-004).
+    pub performance: Arc<health::Performance>,
 }
 
 fn main() -> ExitCode {
@@ -133,11 +142,16 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
             settings.http.timeout,
             &http,
         )),
+        at_close: Arc::new(Semaphore::new(settings.database.at_a_close())),
+        keys: Arc::new(provider::limits::Keys::new(
+            settings.decision.call_spacing(),
+        )),
         settings: Arc::new(settings),
         db,
         orders: Arc::default(),
         work: Arc::new(health::Work::new(Utc::now())),
         throttle: Arc::default(),
+        performance: Arc::default(),
     };
 
     // Before anything is served: an account whose address is no longer

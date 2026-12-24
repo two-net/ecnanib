@@ -171,6 +171,25 @@ pub struct DatabaseSettings {
     /// How long start-up waits for the database to accept a connection.
     #[serde(rename = "connect_timeout_seconds", deserialize_with = "seconds")]
     pub connect_timeout: Duration,
+    /// How many connections the service keeps to the database at most,
+    /// beside the one that holds the instance lock (PRF-004).
+    pub max_connections: NonZeroU32,
+}
+
+impl DatabaseSettings {
+    /// The fewest connections that the service runs with: a candle close
+    /// takes half for what it does before the cycles decide, and a page
+    /// needs one meanwhile.
+    pub const FEWEST_CONNECTIONS: u32 = 4;
+
+    /// How many agents a candle close attends to at a time before their
+    /// cycles decide: its checks, and starting the cycles (PRF-001). Half
+    /// of the connections, so that a page finds one meanwhile (PRF-004).
+    pub fn at_a_close(&self) -> usize {
+        usize::try_from(self.max_connections.get() / 2)
+            .unwrap_or(1)
+            .max(1)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -426,7 +445,22 @@ pub struct DecisionSettings {
     /// gives up (DEC-011). An invalid answer is asked for once more whatever
     /// this says (DEC-004).
     pub call_retries: u8,
+    /// How many calls a minute are started with one user's key for one
+    /// provider, evenly spaced (PRF-003).
+    pub key_calls_per_minute: NonZeroU32,
     pub deadline_seconds: Deadlines,
+}
+
+impl DecisionSettings {
+    /// The most calls a minute that one key is set to: one every
+    /// millisecond would be no spacing at all.
+    pub const MOST_CALLS_PER_MINUTE: u32 = 6_000;
+
+    /// How long lies between the starts of two calls with one key
+    /// (PRF-003).
+    pub fn call_spacing(&self) -> Duration {
+        Duration::from_secs(60) / self.key_calls_per_minute.get()
+    }
 }
 
 /// The deadline of one decision cycle, by the agent's timeframe (DEC-010).
@@ -575,15 +609,19 @@ pub struct AtLeast<T> {
     pub min: T,
 }
 
-/// Fair-use limits for each user (AGT-011).
+/// Fair-use limits for each user (AGT-011), and what the service carries
+/// (PRF-005).
 ///
 /// They protect the service and are the same for every account: there is one
-/// pair of values, and nothing about a user changes them (SVC-004).
+/// set of values, and nothing about a user changes them (SVC-004).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LimitSettings {
     pub agents_per_user: NonZeroU32,
     pub running_agents_per_user: NonZeroU32,
+    /// How many agents run at the same time over all accounts: what one
+    /// instance carries (PRF-005).
+    pub running_agents: NonZeroU32,
 }
 
 /// How long high-volume records are kept before a scheduled job removes or
@@ -691,6 +729,14 @@ impl Settings {
         }
         filled_and_distinct("server.outbound_ips", &self.server.outbound_ips)?;
 
+        if self.database.max_connections.get() < DatabaseSettings::FEWEST_CONNECTIONS {
+            // PRF-004: half of them serve a candle close, the rest the pages.
+            return Err(invalid(
+                "database.max_connections",
+                &format!("must be at least {}", DatabaseSettings::FEWEST_CONNECTIONS),
+            ));
+        }
+
         let security = &self.security;
         let previous = security.previous_master_key.as_ref();
         if previous.is_some_and(|previous| previous.expose() == security.master_key.expose()) {
@@ -752,6 +798,13 @@ impl Settings {
                     &format!("must be shorter than `decision.deadline_seconds.{timeframe}`"),
                 ));
             }
+        }
+        let most = DecisionSettings::MOST_CALLS_PER_MINUTE;
+        if self.decision.key_calls_per_minute.get() > most {
+            return Err(invalid(
+                "decision.key_calls_per_minute",
+                &format!("must be at most {most}"),
+            ));
         }
 
         let fees = &self.exchange.binance.fees;
@@ -833,6 +886,13 @@ impl Settings {
             return Err(invalid(
                 "limits.running_agents_per_user",
                 "must not exceed `limits.agents_per_user`",
+            ));
+        }
+        if self.limits.running_agents < self.limits.running_agents_per_user {
+            // PRF-005: one account alone could never use what it may.
+            return Err(invalid(
+                "limits.running_agents",
+                "must not be below `limits.running_agents_per_user`",
             ));
         }
         Ok(())
@@ -1091,6 +1151,7 @@ mod tests {
         assert_eq!(settings.database.port, 5432);
         assert!(matches!(settings.database.ssl_mode, PgSslMode::Prefer));
         assert_eq!(settings.database.connect_timeout, Duration::from_secs(10));
+        assert_eq!(settings.database.max_connections.get(), 20);
         assert_eq!(settings.security.master_key.expose(), &testutil::MASTER_KEY);
         assert_eq!(settings.administrators.emails, ["admin@example.com"]);
         assert_eq!(
@@ -1140,6 +1201,7 @@ mod tests {
         );
         assert_eq!(settings.limits.agents_per_user.get(), 10);
         assert_eq!(settings.limits.running_agents_per_user.get(), 5);
+        assert_eq!(settings.limits.running_agents.get(), 250);
         assert_eq!(settings.retention.snapshots_days.get(), 30);
         assert_eq!(settings.retention.provider_outputs_days.get(), 90);
         assert_eq!(settings.retention.ai_calls_days.get(), 365);
@@ -1188,6 +1250,59 @@ mod tests {
         let error = error_after("call_timeout_seconds = 40", "");
         assert!(
             error.contains("decision") && error.contains("call_timeout_seconds"),
+            "{error}"
+        );
+    }
+
+    /// PRF-003: the calls with one key are spaced evenly over a minute.
+    #[test]
+    fn the_calls_with_one_key_are_spaced() {
+        let decision = testutil::settings().decision;
+        assert_eq!(decision.key_calls_per_minute.get(), 60);
+        assert_eq!(decision.call_spacing(), Duration::from_secs(1));
+
+        let with = |calls: &str| {
+            let line = format!("key_calls_per_minute = {calls}");
+            testutil::config_text().replace("key_calls_per_minute = 60", &line)
+        };
+        let faster = Settings::parse(&with("600")).unwrap().decision;
+        assert_eq!(faster.call_spacing(), Duration::from_millis(100));
+        let fastest = Settings::parse(&with("6000")).unwrap().decision;
+        assert_eq!(fastest.call_spacing(), Duration::from_millis(10));
+        let slower = Settings::parse(&with("12")).unwrap().decision;
+        assert_eq!(slower.call_spacing(), Duration::from_secs(5));
+
+        // More than that would be no spacing.
+        let error = Settings::parse(&with("6001")).unwrap_err().to_string();
+        assert_names(&error, "decision.key_calls_per_minute", "6001");
+        let error = error_after("key_calls_per_minute = 60", "");
+        assert!(
+            error.contains("decision") && error.contains("key_calls_per_minute"),
+            "{error}"
+        );
+    }
+
+    /// PRF-001, PRF-004: the work of a candle close takes half of the
+    /// connections to the database, so the service has no fewer than four.
+    #[test]
+    fn the_pool_leaves_room_for_the_pages() {
+        assert_eq!(testutil::settings().database.at_a_close(), 10);
+        let with = |connections: &str| {
+            let line = format!("max_connections = {connections}");
+            testutil::config_text().replace("max_connections = 20", &line)
+        };
+        for (connections, at_a_close) in [("4", 2), ("5", 2), ("100", 50)] {
+            let database = Settings::parse(&with(connections)).unwrap().database;
+            assert_eq!(database.at_a_close(), at_a_close, "{connections}");
+        }
+        for few in ["1", "3"] {
+            let error = Settings::parse(&with(few)).unwrap_err().to_string();
+            assert_names(&error, "database.max_connections", &format!(" {few}"));
+            assert!(error.contains("at least 4"), "{error}");
+        }
+        let error = error_after("max_connections = 20", "");
+        assert!(
+            error.contains("database") && error.contains("max_connections"),
             "{error}"
         );
     }
@@ -1952,6 +2067,21 @@ mod tests {
                 "password_reset",
                 "accounts.rate_limits.password_reset",
             ),
+            (
+                "max_connections = 20",
+                "max_connections",
+                "database.max_connections",
+            ),
+            (
+                "key_calls_per_minute = 60",
+                "key_calls_per_minute",
+                "decision.key_calls_per_minute",
+            ),
+            (
+                "running_agents = 250",
+                "running_agents",
+                "limits.running_agents",
+            ),
         ] {
             for wrong in ["0", "-4242", "42.42", "\"4242\""] {
                 let error = error_after(line, &format!("{key} = {wrong}"));
@@ -2204,7 +2334,30 @@ mod tests {
         Settings::parse(&text).unwrap();
     }
 
-    /// SVC-004: the file has one pair of limits. It can hold no other limit,
+    /// PRF-005: the service carries no fewer running agents than one
+    /// account may have.
+    #[test]
+    fn the_service_carries_what_one_account_may_run() {
+        let error = error_after("running_agents = 250", "running_agents = 4");
+        assert_names(&error, "limits.running_agents", " 4");
+        assert!(
+            error.contains("`limits.running_agents_per_user`"),
+            "{error}"
+        );
+
+        let text = testutil::config_text().replace("running_agents = 250", "running_agents = 5");
+        assert_eq!(
+            Settings::parse(&text).unwrap().limits.running_agents.get(),
+            5
+        );
+        let error = error_after("running_agents = 250", "");
+        assert!(
+            error.contains("limits") && error.contains("running_agents"),
+            "{error}"
+        );
+    }
+
+    /// SVC-004: the file has one set of limits. It can hold no other limit,
     /// for a kind of user or for a plan.
     #[test]
     fn fair_use_limits_are_the_same_for_every_user() {

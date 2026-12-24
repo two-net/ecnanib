@@ -33,7 +33,7 @@
 //! `templates/base.html` then writes `data-motion="off"` on the page. A
 //! movement shows a change that the page also tells without it.
 
-use std::time::Instant;
+use std::time::Duration;
 
 use askama::Template;
 use axum::{
@@ -49,6 +49,7 @@ use chrono::{DateTime, Utc};
 use rust_embed::Embed;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::time::Instant;
 use tracing::Instrument;
 
 use self::session::{Account, CurrentUser};
@@ -72,6 +73,12 @@ pub mod session;
 /// that a report from a user can be matched with the log.
 pub const CORRELATION_ID: HeaderName = HeaderName::from_static("x-correlation-id");
 
+/// How long a page may take to answer (PRF-004): 95 in 100 answers stay
+/// within it while the service carries as many running agents as it is set
+/// to. An answer that takes longer is logged as a warning, and service
+/// health tells how the latest stood ([`crate::health::Performance`]).
+pub const ANSWER_WITHIN: Duration = Duration::from_secs(1);
+
 #[derive(Embed)]
 #[folder = "static/"]
 struct Assets;
@@ -84,6 +91,7 @@ struct Home<'a> {
     /// their notifications are unread (NTF-001).
     account: Option<Account<'a>>,
     /// Shown as they are configured: they are the same for every account.
+    /// With them, how many running agents the service carries (PRF-005).
     limits: &'a LimitSettings,
 }
 
@@ -111,7 +119,7 @@ pub fn router(state: AppState) -> Router {
         // browser what every answer does.
         .layer(middleware::from_fn(refuse_cross_site))
         .layer(middleware::from_fn(secure))
-        .layer(middleware::from_fn(correlate))
+        .layer(middleware::from_fn_with_state(state.clone(), correlate))
         .with_state(state)
 }
 
@@ -198,7 +206,11 @@ fn tag_of(body: &[u8]) -> HeaderValue {
 ///
 /// The path is logged without its query string, which can hold a token
 /// (LOG-004). [`CurrentUser`] records the signed-in `user` on this span.
-async fn correlate(request: Request, next: Next) -> Response {
+///
+/// It also takes the time of every answer. What a page took is counted for
+/// service health, and one that took longer than [`ANSWER_WITHIN`] is
+/// logged as a warning, which names the page (PRF-004).
+async fn correlate(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let id = logging::correlation_id();
     let span = tracing::info_span!(
         "request",
@@ -207,21 +219,34 @@ async fn correlate(request: Request, next: Next) -> Response {
         path = request.uri().path(),
         user = tracing::field::Empty,
     );
+    let page = is_page(request.uri().path());
     let started = Instant::now();
     let serve = async {
         let mut response = next.run(request).await;
-        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        tracing::debug!(
-            status = response.status().as_u16(),
-            elapsed_ms,
-            "request served"
-        );
+        let took = started.elapsed();
+        let elapsed_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+        let status = response.status().as_u16();
+        tracing::debug!(status, elapsed_ms, "request served");
+        if page {
+            state.performance.page_answered(took);
+            if took > ANSWER_WITHIN {
+                // LOG-005.
+                tracing::warn!(status, elapsed_ms, "request served slowly");
+            }
+        }
         if let Ok(id) = HeaderValue::from_str(&id.to_string()) {
             response.headers_mut().insert(CORRELATION_ID, id);
         }
         response
     };
     serve.instrument(span).await
+}
+
+/// Whether what `path` answers is a page, or a form of one: what a user
+/// waits for (PRF-004). The files that are compiled in are not, and nor is
+/// the check that a monitor asks for.
+fn is_page(path: &str) -> bool {
+    path != "/health" && !path.starts_with("/static/")
 }
 
 /// What a person reads whose browser sent a form from the page of another
@@ -452,7 +477,8 @@ mod tests {
     async fn home_page_states_the_service_model() {
         let text = testutil::config_text()
             .replace("agents_per_user = 10", "agents_per_user = 7")
-            .replace("running_agents_per_user = 5", "running_agents_per_user = 3");
+            .replace("running_agents_per_user = 5", "running_agents_per_user = 3")
+            .replace("running_agents = 250", "running_agents = 40");
         let state = AppState {
             settings: Arc::new(Settings::parse(&text).unwrap()),
             ..testutil::state()
@@ -472,6 +498,8 @@ mod tests {
             "Agents per account: 7. Running at the same time: 3.",
             "These limits are the same for everyone.",
             "no payment raises them.",
+            // PRF-005
+            "The service carries 40 running agents over all accounts",
         ] {
             assert!(body.contains(statement), "`{statement}` is not in:\n{body}");
         }
@@ -1732,6 +1760,76 @@ mod tests {
         assert_eq!(entries[2]["status"], 200);
         for line in lines.all() {
             assert!(!line.contains("hunter2"), "{line}");
+        }
+    }
+
+    /// PRF-004: the time of every page answer is counted, and an answer
+    /// that took longer than a second is logged as a warning that names the
+    /// page. The files and the liveness check are not counted.
+    #[tokio::test(start_paused = true)]
+    async fn the_time_of_a_page_is_counted_and_a_slow_one_is_logged() {
+        let (subscriber, lines) = logging::testing::capture(
+            &testutil::settings().logging,
+            crate::config::LogFormat::Json,
+            &[],
+        );
+        let _logging = tracing::subscriber::set_default(subscriber);
+        let state = testutil::state();
+        let takes = |milliseconds: u64| {
+            axum::routing::get(move || async move {
+                tokio::time::sleep(Duration::from_millis(milliseconds)).await;
+                StatusCode::NO_CONTENT
+            })
+        };
+        let service = Router::new()
+            .route("/quick", takes(40))
+            .route("/just", takes(1_000))
+            .route("/slow", takes(2_500))
+            .route("/static/slow.css", takes(2_500))
+            .route("/health", takes(2_500))
+            .layer(middleware::from_fn_with_state(state.clone(), correlate))
+            .with_state(state.clone());
+        for path in [
+            "/quick",
+            "/static/slow.css",
+            "/just",
+            "/health",
+            "/slow?reset_token=hunter2",
+            "/quick",
+        ] {
+            let request = Request::get(path).body(Body::empty()).unwrap();
+            let response = service.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{path}");
+        }
+
+        let pages = state.performance.measured().pages;
+        assert_eq!((pages.answers, pages.slow, pages.latest), (4, 1, 4));
+        assert_eq!(pages.percentile_95, Some(Duration::from_millis(2_500)));
+        assert_eq!(pages.slowest, Some(Duration::from_millis(2_500)));
+
+        let entries = lines.json();
+        let slow: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry["message"] == "request served slowly")
+            .collect();
+        assert_eq!(slow.len(), 1, "{entries:?}");
+        assert_eq!(slow[0]["level"], "WARN");
+        assert_eq!(slow[0]["path"], "/slow");
+        assert_eq!(slow[0]["status"], 204);
+        assert_eq!(slow[0]["elapsed_ms"], 2_500);
+        assert!(slow[0]["correlation_id"].is_string(), "{}", slow[0]);
+        for line in lines.all() {
+            assert!(!line.contains("hunter2"), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_files_and_the_liveness_check_are_no_pages() {
+        for path in ["/", "/dashboard", "/agents/7", "/healthy", "/statics"] {
+            assert!(is_page(path), "{path}");
+        }
+        for path in ["/health", "/static/app.js", "/static/app.css"] {
+            assert!(!is_page(path), "{path}");
         }
     }
 }

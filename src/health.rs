@@ -2,7 +2,7 @@
 //! is shown it.
 //!
 //! The SRS names service health and does not say what it shows. It shows
-//! four things:
+//! five things:
 //!
 //! - **External systems.** How long the database took to answer. For each
 //!   market of Binance: whether it is open, or why it is down and since
@@ -13,23 +13,30 @@
 //!   ([`Job`]): when it last finished a pass, and whether that pass failed.
 //!   A job that has finished none for more than twice its interval is late:
 //!   that is how one that has stopped shows.
-//! - **Activity.** Counts over every user: accounts, running agents, agents
-//!   in Error, open positions, and the decision cycles and AI calls of the
-//!   last [`WINDOW`] by how they ended.
+//! - **Performance.** What the service has measured of its own pace since
+//!   it started ([`Performance`]): how long after their candle close the
+//!   decision cycles started (PRF-001), how many their deadline ended
+//!   (PRF-002), and the time that 95 in 100 of the latest page answers
+//!   stayed within (PRF-004).
+//! - **Activity.** Counts over every user: accounts, running agents beside
+//!   how many the service carries (PRF-005), agents in Error, open
+//!   positions, and the decision cycles and AI calls of the last [`WINDOW`]
+//!   by how they ended.
 //! - **The service itself.** Its version, since when it runs, the schema
 //!   that its database has, and whether new positions are halted.
 //!
 //! Everything is read from what the service knows already: its database,
-//! and what its own loops have kept in memory ([`Work`], `orders::outage`,
-//! the request limits of the exchange adapter). Reading it sends nothing to
+//! and what its own loops have kept in memory ([`Work`], [`Performance`],
+//! `orders::outage`, the request limits of the exchange adapter). Reading it sends nothing to
 //! Binance or to a provider.
 //!
 //! Nothing here tells of one user: every figure is a count over all of
 //! them, and no user and no agent is named (ADM-002).
 
 use std::{
+    collections::VecDeque,
     num::NonZeroU32,
-    sync::Mutex,
+    sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -42,17 +49,19 @@ use crate::{
     AppState,
     accounts::suspension,
     catalog::{self, Synchronized},
-    config::Settings,
+    config::{LimitSettings, Settings},
     db::{
         self,
         entity::{agent, ai_call, decision, halt, trade},
     },
+    decisions,
     exchange::{MarketType, RequestStanding},
     experience,
     orders::outage,
     provider::ProviderId,
     risk,
     scheduler::Timeframe,
+    web,
 };
 
 /// How far back the activity of decision cycles and AI calls is counted.
@@ -247,6 +256,142 @@ impl Work {
     }
 }
 
+/// How many of the latest answers of the pages are kept, to tell the time
+/// that 95 in 100 of them were answered within (PRF-004).
+pub const LATEST_ANSWERS: usize = 1_000;
+
+/// How the decision cycles started since the service did (PRF-001).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Starts {
+    pub cycles: u64,
+    /// Those that started later than [`decisions::START_WITHIN`] after their
+    /// candle close.
+    pub late: u64,
+    /// The longest that one started after its candle close.
+    pub slowest: Option<TimeDelta>,
+}
+
+/// How the decision cycles ended since the service started (PRF-002).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Ends {
+    pub cycles: u64,
+    /// Those that their deadline ended, as hold (DEC-010).
+    pub by_deadline: u64,
+    /// The longest after its deadline that the record of one was written.
+    /// None: every record was written before its deadline.
+    pub latest: Option<TimeDelta>,
+}
+
+/// How long the pages took to answer since the service started (PRF-004).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Pages {
+    pub answers: u64,
+    /// Those that took longer than [`web::ANSWER_WITHIN`].
+    pub slow: u64,
+    /// How many of the latest answers the two times below are of: no more
+    /// than [`LATEST_ANSWERS`].
+    pub latest: usize,
+    /// The time that 95 in 100 of them were answered within.
+    pub percentile_95: Option<Duration>,
+    pub slowest: Option<Duration>,
+}
+
+/// What the service has measured of itself.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Measured {
+    pub starts: Starts,
+    pub ends: Ends,
+    pub pages: Pages,
+}
+
+/// What the service measures of its own pace (PRF-001, PRF-002, PRF-004):
+/// how long after their candle close the decision cycles started, how they
+/// stood with their deadline when they ended, and how long the pages took.
+///
+/// It is kept in memory, as [`Work`] is: one instance is active at a time
+/// (ARC-003), and a restart begins anew.
+#[derive(Debug, Default)]
+pub struct Performance(Mutex<Counted>);
+
+#[derive(Debug, Default)]
+struct Counted {
+    starts: Starts,
+    ends: Ends,
+    answers: u64,
+    slow: u64,
+    /// What the latest answers took, in milliseconds, oldest first.
+    latest: VecDeque<u32>,
+}
+
+impl Performance {
+    fn counted(&self) -> std::sync::MutexGuard<'_, Counted> {
+        // A count is still a count after a panic elsewhere.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A decision cycle started `after_close` its candle close (PRF-001).
+    pub fn cycle_started(&self, after_close: TimeDelta) {
+        let mut counted = self.counted();
+        let starts = &mut counted.starts;
+        starts.cycles += 1;
+        if after_close > decisions::START_WITHIN {
+            starts.late += 1;
+        }
+        starts.slowest = starts.slowest.max(Some(after_close));
+    }
+
+    /// A decision cycle ended, and its record was written `after_deadline`
+    /// its deadline: before it, if that is negative. `by_deadline` says
+    /// that the deadline ended it (PRF-002).
+    pub fn cycle_ended(&self, by_deadline: bool, after_deadline: TimeDelta) {
+        let mut counted = self.counted();
+        let ends = &mut counted.ends;
+        ends.cycles += 1;
+        if by_deadline {
+            ends.by_deadline += 1;
+        }
+        if after_deadline > TimeDelta::zero() {
+            ends.latest = ends.latest.max(Some(after_deadline));
+        }
+    }
+
+    /// A page was answered, and that `took` so long (PRF-004).
+    pub fn page_answered(&self, took: Duration) {
+        let mut counted = self.counted();
+        counted.answers += 1;
+        if took > web::ANSWER_WITHIN {
+            counted.slow += 1;
+        }
+        if counted.latest.len() >= LATEST_ANSWERS {
+            counted.latest.pop_front();
+        }
+        let milliseconds = u32::try_from(took.as_millis()).unwrap_or(u32::MAX);
+        counted.latest.push_back(milliseconds);
+    }
+
+    /// What was measured so far.
+    pub fn measured(&self) -> Measured {
+        let counted = self.counted();
+        let mut latest: Vec<u32> = counted.latest.iter().copied().collect();
+        latest.sort_unstable();
+        // The time that 95 in 100 stayed within: the smallest that as many
+        // as that did not exceed.
+        let rank = (latest.len() * 95).div_ceil(100);
+        let of = |milliseconds: &u32| Duration::from_millis((*milliseconds).into());
+        Measured {
+            starts: counted.starts,
+            ends: counted.ends,
+            pages: Pages {
+                answers: counted.answers,
+                slow: counted.slow,
+                latest: latest.len(),
+                percentile_95: rank.checked_sub(1).and_then(|at| latest.get(at)).map(of),
+                slowest: latest.last().map(of),
+            },
+        }
+    }
+}
+
 /// One market of the exchange.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Market {
@@ -305,6 +450,8 @@ pub struct Calls {
 pub struct Activity {
     pub accounts: suspension::Counts,
     pub agents_running: u64,
+    /// How many agents the service carries running at a time (PRF-005).
+    pub agents_running_most: u32,
     /// Those among the running agents that trade with real funds.
     pub agents_running_live: u64,
     pub agents_in_error: u64,
@@ -336,6 +483,9 @@ pub struct Report {
     pub markets: [Market; 2],
     pub providers: Vec<Provider>,
     pub background: Vec<Background>,
+    /// What the service has measured of its own pace since it started
+    /// (PRF-001, PRF-002, PRF-004).
+    pub performance: Measured,
     pub activity: Activity,
     pub itself: Itself,
 }
@@ -381,7 +531,8 @@ pub async fn report(state: &AppState, now: DateTime<Utc>) -> Result<Report, DbEr
         markets: [market(MarketType::Spot), market(MarketType::Futures)],
         providers,
         background: Job::ALL.into_iter().map(background).collect(),
-        activity: activity(db, now).await?,
+        performance: state.performance.measured(),
+        activity: activity(db, &state.settings.limits, now).await?,
         itself: Itself {
             version: env!("CARGO_PKG_VERSION"),
             started_at: work.started_at(),
@@ -397,7 +548,11 @@ fn counted(count: i64) -> u64 {
 }
 
 /// What the users and their agents are doing at `now`.
-async fn activity(db: &impl ConnectionTrait, now: DateTime<Utc>) -> Result<Activity, DbErr> {
+async fn activity(
+    db: &impl ConnectionTrait,
+    limits: &LimitSettings,
+    now: DateTime<Utc>,
+) -> Result<Activity, DbErr> {
     let since = now - WINDOW;
 
     let running: Vec<(agent::Mode, i64)> = agent::Entity::find()
@@ -484,6 +639,7 @@ async fn activity(db: &impl ConnectionTrait, now: DateTime<Utc>) -> Result<Activ
     Ok(Activity {
         accounts: suspension::counts(db).await?,
         agents_running,
+        agents_running_most: limits.running_agents.get(),
         agents_running_live,
         agents_in_error,
         positions_open,
@@ -515,6 +671,100 @@ mod tests {
     /// So many seconds after [`now`].
     fn at(seconds: i64) -> DateTime<Utc> {
         now() + TimeDelta::seconds(seconds)
+    }
+
+    /// PRF-001, PRF-002: how the decision cycles started and ended is
+    /// counted since the service started.
+    #[test]
+    fn the_starts_and_the_ends_of_the_cycles_are_counted() {
+        let performance = Performance::default();
+        assert_eq!(performance.measured(), Measured::default());
+        let milliseconds = TimeDelta::milliseconds;
+
+        // Five seconds after the close is in time, and more is late.
+        for after_close in [800, 5_000, 5_001, 120] {
+            performance.cycle_started(milliseconds(after_close));
+        }
+        let starts = Starts {
+            cycles: 4,
+            late: 1,
+            slowest: Some(milliseconds(5_001)),
+        };
+        assert_eq!(performance.measured().starts, starts);
+
+        // A cycle that ends before its deadline, one that the deadline
+        // ends, and one whose order was on its way when the deadline came.
+        performance.cycle_ended(false, milliseconds(-40_000));
+        assert_eq!(performance.measured().ends.latest, None);
+        performance.cycle_ended(true, milliseconds(12));
+        performance.cycle_ended(false, milliseconds(700));
+        performance.cycle_ended(false, milliseconds(0));
+        let ends = Ends {
+            cycles: 4,
+            by_deadline: 1,
+            latest: Some(milliseconds(700)),
+        };
+        assert_eq!(performance.measured().ends, ends);
+        assert_eq!(performance.measured().starts, starts);
+        assert_eq!(performance.measured().pages, Pages::default());
+    }
+
+    /// PRF-004: the time that 95 in 100 of the latest page answers stayed
+    /// within, and how many took longer than a second.
+    #[test]
+    fn the_time_of_95_in_100_page_answers_is_told() {
+        let milliseconds = Duration::from_millis;
+        let answered = |times: &mut dyn Iterator<Item = u64>| {
+            let performance = Performance::default();
+            for time in times {
+                performance.page_answered(milliseconds(time));
+            }
+            performance.measured().pages
+        };
+
+        // One answer is all there is.
+        let one = answered(&mut [30].into_iter());
+        let told = Pages {
+            answers: 1,
+            slow: 0,
+            latest: 1,
+            percentile_95: Some(milliseconds(30)),
+            slowest: Some(milliseconds(30)),
+        };
+        assert_eq!(one, told);
+
+        // Of a hundred that took 1 to 100 ms, 95 took 95 ms or less.
+        let hundred = answered(&mut (1..=100).rev());
+        assert_eq!(hundred.percentile_95, Some(milliseconds(95)));
+        assert_eq!(hundred.slowest, Some(milliseconds(100)));
+        // Of twenty, nineteen did: one slow answer in twenty does not show,
+        // and two do.
+        let mut twenty = vec![40; 19];
+        twenty.push(3_000);
+        let one_slow = answered(&mut twenty.clone().into_iter());
+        assert_eq!(one_slow.percentile_95, Some(milliseconds(40)));
+        assert_eq!((one_slow.answers, one_slow.slow), (20, 1));
+        twenty[0] = 2_000;
+        let two_slow = answered(&mut twenty.into_iter());
+        assert_eq!(two_slow.percentile_95, Some(milliseconds(2_000)));
+        assert_eq!(two_slow.slowest, Some(milliseconds(3_000)));
+
+        // A second is in time, and more is slow.
+        let edge = answered(&mut [1_000, 1_001].into_iter());
+        assert_eq!((edge.answers, edge.slow), (2, 1));
+
+        // The two times are of the latest answers: what was slow long ago
+        // is counted, and no longer shows in them.
+        let mut many = std::iter::repeat_n(2_000, 1_500).chain(std::iter::repeat_n(10, 1_000));
+        let recovered = answered(&mut many);
+        let told = Pages {
+            answers: 2_500,
+            slow: 1_500,
+            latest: LATEST_ANSWERS,
+            percentile_95: Some(milliseconds(10)),
+            slowest: Some(milliseconds(10)),
+        };
+        assert_eq!(recovered, told);
     }
 
     /// Each job is due as the configuration file says, or as the clock of
@@ -621,6 +871,7 @@ mod tests {
                 suspended: 0,
             },
             agents_running: 0,
+            agents_running_most: 250,
             agents_running_live: 0,
             agents_in_error: 0,
             positions_open: 0,
@@ -629,6 +880,8 @@ mod tests {
             calls: Calls::default(),
         };
         assert_eq!(fresh.activity, nothing);
+        // PRF-001, PRF-002, PRF-004: it has measured nothing yet.
+        assert_eq!(fresh.performance, Measured::default());
         let unused = RequestStanding {
             limit: 1200,
             used: 0,
@@ -659,7 +912,7 @@ mod tests {
         assert_eq!(fresh.itself.started_at, now());
         assert_eq!(
             fresh.itself.migration.as_deref(),
-            Some("m20261224_000015_security")
+            Some("m20261224_000016_performance")
         );
         assert_eq!(fresh.itself.halt, None);
 
@@ -730,13 +983,28 @@ mod tests {
         state.work.done(Job::Orders, at(20));
         state.work.failed(Job::Catalog, at(25));
 
+        // PRF-001, PRF-004: what the service has measured of itself.
+        state
+            .performance
+            .cycle_started(TimeDelta::milliseconds(900));
+        state
+            .performance
+            .cycle_ended(true, TimeDelta::milliseconds(15));
+        state.performance.page_answered(Duration::from_millis(120));
+
         let told = read(&state, &fakes, at(30)).await;
+        assert_eq!(told.performance, state.performance.measured());
+        assert_eq!(told.performance.starts.cycles, 1);
+        assert_eq!(told.performance.ends.by_deadline, 1);
+        let answered = Some(Duration::from_millis(120));
+        assert_eq!(told.performance.pages.percentile_95, answered);
         let activity = Activity {
             accounts: suspension::Counts {
                 accounts: 4,
                 suspended: 1,
             },
             agents_running: 2,
+            agents_running_most: 250,
             agents_running_live: 1,
             agents_in_error: 1,
             positions_open: 2,
