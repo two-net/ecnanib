@@ -4,6 +4,10 @@
 //! code, the lockout, the Administrator role and deletion. `web::account`
 //! puts them on pages. Nothing here knows about a request.
 //!
+//! An account is registered only by somebody who accepts the terms of
+//! service and has read the privacy notice, and when they did is kept
+//! (LEG-004). `web::legal` serves the two documents.
+//!
 //! [`suspension`] holds what an Administrator does with the accounts of
 //! others (ADM-001): nobody signs in to a suspended account. [`throttle`]
 //! holds how often one client may send the forms that need no session
@@ -49,6 +53,9 @@ pub const LONGEST_EMAIL: usize = 254;
 /// Why a request of the user was not carried out. The text is for the user.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
+    /// LEG-004: the box of the sign-up form is not ticked.
+    #[error("Accept the terms of service and the privacy notice to create an account.")]
+    TermsNotAccepted,
     #[error("Enter an email address.")]
     Email,
     #[error(
@@ -117,6 +124,11 @@ pub struct SignedIn {
 /// Registers an account and signs it in (ACC-001). Also returns its recovery
 /// code, which is shown once.
 ///
+/// `accepted`: whoever registers accepts the terms of service and has read
+/// the privacy notice. Without that nothing is registered, and nothing else
+/// of the form is looked at. With it, the account keeps when it was said,
+/// and so does the audit trail (LEG-004).
+///
 /// The account of an address in `administrators.emails` is registered only
 /// with the sign-up code, and is an Administrator from the start (ACC-006).
 pub async fn register(
@@ -124,8 +136,12 @@ pub async fn register(
     email: &str,
     password: &str,
     sign_up_code: &str,
+    accepted: bool,
     now: DateTime<Utc>,
 ) -> Result<(SignedIn, Secret), Error> {
+    if !accepted {
+        return Err(Refusal::TermsNotAccepted.into());
+    }
     let email = normalize(email)?;
     password::check(password)?;
     let administrators = &state.settings.administrators;
@@ -150,8 +166,7 @@ pub async fn register(
         theme: Set(user::Theme::System),
         motion: Set(user::Motion::System),
         times: Set(user::Times::Local),
-        // Issue #28 presents the terms and records their acceptance.
-        terms_accepted_at: Set(None),
+        terms_accepted_at: Set(Some(now)),
         risk_acknowledged_at: Set(None),
         recovery_code_hash: Set(Some(recovery_code_hash)),
         failed_attempts: Set(0),
@@ -178,6 +193,16 @@ pub async fn register(
         &transaction,
         Some(user.id),
         "account_registered",
+        Some(details),
+        now,
+    )
+    .await?;
+    // LEG-004: on record beside the account, and after it is gone.
+    let details = json!({ "user": user.id });
+    audit::record(
+        &transaction,
+        Some(user.id),
+        "terms_accepted",
         Some(details),
         now,
     )
@@ -996,9 +1021,10 @@ mod tests {
         let state = state().await;
         let db = &state.db;
 
-        let (first, recovery_code) = register(&state, " Ada@Example.com ", PASSWORD, "", now())
-            .await
-            .unwrap();
+        let (first, recovery_code) =
+            register(&state, " Ada@Example.com ", PASSWORD, "", true, now())
+                .await
+                .unwrap();
         let user = &first.user;
         assert_eq!(user.email, "ada@example.com");
         assert_eq!(user.role, user::Role::User);
@@ -1009,7 +1035,8 @@ mod tests {
         );
         assert_eq!(user.theme, user::Theme::System);
         assert_eq!(user.motion, user::Motion::System);
-        assert_eq!(user.terms_accepted_at, None);
+        // LEG-004.
+        assert_eq!(user.terms_accepted_at, Some(now()));
         assert_eq!((user.created_at, user.updated_at), (now(), now()));
 
         // Registered is signed in. Of the token, the database has a digest.
@@ -1032,7 +1059,7 @@ mod tests {
             ("ada", PASSWORD, Refusal::Email),
             ("bob@example.com", "hunter2", Refusal::PasswordLength),
         ] {
-            let refused = register(&state, email, password, "", now()).await;
+            let refused = register(&state, email, password, "", true, now()).await;
             assert_eq!(refusal(refused), why, "{email}");
         }
         assert_eq!(user::Entity::find().count(db).await.unwrap(), 1);
@@ -1072,6 +1099,7 @@ mod tests {
             audited(db, Some(user.id)).await,
             [
                 "account_registered",
+                "terms_accepted",
                 "sign_in",
                 "sign_in_failed",
                 "sign_in_failed",
@@ -1083,6 +1111,79 @@ mod tests {
         assert_eq!(audited(db, None).await, [] as [&str; 0]);
     }
 
+    /// LEG-004: an account is registered only by somebody who accepts the
+    /// terms of service and the privacy notice. Without that nothing is
+    /// looked at and nothing is kept. With it, when they were accepted is on
+    /// the account and in the audit trail.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn an_account_is_registered_only_with_the_terms_accepted() {
+        let _turn = testing::TURN.lock().await;
+        let state = state().await;
+        let db = &state.db;
+        let kept = async || {
+            (
+                user::Entity::find().count(db).await.unwrap(),
+                session::Entity::find().count(db).await.unwrap(),
+                audit_event::Entity::find().count(db).await.unwrap(),
+            )
+        };
+
+        // Not accepted: that is the answer, whatever else is right or wrong
+        // with what was sent, so it tells nothing of an address (ACC-001).
+        for (email, password, code) in [
+            ("ada@example.com", PASSWORD, ""),
+            ("ada", PASSWORD, ""),
+            ("ada@example.com", "hunter2", ""),
+            ("admin@example.com", PASSWORD, ""),
+            ("admin@example.com", PASSWORD, testutil::SIGN_UP_CODE),
+        ] {
+            let refused = register(&state, email, password, code, false, now()).await;
+            assert_eq!(refusal(refused), Refusal::TermsNotAccepted, "{email}");
+        }
+        assert_eq!(
+            Refusal::TermsNotAccepted.to_string(),
+            "Accept the terms of service and the privacy notice to create an account."
+        );
+        assert_eq!(kept().await, (0, 0, 0));
+
+        // Accepted: an Administrator accepts them as a User does.
+        let later = now() + TimeDelta::minutes(5);
+        let (ada, _) = register(&state, "ada@example.com", PASSWORD, "", true, now())
+            .await
+            .unwrap();
+        let code = testutil::SIGN_UP_CODE;
+        let (admin, _) = register(&state, "admin@example.com", PASSWORD, code, true, later)
+            .await
+            .unwrap();
+        assert_eq!(admin.user.role, user::Role::Administrator);
+        for (account, at) in [(&ada.user, now()), (&admin.user, later)] {
+            assert_eq!(account.terms_accepted_at, Some(at));
+            let stored = user::Entity::find_by_id(account.id).one(db).await.unwrap();
+            assert_eq!(stored.unwrap().terms_accepted_at, Some(at));
+            // In the trail: who accepted, and when.
+            let accepted = audit_event::Entity::find()
+                .filter(audit_event::Column::Action.eq("terms_accepted"))
+                .filter(audit_event::Column::ActorUserId.eq(account.id))
+                .all(db)
+                .await
+                .unwrap();
+            assert_eq!(accepted.len(), 1, "{accepted:?}");
+            assert_eq!(accepted[0].occurred_at, at);
+            assert_eq!(accepted[0].details, Some(json!({ "user": account.id })));
+        }
+        // Nothing else that an account does accepts them anew.
+        sign_in(&state, "ada@example.com", PASSWORD, later)
+            .await
+            .unwrap();
+        assert_eq!(
+            audited(db, Some(ada.user.id)).await,
+            ["account_registered", "terms_accepted", "sign_in"]
+        );
+        let stored = user::Entity::find_by_id(ada.user.id).one(db).await.unwrap();
+        assert_eq!(stored.unwrap().terms_accepted_at, Some(now()));
+    }
+
     /// SEC-004: repeated failures lock the account temporarily.
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
@@ -1090,8 +1191,10 @@ mod tests {
         let _turn = testing::TURN.lock().await;
         let state = state().await;
         let email = "ada@example.com";
-        let (ada, _) = register(&state, email, PASSWORD, "", now()).await.unwrap();
-        let (bob, _) = register(&state, "bob@example.com", PASSWORD, "", now())
+        let (ada, _) = register(&state, email, PASSWORD, "", true, now())
+            .await
+            .unwrap();
+        let (bob, _) = register(&state, "bob@example.com", PASSWORD, "", true, now())
             .await
             .unwrap();
 
@@ -1160,7 +1263,9 @@ mod tests {
         let _turn = testing::TURN.lock().await;
         let state = state().await;
         let email = "ada@example.com";
-        let (here, _) = register(&state, email, PASSWORD, "", now()).await.unwrap();
+        let (here, _) = register(&state, email, PASSWORD, "", true, now())
+            .await
+            .unwrap();
         let elsewhere = sign_in(&state, email, PASSWORD, now()).await.unwrap();
         let token = here.token.expose();
 
@@ -1207,9 +1312,11 @@ mod tests {
         let _turn = testing::TURN.lock().await;
         let state = state().await;
         let email = "ada@example.com";
-        let (first, code) = register(&state, email, PASSWORD, "", now()).await.unwrap();
+        let (first, code) = register(&state, email, PASSWORD, "", true, now())
+            .await
+            .unwrap();
         let second = sign_in(&state, email, PASSWORD, now()).await.unwrap();
-        let (bob, bobs_code) = register(&state, "bob@example.com", PASSWORD, "", now())
+        let (bob, bobs_code) = register(&state, "bob@example.com", PASSWORD, "", true, now())
             .await
             .unwrap();
 
@@ -1295,17 +1402,17 @@ mod tests {
         // A listed address is not registered without the code. The answer is
         // the one for an address that is taken.
         for wrong in ["", "wrong-code-wrong-code"] {
-            let refused = register(&state, "Admin@Example.com", PASSWORD, wrong, now()).await;
+            let refused = register(&state, "Admin@Example.com", PASSWORD, wrong, true, now()).await;
             assert_eq!(refusal(refused), Refusal::AddressUnavailable);
         }
         assert_eq!(user::Entity::find().count(db).await.unwrap(), 0);
-        let (admin, _) = register(&state, "Admin@Example.com", PASSWORD, code, now())
+        let (admin, _) = register(&state, "Admin@Example.com", PASSWORD, code, true, now())
             .await
             .unwrap();
         assert_eq!(admin.user.role, user::Role::Administrator);
 
         // The code makes nothing of an address that is not listed.
-        let (late, _) = register(&state, "late@example.com", PASSWORD, code, now())
+        let (late, _) = register(&state, "late@example.com", PASSWORD, code, true, now())
             .await
             .unwrap();
         assert_eq!(late.user.role, user::Role::User);
@@ -1347,6 +1454,7 @@ mod tests {
             audited(db, Some(user.id)).await,
             [
                 "account_registered",
+                "terms_accepted",
                 "administrator_code_refused",
                 "administrator_claimed"
             ]
@@ -1461,7 +1569,7 @@ mod tests {
         assert_eq!(reload(db, staying.user.id).await, staying.user);
 
         // The address is free: its owner may come back as a new account.
-        let (back, _) = register(&state, email, PASSWORD, "", deleted_at)
+        let (back, _) = register(&state, email, PASSWORD, "", true, deleted_at)
             .await
             .unwrap();
         assert_ne!(back.user.id, user.id);

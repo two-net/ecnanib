@@ -7,9 +7,9 @@
 # Every setting is required. The service reads no setting from environment
 # variables. A changed setting takes effect at the next start.
 #
-# Four settings are blank here and must be filled in before the first start:
-# security.master_key, administrators.emails, administrators.sign_up_code and
-# server.outbound_ips.
+# Six settings are blank here and must be filled in before the first start:
+# security.master_key, administrators.emails, administrators.sign_up_code,
+# server.outbound_ips, legal.operator and legal.contact.
 #
 # Start with another file:  ecnanib /path/to/config.toml
 
@@ -303,3 +303,20 @@ ai_calls_days = 365
 deleted_accounts_days = 30
 # How often the job runs. It also runs at every start.
 cleanup_interval_hours = 24
+
+# Legal and disclosure: who offers the service, and whether Live mode is open.
+[legal]
+# Who offers this service, as the terms of service and the privacy notice
+# name them: a person or a company.
+operator = ""
+# Where a user reaches the operator: an email address, or the https:// address
+# of a page. The two documents send a user there. The service itself sends no
+# email.
+contact = ""
+# Whether Live mode is open to users. Leave it false until qualified counsel
+# has reviewed the regulatory status of offering automated trading to the
+# public where the service is offered, and the terms of Binance and of the AI
+# providers: see Legal and disclosure in the README. While it is false, only
+# an Administrator switches an agent to Live or runs one in Live mode, and the
+# agents of users trade on paper.
+live_mode_open = false

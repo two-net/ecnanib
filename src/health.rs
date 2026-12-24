@@ -27,8 +27,8 @@
 //!   positions, and the decision cycles and AI calls of the last [`WINDOW`]
 //!   by how they ended.
 //! - **The service itself.** Its version, since when it runs, how the run
-//!   before ended, the schema that its database has, and whether new
-//!   positions are halted.
+//!   before ended, the schema that its database has, whether new positions
+//!   are halted, and whether Live mode is open to users (LEG-006).
 //!
 //! Everything is read from what the service knows already: its database,
 //! and what its own loops have kept in memory ([`Work`], [`Performance`],
@@ -497,6 +497,9 @@ pub struct Itself {
     pub migration: Option<String>,
     /// The halt of new positions that is in force (RSK-008).
     pub halt: Option<halt::Model>,
+    /// Whether the operator has opened Live mode to users in the
+    /// configuration file (LEG-006).
+    pub live_mode_open: bool,
 }
 
 /// How the service is doing at a time.
@@ -573,6 +576,7 @@ pub async fn report(state: &AppState, now: DateTime<Utc>) -> Result<Report, DbEr
             before,
             migration: db::last_migration(db).await?,
             halt: risk::halt::current(db).await?,
+            live_mode_open: state.settings.legal.live_mode_open,
         },
     })
 }

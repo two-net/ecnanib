@@ -5322,8 +5322,14 @@ pub mod tests {
         for number in 0..USERS {
             let (user, token) = if number < WATCHING {
                 let email = format!("user-{number}@example.com");
-                let registered =
-                    accounts::register(&state, &email, "correct horse battery", "", Utc::now());
+                let registered = accounts::register(
+                    &state,
+                    &email,
+                    "correct horse battery",
+                    "",
+                    true,
+                    Utc::now(),
+                );
                 let (signed_in, _) = registered.await.unwrap();
                 (signed_in.user, Some(signed_in.token))
             } else {

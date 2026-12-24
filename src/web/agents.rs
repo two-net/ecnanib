@@ -322,6 +322,9 @@ struct AgentPage<'a> {
     trades: Vec<TradeRow>,
     /// Whether its mode can change as it is now.
     mode_changeable: bool,
+    /// Live mode is open to the user (LEG-006). While it is not, the page
+    /// says so in place of the way to the switch.
+    live_open: bool,
     can_archive: bool,
     /// The latest decisions (DEC-014).
     decisions: Vec<Line>,
@@ -555,6 +558,8 @@ fn refused(error: agents::Error) -> Result<(StatusCode, Refusal), Response> {
                 | Refusal::NotAtRest
                 | Refusal::AlreadyIn(_)
                 | Refusal::RecommendationChanged => StatusCode::CONFLICT,
+                // LEG-006: not for this user to do, whatever the form says.
+                Refusal::LiveClosed => StatusCode::FORBIDDEN,
                 _ => StatusCode::UNPROCESSABLE_ENTITY,
             };
             Ok((status, refusal))
@@ -791,6 +796,7 @@ async fn agent_view(
             .map(|trade| TradeRow::of(trade, lessons.remove(&trade.id)))
             .collect(),
         mode_changeable: !archived && changeable.market,
+        live_open: agents::live_is_open_to(&state.settings, Some(&current.user)),
         can_archive: !archived && agent.state.is_at_rest() && !holds_position,
         decisions: decided.iter().map(Line::of).collect(),
         at_work,
@@ -1308,6 +1314,9 @@ fn role_field(
 
 /// The page that switches `agent` to Live (AGT-006): the risk disclosure,
 /// the confirmation and, the first time, the acknowledgement (LEG-002).
+///
+/// While Live mode is not open to the user, the page says so and asks for
+/// nothing (LEG-006).
 async fn live_view(
     state: &AppState,
     current: &CurrentUser,
@@ -1319,6 +1328,8 @@ async fn live_view(
     let holds_position = agents::holds_position(db, agent.id).await?;
     let fixed = if agent.archived_at.is_some() {
         Some(Refusal::Archived)
+    } else if !agents::live_is_open_to(&state.settings, Some(&current.user)) {
+        Some(Refusal::LiveClosed)
     } else if agent.mode == Mode::Live {
         Some(Refusal::AlreadyIn(Mode::Live))
     } else if !Changeable::of(agent.state, holds_position).market {
@@ -1991,7 +2002,7 @@ mod tests {
 
     /// Signs up at the page. Returns the session token and the account.
     async fn signed_up(state: &AppState, email: &str) -> (String, user::Model) {
-        let fields = [("email", email), ("password", PASSWORD)];
+        let fields = [("email", email), ("password", PASSWORD), testutil::ACCEPTED];
         let (status, headers, body) = post(state, "/sign-up", None, &fields).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let user = user::Entity::find()
@@ -2722,6 +2733,128 @@ mod tests {
         let (status, _, _) = post(&state, &live, Some(&ada), &both).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(stored(db, id).await.mode, Mode::Paper);
+    }
+
+    /// LEG-006: while Live mode is closed, the pages of an agent say so to
+    /// a user, in place of the way to Live and of the form that switches.
+    /// The form, sent all the same, is refused and changes nothing. An
+    /// Administrator, who is the operator, is shown the form as ever.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_pages_say_that_live_mode_is_not_open() {
+        let _turn = testing::TURN.lock().await;
+        let closed =
+            testutil::config_text().replace("live_mode_open = true", "live_mode_open = false");
+        let (state, _) = service_with(&closed).await;
+        let db = &state.db;
+        let (ada, account) = signed_up(&state, "ada@example.com").await;
+        let (grace, other) = signed_up(&state, "grace@example.com").await;
+        let mut administrator: user::ActiveModel = other.clone().into();
+        administrator.role = Set(user::Role::Administrator);
+        administrator.update(db).await.unwrap();
+        let team = catalog(db).await;
+        keys(&state, &account, &PROVIDERS).await;
+        keys(&state, &other, &PROVIDERS).await;
+        let form = filled(&state, &team);
+        let id = created(&state, &ada, &form).await;
+        let hers = created(&state, &grace, &form).await;
+        let path = format!("/agents/{id}");
+        let live = format!("{path}/live");
+        const NOT_OPEN: &str = "Live mode is not open yet. Until it is, an agent trades on paper.";
+        const CONFIRM: &str = r#"<input type="checkbox" name="confirm" value="yes" required>"#;
+        let both = [("confirm", "yes"), ("acknowledge", "yes")];
+        let acknowledged = async |id: i64| {
+            let account = user::Entity::find_by_id(id).one(db).await.unwrap();
+            account.unwrap().risk_acknowledged_at
+        };
+
+        // The page of the agent: no way to Live, and why.
+        let (status, _, page) = get(&state, &path, Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(count(&page, "Switch to Live"), 0, "{page}");
+        let hint = format!(r#"<p class="hint">{NOT_OPEN}</p>"#);
+        assert_eq!(count(&page, &hint), 1, "{page}");
+        // It runs on paper as ever: the page offers its start.
+        assert_eq!(count(&page, PAPER), 2, "{page}");
+        assert!(
+            page.contains(&format!(r#"action="{path}/start""#)),
+            "{page}"
+        );
+
+        // The page of the switch, for somebody who knows its address: why
+        // there is nothing to switch, and no form. The disclosure is a link
+        // away, as on every page.
+        let (status, _, page) = get(&state, &live, Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK);
+        let warning = format!(r#"<p class="warning" role="note">{NOT_OPEN}</p>"#);
+        assert_eq!(count(&page, &warning), 1, "{page}");
+        assert!(
+            page.contains(r#"<a href="/risk-disclosure">Risk disclosure</a>"#),
+            "{page}"
+        );
+        assert_eq!(count(&page, CONFIRM), 0, "{page}");
+        assert_eq!(count(&page, r#"name="acknowledge""#), 0, "{page}");
+        assert_eq!(count(&page, &format!(r#"action="{live}""#)), 0, "{page}");
+
+        // The form, sent all the same.
+        let before = stored(db, id).await;
+        for sent in [&both[..], &[]] {
+            let (status, headers, page) = post(&state, &live, Some(&ada), sent).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{sent:?}");
+            assert!(!headers.contains_key(header::LOCATION), "{sent:?}");
+            assert!(page.contains(NOT_OPEN), "{page}");
+            assert_eq!(count(&page, CONFIRM), 0, "{page}");
+        }
+        assert_eq!(stored(db, id).await, before);
+        assert_eq!(acknowledged(account.id).await, None);
+        // The home page says it to a visitor too.
+        let (_, _, page) = get(&state, "/", None).await;
+        assert!(
+            page.contains("Live mode is not open yet. Until it is, agents trade on paper only."),
+            "{page}"
+        );
+
+        // The Administrator: the way, the form, and the switch.
+        let path = format!("/agents/{hers}");
+        let live = format!("{path}/live");
+        let (_, _, page) = get(&state, &path, Some(&grace)).await;
+        assert_eq!(
+            count(&page, &format!(r#"href="{live}">Switch to Live</a>"#)),
+            1,
+            "{page}"
+        );
+        assert_eq!(count(&page, NOT_OPEN), 0, "{page}");
+        let (status, _, page) = get(&state, &live, Some(&grace)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(count(&page, CONFIRM), 1, "{page}");
+        assert_eq!(count(&page, NOT_OPEN), 0, "{page}");
+        let (status, headers, _) = post(&state, &live, Some(&grace), &both).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(location(&headers), format!("{path}?done=live"));
+        assert_eq!(stored(db, hers).await.mode, Mode::Live);
+        assert!(acknowledged(other.id).await.is_some());
+        // Another user's agent is no agent, closed or open (ACC-004).
+        let (status, _, _) = post(&state, &live, Some(&ada), &both).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // The operator opens Live mode and starts the service again: the
+        // user is shown what an_agent_goes_live_with_the_confirmation_and_
+        // the_acknowledgement tells.
+        let open = restarted(&state, &testutil::config_text());
+        let path = format!("/agents/{id}");
+        let live = format!("{path}/live");
+        let (_, _, page) = get(&open, &path, Some(&ada)).await;
+        assert_eq!(
+            count(&page, &format!(r#"href="{live}">Switch to Live</a>"#)),
+            1,
+            "{page}"
+        );
+        assert_eq!(count(&page, NOT_OPEN), 0, "{page}");
+        let (_, _, page) = get(&open, &live, Some(&ada)).await;
+        assert_eq!(count(&page, CONFIRM), 1, "{page}");
+        let (status, _, _) = post(&open, &live, Some(&ada), &both).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(stored(db, id).await.mode, Mode::Live);
     }
 
     /// ACC-004, ADM-002, SEC-003: another user's agent does not exist, at
@@ -3768,6 +3901,15 @@ mod tests {
         fields
     }
 
+    /// Ticks the box `name` that `page` shows, in `form`.
+    fn tick(form: &mut Vec<(String, String)>, page: &str, name: &str) {
+        let shown = format!(r#"<input type="checkbox" name="{name}" value=""#);
+        assert_eq!(count(page, &shown), 1, "{name} in:\n{page}");
+        let (_, rest) = page.split_once(&shown).unwrap();
+        let (value, _) = rest.split_once('"').unwrap();
+        form.push((name.to_owned(), value.to_owned()));
+    }
+
     /// What the field `name` of `form` holds.
     fn held<'a>(form: &'a [(String, String)], name: &str) -> &'a str {
         let field = form.iter().find(|(field, _)| field == name);
@@ -3907,8 +4049,9 @@ mod tests {
     /// The test goes the way as somebody does who knows nothing of the
     /// service. From the home page on, every address is one that the page
     /// before leads to, and every form is sent as its page shows it, with
-    /// what the page asks the user to give: an address and a password, a
-    /// key, and the name, the pair and the capital of the agent.
+    /// what the page asks the user to give: an address and a password, the
+    /// acceptance of the terms (LEG-004), a key, and the name, the pair and
+    /// the capital of the agent.
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
     async fn a_new_user_creates_and_starts_a_paper_agent_by_what_the_pages_say() {
@@ -3927,6 +4070,16 @@ mod tests {
         let mut form = shown_form(&page, &sign_up);
         typed(&mut form, "email", "ada@example.com");
         typed(&mut form, "password", PASSWORD);
+        // The form asks for one thing more, which is a box on it: the terms
+        // of service and the privacy notice, each a link away (LEG-004).
+        let (asked, _) = page.split_once("</main>").unwrap();
+        for document in ["Terms of service", "Privacy notice"] {
+            let address = leads(asked, document);
+            let (status, _, read) = get(&state, &address, None).await;
+            assert_eq!(status, StatusCode::OK, "{address}");
+            assert!(read.contains(&format!("<h1>{document}</h1>")), "{read}");
+        }
+        tick(&mut form, &page, "accept");
         let (status, headers, page) = send(&state, &sign_up, None, &form).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         let ada = testutil::session_token(&headers).unwrap();

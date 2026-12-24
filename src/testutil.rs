@@ -41,8 +41,13 @@ pub const MASTER_KEY: [u8; 32] = [7; 32];
 /// What an Administrator presents to take the role.
 pub const SIGN_UP_CODE: &str = "test-sign-up-code-0123456789";
 
-/// The template, with the four settings that only an operator can give
-/// filled in.
+/// Who offers the service of a test, and where a user reaches them.
+pub const OPERATOR: &str = "Example Trading Ltd";
+pub const CONTACT: &str = "legal@example.com";
+
+/// The template, with the six settings that only an operator can give
+/// filled in, and with Live mode open as an operator opens it after the
+/// legal review (LEG-006).
 pub fn config_text() -> String {
     let master_key = BASE64_STANDARD.encode(MASTER_KEY);
     include_str!("../config.example.toml")
@@ -57,6 +62,9 @@ pub fn config_text() -> String {
             &format!("sign_up_code = \"{SIGN_UP_CODE}\""),
         )
         .replace("outbound_ips = []", "outbound_ips = [\"203.0.113.10\"]")
+        .replace("operator = \"\"", &format!("operator = \"{OPERATOR}\""))
+        .replace("contact = \"\"", &format!("contact = \"{CONTACT}\""))
+        .replace("live_mode_open = false", "live_mode_open = true")
 }
 
 pub fn settings() -> Settings {
@@ -225,6 +233,10 @@ fn with_session(
         None => request,
     }
 }
+
+/// The box of the sign-up form, ticked: the terms of service are accepted
+/// and the privacy notice is read (LEG-004).
+pub const ACCEPTED: (&str, &str) = ("accept", "yes");
 
 /// The session token that a response gives the browser.
 pub fn session_token(headers: &HeaderMap) -> Option<String> {

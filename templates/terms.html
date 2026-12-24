@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+
+{% block title %}Terms of service · Ecnanib{% endblock %}
+
+{% block content %}
+    <div class="sheet document">
+      <h1>Terms of service</h1>
+      <p>These terms are between you and {{ operator }}, who offers Ecnanib. You accept them when you create an account. If you do not accept them, do not create one.</p>
+
+      <section aria-labelledby="service">
+        <h2 id="service">The service</h2>
+        <ul>
+          <li>Ecnanib is a hosted web service in which you create AI trading agents. An agent trades one cryptocurrency pair, on paper or on your own Binance account.</li>
+          <li>Ecnanib is free. It has no payment, no plan and no subscription. You pay Binance and your AI providers yourself, through your own accounts with them.</li>
+          <li>An account is for one person. Do not share it, and keep its password and its recovery code to yourself.</li>
+          <li>Ecnanib sends no email. The recovery code that you are shown at sign-up is the only way to reset a forgotten password.</li>
+          <li>An account may have {{ limits.agents_per_user }} agents, of which {{ limits.running_agents_per_user }} may run at the same time. These limits are the same for everyone, and no payment raises them.</li>
+        </ul>
+      </section>
+
+      <section aria-labelledby="advice">
+        <h2 id="advice">No advice and no promise</h2>
+        <ul>
+          <li>Ecnanib gives no financial advice. Nothing that the service or an agent shows, decides or does is a recommendation to buy, to sell or to hold anything.</li>
+          <li>Ecnanib guarantees no profit. What an agent earned on paper, or earned before, says nothing certain about what it will earn.</li>
+          <li><strong>You can lose all the capital that you allocate to an agent.</strong></li>
+          <li>You alone decide whether you trade, with what, and with how much. <a href="/risk-disclosure">Read the risk disclosure</a></li>
+        </ul>
+      </section>
+
+      <section aria-labelledby="keys">
+        <h2 id="keys">Your keys and your accounts elsewhere</h2>
+        <ul>
+          <li>You bring your own keys: a key of each AI provider that your agents decide with, and for Live mode a Binance API key. Ecnanib stores them encrypted, and uses each only with the service that it belongs to, for your agents.</li>
+          <li>A key that you store must be yours to use. Your accounts with Binance and with the AI providers stay under their terms. It is for you to keep to those terms, also in what they say about where their services may be used and what for.</li>
+          <li>Ecnanib refuses a Binance key that may withdraw. Give a key no more permissions than an agent needs, and restrict it to the addresses that the Credentials page shows.</li>
+          <li>You can replace or delete a key at any time. The agents that need it are paused.</li>
+        </ul>
+      </section>
+
+      <section aria-labelledby="independence">
+        <h2 id="independence">Independence</h2>
+        <p>Ecnanib is independent. It is not affiliated with, and not endorsed or sponsored by, Binance or any AI provider: {{ crate::provider::with_issuers("and") }}. Their names belong to their owners. They are used here only to say which services an agent works with.</p>
+      </section>
+
+      <section aria-labelledby="modes">
+        <h2 id="modes">Paper and Live</h2>
+        <ul>
+          <li>A new agent trades on paper: its orders are simulated, and none reaches Binance.</li>
+          <li>In Live mode an agent sends real orders to Binance with your key and trades with your funds, without asking you first. You switch an agent to Live yourself, with a confirmation and, the first time, your acknowledgement of the risk disclosure.</li>
+          <li>Live mode may be closed. While it is closed, agents trade on paper.</li>
+          <li>You are responsible for the trades that your agents make, and for watching them. On the page of an agent you can pause it, stop it and close its position.</li>
+        </ul>
+      </section>
+
+      <section aria-labelledby="conduct">
+        <h2 id="conduct">What you agree not to do</h2>
+        <ul>
+          <li>Do not try to reach what belongs to another account, or to get around a limit of the service.</li>
+          <li>Do not use the service where the law forbids it to you, or for anything that the law forbids.</li>
+          <li>Do not disturb the service, and put no load on it beyond ordinary use.</li>
+        </ul>
+      </section>
+
+      <section aria-labelledby="liability">
+        <h2 id="liability">Availability and liability</h2>
+        <ul>
+          <li>Ecnanib is offered as it is, without a warranty of any kind. It can be interrupted, slow or wrong, and so can Binance and the AI providers that it depends on. An agent can miss a decision. An order can fail, or be filled at another price than was expected.</li>
+          <li>As far as the law allows, {{ operator }} is not liable for a loss from trading, for a profit that was missed, or for what Binance or an AI provider does or fails to do. Nothing in these terms limits a liability that the law does not allow to be limited.</li>
+        </ul>
+      </section>
+
+      <section aria-labelledby="ending">
+        <h2 id="ending">Suspension and the end of an account</h2>
+        <ul>
+          <li>An Administrator of the service can suspend an account. Nobody signs in to a suspended account, and its agents are paused. A position stays as it is, under the orders that protect it.</li>
+          <li>You can delete your account at any time in Settings. Its agents are stopped, and its keys are destroyed at once. The <a href="/privacy">Privacy notice</a> says what happens to the rest.</li>
+          <li>The service can change, and it can end. What you hold on your Binance account stays yours to manage there.</li>
+        </ul>
+      </section>
+
+      <section aria-labelledby="changes">
+        <h2 id="changes">Changes and contact</h2>
+        <p>These terms can change. The terms on this page are the ones in force. If you do not accept a change, stop using the service and delete your account.</p>
+        <p>Questions about these terms go to {{ operator }}: <a href="{{ contact_link }}">{{ contact }}</a></p>
+      </section>
+    </div>
+{% endblock %}

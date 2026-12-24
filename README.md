@@ -35,7 +35,7 @@ chmod 600 config.toml                # it holds secrets
 cargo run                            # or: cargo run -- /path/to/config.toml
 ```
 
-Before the first start, fill in these four settings, which the template
+Before the first start, fill in these six settings, which the template
 leaves blank:
 
 | Setting | Value |
@@ -44,9 +44,15 @@ leaves blank:
 | `administrators.emails` | The email addresses of the Administrator accounts. |
 | `administrators.sign_up_code` | What those accounts present to take the role. Generate it with `openssl rand -base64 24`. |
 | `server.outbound_ips` | The public IP addresses that the service's outbound requests come from. Users restrict their Binance keys to them. |
+| `legal.operator` | Who offers the service, as the terms of service and the privacy notice name them: a person or a company. |
+| `legal.contact` | Where a user reaches the operator: an email address, or the `https` address of a page. |
 
 `security.previous_master_key` stays empty. It is for
 [changing the master key](#changing-the-master-key).
+
+`legal.live_mode_open` stays `false` until the legal review is done. Until
+then the agents of users trade on paper only: see
+[Legal and disclosure](#legal-and-disclosure).
 
 Only one instance runs against a database at a time. A second instance exits
 at start-up.
@@ -99,6 +105,10 @@ person who typed it. Two things follow:
 
 The rest:
 
+- **Terms.** The sign-up form has a box that accepts the terms of service
+  and the privacy notice, each a link away. No account is registered without
+  it, and when the two were accepted is kept on the account and in the audit
+  trail: see [Legal and disclosure](#legal-and-disclosure).
 - **Passwords** have 12 to 128 characters and are stored as salted Argon2id
   hashes.
 - **Sessions.** A sign-in lasts `accounts.session_days`. The browser holds a
@@ -292,8 +302,9 @@ resumes, stops and archives their agents on the Dashboard, at `/agents`.
 - **Starts only when it can run.** An agent starts, and resumes, only if each
   role has a model that its provider still lists, a valid key is stored for
   the provider of every role, and its settings are within the limits as they
-  are now. A Live agent also needs a valid Binance key that may trade on its
-  market, and on Futures an account in one-way mode. An agent that has
+  are now. A Live agent also needs Live mode to be open to its user, a valid
+  Binance key that may trade on its market, and on Futures an account in
+  one-way mode. An agent that has
   reached its daily loss limit does not run before the next UTC day, and one
   that has used up an AI budget does not run until the budget has room. The
   page of an agent lists everything that stands in its way.
@@ -313,6 +324,14 @@ resumes, stops and archives their agents on the Dashboard, at `/agents`.
   their acknowledgement of the disclosure, which is recorded with its time.
   Paper and Live are told apart by a word and by a color wherever an agent is
   shown.
+- **Live mode is closed at first.** Until the operator sets
+  `legal.live_mode_open`, no user switches an agent to Live, and the pages
+  say that Live mode is not open in place of the way to it. Only an
+  Administrator switches an agent to Live then, and runs it. When the
+  operator closes Live mode again, the service pauses the running Live
+  agents of users at its next start, and notifies their users. A position
+  stays under the orders that protect it. See
+  [Legal and disclosure](#legal-and-disclosure).
 - **Fixed while it trades.** The market, the pair, the timeframe and the mode
   change only while the agent is a draft or stopped and holds no position. The
   allocated capital changes only while it holds no position. The rest changes
@@ -1118,8 +1137,8 @@ without saying what it shows:
   for decisions and post-trade reviews. No user and no agent is named.
 - **The service itself.** Its version, since when it runs, whether the run
   before stopped or broke off and how long the service was down after it,
-  the migration that its database schema is at, and whether new positions
-  are halted.
+  the migration that its database schema is at, whether new positions are
+  halted, and whether Live mode is open to users.
 
 Health is read from the database and from what the service's own loops have
 recorded. Opening the page sends nothing to Binance or to a provider. The
@@ -1183,6 +1202,13 @@ The header of every page leads to the screens:
     drawing as figures, and the decision record lists every candle.
   - A snapshot is kept for `retention.snapshots_days`. The page says so
     where the candles of the latest cycle are gone.
+- **Below every page.** The foot of every page says that Ecnanib gives no
+  financial advice and guarantees no profit, that a user can lose all the
+  capital allocated to an agent, and that Ecnanib is independent of Binance
+  and of every AI provider. Under it are the links to three documents, which
+  need no account: the Terms of service at `/terms`, the Privacy notice at
+  `/privacy` and the Risk disclosure at `/risk-disclosure`. See
+  [Legal and disclosure](#legal-and-disclosure).
 - **Narrow screens.** Below 48rem the links of the header are one row that
   scrolls sideways. Each agent of the Dashboard is a card. The cards of the
   team at work stand one under the other, and the arrows lead down. Every
@@ -1853,6 +1879,138 @@ service, and lists what it finds:
 `src/decisions.rs` are the cycle on the doubles and the way of a new model.
 They need the database.
 
+## Legal and disclosure
+
+The service says what it is not, shows its terms before there is an account,
+and keeps Live mode closed to users until the operator opens it.
+
+- **No advice, no promise.** Every page says below it that Ecnanib gives no
+  financial advice and guarantees no profit, and that a user can lose all
+  the capital that they allocate to an agent. The home page says it among
+  what the service is, the terms of service say it, and so does the risk
+  disclosure.
+- **Independent.** The same places say that Ecnanib is not affiliated with,
+  and not endorsed by, Binance or any AI provider. The home page and the
+  terms name the providers and who is behind each. The pages use the names
+  of Binance and of the providers as words, to say which services an agent
+  works with, and show no logo of theirs.
+- **Three documents.** The Terms of service at `/terms`, the Privacy notice
+  at `/privacy` and the Risk disclosure at `/risk-disclosure` are served
+  without an account, and every page links to them. The first two name
+  `legal.operator` and send a user to `legal.contact`. The privacy notice
+  takes its periods from the configuration file: `accounts.session_days`,
+  the window of the rate limits, `[retention]` and how long a log file is
+  kept. Change a setting, and the notice says so at the next start.
+- **Accepted at sign-up.** The sign-up form has a box that accepts the terms
+  and the privacy notice. A browser does not send the form without it, and
+  the service registers no account without it. When they were accepted is on
+  the account, and in the audit trail as `terms_accepted`. The service keeps
+  no version of the terms: see the drafts, below.
+- **Acknowledged before Live.** The page that switches an agent to Live
+  shows the risk disclosure. A user's first switch takes their
+  acknowledgement of it, which is on the account and in the audit trail as
+  `risk_acknowledged`: see [Agents](#agents). The disclosure is one text,
+  which that page and `/risk-disclosure` both show.
+- **Live mode is opened by the operator.** `legal.live_mode_open` is `false`
+  in the template. While it is:
+  - No user switches an agent to Live. The page of an agent and the page of
+    the switch say that Live mode is not open, and the form is refused
+    whatever it confirms. Nothing is recorded of it.
+  - No Live agent of a user starts or resumes.
+  - At each start, the service pauses the Live agents of users that run, and
+    notifies their users. So closing Live mode again ends the trading with
+    real funds of every user. A position that is open stays under the orders
+    that protect it, and its user can close it on the page of the agent.
+  - An Administrator is not held: the operator tries Live mode on their own
+    Binance account before it is opened to anybody else.
+  - The home page says that agents trade on paper for now, and the
+    Administration page says that Live mode is closed.
+
+### The documents are drafts
+
+The terms of service and the privacy notice are in `templates/terms.html`
+and `templates/privacy.html`. They were written from what the software does.
+They are not legal advice, and no lawyer has read them.
+
+- They hold what follows from the software: what the service is, what it
+  keeps and sends, how an account ends, and what a user is responsible for.
+- They hold nothing that depends on where the service is offered and by
+  whom: no governing law, no place of jurisdiction, no age from which
+  somebody may have an account, and none of the rights that a privacy law
+  gives a person. Counsel adds these.
+- A sentence of the privacy notice that a test holds is a claim about the
+  software. Change it only together with what the software does.
+- The service does not ask an account again when the terms change, and does
+  not know which text an account accepted. If counsel wants either, it is
+  still to be built.
+
+### Before Live mode is opened
+
+Two requirements are not met by code. They are the operator's to meet, and
+`legal.live_mode_open` waits for them.
+
+1. **Have counsel review the regulatory status** (LEG-006). Offering
+   automated trading to the public may be regulated. Ask qualified counsel,
+   for every region that the service will be offered in:
+   - whether the service needs a license, a registration or a notification
+     there, and whether it may be offered there at all,
+   - whether what an agent does counts as advice or as managing somebody's
+     assets under the law there,
+   - what the terms and the privacy notice must say there, and what they
+     must not,
+   - whether the risk disclosure is enough, and in the right place.
+
+   Who reviews, and which regions, is open question 13 of [SRS.md](SRS.md).
+2. **Read the terms of Binance and of every AI provider** (LEG-005), as they
+   are on the day, with counsel where they are not plain. This file says
+   nothing of what those terms hold. It says what the service does that they
+   may speak of:
+
+   | What the service does | What to look for in their terms |
+   |---|---|
+   | It stores a user's own API key and uses it for that user's agents, on the operator's host and from the operator's addresses | Whether an account holder may give a key to a service of somebody else, and whether such a service needs an agreement of its own |
+   | It trades on Binance by program, for many users, each through their own key and on their own account | Whether trading by program through a service is a use that Binance allows, and where |
+   | It has AI models decide on trades, and puts market data and an agent's figures into the questions | Whether each provider allows its models to be used for this, and in the regions of the users |
+   | It stores what the models answered, shows it to the user, and compares the providers by how their answers turned out: see [Experience](#experience) | Whether a provider limits what is done with its answers, or the comparing of its models with others |
+   | It lists the models of every provider with the operator's own `catalog_api_key`, and shows their names and prices to every user | Whether the operator's key may be used so |
+   | It names Binance, the providers and their models on its pages | How each allows its name to be used |
+   | It reads public market data of Binance without a key, for every agent | Whether, and how much, a service may read it so |
+
+   What the service already does to stay within what a key and an interface
+   allow: it accepts no Binance key that may withdraw, sends a key only to
+   the service that it belongs to, keeps the request limits that Binance
+   tells, and gives the calls with one key their turns: see
+   [Credentials](#credentials), [Exchange](#exchange) and
+   [Performance](#performance). The terms of service tell a user that their
+   accounts elsewhere stay under the terms of those services.
+3. **Set `legal.live_mode_open = true`** and start the service again. Before
+   that, read the two documents once more as a visitor sees them, with the
+   operator and the contact of the configuration file.
+
+In code, `agents::live_is_open_to` is the one rule of who may use Live mode,
+`agents::go_live` and `agents::blockers` hold a user to it, and
+`agents::apply_live_mode` pauses at start-up. `accounts::register` takes the
+acceptance. `src/web/legal.rs` serves the documents, `templates/base.html`
+holds what every page says below it, and `templates/disclosure.html` is the
+risk disclosure.
+
+| Test | Holds |
+|---|---|
+| `every_page_states_what_the_service_is_not`, `the_home_page_states_what_the_service_is_not` in `src/web.rs` | Every page says the two statements below it and links to the documents, and the home page says them to a visitor |
+| `the_terms_state_what_the_service_is_not`, `the_risk_disclosure_is_one_text` in `src/web/legal.rs` | The terms say them, and the Live page and `/risk-disclosure` show one disclosure |
+| `the_terms_and_the_privacy_notice_are_there_before_registration`, `the_privacy_notice_tells_the_periods_of_the_configuration_file` in `src/web/legal.rs` | The two documents need no account, name the operator and the contact, and follow the settings |
+| `a_visitor_is_served_the_account_forms` in `src/web.rs` | The sign-up form holds the box and the two links |
+| `the_template_leaves_live_mode_closed`, `the_operator_is_named_and_reached` in `src/config.rs` | The template has Live mode closed, and the service does not start without an operator and a contact |
+
+These need the database:
+
+| Test | Holds |
+|---|---|
+| `an_account_is_registered_only_with_the_terms_accepted` in `src/accounts.rs`, `a_visitor_signs_up_only_with_the_terms_accepted` in `src/web/account.rs` | No account without the acceptance, and its time on the account and in the trail |
+| `live_takes_a_confirmation_and_the_first_time_an_acknowledgement` in `src/agents.rs` | The acknowledgement before a first Live activation is recorded |
+| `live_mode_is_closed_to_users_until_the_operator_opens_it`, `closing_live_mode_pauses_the_live_agents_of_users` in `src/agents.rs` | While Live mode is closed, no user switches to Live or runs a Live agent, and an Administrator does |
+| `the_pages_say_that_live_mode_is_not_open` in `src/web/agents.rs` | The pages say so, and the form is refused |
+
 ## Logging
 
 The service logs with `tracing`. `[logging]` in the configuration file sets
@@ -1956,7 +2114,8 @@ it finds: see [Maintainability](#maintainability).
 | `src/db/retention.rs` | The job that removes records past their retention period |
 | `src/web.rs` | Web interface routes, the refusal of requests from other sites and of requests over plain HTTP, what every answer tells the browser to protect a page, the answer to a page that has not changed, how a page writes a time, and the tests that hold the styles to the rules of the themes, of contrast and of motion, and the pages to English |
 | `src/web/session.rs` | The session cookie, the signed-in user of a request, the client address that the proxy tells, and what every page shows of the user: its header, its theme, and whether it moves |
-| `src/web/account.rs` | Sign-up, sign-in, password reset and the Settings page: the theme, the motion, how times are shown, and the account |
+| `src/web/account.rs` | Sign-up with the acceptance of the terms, sign-in, password reset and the Settings page: the theme, the motion, how times are shown, and the account |
+| `src/web/legal.rs` | The Terms of service, the Privacy notice and the Risk disclosure, which need no account |
 | `src/web/credentials.rs` | The Credentials page, with what a new user needs of it |
 | `src/web/models.rs` | The Models page, with the Administrator's synchronization and prices |
 | `src/web/notifications.rs` | The Notifications page: the list, the mode of each agent's notification, and what marks a notification as read |
@@ -1968,14 +2127,14 @@ it finds: see [Maintainability](#maintainability).
 | `src/web/costs.rs` | The AI cost page of an agent, and the export of cost records |
 | `src/web/risk.rs` | The Risk page, with the Administrator's halt of new positions |
 | `src/web/administration.rs` | The Administration page with service health, and the Administrator's list of accounts |
-| `src/accounts.rs`, `src/accounts/` | Account rules: registration, sessions, recovery, lockout, roles and deletion, how many forms one client may send, and an Administrator's suspension of an account |
+| `src/accounts.rs`, `src/accounts/` | Account rules: registration with the acceptance of the terms, sessions, recovery, lockout, roles and deletion, how many forms one client may send, and an Administrator's suspension of an account |
 | `src/credentials.rs`, `src/credentials/` | Credential rules: validation, encryption, masking, the agents that depend on a key, and the change of the master key |
 | `src/catalog.rs` | Catalog rules: synchronization with the providers, prices, and the agents that use a model that goes |
 | `src/audit.rs` | The audit trail: who did what, and when |
 | `src/notifications.rs` | What the service tells a user in the interface, and whether the user has read it |
 | `src/health.rs`, `src/health/` | Service health: what each background job last did, what the service measured of its own pace, the runs of the service and how available it was in a month, and the report that an Administrator reads |
 | `src/scheduler.rs` | The candle clock that starts decision cycles |
-| `src/agents.rs`, `src/agents/` | Agent rules: settings and their limits, the five states and what changes them, what an agent needs to run, Live activation, the pause by an AI budget, how many agents the service carries, and what a candle close does for every agent |
+| `src/agents.rs`, `src/agents/` | Agent rules: settings and their limits, the five states and what changes them, what an agent needs to run, Live activation and whom Live mode is open to, the pause by an AI budget, how many agents the service carries, and what a candle close does for every agent |
 | `src/agents/team.rs` | Team rules: the strength of a model in a role, the recommended team, the team that a new agent is proposed, and what of it its user holds a key for |
 | `src/prompts.rs`, `src/prompts/` | Prompt rules: the thirty-two definitions and their versions, the built-in texts, what every prompt states, and the format of an answer with its check |
 | `src/decisions.rs`, `src/decisions/` | Decision cycles: the snapshot and its indicators, the order of the four roles, position sizing, the three gates before an order, and the decision record |
@@ -1985,7 +2144,7 @@ it finds: see [Maintainability](#maintainability).
 | `src/risk.rs`, `src/risk/` | The Aggressive profile's safeguards: the Risk Guard, which checks a plan before an order, the two loss limits, the halt of new positions, and the rules for where an order is sent |
 | `src/exchange.rs`, `src/exchange/` | Exchange contract and the Binance adapter: market data, trading rules, orders, and Binance's request limits |
 | `src/provider.rs`, `src/provider/` | AI provider contract, the list of the providers, the Claude, Gemini, GPT and Grok adapters, and the turns of the calls with one key |
-| `templates/` | Pages, compiled into the binary |
+| `templates/` | Pages, compiled into the binary. `base.html` is what every page is written from, with what stands below it |
 | `static/app.css`, `static/app.js` | The styles, in Dark and in Light, in colors that are measured, with every movement in their last section. The one script: local times, live updates, the mark of what changed, the line of a page on its way and the current screen in the header. Compiled into the binary |
 
 Agent logic uses the exchange and the providers only through the two contracts.

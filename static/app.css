@@ -169,6 +169,21 @@ h1 {
   border-top: 1px solid var(--line);
 }
 
+/* A document that is read from its start to its end: the terms of service,
+   the privacy notice and the risk disclosure (LEG-004). */
+.sheet.document {
+  width: 44rem;
+}
+
+.sheet.document ul {
+  padding-inline-start: 1.25rem;
+}
+
+.sheet.document li + li,
+.disclosure li + li {
+  margin-top: 0.5rem;
+}
+
 label {
   display: block;
   margin-top: 1rem;
@@ -1095,6 +1110,21 @@ h1 time {
 .foot #zone,
 .foot #live {
   color: var(--muted);
+}
+
+/* What the service is not, and where its documents are: below every page,
+   for a visitor too (LEG-001, LEG-003, LEG-004). */
+.foot .stated {
+  max-width: 44rem;
+  margin: 0.75rem auto 0.4rem;
+  color: var(--muted);
+}
+
+.foot nav {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.25rem 1rem;
 }
 
 /* The page no longer updates: said where it is seen, wherever the page is

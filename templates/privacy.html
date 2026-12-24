@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+
+{% block title %}Privacy notice · Ecnanib{% endblock %}
+
+{% block content %}
+    <div class="sheet document">
+      <h1>Privacy notice</h1>
+      <p>This notice says what Ecnanib keeps about you, what it sends to others, and for how long. {{ operator }} offers Ecnanib and is responsible for what it keeps: <a href="{{ contact_link }}">{{ contact }}</a></p>
+
+      <section aria-labelledby="kept">
+        <h2 id="kept">What is kept</h2>
+        <ul>
+          <li><strong>Your account.</strong> Your email address, your role, your display settings, and when you accepted the terms of service and acknowledged the risk disclosure. Of your password and of your recovery code only a hash is kept, so nobody can read them, the operator included.</li>
+          <li><strong>Your sign-ins.</strong> A hash of the token that keeps you signed in, until it expires after {{ session_days }} days or you sign out.</li>
+          <li><strong>Your keys.</strong> The Binance key and the AI provider keys that you store, encrypted. Once a key is stored, no page shows it in full again.</li>
+          <li><strong>Your agents.</strong> Their settings, their decisions with what the AI models answered, their orders and trades, what their AI calls cost, and what the service told you about them.</li>
+          <li><strong>The audit trail.</strong> Who did what and when: sign-ins, changes of keys, switches to Live, and what an Administrator did. It names an account by its number.</li>
+        </ul>
+        <p>Ecnanib asks for nothing else about you: no name, no telephone number and no payment details.</p>
+      </section>
+
+      <section aria-labelledby="browser">
+        <h2 id="browser">In your browser</h2>
+        <ul>
+          <li>Ecnanib sets one cookie, which keeps you signed in. It sets no other, and none that follows you to other sites.</li>
+          <li>A page loads the styles and the one script of Ecnanib itself. It loads nothing from another site: no analytics, no advertising and no tracker.</li>
+          <li>Ecnanib counts the sign-in, sign-up and password-reset forms that come from one network address, for {{ window_minutes }} minutes, in memory. It keeps no record of your network address. The web server in front of Ecnanib may log the addresses that reach it, as web servers do.</li>
+        </ul>
+      </section>
+
+      <section aria-labelledby="sent">
+        <h2 id="sent">What is sent to others</h2>
+        <ul>
+          <li><strong>To Binance.</strong> Your agents read market data there, which is public. Your Binance key goes to Binance when you store or check it, and with the orders of your agents in Live mode and with what they read of your account.</li>
+          <li><strong>To an AI provider.</strong> Your key for that provider, when you store or check it and with every question of your agents. A question holds market data, the risk settings, the capital and the position of the agent, how its model was scored before, and its latest trades with what was learned from them. The providers are {{ crate::provider::in_words("and") }}. An agent asks only those that you chose for it.</li>
+          <li>Your email address, your password and your recovery code are sent to nobody. A key is sent only to the service that it belongs to.</li>
+          <li>Nothing is sold, and nothing is shared with another user. What your agents record is shown to you alone.</li>
+        </ul>
+      </section>
+
+      <section aria-labelledby="seen">
+        <h2 id="seen">Who can see it</h2>
+        <ul>
+          <li>An Administrator of the service sees the list of accounts: the email address, the role, when it was registered, its state and how many agents it has. An Administrator can suspend an account.</li>
+          <li>An Administrator does not see your keys, does not trade for you and does not change your agents. Counts over all accounts name nobody.</li>
+          <li>Whoever runs the service can read its database and its log files. The log names an account by its number, not by its address, and keys, passwords and session tokens are masked in it.</li>
+        </ul>
+      </section>
+
+      <section aria-labelledby="long">
+        <h2 id="long">For how long</h2>
+        <ul>
+          <li>Your account, your agents and their records are kept while you have the account.</li>
+          <li>Market snapshots are removed after {{ retention.snapshots_days }} days, and what the AI models answered after {{ retention.provider_outputs_days }} days. The record of a decision stays.</li>
+          <li>The record of each AI call is removed after {{ retention.ai_calls_days }} days. Its cost stays, added up by day.</li>
+{% if let Some(kept) = log_kept %}
+          <li>A log file of the service is kept for {{ kept }}.</li>
+{% endif %}
+        </ul>
+      </section>
+
+      <section aria-labelledby="deleting">
+        <h2 id="deleting">Deleting your account</h2>
+        <p>You delete your account in Settings, with your password.</p>
+        <ul>
+          <li>At once: your agents are stopped, and your keys, your email address, your password, your recovery code and your sign-ins are destroyed.</li>
+          <li>Within {{ retention.deleted_accounts_days }} days: everything else that the account owns is removed.</li>
+          <li>The audit trail keeps its events with the number of the account, which names nobody once the account is gone.</li>
+        </ul>
+        <p>You can also delete a key on the Credentials page at any time, and export the records of your AI calls as a file from the Dashboard.</p>
+      </section>
+
+      <section aria-labelledby="asking">
+        <h2 id="asking">Questions and requests</h2>
+        <p>To ask what is kept about you, to have it corrected, or for anything else about this notice, write to {{ operator }}: <a href="{{ contact_link }}">{{ contact }}</a></p>
+        <p>This notice can change. The notice on this page is the one in force.</p>
+      </section>
+    </div>
+{% endblock %}

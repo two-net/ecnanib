@@ -265,7 +265,9 @@
         <h2 id="mode">Mode</h2>
 {% if mode == Mode::Paper %}
         <p><span class="mode paper">Paper</span> The agent decides as it would with real funds, and sends no order to the exchange.</p>
-{% if mode_changeable %}
+{% if !live_open %}
+        <p class="hint">Live mode is not open yet. Until it is, an agent trades on paper.</p>
+{% else if mode_changeable %}
         <a class="button quiet" href="/agents/{{ id }}/live">Switch to Live</a>
 {% else %}
         <p class="hint">The mode changes only while the agent is stopped and holds no position.</p>

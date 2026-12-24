@@ -155,9 +155,23 @@ impl fmt::Display for ProviderId {
 /// The providers as a sentence names them, the last one after `last`:
 /// "A, B, C and D" or "A, B, C or D".
 pub fn in_words(last: &str) -> String {
-    let names = ProviderId::ALL.map(ProviderId::name);
+    listed(&ProviderId::ALL.map(|id| id.name().to_owned()), last)
+}
+
+/// The companies behind the providers, each with its provider, as a
+/// sentence names them: "X (A), Y (B) and Z (C)". The service says of these
+/// that it is independent of them (LEG-003).
+pub fn with_issuers(last: &str) -> String {
+    listed(
+        &ProviderId::ALL.map(|id| format!("{} ({})", id.issuer(), id.name())),
+        last,
+    )
+}
+
+/// `names` as a sentence lists them, the last one after `last`.
+fn listed(names: &[String], last: &str) -> String {
     match names.split_last() {
-        Some((only, [])) => (*only).to_owned(),
+        Some((only, [])) => only.clone(),
         Some((end, first)) => format!("{} {last} {end}", first.join(", ")),
         None => String::new(),
     }
@@ -686,6 +700,13 @@ mod tests {
         // What a page says of all of them.
         assert_eq!(in_words("and"), "Claude, Gemini, GPT and Grok");
         assert_eq!(in_words("or"), "Claude, Gemini, GPT or Grok");
+        // LEG-003: who the service is independent of, beside the exchange.
+        assert_eq!(
+            with_issuers("and"),
+            "Anthropic (Claude), Google (Gemini), OpenAI (GPT) and xAI (Grok)"
+        );
+        assert_eq!(listed(&["Solo".to_owned()], "and"), "Solo");
+        assert_eq!(listed(&[], "and"), "");
     }
 
     /// The code outside its tests, a line at a time, without what is

@@ -2,7 +2,9 @@
 //! ACC-002), and the settings: the theme (THM-001), the motion (ANI-005), how
 //! times are shown (UI-003), and the account part (ACC-002, ACC-006, ACC-007).
 //!
-//! Signing in leads to the dashboard (UI-005).
+//! Signing in leads to the dashboard (UI-005). Signing up takes a ticked
+//! box: whoever registers accepts the terms of service and has read the
+//! privacy notice, which the form links to (LEG-004).
 //!
 //! The rules are in [`accounts`]. A form is sent with POST, and what it
 //! holds goes nowhere but there: a refused form comes back with the address
@@ -123,6 +125,10 @@ struct SignUpForm {
     password: String,
     #[serde(default)]
     sign_up_code: String,
+    /// The terms of service are accepted, and the privacy notice is read
+    /// (LEG-004). A box that is not ticked sends nothing.
+    #[serde(default)]
+    accept: String,
 }
 
 #[derive(Deserialize)]
@@ -261,6 +267,7 @@ async fn sign_up(
         &form.email,
         &form.password,
         &form.sign_up_code,
+        !form.accept.is_empty(),
         Utc::now(),
     )
     .await;
@@ -581,7 +588,7 @@ mod tests {
     use super::*;
     use crate::{
         config::{LogFormat, LogLevel, Settings},
-        db::testing,
+        db::{entity::audit_event, testing},
         logging, testutil,
     };
 
@@ -622,7 +629,7 @@ mod tests {
     /// Signs up at the page and returns the session token and the recovery
     /// code.
     async fn signed_up(state: &AppState, email: &str) -> (String, String) {
-        let fields = [("email", email), ("password", PASSWORD)];
+        let fields = [("email", email), ("password", PASSWORD), testutil::ACCEPTED];
         let (status, headers, body) = post(state, "/sign-up", None, &fields).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         (
@@ -648,6 +655,76 @@ mod tests {
         user.expect("the account exists").id
     }
 
+    /// LEG-004: the form of an account is carried out only with the box
+    /// that accepts the terms of service and the privacy notice. A browser
+    /// does not send the form without it, and a client that does is told
+    /// why there is no account. With the box, when the two were accepted is
+    /// kept on the account and in the audit trail.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_visitor_signs_up_only_with_the_terms_accepted() {
+        let _turn = testing::TURN.lock().await;
+        let state = service().await;
+        let db = &state.db;
+        let email = "ada@example.com";
+        const REASON: &str =
+            "Accept the terms of service and the privacy notice to create an account.";
+        const BOX: &str = r#"<input type="checkbox" name="accept" value="yes" required>"#;
+
+        // No box, and a box that says nothing.
+        for fields in [
+            vec![("email", email), ("password", PASSWORD)],
+            vec![("email", email), ("password", PASSWORD), ("accept", "")],
+        ] {
+            let (status, headers, body) = post(&state, "/sign-up", None, &fields).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{fields:?}");
+            assert!(!headers.contains_key(header::SET_COOKIE), "{fields:?}");
+            let error = format!(r#"<p class="error" role="alert">{REASON}</p>"#);
+            assert!(body.contains(&error), "{body}");
+            // The form comes back with the address, and with the box to
+            // tick: it is never ticked for the user.
+            assert!(body.contains("value=\"ada@example.com\""), "{body}");
+            assert_eq!(body.matches(BOX).count(), 1, "{body}");
+            assert!(!body.contains(PASSWORD), "{body}");
+        }
+        assert_eq!(user::Entity::find().count(db).await.unwrap(), 0);
+        assert_eq!(audit_event::Entity::find().count(db).await.unwrap(), 0);
+
+        // With it.
+        let before = Utc::now();
+        let (token, _) = signed_up(&state, email).await;
+        let after = Utc::now();
+        let account = user::Entity::find()
+            .filter(user::Column::Email.eq(email))
+            .one(db)
+            .await
+            .unwrap()
+            .expect("the account exists");
+        let accepted_at = account.terms_accepted_at.expect("the terms were accepted");
+        // The database keeps a time to the microsecond.
+        let second = chrono::TimeDelta::seconds(1);
+        assert!(
+            before - second <= accepted_at && accepted_at <= after + second,
+            "{accepted_at}"
+        );
+        assert_eq!(accepted_at, account.created_at);
+        let accepted = audit_event::Entity::find()
+            .filter(audit_event::Column::Action.eq("terms_accepted"))
+            .all(db)
+            .await
+            .unwrap();
+        assert_eq!(accepted.len(), 1, "{accepted:?}");
+        assert_eq!(accepted[0].actor_user_id, Some(account.id));
+        assert_eq!(accepted[0].occurred_at, accepted_at);
+
+        // A signed-in user is asked nothing more: no page holds the box.
+        for path in ["/", "/settings"] {
+            let (status, _, body) = get(&state, path, Some(&token)).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert!(!body.contains("name=\"accept\""), "{path}: {body}");
+        }
+    }
+
     /// ACC-001, ACC-002: register, sign in and sign out, at the pages.
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
@@ -657,7 +734,11 @@ mod tests {
         let email = "ada@example.com";
 
         // Sign-up signs in, and shows the recovery code.
-        let fields = [("email", " Ada@Example.com"), ("password", PASSWORD)];
+        let fields = [
+            ("email", " Ada@Example.com"),
+            ("password", PASSWORD),
+            testutil::ACCEPTED,
+        ];
         let (status, headers, body) = post(&state, "/sign-up", None, &fields).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let token = testutil::session_token(&headers).unwrap();
@@ -691,7 +772,11 @@ mod tests {
 
         // A form that is refused comes back with the address, and with no
         // secret.
-        let fields = [("email", email), ("password", OTHER_PASSWORD)];
+        let fields = [
+            ("email", email),
+            ("password", OTHER_PASSWORD),
+            testutil::ACCEPTED,
+        ];
         let (status, headers, body) = post(&state, "/sign-up", None, &fields).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(
@@ -701,7 +786,11 @@ mod tests {
         assert!(body.contains("value=\"ada@example.com\""), "{body}");
         assert!(!body.contains(OTHER_PASSWORD), "{body}");
         assert!(!headers.contains_key(header::SET_COOKIE));
-        let fields = [("email", "bob@example.com"), ("password", "hunter2")];
+        let fields = [
+            ("email", "bob@example.com"),
+            ("password", "hunter2"),
+            testutil::ACCEPTED,
+        ];
         let (status, _, body) = post(&state, "/sign-up", None, &fields).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(
@@ -781,7 +870,7 @@ mod tests {
         let limits = state.settings.accounts.rate_limits;
         assert_eq!(limits.window_minutes.get(), 15);
         let email = "ada@example.com";
-        accounts::register(&state, email, PASSWORD, "", Utc::now())
+        accounts::register(&state, email, PASSWORD, "", true, Utc::now())
             .await
             .unwrap();
         // A form as the proxy passes it on, from the client it names.
@@ -835,13 +924,21 @@ mod tests {
 
         // Each kind is counted by itself: the client still signs up. A form
         // that is refused for what it holds counts like any other.
-        let short = [("email", "bob@example.com"), ("password", "hunter2")];
+        let short = [
+            ("email", "bob@example.com"),
+            ("password", "hunter2"),
+            testutil::ACCEPTED,
+        ];
         for _ in 0..limits.sign_up.get() {
             let (status, _, _) = sent(HERE, "/sign-up", &short).await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         }
         let accounts_before = user::Entity::find().count(&state.db).await.unwrap();
-        let good = [("email", "bob@example.com"), ("password", PASSWORD)];
+        let good = [
+            ("email", "bob@example.com"),
+            ("password", PASSWORD),
+            testutil::ACCEPTED,
+        ];
         let body = refused(sent(HERE, "/sign-up", &good).await);
         assert!(body.contains("value=\"bob@example.com\""), "{body}");
         // No account was made of it.
@@ -1094,11 +1191,15 @@ mod tests {
         let done = StatusCode::SEE_OTHER;
 
         // Sign-up, and once more with the same address.
-        let fields = [("email", email), ("password", PASSWORD)];
+        let fields = [("email", email), ("password", PASSWORD), testutil::ACCEPTED];
         let (status, first, body) = sent(&state, "/sign-up", None, &fields).await;
         assert_eq!(status, ok, "{body}");
         let (first, first_code) = (first.unwrap(), shown_code(&body));
-        let fields = [("email", email), ("password", OTHER_PASSWORD)];
+        let fields = [
+            ("email", email),
+            ("password", OTHER_PASSWORD),
+            testutil::ACCEPTED,
+        ];
         assert_eq!(sent(&state, "/sign-up", None, &fields).await.0, refused);
         // Sign-in.
         let fields = [("email", email), ("password", WRONG_PASSWORD)];

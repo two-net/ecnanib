@@ -176,6 +176,19 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
         .await
         .map_err(|error| anyhow!("cannot apply `administrators.emails`: {error}"))?;
 
+    // Before anything is served: while Live mode is closed, no agent of a
+    // user runs in it (LEG-006). After the roles, which say whose agents
+    // those are.
+    let paused = agents::apply_live_mode(&state, Utc::now())
+        .await
+        .map_err(|error| anyhow!("cannot apply `legal.live_mode_open`: {error}"))?;
+    if paused > 0 {
+        tracing::warn!(
+            paused,
+            "Live mode is closed: the Live agents of users are paused"
+        );
+    }
+
     // Before anything is served: every stored credential opens with the
     // master key of the file, and with no other (KEY-010).
     credentials::apply_master_key(&state, Utc::now())
@@ -983,6 +996,28 @@ mod tests {
         let template = include_str!("../config.example.toml");
         assert_eq!(template.matches("\"https://").count(), 6, "{template}");
         assert!(!template.contains("http://"), "{template}");
+    }
+
+    /// LEG-006: at every start, the service holds the agents to whether
+    /// Live mode is open before it serves anything and before a job runs:
+    /// after the roles are applied, which say whose agents are an
+    /// Administrator's, and before the candle clock could start a cycle of
+    /// an agent that is not to run. So an operator who closes Live mode
+    /// and starts the service again has ended the Live trading of users.
+    #[test]
+    fn live_mode_is_applied_before_anything_is_served() {
+        let (code, _) = include_str!("main.rs").split_once("\nmod tests {").unwrap();
+        let steps = [
+            "accounts::apply_administrators(&state, Utc::now())",
+            "agents::apply_live_mode(&state, Utc::now())",
+            "TcpListener::bind(address)",
+            "tasks.spawn(serve(",
+            "jobs.keep(",
+        ];
+        let places = steps.map(|step| code.find(step).unwrap_or_else(|| panic!("no {step}")));
+        assert!(places.is_sorted(), "{places:?}");
+        // What it paused is in the log, for the operator who closed it.
+        assert!(code.contains("\"Live mode is closed: the Live agents of users are paused\""));
     }
 
     #[test]

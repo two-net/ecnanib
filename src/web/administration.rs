@@ -507,6 +507,12 @@ impl HealthView {
             Some(halt) => format!("Halted since {}", minute(halt.changed_at)),
             None => "Open".to_owned(),
         };
+        // LEG-006: the operator opens it in the configuration file, once
+        // the legal review is done.
+        let live_mode = match itself.live_mode_open {
+            true => "Open to users",
+            false => "Closed to users. Only an Administrator trades with real funds.",
+        };
         Self {
             at: minute(now),
             database: format!("Answered in {} ms.", report.database.as_millis()),
@@ -525,6 +531,7 @@ impl HealthView {
                     schema.unwrap_or_else(|| "None".to_owned()),
                 ),
                 ("New positions", halted),
+                ("Live mode", live_mode.to_owned()),
             ],
         }
     }
@@ -1647,6 +1654,7 @@ mod tests {
                     reason: Some("Binance is under maintenance.".to_owned()),
                     changed_at: ago(600),
                 }),
+                live_mode_open: true,
             },
         }
     }
@@ -2007,6 +2015,8 @@ mod tests {
             ),
             ("Database schema", "m20261223_000013_administration"),
             ("New positions", "Halted since 2026-12-22 11:50 UTC"),
+            // LEG-006.
+            ("Live mode", "Open to users"),
         ] {
             let told = format!("<dt>{label}</dt>\n          <dd>{value}</dd>");
             assert!(page.contains(&told), "{label}: {page}");
@@ -2022,6 +2032,7 @@ mod tests {
         calm.markets[1].requests.paused_until = Some(now() + TimeDelta::seconds(30));
         calm.itself.halt = None;
         calm.itself.migration = None;
+        calm.itself.live_mode_open = false;
         calm.itself.before = Some(Before {
             ended_at: ago(90_060),
             stopped: true,
@@ -2031,6 +2042,14 @@ mod tests {
         assert!(
             page.contains(
                 "<dd>Stopped at 2026-12-21 10:59 UTC. The service was down for 1 min.</dd>"
+            ),
+            "{page}"
+        );
+        // LEG-006: until the operator opens it.
+        assert!(
+            page.contains(
+                "<dt>Live mode</dt>\n          <dd>Closed to users. Only an Administrator \
+                 trades with real funds.</dd>"
             ),
             "{page}"
         );
@@ -2111,6 +2130,7 @@ mod tests {
             ("email", email),
             ("password", PASSWORD),
             ("sign_up_code", code),
+            testutil::ACCEPTED,
         ];
         let (status, headers, body) = post(state, "/sign-up", None, &fields).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -2318,8 +2338,9 @@ mod tests {
         assert!(line.contains("<td>1, 1 running</td>"), "{line}");
         assert_eq!(count(line, &suspend), 1, "{line}");
         assert_eq!(count(row(&page, "admin@example.com"), "<form"), 0);
-        // Nothing of the agent or of a key is on the page.
-        for word in [agent.name.as_str(), agent.pair.as_str(), "sk-", "••"] {
+        // Nothing of the agent or of a key is on the page: neither a key
+        // nor how it is shown masked, which both begin like this.
+        for word in [agent.name.as_str(), agent.pair.as_str(), "sk-t", "••"] {
             assert!(!page.contains(word), "{word}: {page}");
         }
 

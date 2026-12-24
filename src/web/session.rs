@@ -486,12 +486,12 @@ mod tests {
         };
         let password = "correct horse battery";
         let now = Utc::now();
-        let (user, _) = accounts::register(&state, "ada@example.com", password, "", now)
+        let (user, _) = accounts::register(&state, "ada@example.com", password, "", true, now)
             .await
             .unwrap();
         let code = testutil::SIGN_UP_CODE;
         let (administrator, _) =
-            accounts::register(&state, "admin@example.com", password, code, now)
+            accounts::register(&state, "admin@example.com", password, code, true, now)
                 .await
                 .unwrap();
 

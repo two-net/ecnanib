@@ -15,6 +15,13 @@
 //! AGT-011): [`blockers`] names everything that does. A new agent trades on
 //! paper, and trades with real funds only after [`go_live`] (AGT-006).
 //!
+//! Live mode is closed to users until the operator opens it in the
+//! configuration file, which waits for the legal review (LEG-006). While it
+//! is closed, no user switches an agent to Live and no Live agent of a user
+//! runs: [`live_is_open_to`] is the rule, and [`apply_live_mode`] holds the
+//! agents to it at start-up. An Administrator is the operator, who tries
+//! Live mode out before it is opened, and is not held.
+//!
 //! Every change of state is written to the audit trail with its time, its
 //! cause and its actor (AGT-004). The event is named after the action. It
 //! holds the state the agent came from where the action has more than one.
@@ -158,6 +165,10 @@ const AI_BUDGET: &str = "ai_budget";
 /// The cause of the pause of an agent whose account an Administrator has
 /// suspended (ADM-001).
 const ACCOUNT_SUSPENDED: &str = "account_suspended";
+
+/// The cause of the pause of a Live agent of a user while Live mode is
+/// closed (LEG-006).
+const LIVE_MODE_CLOSED: &str = "live_mode_closed";
 
 /// Called by the scheduler when a candle of `timeframe` closes. Returns when
 /// what the close started has ended.
@@ -323,6 +334,9 @@ impl fmt::Display for Action {
 /// AGT-011). The text is for the user, and says what to do about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Blocker {
+    /// The agent is in Live mode, and Live mode is not open to its owner
+    /// (LEG-006).
+    LiveClosed,
     /// A role has no model (TEAM-003).
     NoModel(Role),
     /// The provider no longer lists the model of a role (CAT-007).
@@ -368,6 +382,10 @@ pub enum Blocker {
 impl fmt::Display for Blocker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::LiveClosed => write!(
+                f,
+                "Live mode is not open. The agent runs once it is, or after you switch it to Paper."
+            ),
             Self::NoModel(role) => write!(f, "The {role} has no model. Choose one."),
             Self::ModelRemoved { role, model } => write!(
                 f,
@@ -484,6 +502,9 @@ pub enum Refusal {
     /// LEG-002.
     #[error("Acknowledge the risk disclosure. It is asked once, before your first Live agent.")]
     Unacknowledged,
+    /// LEG-006: the operator has not opened Live mode to users.
+    #[error("Live mode is not open yet. Until it is, an agent trades on paper.")]
+    LiveClosed,
     /// TEAM-007: what is applied is what the user was shown.
     #[error(
         "The recommended team is no longer the one that this page showed. Look at it again \
@@ -559,6 +580,18 @@ impl Changeable {
         market: true,
         capital: true,
     };
+}
+
+/// Whether Live mode is open to `user`, or to a visitor (LEG-006).
+///
+/// It is open to everybody once the operator has set `legal.live_mode_open`,
+/// which waits for the review of the regulatory status by qualified counsel.
+/// Before that it is open to an Administrator only: the operator, who trades
+/// with their own funds to try the service out. That is not offering it to
+/// users.
+pub fn live_is_open_to(configuration: &config::Settings, user: Option<&user::Model>) -> bool {
+    configuration.legal.live_mode_open
+        || user.is_some_and(|user| user.role == user::Role::Administrator)
 }
 
 /// What a user says to switch an agent to Live (AGT-006).
@@ -933,6 +966,47 @@ pub async fn pause_for_suspension(
     Ok(paused.len() as u64)
 }
 
+/// Holds the agents to `legal.live_mode_open`, at start-up (LEG-006).
+/// Returns how many it paused.
+///
+/// While Live mode is closed, no agent of a user runs in it. One that was
+/// switched to Live and started while it was open is paused here, so that
+/// an operator who closes Live mode again ends the trading with real funds
+/// of every user. A position stays as it is, under its protective orders,
+/// and its user can still close it. The agents of an Administrator are left
+/// as they are, and so is every agent on paper.
+///
+/// Each pause is recorded and told to the user like any other (AGT-004,
+/// NTF-001), with nobody as its actor. This runs before anything is served
+/// and before any agent decides, so nothing else changes an agent meanwhile.
+pub async fn apply_live_mode(state: &AppState, now: DateTime<Utc>) -> Result<u64, DbErr> {
+    if state.settings.legal.live_mode_open {
+        return Ok(0);
+    }
+    let transaction = state.db.begin().await?;
+    let administrators: Vec<i64> = user::Entity::find()
+        .select_only()
+        .column(user::Column::Id)
+        .filter(user::Column::Role.eq(user::Role::Administrator))
+        .into_tuple()
+        .all(&transaction)
+        .await?;
+    let pause = Pause {
+        cause: LIVE_MODE_CLOSED,
+        about: None,
+        actor: None,
+    };
+    let of_users = Condition::all()
+        .add(agent::Column::Mode.eq(Mode::Live))
+        .add(agent::Entity::OWNER.is_not_in(administrators));
+    let why = |_: &agent::Model| {
+        "Live mode is closed. It runs again when you resume it, once Live mode is open".to_owned()
+    };
+    let paused = pause_running(&transaction, of_users, &pause, why, now).await?;
+    transaction.commit().await?;
+    Ok(paused.len() as u64)
+}
+
 /// Archives the agent `agent_id` of `user` (AGT-001). An archived agent
 /// keeps its records, takes no further action and no longer counts against
 /// the number of agents an account may have.
@@ -973,6 +1047,9 @@ pub async fn archive(
 /// activation of a user it also takes the acknowledgement of the risk
 /// disclosure, which is recorded with its time (LEG-002). Both are written
 /// to the audit trail (SEC-009).
+///
+/// While Live mode is not open to the user, nothing is switched and nothing
+/// is recorded, whatever was confirmed (LEG-006).
 pub async fn go_live(
     state: &AppState,
     user: &user::Model,
@@ -985,6 +1062,9 @@ pub async fn go_live(
     // `user` was read.
     let account = hold_account(&transaction, user.id).await?;
     let agent = hold_agent(&transaction, user.id, agent_id).await?;
+    if !live_is_open_to(&state.settings, Some(&account)) {
+        return Err(Refusal::LiveClosed.into());
+    }
     check_mode_change(&transaction, &agent, Mode::Live).await?;
     if !consent.confirmed {
         return Err(Refusal::Unconfirmed.into());
@@ -1212,6 +1292,7 @@ async fn reassign(
 /// Everything that stands in the way of `agent` running, as things are now
 /// (AGT-005, AGT-009, AGT-011). Nothing, if it can run.
 ///
+/// - It trades on paper, or Live mode is open to its owner (LEG-006).
 /// - Every role has a model that its provider still lists.
 /// - A valid key is stored for the provider of every role. A Live agent also
 ///   needs a valid Binance key that may trade on its market (KEY-007). A
@@ -1233,6 +1314,16 @@ pub async fn blockers(
 ) -> Result<Vec<Blocker>, DbErr> {
     let mut blockers = Vec::new();
 
+    let live = agent.mode == Mode::Live;
+    // LEG-006: read only while Live mode is closed, which is when it tells
+    // an Administrator's agent from a user's.
+    if live && !configuration.legal.live_mode_open {
+        let owner = user::Entity::find_by_id(agent.user_id).one(db).await?;
+        if !live_is_open_to(configuration, owner.as_ref()) {
+            blockers.push(Blocker::LiveClosed);
+        }
+    }
+
     let mut needed: Vec<Service> = Vec::new();
     for (role, model) in team(db, agent.id).await? {
         let Some(model) = model else {
@@ -1250,7 +1341,6 @@ pub async fn blockers(
             needed.push(service);
         }
     }
-    let live = agent.mode == Mode::Live;
     if live {
         needed.push(Service::Binance);
     }
@@ -3940,6 +4030,264 @@ pub mod tests {
         close_trade(db, position).await;
         go_paper(&state, user, agent.id, at(4)).await.unwrap();
         go_live(&state, user, second.id, confirmed, at(4))
+            .await
+            .unwrap();
+    }
+
+    /// Makes the account of `user` an Administrator's, as the sign-up code
+    /// does.
+    async fn promoted(db: &DatabaseConnection, user: &user::Model) -> user::Model {
+        let mut account: user::ActiveModel = user.clone().into();
+        account.role = Set(user::Role::Administrator);
+        account.update(db).await.unwrap()
+    }
+
+    /// LEG-006: Live mode is closed to users until the operator opens it in
+    /// the configuration file, which waits for the legal review. Until then
+    /// no user switches an agent to Live, whatever they confirm, and nothing
+    /// of it is recorded. An Administrator is the operator, and is not held.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn live_mode_is_closed_to_users_until_the_operator_opens_it() {
+        let _turn = testing::TURN.lock().await;
+        let closed = config_with("live_mode_open = true", "live_mode_open = false");
+        let (state, _) = service_with(&closed).await;
+        let db = &state.db;
+        let ready = ready(&state).await;
+        let (user, agent) = (&ready.user, &ready.agent);
+        keys(&state, user, &[Service::Binance]).await;
+        let admin = promoted(db, &testing::account(db, "admin", now()).await).await;
+        keys(&state, &admin, &PROVIDERS).await;
+        keys(&state, &admin, &[Service::Binance]).await;
+        let theirs = another(&state, &ready, &admin, "Theirs").await;
+        let account = async |user: &user::Model| {
+            user::Entity::find_by_id(user.id)
+                .one(db)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        // What the trail holds of a switch, and of an acknowledgement.
+        let switched = async || -> Vec<Event> {
+            let all = audited(db).await.into_iter();
+            all.filter(|(action, ..)| !["agent_created", "agent_started"].contains(&&**action))
+                .filter(|(action, ..)| action != "agent_stopped")
+                .collect()
+        };
+
+        assert!(!live_is_open_to(&state.settings, None));
+        assert!(!live_is_open_to(&state.settings, Some(user)));
+        assert!(live_is_open_to(&state.settings, Some(&admin)));
+
+        // A user: refused before anything is asked, so the answer is the
+        // same whatever was ticked.
+        for consent in [CONSENT, Consent::default()] {
+            let refused = go_live(&state, user, agent.id, consent, now()).await;
+            assert_eq!(refusal(refused), Refusal::LiveClosed);
+        }
+        assert_eq!(
+            Refusal::LiveClosed.to_string(),
+            "Live mode is not open yet. Until it is, an agent trades on paper."
+        );
+        assert_eq!(reload(db, agent).await, *agent);
+        assert_eq!(account(user).await.risk_acknowledged_at, None);
+        assert_eq!(switched().await, []);
+        // Another user's agent is no agent, as ever (ACC-004).
+        let refused = go_live(&state, user, theirs.id, CONSENT, now()).await;
+        assert_eq!(refusal(refused), Refusal::NoAgent);
+        // On paper the agent runs as it always did.
+        assert_eq!(
+            blockers(db, &state.settings, agent, now()).await.unwrap(),
+            []
+        );
+        act(&state, user, agent.id, Action::Start, now())
+            .await
+            .unwrap();
+        act(&state, user, agent.id, Action::Stop, now())
+            .await
+            .unwrap();
+
+        // The Administrator's agent goes Live, with the acknowledgement that
+        // everybody gives, and runs.
+        let refused = go_live(&state, &admin, theirs.id, Consent::default(), later()).await;
+        assert_eq!(refusal(refused), Refusal::Unconfirmed);
+        let live = go_live(&state, &admin, theirs.id, CONSENT, later())
+            .await
+            .unwrap();
+        assert_eq!(live.mode, Mode::Live);
+        assert_eq!(account(&admin).await.risk_acknowledged_at, Some(later()));
+        assert_eq!(
+            blockers(db, &state.settings, &live, later()).await.unwrap(),
+            []
+        );
+        let running = act(&state, &admin, theirs.id, Action::Start, later())
+            .await
+            .unwrap();
+        assert_eq!(running.state, State::Running);
+        let about = |agent: &agent::Model| json!({ "user": agent.user_id, "agent": agent.id });
+        let of_the_administrator = [
+            event(
+                "risk_acknowledged",
+                &admin,
+                later(),
+                json!({ "user": admin.id }),
+            ),
+            event("agent_live_activated", &admin, later(), about(&theirs)),
+        ];
+        assert_eq!(switched().await, of_the_administrator);
+
+        // The operator opens Live mode, and starts the service again.
+        let open = restarted(&state, &testutil::config_text());
+        assert!(live_is_open_to(&open.settings, None));
+        assert!(live_is_open_to(&open.settings, Some(user)));
+        let refused = go_live(&open, user, agent.id, Consent::default(), at(2)).await;
+        assert_eq!(refusal(refused), Refusal::Unconfirmed);
+        let live = go_live(&open, user, agent.id, CONSENT, at(2))
+            .await
+            .unwrap();
+        assert_eq!(live.mode, Mode::Live);
+        assert_eq!(account(user).await.risk_acknowledged_at, Some(at(2)));
+        act(&open, user, agent.id, Action::Start, at(2))
+            .await
+            .unwrap();
+        let mut events = of_the_administrator.to_vec();
+        events.extend([
+            event("risk_acknowledged", user, at(2), json!({ "user": user.id })),
+            event("agent_live_activated", user, at(2), about(agent)),
+        ]);
+        assert_eq!(switched().await, events);
+    }
+
+    /// LEG-006: while Live mode is closed, no Live agent of a user runs. An
+    /// operator who closes it again ends the trading with real funds of
+    /// every user at the next start: their running Live agents are paused,
+    /// each with a notification and an entry in the trail, and none is
+    /// started or resumed until Live mode is open or the agent is back on
+    /// paper. Agents on paper, and the agents of an Administrator, are left
+    /// as they are.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn closing_live_mode_pauses_the_live_agents_of_users() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let ready = ready(&state).await;
+        let (user, live) = (&ready.user, &ready.agent);
+        keys(&state, user, &[Service::Binance]).await;
+        let on_paper = another(&state, &ready, user, "Swing").await;
+        // Live on another pair (AGT-009), and never started.
+        let idle = Submitted {
+            name: "Idle".to_owned(),
+            pair: "ETHUSDT".to_owned(),
+            ..form(&state, &ready.team)
+        };
+        let idle = create(&state, user, &idle, now()).await.unwrap();
+        let admin = promoted(db, &testing::account(db, "admin", now()).await).await;
+        keys(&state, &admin, &PROVIDERS).await;
+        keys(&state, &admin, &[Service::Binance]).await;
+        let theirs = another(&state, &ready, &admin, "Theirs").await;
+        for (owner, agent) in [(user, live), (user, &idle), (&admin, &theirs)] {
+            go_live(&state, owner, agent.id, CONSENT, now())
+                .await
+                .unwrap();
+        }
+        for (owner, agent) in [(user, live), (user, &on_paper), (&admin, &theirs)] {
+            act(&state, owner, agent.id, Action::Start, now())
+                .await
+                .unwrap();
+        }
+        let states = async || {
+            [
+                state_of(db, live).await,
+                state_of(db, &on_paper).await,
+                state_of(db, &idle).await,
+                state_of(db, &theirs).await,
+            ]
+        };
+        let as_started = [State::Running, State::Running, State::Draft, State::Running];
+        assert_eq!(states().await, as_started);
+
+        // While Live mode is open, a start of the service changes nothing.
+        assert_eq!(apply_live_mode(&state, later()).await.unwrap(), 0);
+        assert_eq!(states().await, as_started);
+        assert_eq!(notified(db).await, []);
+
+        // The operator closes it, and starts the service again.
+        let closed = config_with("live_mode_open = true", "live_mode_open = false");
+        let closed = restarted(&state, &closed);
+        assert_eq!(apply_live_mode(&closed, at(2)).await.unwrap(), 1);
+        assert_eq!(
+            states().await,
+            [State::Paused, State::Running, State::Draft, State::Running]
+        );
+        assert_eq!(
+            notified(db).await,
+            [(
+                Some(live.id),
+                notification::Event::AgentPaused,
+                "Scalper is paused: Live mode is closed. It runs again when you resume it, once \
+                 Live mode is open."
+                    .to_owned()
+            )]
+        );
+        let pauses: Vec<Event> = audited(db)
+            .await
+            .into_iter()
+            .filter(|(action, ..)| action == "agent_paused")
+            .collect();
+        // The service paused it: nobody is the actor.
+        let details = json!({ "user": user.id, "agent": live.id, "cause": "live_mode_closed" });
+        assert_eq!(pauses, [("agent_paused".to_owned(), None, at(2), details)]);
+        // The next start finds nothing more to pause.
+        assert_eq!(apply_live_mode(&closed, at(3)).await.unwrap(), 0);
+        assert_eq!(notified(db).await.len(), 1);
+
+        // Nothing lets a Live agent of the user run: no resume, and no
+        // start of one that is stopped or was never started.
+        let held = || Refusal::Blocked(vec![Blocker::LiveClosed]);
+        let refused = act(&closed, user, live.id, Action::Resume, at(3)).await;
+        assert_eq!(refusal(refused), held());
+        let refused = act(&closed, user, idle.id, Action::Start, at(3)).await;
+        assert_eq!(refusal(refused), held());
+        assert_eq!(
+            Blocker::LiveClosed.to_string(),
+            "Live mode is not open. The agent runs once it is, or after you switch it to Paper."
+        );
+        let paused = reload(db, live).await;
+        let found = blockers(db, &closed.settings, &paused, at(3)).await;
+        assert_eq!(found.unwrap(), [Blocker::LiveClosed]);
+        // The Administrator's agent is not held, and the one on paper is
+        // none of this.
+        let found = blockers(db, &closed.settings, &reload(db, &theirs).await, at(3)).await;
+        assert_eq!(found.unwrap(), []);
+        let found = blockers(db, &closed.settings, &reload(db, &on_paper).await, at(3)).await;
+        assert_eq!(found.unwrap(), []);
+
+        // The user stops it, takes it back to paper, and it runs there.
+        act(&closed, user, live.id, Action::Stop, at(3))
+            .await
+            .unwrap();
+        let refused = act(&closed, user, live.id, Action::Start, at(3)).await;
+        assert_eq!(refusal(refused), held());
+        go_paper(&closed, user, live.id, at(3)).await.unwrap();
+        act(&closed, user, live.id, Action::Start, at(3))
+            .await
+            .unwrap();
+        let refused = go_live(&closed, user, on_paper.id, CONSENT, at(3)).await;
+        assert_eq!(refusal(refused), Refusal::LiveClosed);
+
+        // An account that is no longer an Administrator's is a user's: its
+        // Live agent is paused at the start after that.
+        let mut account: user::ActiveModel = admin.clone().into();
+        account.role = Set(user::Role::User);
+        account.update(db).await.unwrap();
+        assert_eq!(apply_live_mode(&closed, at(4)).await.unwrap(), 1);
+        assert_eq!(state_of(db, &theirs).await, State::Paused);
+        assert_eq!(state_of(db, live).await, State::Running);
+        assert_eq!(state_of(db, &on_paper).await, State::Running);
+
+        // Open again: the user resumes what was paused.
+        act(&state, &admin, theirs.id, Action::Resume, at(5))
             .await
             .unwrap();
     }

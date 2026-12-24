@@ -147,6 +147,7 @@ pub struct Settings {
     pub risk: RiskSettings,
     pub limits: LimitSettings,
     pub retention: RetentionSettings,
+    pub legal: LegalSettings,
 }
 
 #[derive(Debug, Deserialize)]
@@ -672,6 +673,43 @@ pub struct RetentionSettings {
     pub cleanup_interval_hours: NonZeroU32,
 }
 
+/// Who offers the service, and whether Live mode is open to its users
+/// (LEG-004, LEG-006).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegalSettings {
+    /// Who offers the service, as the terms of service and the privacy
+    /// notice name them: a person or a company.
+    #[serde(deserialize_with = "trimmed")]
+    pub operator: String,
+    /// Where a user reaches the operator: an email address, or the address
+    /// of a page. The service itself sends no email.
+    #[serde(deserialize_with = "trimmed")]
+    pub contact: String,
+    /// Whether Live mode is open to users (LEG-006). While it is not, only
+    /// an Administrator switches an agent to Live or runs one in Live mode.
+    /// The operator opens it once qualified counsel has reviewed the
+    /// regulatory status of offering automated trading to the public.
+    pub live_mode_open: bool,
+}
+
+impl LegalSettings {
+    /// Whether the contact is the address of a page, and not an email
+    /// address.
+    fn contact_is_a_page(&self) -> bool {
+        self.contact.contains("://")
+    }
+
+    /// Where a link to the contact leads: to the page, or to a message for
+    /// the email address.
+    pub fn contact_link(&self) -> String {
+        match self.contact_is_a_page() {
+            true => self.contact.clone(),
+            false => format!("mailto:{}", self.contact),
+        }
+    }
+}
+
 impl Settings {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let cannot_read = || format!("cannot read configuration file {}", path.display());
@@ -788,6 +826,26 @@ impl Settings {
             return Err(invalid(
                 "administrators.sign_up_code",
                 "expected at least 20 characters, for example from `openssl rand -base64 24`",
+            ));
+        }
+
+        // LEG-004: the terms of service and the privacy notice name who
+        // offers the service, and where that is reached.
+        if self.legal.operator.is_empty() {
+            return Err(invalid(
+                "legal.operator",
+                "expected who offers the service: a person or a company",
+            ));
+        }
+        let contact = &self.legal.contact;
+        let reached = match self.legal.contact_is_a_page() {
+            true => is_https_url(contact),
+            false => is_email(contact),
+        };
+        if !reached {
+            return Err(invalid(
+                "legal.contact",
+                "expected an email address, or the https URL of a page",
             ));
         }
 
@@ -1135,16 +1193,20 @@ fn trimmed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Erro
 /// carries no credential: those have their own settings.
 fn base_url<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let value = String::deserialize(deserializer)?;
-    match reqwest::Url::parse(&value) {
-        Ok(url)
-            if url.scheme() == "https" && url.username().is_empty() && url.password().is_none() =>
-        {
-            Ok(value.trim_end_matches('/').to_owned())
-        }
-        _ => Err(D::Error::custom(
+    match is_https_url(&value) {
+        true => Ok(value.trim_end_matches('/').to_owned()),
+        false => Err(D::Error::custom(
             "expected an https URL without a user name or password",
         )),
     }
+}
+
+/// Whether `text` is an `https` address that carries no user name and no
+/// password.
+fn is_https_url(text: &str) -> bool {
+    reqwest::Url::parse(text).is_ok_and(|url| {
+        url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+    })
 }
 
 #[cfg(test)]
@@ -1235,6 +1297,10 @@ mod tests {
         assert_eq!(settings.retention.ai_calls_days.get(), 365);
         assert_eq!(settings.retention.deleted_accounts_days.get(), 30);
         assert_eq!(settings.retention.cleanup_interval_hours.get(), 24);
+        assert_eq!(settings.legal.operator, testutil::OPERATOR);
+        assert_eq!(settings.legal.contact, testutil::CONTACT);
+        // The tests run a service whose operator has opened Live mode.
+        assert!(settings.legal.live_mode_open);
     }
 
     /// PRF-002: 90 seconds for 15m agents and 300 for the other timeframes.
@@ -1564,9 +1630,11 @@ mod tests {
     }
 
     /// SEC-008: the template holds no secret, so it does not start a service.
-    /// It is complete once the operator has filled in four settings.
+    /// It is complete once the operator has filled in six settings. The
+    /// last two are who offers the service and where they are reached
+    /// (LEG-004).
     #[test]
-    fn template_needs_the_four_operator_values() {
+    fn template_needs_the_six_operator_values() {
         let error = |text: &str| Settings::parse(text).unwrap_err().to_string();
         assert!(
             error(TEMPLATE).contains("`security.master_key`"),
@@ -1599,8 +1667,106 @@ mod tests {
 
         let code = format!("sign_up_code = \"{}\"", testutil::SIGN_UP_CODE);
         let text = text.replace("sign_up_code = \"\"", &code);
-        Settings::parse(&text).unwrap();
-        assert_eq!(text, testutil::config_text());
+        assert!(
+            error(&text).contains("`legal.operator`"),
+            "{}",
+            error(&text)
+        );
+
+        let operator = format!("operator = \"{}\"", testutil::OPERATOR);
+        let text = text.replace("operator = \"\"", &operator);
+        assert!(error(&text).contains("`legal.contact`"), "{}", error(&text));
+
+        let contact = format!("contact = \"{}\"", testutil::CONTACT);
+        let text = text.replace("contact = \"\"", &contact);
+        let settings = Settings::parse(&text).unwrap();
+        // LEG-006: a service that starts from the template has Live mode
+        // closed. The tests run one whose operator has opened it.
+        assert!(!settings.legal.live_mode_open);
+        assert_eq!(
+            text.replace("live_mode_open = false", "live_mode_open = true"),
+            testutil::config_text()
+        );
+    }
+
+    /// LEG-006: Live mode is closed until the operator opens it. The
+    /// template leaves it closed, and says what comes first. Nothing opens
+    /// it but the word of the file: a setting that is left out stops the
+    /// start, as every other does.
+    #[test]
+    fn the_template_leaves_live_mode_closed() {
+        assert_eq!(TEMPLATE.matches("live_mode_open").count(), 1);
+        let (before, _) = TEMPLATE.split_once("\nlive_mode_open = false\n").unwrap();
+        let said: String = before
+            .rsplit("\ncontact = \"\"\n")
+            .next()
+            .unwrap()
+            .lines()
+            .map(|line| line.trim_start_matches('#').trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        for part in [
+            "Leave it false until qualified counsel has reviewed the regulatory status",
+            "the terms of Binance and of the AI providers",
+            "only an Administrator switches an agent to Live",
+        ] {
+            assert!(said.contains(part), "`{part}` is not in: {said}");
+        }
+
+        let error = error_after("live_mode_open = true\n", "");
+        assert!(
+            error.contains("legal") && error.contains("live_mode_open"),
+            "{error}"
+        );
+        let error = error_after("live_mode_open = true", "live_mode_open = \"yes\"");
+        assert_names(&error, "legal.live_mode_open", "yes");
+    }
+
+    /// LEG-004: the terms of service and the privacy notice name who offers
+    /// the service and where that is reached: an email address, or a page
+    /// that is read over HTTPS.
+    #[test]
+    fn the_operator_is_named_and_reached() {
+        let operator = format!("operator = \"{}\"", testutil::OPERATOR);
+        for blank in ["operator = \"\"", "operator = \"  \""] {
+            let error = error_after(&operator, blank);
+            assert!(error.contains("`legal.operator`"), "{error}");
+        }
+
+        let contact = format!("contact = \"{}\"", testutil::CONTACT);
+        for wrong in [
+            "",
+            "ask the operator",
+            "example.com",
+            "http://example.com/contact",
+            "ftp://example.com/contact",
+            "https://someone:hunter2@example.com/contact",
+            "https://",
+        ] {
+            let error = error_after(&contact, &format!("contact = \"{wrong}\""));
+            assert!(error.contains("`legal.contact`"), "{wrong}: {error}");
+            if !wrong.is_empty() {
+                assert!(!error.contains(wrong), "{error}");
+            }
+        }
+
+        let with = |contact_as_written: &str| {
+            let text = testutil::config_text()
+                .replace(&contact, &format!("contact = \"{contact_as_written}\""));
+            Settings::parse(&text).unwrap().legal
+        };
+        let legal = with(" Legal@Example.com ");
+        assert_eq!(legal.contact, "Legal@Example.com");
+        assert_eq!(legal.contact_link(), "mailto:Legal@Example.com");
+        let legal = with("https://example.com/contact");
+        assert_eq!(legal.contact_link(), "https://example.com/contact");
+        // The operator is written as the file writes it, without the room
+        // around it.
+        let text = testutil::config_text().replace(&operator, "operator = \" Ada Lovelace \"");
+        assert_eq!(
+            Settings::parse(&text).unwrap().legal.operator,
+            "Ada Lovelace"
+        );
     }
 
     /// SEC-008: the configuration file is kept out of source control, and

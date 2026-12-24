@@ -1434,6 +1434,7 @@ mod tests {
             ("email", email),
             ("password", PASSWORD),
             ("sign_up_code", code),
+            testutil::ACCEPTED,
         ];
         let (status, headers, body) = post(state, "/sign-up", None, &fields).await;
         assert_eq!(status, StatusCode::OK, "{body}");

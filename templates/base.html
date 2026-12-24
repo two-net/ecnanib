@@ -39,12 +39,18 @@
   <main>
 {% block content %}{% endblock %}
   </main>
-{% if account.is_some() %}
   <footer class="foot">
+{% if account.is_some() %}
     <p><span id="zone">Times are in UTC.</span> <a href="/settings#display">Change how times are shown</a></p>
     <p id="live" hidden>This page updates by itself.</p>
     <p id="stalled" role="status"></p>
-  </footer>
 {% endif %}
+    <p class="stated">Ecnanib gives no financial advice and guarantees no profit. You can lose all the capital that you allocate to an agent. Ecnanib is independent: it is not affiliated with, and not endorsed by, Binance or any AI provider.</p>
+    <nav aria-label="Legal">
+      <a href="/terms">Terms of service</a>
+      <a href="/privacy">Privacy notice</a>
+      <a href="/risk-disclosure">Risk disclosure</a>
+    </nav>
+  </footer>
 </body>
 </html>

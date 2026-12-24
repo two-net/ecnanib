@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+
+{% block title %}Risk disclosure · Ecnanib{% endblock %}
+
+{% block content %}
+    <div class="sheet document">
+      <h1>Risk disclosure</h1>
+      <p>Read this before an agent trades with real funds. You are asked to acknowledge it once, before your first agent is switched to Live.</p>
+{% include "disclosure.html" %}
+      <p>A new agent trades on paper: its orders are simulated, and none reaches Binance. It trades with real funds only after you switch it to Live yourself.</p>
+{% if !live_open %}
+      <p class="warning" role="note">Live mode is not open yet. Until it is, agents trade on paper.</p>
+{% endif %}
+      <p>See also the <a href="/terms">Terms of service</a> and the <a href="/privacy">Privacy notice</a>.</p>
+    </div>
+{% endblock %}

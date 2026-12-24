@@ -510,7 +510,7 @@ mod tests {
         let db = &state.db;
         let admin = testing::account(db, "grace", now()).await;
         let (ada, recovery_code) =
-            accounts::register(&state, "ada@example.com", PASSWORD, "", now())
+            accounts::register(&state, "ada@example.com", PASSWORD, "", true, now())
                 .await
                 .unwrap();
         let other = accounts::sign_in(&state, "ada@example.com", PASSWORD, now())
@@ -659,7 +659,7 @@ mod tests {
         let mut promoted: user::ActiveModel = other.into();
         promoted.role = Set(user::Role::Administrator);
         let other = promoted.update(db).await.unwrap();
-        let (ada, _) = accounts::register(&state, "ada@example.com", PASSWORD, "", now())
+        let (ada, _) = accounts::register(&state, "ada@example.com", PASSWORD, "", true, now())
             .await
             .unwrap();
 
@@ -984,7 +984,7 @@ mod tests {
         let db = &state.db;
         let admin = testing::account(db, "grace", now()).await;
         let (ada, recovery_code) =
-            accounts::register(&state, "ada@example.com", PASSWORD, "", now())
+            accounts::register(&state, "ada@example.com", PASSWORD, "", true, now())
                 .await
                 .unwrap();
         let id = ada.user.id;
@@ -1039,6 +1039,7 @@ mod tests {
             actions,
             [
                 "account_registered",
+                "terms_accepted",
                 "sign_in_refused",
                 "account_reactivated",
                 "password_reset_refused",

@@ -62,6 +62,7 @@ mod costs;
 mod credentials;
 mod decisions;
 mod experience;
+mod legal;
 mod models;
 mod notifications;
 mod orders;
@@ -83,7 +84,9 @@ pub const ANSWER_WITHIN: Duration = Duration::from_secs(1);
 #[folder = "static/"]
 struct Assets;
 
-/// The home page states the service model to a visitor (SVC-001 to SVC-004).
+/// The home page states the service model to a visitor (SVC-001 to SVC-004),
+/// and what the service is not: an adviser, a promise of profit, or a part
+/// of the exchange or of an AI provider (LEG-001, LEG-003).
 #[derive(Template)]
 #[template(path = "home.html")]
 struct Home<'a> {
@@ -93,6 +96,9 @@ struct Home<'a> {
     /// Shown as they are configured: they are the same for every account.
     /// With them, how many running agents the service carries (PRF-005).
     limits: &'a LimitSettings,
+    /// Live mode is open to whoever reads the page (LEG-006). While it is
+    /// not, the page says that agents trade on paper only.
+    live_open: bool,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -107,6 +113,7 @@ pub fn router(state: AppState) -> Router {
         .merge(credentials::routes())
         .merge(decisions::routes())
         .merge(experience::routes())
+        .merge(legal::routes())
         .merge(models::routes())
         .merge(notifications::routes())
         .merge(prompts::routes())
@@ -391,9 +398,11 @@ async fn home(
     State(state): State<AppState>,
     current: Option<CurrentUser>,
 ) -> Result<Html<String>, StatusCode> {
+    let user = current.as_ref().map(|current| &current.user);
     let page = Home {
         account: current.as_ref().map(CurrentUser::account),
         limits: &state.settings.limits,
+        live_open: crate::agents::live_is_open_to(&state.settings, user),
     };
     page.render().map(Html).map_err(|error| {
         tracing::error!(%error, "rendering the home page");
@@ -546,6 +555,139 @@ mod tests {
         );
         assert!(body.contains("name=\"sign_up_code\""), "{body}");
         assert!(body.contains("Ecnanib sends no email."), "{body}");
+        // LEG-004: the two documents are a link away from the form, which
+        // is not sent without the box that accepts them.
+        let accept = "<label class=\"check\"><input type=\"checkbox\" name=\"accept\" \
+                      value=\"yes\" required> <span>I accept the <a href=\"/terms\">Terms of \
+                      service</a> and have read the <a href=\"/privacy\">Privacy \
+                      notice</a>.</span></label>";
+        assert!(body.contains(accept), "{body}");
+        let (box_at, button_at) = (
+            body.find(accept).unwrap(),
+            body.find("<button type=\"submit\">Create account</button>")
+                .unwrap(),
+        );
+        assert!(box_at < button_at, "{body}");
+        // No other form asks for it.
+        for path in ["/sign-in", "/reset-password"] {
+            let (_, _, body) = get(path).await;
+            assert!(!body.contains("name=\"accept\""), "{path}: {body}");
+        }
+    }
+
+    /// The pages that a visitor is served: the home page, the three forms
+    /// of an account, and the three documents (LEG-004).
+    const VISITOR_PAGES: [&str; 7] = [
+        "/",
+        "/sign-in",
+        "/sign-up",
+        "/reset-password",
+        "/terms",
+        "/privacy",
+        "/risk-disclosure",
+    ];
+
+    /// LEG-001: the service gives no financial advice, guarantees no profit,
+    /// and a user can lose all the capital allocated to an agent.
+    const NO_ADVICE: &str = "Ecnanib gives no financial advice and guarantees no profit. You can \
+                             lose all the capital that you allocate to an agent.";
+
+    /// LEG-003: the service is independent of the exchange and of every AI
+    /// provider.
+    const INDEPENDENT: &str = "Ecnanib is independent: it is not affiliated with, and not \
+                               endorsed by, Binance or any AI provider.";
+
+    /// LEG-001, LEG-003, LEG-004: every page says below it what the service
+    /// is not, and where its three documents are. A visitor reads it before
+    /// there is an account, and a signed-in user on every screen: the two
+    /// sentences are in `templates/base.html`, which every page is written
+    /// from.
+    #[tokio::test]
+    async fn every_page_states_what_the_service_is_not() {
+        let stated = format!("<p class=\"stated\">{NO_ADVICE} {INDEPENDENT}</p>");
+        let documents = [
+            r#"<a href="/terms">Terms of service</a>"#,
+            r#"<a href="/privacy">Privacy notice</a>"#,
+            r#"<a href="/risk-disclosure">Risk disclosure</a>"#,
+        ];
+        for path in VISITOR_PAGES {
+            let (status, _, page) = get(path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            let foot = &page[page.find(r#"<footer class="foot">"#).unwrap()..];
+            assert_eq!(foot.matches(&stated).count(), 1, "{path}: {foot}");
+            assert!(foot.contains(r#"<nav aria-label="Legal">"#), "{foot}");
+            for document in documents {
+                assert!(foot.contains(document), "{path}: {document}: {foot}");
+            }
+            // A visitor is told nothing that changes, and no time.
+            for part in [r#"id="zone""#, r#"id="live""#, r#"id="stalled""#] {
+                assert!(!foot.contains(part), "{path}: {part}");
+            }
+        }
+
+        // The base of every page holds the two sentences once, outside of
+        // anything that depends on who reads the page.
+        let base = include_str!("../templates/base.html");
+        let foot = &base[base.find(r#"<footer class="foot">"#).unwrap()..];
+        let for_everybody = &foot[foot.find("{% endif %}").unwrap()..];
+        assert!(for_everybody.contains(&stated), "{base}");
+        // That `endif` is the last thing of the template that decides.
+        assert_eq!(for_everybody.matches("{%").count(), 1, "{for_everybody}");
+        assert_eq!(base.matches("gives no financial advice").count(), 1);
+
+        // A signed-in user reads them below the lines of the times.
+        let settings = testutil::settings();
+        let home = Home {
+            account: Some(testutil::account("ada@example.com")),
+            limits: &settings.limits,
+            live_open: true,
+        };
+        let page = home.render().unwrap();
+        let foot = &page[page.find(r#"<footer class="foot">"#).unwrap()..];
+        let (zone, said) = (
+            foot.find(r#"<span id="zone">"#).unwrap(),
+            foot.find(&stated).unwrap(),
+        );
+        assert!(zone < said, "{foot}");
+
+        // The styles write them in a color that is measured (USE-002).
+        let styles = include_str!("../static/app.css");
+        let quiet = rule(styles, ".foot .stated");
+        assert!(quiet.contains("  color: var(--muted);"), "{quiet}");
+    }
+
+    /// LEG-001, LEG-003: the home page says the same to a visitor among
+    /// what the service is, with the way to the risk disclosure, and names
+    /// whom the service is independent of. LEG-006: while Live mode is
+    /// closed it says that agents trade on paper.
+    #[tokio::test]
+    async fn the_home_page_states_what_the_service_is_not() {
+        let (_, _, page) = get("/").await;
+        let main = &page[page.find("<main>").unwrap()..page.find("</main>").unwrap()];
+        for statement in [
+            "<li><strong>No advice, no promise.</strong> Ecnanib gives no financial advice and \
+             guarantees no profit. You can lose all the capital that you allocate to an agent. \
+             <a href=\"/risk-disclosure\">Read the risk disclosure</a></li>",
+            "<li><strong>Independent.</strong> Ecnanib is not affiliated with, and not endorsed \
+             by, Binance or any AI provider: Anthropic (Claude), Google (Gemini), OpenAI (GPT) \
+             and xAI (Grok).</li>",
+        ] {
+            assert!(main.contains(statement), "`{statement}` is not in:\n{main}");
+        }
+        // The tests run a service whose operator has opened Live mode.
+        const ON_PAPER: &str = "<li><strong>On paper for now.</strong> Live mode is not open yet. \
+                                Until it is, agents trade on paper only.</li>";
+        assert!(!main.contains(ON_PAPER), "{main}");
+
+        let closed =
+            testutil::config_text().replace("live_mode_open = true", "live_mode_open = false");
+        let state = AppState {
+            settings: Arc::new(Settings::parse(&closed).unwrap()),
+            ..testutil::state()
+        };
+        let (status, _, page) = get_from(state, "/").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains(ON_PAPER), "{page}");
     }
 
     /// ACC-004: what belongs to an account is served to nobody without its
@@ -1025,7 +1167,7 @@ mod tests {
             assert!(!script.contains(part), "{part}");
         }
 
-        for path in ["/", "/sign-in", "/sign-up", "/reset-password"] {
+        for path in VISITOR_PAGES {
             let (status, _, page) = get(path).await;
             assert_eq!(status, StatusCode::OK, "{path}");
             assert_eq!(
@@ -1074,6 +1216,7 @@ mod tests {
             let page = Home {
                 account: Some(account),
                 limits: &settings.limits,
+                live_open: true,
             };
             page.render().unwrap()
         };
@@ -1121,6 +1264,7 @@ mod tests {
             let page = Home {
                 account: Some(account),
                 limits: &settings.limits,
+                live_open: true,
             };
             page.render().unwrap()
         };
@@ -1669,8 +1813,9 @@ mod tests {
             let found: String = template.chars().filter(other).collect();
             assert_eq!(found, "", "{name}");
         }
-        assert!(pages >= 26, "{pages}");
-        assert_eq!(parts, 3, "the parts of the Experience pages");
+        assert!(pages >= 29, "{pages}");
+        // The three of the Experience pages, and the risk disclosure.
+        assert_eq!(parts, 4, "the parts of a page");
 
         let script = include_str!("../static/app.js");
         assert!(script.is_ascii(), "the script");
@@ -1703,6 +1848,7 @@ mod tests {
             let page = Home {
                 account,
                 limits: &settings.limits,
+                live_open: true,
             };
             page.render().unwrap()
         };
@@ -1875,14 +2021,16 @@ mod tests {
             assert!(page.contains(&format!("<h1>{heading}</h1>")), "{page}");
             assert!(page.contains(&format!("<title>{heading} · Ecnanib</title>")));
             assert!(page.contains(r#"<a class="brand" href="/">Ecnanib</a>"#));
-            // A visitor is told nothing that changes.
+            // A visitor is told nothing that changes, and no time.
             assert!(!page.contains("data-live"), "{page}");
-            assert!(!page.contains(r#"<footer class="foot">"#), "{page}");
+            assert!(!page.contains(r#"id="zone""#), "{page}");
+            assert!(!page.contains(r#"id="live""#), "{page}");
         }
         let fields = [
             ("email", "admin@example.com"),
             ("password", "correct horse battery"),
             ("sign_up_code", testutil::SIGN_UP_CODE),
+            testutil::ACCEPTED,
         ];
         let sign_up = testutil::form("/sign-up", None, &fields);
         let (status, headers, page) = testutil::send(state.clone(), sign_up).await;
@@ -1959,6 +2107,7 @@ mod tests {
         let fields = [
             ("email", "ada@example.com"),
             ("password", "correct horse battery"),
+            testutil::ACCEPTED,
         ];
         let sign_up = testutil::form("/sign-up", None, &fields);
         let (_, headers, _) = testutil::send(state.clone(), sign_up).await;

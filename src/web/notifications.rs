@@ -746,7 +746,7 @@ mod tests {
 
     /// Signs up at the page. Returns the session token and the account.
     async fn signed_up(state: &AppState, email: &str) -> (String, user::Model) {
-        let fields = [("email", email), ("password", PASSWORD)];
+        let fields = [("email", email), ("password", PASSWORD), testutil::ACCEPTED];
         let (status, headers, body) = post(state, "/sign-up", None, &fields).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let user = user::Entity::find()

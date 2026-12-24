@@ -1700,6 +1700,7 @@ mod tests {
             ("email", email),
             ("password", PASSWORD),
             ("sign_up_code", code),
+            testutil::ACCEPTED,
         ];
         let request = testutil::form("/sign-up", None, &fields);
         let (status, headers, body) = testutil::send(state.clone(), request).await;
