@@ -8,6 +8,10 @@
 //! A credential is addressed by its service, never by an identifier, and
 //! always as the signed-in user's: there is no address for the credential
 //! of another user (ACC-004, ADM-002).
+//!
+//! The page tells a new user what the way to a first agent needs of it
+//! (USE-001): that an agent on paper needs no Binance key, who gives out the
+//! key of each AI provider, and, once one is stored, where to go on.
 
 use std::net::IpAddr;
 
@@ -20,7 +24,7 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{DateTime, Utc};
-use sea_orm::DerivePartialModel;
+use sea_orm::{DerivePartialModel, PaginatorTrait};
 use serde::Deserialize;
 
 use super::{
@@ -31,7 +35,10 @@ use crate::{
     AppState,
     config::Secret,
     credentials::{self, Checked, Refusal},
-    db::entity::credential::{self, Service, ValidationState},
+    db::entity::{
+        agent,
+        credential::{self, Service, ValidationState},
+    },
 };
 
 pub fn routes() -> Router<AppState> {
@@ -68,6 +75,9 @@ struct CredentialsPage<'a> {
     /// Where the service's requests come from (KEY-008).
     outbound_ips: &'a [IpAddr],
     services: Vec<ServiceView>,
+    /// Whether the page leads on to a first agent (USE-001): the user holds
+    /// a valid key of an AI provider, and has no agent yet.
+    next: bool,
 }
 
 /// What a page reads of a stored credential: all but the encrypted key,
@@ -90,7 +100,22 @@ struct ServiceView {
     service: Service,
     /// Binance: the key has a secret key, permissions and addresses.
     exchange: bool,
+    /// Who gives out the key of an AI provider (USE-001). None for Binance,
+    /// whose section says what its key has to allow.
+    issuer: Option<&'static str>,
     stored: Option<StoredView>,
+}
+
+/// The company that a user gets the key of `service` from: an AI provider
+/// is known by the name of its models, and its key is had from its maker.
+fn issuer(service: Service) -> Option<&'static str> {
+    match service {
+        Service::Binance => None,
+        Service::Claude => Some("Anthropic"),
+        Service::Gemini => Some("Google"),
+        Service::Gpt => Some("OpenAI"),
+        Service::Grok => Some("xAI"),
+    }
 }
 
 /// All that a page shows of a stored credential (KEY-003).
@@ -254,18 +279,33 @@ async fn credentials(
         .map(|service| ServiceView {
             service,
             exchange: service.provider().is_none(),
+            issuer: issuer(service),
             stored: stored
                 .iter()
                 .find(|stored| stored.service == service)
                 .map(StoredView::of),
         })
         .collect();
+    // USE-001: with a key that an agent can decide with, and no agent yet,
+    // the next step is the agent.
+    let decides = stored.iter().any(|stored| {
+        stored.service.provider().is_some() && stored.validation_state == ValidationState::Valid
+    });
+    let next = decides
+        && match current.find::<agent::Entity>().count(&state.db).await {
+            Ok(agents) => agents == 0,
+            Err(error) => {
+                tracing::error!(%error, "counting the agents of an account");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        };
     let view = CredentialsPage {
         account: Some(current.account()),
         notice,
         error,
         outbound_ips: &state.settings.server.outbound_ips,
         services,
+        next,
     };
     page(status, &view)
 }
@@ -1042,5 +1082,61 @@ mod tests {
             .expect("the provider was not reached");
         assert_eq!(provider_warning["provider"], "gpt", "{provider_warning}");
         assert_eq!(provider_warning["user"], ada.id, "{provider_warning}");
+    }
+    /// USE-001: the page tells a new user what the way to a first agent
+    /// needs of it. An agent on paper needs no Binance key, each AI provider
+    /// is named with who gives out its key, and with a key to decide with
+    /// and no agent yet the page leads on to the agent.
+    #[test]
+    fn the_page_tells_a_new_user_which_key_comes_first() {
+        let shown = |next: bool| {
+            let services = Service::ALL
+                .into_iter()
+                .map(|service| ServiceView {
+                    service,
+                    exchange: service.provider().is_none(),
+                    issuer: issuer(service),
+                    stored: None,
+                })
+                .collect();
+            let page = CredentialsPage {
+                account: Some(testutil::account("ada@example.com")),
+                notice: None,
+                error: None,
+                outbound_ips: &[],
+                services,
+                next,
+            };
+            page.render().unwrap()
+        };
+        const NEXT: &str = r#"<p>Next: <a href="/agents/new">create your first agent</a>.</p>"#;
+
+        let page = shown(false);
+        assert!(
+            page.contains(
+                "An agent that trades on paper needs no Binance key: only a key for the AI \
+                 provider of each of its roles. One provider's key is enough to begin."
+            ),
+            "{page}"
+        );
+        for (provider, company) in [
+            ("Claude", "Anthropic"),
+            ("Gemini", "Google"),
+            ("GPT", "OpenAI"),
+            ("Grok", "xAI"),
+        ] {
+            let told = format!(
+                "<p>A {provider} key is an API key of {company}. Create one in your {company} \
+                 account, and paste it here.</p>"
+            );
+            assert_eq!(page.matches(&told).count(), 1, "{told}: {page}");
+        }
+        // Binance: its section says what its key has to allow.
+        assert!(!page.contains("A Binance key is"), "{page}");
+        assert_eq!(page.matches("is an API key of").count(), 4, "{page}");
+        assert!(!page.contains(NEXT), "{page}");
+
+        let page = shown(true);
+        assert_eq!(page.matches(NEXT).count(), 1, "{page}");
     }
 }

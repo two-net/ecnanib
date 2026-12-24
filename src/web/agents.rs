@@ -16,6 +16,13 @@
 //! The dashboard and the page of an agent are kept current while they are
 //! open (UI-002): their `data-live` regions, by `static/app.js`.
 //!
+//! The pages lead a new user to an agent that runs on paper, without any
+//! documentation (USE-001). The dashboard shows the three steps until an
+//! agent of the account has been started: a key of an AI provider, an
+//! agent, its start. The editor proposes a new agent only models that its
+//! user holds a key for, and says before anything is typed what is missing.
+//! The page of a draft says what starting it does.
+//!
 //! The editor proposes a new agent its team (TEAM-004), and says which
 //! providers the user holds no key for (TEAM-005). The page of an agent shows
 //! how strong each model has proved in its role and the team that this
@@ -148,6 +155,55 @@ struct DashboardPage<'a> {
     halted: bool,
     /// The periods that the AI cost of an agent is shown for.
     periods: [&'static str; 2],
+    /// The way to a first agent, while no agent of the account has ever
+    /// been started (USE-001).
+    guide: Option<Guide>,
+}
+
+/// The three steps that lead a new user to an agent that runs on paper
+/// (USE-001): a key of an AI provider, an agent, and its start. The
+/// dashboard shows them until an agent of the account has been started.
+struct Guide {
+    /// The providers that the user holds a valid key for, in words. None
+    /// while they hold none: an agent decides with the user's own keys
+    /// (KEY-001), so a key comes first.
+    keys: Option<String>,
+    /// The agent to start: the first draft of the account, by its
+    /// identifier and its name. None while there is none.
+    draft: Option<(i64, String)>,
+}
+
+impl Guide {
+    /// The step to take now, from 1 to 3: the first that is not done.
+    fn next(&self) -> u8 {
+        match (&self.keys, &self.draft) {
+            (None, _) => 1,
+            (Some(_), None) => 2,
+            (Some(_), Some(_)) => 3,
+        }
+    }
+
+    /// Whether `step` is done. The third never is: once an agent has been
+    /// started, there is no guide.
+    fn done(&self, step: u8) -> bool {
+        match step {
+            1 => self.keys.is_some(),
+            2 => self.draft.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Where `step` stands, as the page marks it and as it says it: in a
+    /// word, never by a color alone.
+    fn stands(&self, step: u8) -> (&'static str, &'static str) {
+        if self.done(step) {
+            ("done", "Done")
+        } else if step == self.next() {
+            ("next", "Next")
+        } else {
+            ("later", "Then")
+        }
+    }
 }
 
 /// An agent on the dashboard.
@@ -337,6 +393,10 @@ struct EditorPage<'a> {
     /// The providers that the user holds no valid key for, in words
     /// (TEAM-005). None if there is a key for each.
     no_key: Option<String>,
+    /// The providers that the user holds a valid key for, in words. None if
+    /// there is a key for none: then no role can take a model, and the page
+    /// of a new agent says so before anything is typed (USE-001).
+    held: Option<String>,
     /// The catalog holds no model that can be chosen.
     catalog_empty: bool,
     longest_name: usize,
@@ -541,9 +601,26 @@ async fn dashboard(
         .order_by_asc(agent::Column::Id)
         .all(&state.db)
         .await?;
+    // USE-001: a draft has never been started, so an account that has only
+    // drafts, or no agent, is shown the way to its first agent.
+    let never_started = all.iter().all(|agent| agent.state == AgentState::Draft);
     let (archived, agents): (Vec<_>, Vec<_>) = all
         .into_iter()
         .partition(|agent| agent.archived_at.is_some());
+    let guide = if never_started {
+        let held = team::valid_keys(&state.db, current.user.id).await?;
+        let keys: Vec<String> = ProviderId::ALL
+            .into_iter()
+            .filter(|provider| held.contains(provider))
+            .map(|provider| Service::from(provider).to_string())
+            .collect();
+        Some(Guide {
+            keys: (!keys.is_empty()).then(|| in_words(&keys)),
+            draft: agents.first().map(|agent| (agent.id, agent.name.clone())),
+        })
+    } else {
+        None
+    };
     let running = agents
         .iter()
         .filter(|agent| agent.state == AgentState::Running)
@@ -572,6 +649,7 @@ async fn dashboard(
         any_to_stop,
         halted: risk::halt::current(&state.db).await?.is_some(),
         periods: SHOWN.map(Period::label),
+        guide,
         agents: agents.into_iter().map(&row).collect(),
         // Its page tells what an archived agent cost.
         archived: archived.into_iter().map(&row).collect(),
@@ -974,7 +1052,9 @@ fn told(event: &audit_event::Model) -> Option<Told> {
 /// The editor: of a new agent, or of `editing`. `form` is what it holds:
 /// what is stored, or what was typed and refused with `error`. Without one
 /// it holds what a new agent is proposed: the defaults of the risk profile
-/// and the default team (TEAM-004).
+/// and the default team (TEAM-004), with a model that the user holds a key
+/// for in each role where they hold none for the one of the default team
+/// (USE-001).
 async fn editor(
     state: &AppState,
     current: &CurrentUser,
@@ -988,19 +1068,28 @@ async fn editor(
     // A new agent trades on paper, and is measured by that experience.
     let mode = editing.map_or(Mode::Paper, |agent| agent.mode);
     let proposed = team::default_team(db, &state.settings, user, mode).await?;
+    let keys = team::valid_keys(db, user).await?;
     let mut new = Submitted::new(&state.settings.risk);
     for role in &proposed {
         if let Some(model) = role.model {
             *new.model_mut(role.role) = model.to_string();
         }
     }
+    if form.is_none() {
+        let stand_ins = team::within_reach(db, &state.settings, &proposed, &keys).await?;
+        for (role, model) in stand_ins {
+            *new.model_mut(role) = model.to_string();
+        }
+    }
     let form = form.unwrap_or(&new);
-    let keys = team::valid_keys(db, user).await?;
-    let without_key: Vec<String> = ProviderId::ALL
-        .into_iter()
-        .filter(|provider| !keys.contains(provider))
-        .map(|provider| Service::from(provider).to_string())
-        .collect();
+    let named = |held: bool| -> Vec<String> {
+        ProviderId::ALL
+            .into_iter()
+            .filter(|provider| keys.contains(provider) == held)
+            .map(|provider| Service::from(provider).to_string())
+            .collect()
+    };
+    let (with_key, without_key) = (named(true), named(false));
     let changeable = match editing {
         Some(agent) => {
             let holds_position = agents::holds_position(db, agent.id).await?;
@@ -1149,6 +1238,7 @@ async fn editor(
         budgets,
         roles,
         no_key: (!without_key.is_empty()).then(|| in_words(&without_key)),
+        held: (!with_key.is_empty()).then(|| in_words(&with_key)),
         catalog_empty,
         longest_name: LONGEST_NAME,
         longest_pair: LONGEST_PAIR,
@@ -1597,8 +1687,8 @@ mod tests {
         agents::{
             team::tests::{config_with_minimum, measured_exchange, with_default_models},
             tests::{
-                PROVIDERS, catalog, form as filled, keys, model, now, restarted, service,
-                service_with, set_state,
+                PROVIDER_KEY, PROVIDERS, catalog, form as filled, keys, model, now, restarted,
+                service, service_with, set_state,
             },
         },
         db::{
@@ -2029,6 +2119,14 @@ mod tests {
             "{page}"
         );
         assert!(!page.contains("Stop all agents"), "{page}");
+        // USE-001: with a key for each provider and no agent, the next
+        // step is the agent.
+        assert!(page.contains(GUIDE), "{page}");
+        assert!(
+            page.contains("You hold a valid key for Claude, Gemini, GPT and Grok."),
+            "{page}"
+        );
+        assert_eq!(leads(&page, "Create an agent"), "/agents/new");
         // Every page of a signed-in user leads here, and it is named as
         // Table 4 names it (UI-005).
         assert!(
@@ -2055,6 +2153,8 @@ mod tests {
         let (_, _, page) = get(&state, "/agents", Some(&ada)).await;
         assert!(page.contains("<dd>2 of 10</dd>"), "{page}");
         assert!(page.contains("<dd>1 of 5</dd>"), "{page}");
+        // USE-001: an agent has been started, and nobody is shown the way.
+        assert!(!page.contains(GUIDE), "{page}");
         let link = format!(r#"<a href="/agents/{first}">Scalper</a>"#);
         assert_eq!(count(&page, &link), 1, "{page}");
         // A name is text, whatever it holds.
@@ -2095,6 +2195,11 @@ mod tests {
         let (_, _, page) = get(&state, "/agents", Some(&grace)).await;
         assert!(page.contains("<p>You have no agent yet.</p>"), "{page}");
         assert!(!page.contains("Scalper"), "{page}");
+        // USE-001: she is shown the way, and holds no key yet. The keys of
+        // another user are not hers.
+        assert!(page.contains(GUIDE), "{page}");
+        assert_eq!(leads(&page, "Store a key"), "/credentials");
+        assert!(!page.contains("You hold a valid key"), "{page}");
 
         let (status, headers, _) = post(&state, "/agents/stop-all", Some(&ada), &[]).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
@@ -2331,6 +2436,11 @@ mod tests {
                 format!("<li>No {provider} key is stored. Add one on the Credentials page.</li>");
             assert_eq!(count(&page, &missing), 1, "{page}");
         }
+        // USE-001: under them, the way to where each is mended. Nothing
+        // says what a start does while one cannot be made.
+        assert_eq!(leads(&page, "Credentials page"), "/credentials");
+        assert_eq!(leads(&page, "editor"), format!("{path}/edit"));
+        assert!(!page.contains("Start lets the agent decide"), "{page}");
         assert!(page.contains(PAPER), "{page}");
         assert!(
             page.contains(r#"<span class="state draft">Draft</span>"#),
@@ -3223,6 +3333,12 @@ mod tests {
             assert_eq!(count(&page, &group(provider, NO_KEY)), 4, "{provider}");
             assert_eq!(count(&page, &group(provider, "")), 0, "{provider}");
         }
+        // USE-001: before anything is typed, the page says that a key comes
+        // first.
+        assert!(
+            page.contains("<strong>Store a key of an AI provider first.</strong>"),
+            "{page}"
+        );
         // TEAM-007, TEAM-008: neither choice is made for the user.
         assert_eq!(ticked(&page, SAME_PROVIDER), Some(false), "{page}");
         assert_eq!(ticked(&page, AUTOMATIC_ROLES), Some(false), "{page}");
@@ -3255,6 +3371,21 @@ mod tests {
         for provider in ["Gemini", "GPT", "Grok"] {
             assert_eq!(count(&page, &group(provider, "")), 4, "{provider}");
         }
+        // USE-001: the role of Claude is proposed a model that the user
+        // holds a key for, and the page says what follows from that.
+        assert!(
+            page.contains("You hold a valid key for Gemini, GPT and Grok only"),
+            "{page}"
+        );
+        assert!(
+            !page.contains("Store a key of an AI provider first"),
+            "{page}"
+        );
+        assert_eq!(count(&page, &selected(claude)), 0, "{page}");
+        assert_eq!(count(&page, &selected(gemini)), 2, "{page}");
+        assert_eq!(count(&page, " selected>"), 6, "{page}");
+        // TEAM-008: that Gemini then holds two roles stays theirs to choose.
+        assert_eq!(ticked(&page, SAME_PROVIDER), Some(false), "{page}");
         let (status, _, page) = post(&state, "/agents", Some(&ada), &sent).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(
@@ -3341,6 +3472,7 @@ mod tests {
         assert_eq!(count(&page, &selected(claude)), 1, "{page}");
         assert!(!page.contains("No valid key"), "{page}");
         assert!(!page.contains("You hold no valid key"), "{page}");
+        assert!(!page.contains("You hold a valid key for"), "{page}");
 
         // DXP-007: sent without its box, the agent's roles are no longer
         // told their record, and its pages say so.
@@ -3582,5 +3714,340 @@ mod tests {
         let (status, _, page) = post(&state, &team_path, Some(&ada), &shown).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(page.contains("This agent is archived."), "{page}");
+    }
+    const GUIDE: &str = r#"<h2 id="start">Getting started</h2>"#;
+
+    /// Where the link of `page` that says `text` leads. A page holds one.
+    fn leads(page: &str, text: &str) -> String {
+        let link = format!(
+            r#"<a (?:class="[^"]*" )?href="([^"]+)">{}</a>"#,
+            regex::escape(text)
+        );
+        let link = regex::Regex::new(&link).unwrap();
+        let found: Vec<&str> = link
+            .captures_iter(page)
+            .map(|found| found.get(1).unwrap().as_str())
+            .collect();
+        assert_eq!(found.len(), 1, "`{text}` in:\n{page}");
+        found[0].to_owned()
+    }
+
+    /// What the form of `page` that is sent to `action` holds as the page
+    /// shows it, and so what a browser sends of it: every field with its
+    /// value, a choice with what is selected, and a box only if it is ticked.
+    fn shown_form(page: &str, action: &str) -> Vec<(String, String)> {
+        let opening = format!(r#"<form method="post" action="{action}">"#);
+        assert_eq!(count(page, &opening), 1, "{action} in:\n{page}");
+        let (_, rest) = page.split_once(&opening).unwrap();
+        let (form, _) = rest.split_once("</form>").unwrap();
+        let attribute = |tag: &str, name: &str| -> Option<String> {
+            let (_, rest) = tag.split_once(&format!(r#" {name}=""#))?;
+            Some(rest.split_once('"')?.0.to_owned())
+        };
+        let field =
+            regex::Regex::new(r"(?s)<input ([^>]*)>|<select ([^>]*)>(.*?)</select>").unwrap();
+        let selected = regex::Regex::new(r#"<option value="([^"]*)" selected>"#).unwrap();
+        let mut fields = Vec::new();
+        for found in field.captures_iter(form) {
+            if let Some(input) = found.get(1) {
+                let tag = format!(" {}", input.as_str());
+                let name = attribute(&tag, "name").expect("a field has a name");
+                let kind = attribute(&tag, "type").unwrap_or_default();
+                let is_box = matches!(kind.as_str(), "checkbox" | "radio");
+                if !is_box || tag.ends_with(" checked") {
+                    fields.push((name, attribute(&tag, "value").unwrap_or_default()));
+                }
+            } else {
+                let tag = format!(" {}", &found[2]);
+                let name = attribute(&tag, "name").expect("a choice has a name");
+                let chosen = selected.captures(&found[3]);
+                let chosen = chosen.map_or_else(String::new, |chosen| chosen[1].to_owned());
+                fields.push((name, chosen));
+            }
+        }
+        fields
+    }
+
+    /// What the field `name` of `form` holds.
+    fn held<'a>(form: &'a [(String, String)], name: &str) -> &'a str {
+        let field = form.iter().find(|(field, _)| field == name);
+        &field.unwrap_or_else(|| panic!("no field {name}")).1
+    }
+
+    /// Types `value` into the field `name` of `form`.
+    fn typed(form: &mut [(String, String)], name: &str, value: &str) {
+        let field = form.iter_mut().find(|(field, _)| field == name);
+        field.unwrap_or_else(|| panic!("no field {name}")).1 = value.to_owned();
+    }
+
+    /// Sends `form` to `path`, as a browser does.
+    async fn send(
+        state: &AppState,
+        path: &str,
+        token: Option<&str>,
+        form: &[(String, String)],
+    ) -> (StatusCode, HeaderMap, String) {
+        let fields: Vec<(&str, &str)> = form
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        post(state, path, token, &fields).await
+    }
+
+    /// USE-001: the dashboard shows a user who has never started an agent
+    /// the three steps to one that runs on paper, and where each stands: in
+    /// a word, and the next one is marked for what reads the page aloud.
+    #[test]
+    fn the_dashboard_shows_the_way_to_a_first_agent() {
+        let shown = |guide: Option<Guide>| {
+            let page = DashboardPage {
+                account: Some(testutil::account("ada@example.com")),
+                notice: None,
+                error: None,
+                agents: Vec::new(),
+                archived: Vec::new(),
+                in_use: (0, 10),
+                running: (0, 5),
+                any_to_stop: false,
+                halted: false,
+                periods: SHOWN.map(Period::label),
+                guide,
+            };
+            page.render().unwrap()
+        };
+        let step = |next: bool, title: &str, class: &str, word: &str| {
+            let current = if next { r#" aria-current="step""# } else { "" };
+            format!(
+                "<li{current}>\n            <strong>{title}</strong> <span class=\"state \
+                 {class}\">{word}</span>"
+            )
+        };
+        const KEY: &str = "Store a key of an AI provider.";
+        const AGENT: &str = "Create an agent.";
+        const START: &str = "Start it.";
+        const TO_EDITOR: &str = r#"<a href="/agents/new">Create an agent</a>"#;
+        let scout = || Some((7, "Scout".to_owned()));
+
+        // A new account: a key comes first, and nothing leads past it.
+        let page = shown(Some(Guide {
+            keys: None,
+            draft: None,
+        }));
+        assert!(page.contains(GUIDE), "{page}");
+        assert!(page.contains(&step(true, KEY, "next", "Next")), "{page}");
+        assert!(
+            page.contains(&step(false, AGENT, "later", "Then")),
+            "{page}"
+        );
+        assert!(
+            page.contains(&step(false, START, "later", "Then")),
+            "{page}"
+        );
+        assert_eq!(leads(&page, "Store a key"), "/credentials");
+        assert!(!page.contains(TO_EDITOR), "{page}");
+        assert!(page.contains("needs no Binance key"), "{page}");
+        assert_eq!(count(&page, r#" aria-current="step""#), 1, "{page}");
+
+        // With a key: the agent is next.
+        let page = shown(Some(Guide {
+            keys: Some("Claude and GPT".to_owned()),
+            draft: None,
+        }));
+        assert!(page.contains(&step(false, KEY, "done", "Done")), "{page}");
+        assert!(page.contains(&step(true, AGENT, "next", "Next")), "{page}");
+        assert!(
+            page.contains(&step(false, START, "later", "Then")),
+            "{page}"
+        );
+        assert!(
+            page.contains("You hold a valid key for Claude and GPT."),
+            "{page}"
+        );
+        assert_eq!(leads(&page, "Store another key"), "/credentials");
+        assert!(page.contains(TO_EDITOR), "{page}");
+        assert_eq!(count(&page, r#" aria-current="step""#), 1, "{page}");
+
+        // With a draft: its start is next, on its page.
+        let page = shown(Some(Guide {
+            keys: Some("Claude".to_owned()),
+            draft: scout(),
+        }));
+        assert!(page.contains(&step(false, KEY, "done", "Done")), "{page}");
+        assert!(page.contains(&step(false, AGENT, "done", "Done")), "{page}");
+        assert!(page.contains(&step(true, START, "next", "Next")), "{page}");
+        assert_eq!(leads(&page, "Open Scout"), "/agents/7");
+        assert!(!page.contains(TO_EDITOR), "{page}");
+
+        // A draft whose key was deleted since: the key is next again.
+        let page = shown(Some(Guide {
+            keys: None,
+            draft: scout(),
+        }));
+        assert!(page.contains(&step(true, KEY, "next", "Next")), "{page}");
+        assert!(page.contains(&step(false, AGENT, "done", "Done")), "{page}");
+        assert!(
+            page.contains(&step(false, START, "later", "Then")),
+            "{page}"
+        );
+
+        // Once an agent has been started there is no guide.
+        let page = shown(None);
+        assert!(!page.contains(GUIDE), "{page}");
+        assert!(!page.contains(r#"class="steps""#), "{page}");
+        assert!(page.contains("<p>You have no agent yet.</p>"), "{page}");
+    }
+
+    /// USE-001: a new user creates and starts a Paper agent without
+    /// documentation.
+    ///
+    /// The test goes the way as somebody does who knows nothing of the
+    /// service. From the home page on, every address is one that the page
+    /// before leads to, and every form is sent as its page shows it, with
+    /// what the page asks the user to give: an address and a password, a
+    /// key, and the name, the pair and the capital of the agent.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_new_user_creates_and_starts_a_paper_agent_by_what_the_pages_say() {
+        let _turn = testing::TURN.lock().await;
+        let (state, fakes) = service().await;
+        let team = catalog(&state.db).await;
+        let [.., claude] = &team;
+        // The operator names a default model for each provider.
+        let state = restarted(&state, &with_default_models(testutil::config_text(), &team));
+        let db = &state.db;
+
+        // The home page leads to the form of an account.
+        let (_, _, page) = get(&state, "/", None).await;
+        let sign_up = leads(&page, "Create an account");
+        let (_, _, page) = get(&state, &sign_up, None).await;
+        let mut form = shown_form(&page, &sign_up);
+        typed(&mut form, "email", "ada@example.com");
+        typed(&mut form, "password", PASSWORD);
+        let (status, headers, page) = send(&state, &sign_up, None, &form).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let ada = testutil::session_token(&headers).unwrap();
+        let ada = Some(ada.as_str());
+
+        // The recovery code leads to the Dashboard, and the Dashboard to
+        // the first step: a key.
+        let dashboard = leads(&page, "I have saved it");
+        let (_, _, page) = get(&state, &dashboard, ada).await;
+        assert!(page.contains(GUIDE), "{page}");
+        let credentials = leads(&page, "Store a key");
+        let (_, _, page) = get(&state, &credentials, ada).await;
+        assert!(
+            page.contains("An agent that trades on paper needs no Binance key"),
+            "{page}"
+        );
+        assert!(
+            page.contains("A Claude key is an API key of Anthropic."),
+            "{page}"
+        );
+        assert!(!page.contains("create your first agent"), "{page}");
+        let to_claude = format!("{credentials}/claude");
+        let mut form = shown_form(&page, &to_claude);
+        typed(&mut form, "api_key", PROVIDER_KEY);
+        let (status, headers, page) = send(&state, &to_claude, ada, &form).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+        let (_, _, page) = get(&state, location(&headers), ada).await;
+        assert!(page.contains("Your Claude key is stored."), "{page}");
+
+        // With the key, both pages lead to the second step: an agent.
+        let editor = leads(&page, "create your first agent");
+        let (_, _, page) = get(&state, &dashboard, ada).await;
+        assert!(page.contains("You hold a valid key for Claude."), "{page}");
+        assert_eq!(leads(&page, "Create an agent"), editor);
+
+        // The form proposes what the user can use: a Claude model in every
+        // role. It says that one provider then holds them all, and that
+        // the box for that is theirs to tick (TEAM-008).
+        let (_, _, page) = get(&state, &editor, ada).await;
+        assert!(
+            page.contains("You hold a valid key for Claude only"),
+            "{page}"
+        );
+        assert!(page.contains("tick the box for that under Team"), "{page}");
+        let to_agents = "/agents";
+        let mut form = shown_form(&page, to_agents);
+        for role in Role::ALL {
+            assert_eq!(held(&form, role.slug()), claude.id.to_string(), "{role}");
+        }
+        assert_eq!(ticked(&page, SAME_PROVIDER), Some(false), "{page}");
+        typed(&mut form, "name", "First");
+        typed(&mut form, "pair", "BTCUSDT");
+        typed(&mut form, "allocated_capital", "1000");
+
+        // Sent without the box, the form comes back with what was typed
+        // and says again what to do.
+        let (status, _, page) = send(&state, to_agents, ada, &form).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{page}");
+        assert!(
+            page.contains("Claude would hold more than one role"),
+            "{page}"
+        );
+        assert!(page.contains("Tick the box under Team"), "{page}");
+        let mut form = shown_form(&page, to_agents);
+        assert_eq!(held(&form, "name"), "First");
+        assert_eq!(held(&form, "strategist"), claude.id.to_string());
+        form.push(("same_provider".to_owned(), "yes".to_owned()));
+        let (status, headers, page) = send(&state, to_agents, ada, &form).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+
+        // The agent is a draft on paper. Its page says what Start does,
+        // and nothing stands in its way.
+        let created = location(&headers).to_owned();
+        let (_, _, page) = get(&state, &created, ada).await;
+        assert!(
+            page.contains(
+                "First is created: a draft that trades on paper. Start it when it is ready."
+            ),
+            "{page}"
+        );
+        assert!(page.contains(PAPER), "{page}");
+        assert!(
+            page.contains(
+                "Start lets the agent decide at the close of every candle of its timeframe. It \
+                 trades on paper: no order is sent to Binance."
+            ),
+            "{page}"
+        );
+        assert!(!page.contains("Before it can run"), "{page}");
+        let of_agent = created.strip_suffix("?done=created").expect(&created);
+        let id: i64 = of_agent.strip_prefix("/agents/").unwrap().parse().unwrap();
+        // The Dashboard leads to the third step: the start, on that page.
+        let (_, _, on_dashboard) = get(&state, &dashboard, ada).await;
+        assert_eq!(leads(&on_dashboard, "Open First"), of_agent);
+
+        let start = format!("{of_agent}/start");
+        let form = shown_form(&page, &start);
+        assert!(form.is_empty(), "{form:?}");
+        assert!(
+            page.contains(r#"<button type="submit">Start</button>"#),
+            "{page}"
+        );
+        let (status, headers, page) = send(&state, &start, ada, &form).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+        let (_, _, page) = get(&state, location(&headers), ada).await;
+        assert!(page.contains("First is running."), "{page}");
+        assert!(
+            page.contains(r#"<span class="state running">Running</span>"#),
+            "{page}"
+        );
+        assert!(page.contains("The next candle closes at"), "{page}");
+
+        // It runs on paper: no order was sent to the exchange.
+        let agent = stored(db, id).await;
+        assert_eq!(
+            (agent.state, agent.mode),
+            (AgentState::Running, Mode::Paper)
+        );
+        assert!(fakes.exchange.orders().is_empty());
+        // The way is gone: the Dashboard shows the agent, and the
+        // Credentials page leads to no first agent any more.
+        let (_, _, page) = get(&state, &dashboard, ada).await;
+        assert!(!page.contains(GUIDE), "{page}");
+        assert!(page.contains("<dd>1 of 5</dd>"), "{page}");
+        let (_, _, page) = get(&state, &credentials, ada).await;
+        assert!(!page.contains("create your first agent"), "{page}");
     }
 }

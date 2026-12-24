@@ -1379,7 +1379,7 @@ mod tests {
                 pairs += 1;
             }
         }
-        assert_eq!(pairs, 4, "the pairs that `pair` reads");
+        assert_eq!(pairs, 6, "the pairs that `pair` reads");
 
         // Nothing else colors a page: no template brings a style of its
         // own, and the script sets none.
@@ -1402,47 +1402,333 @@ mod tests {
         assert!(!script.contains(".style"), "{script}");
     }
 
-    /// THM-004, USE-002: what is told by a color is read in both themes.
-    /// Each color of a pair stands out from the page of its theme by 4.5 to
-    /// 1 at least, which is what WCAG 2.1 AA asks of text, and so does what
-    /// is written on the color of a warning.
+    /// `share` in a hundred of `color` in `page`, as the styles mix a tint:
+    /// `color-mix(in srgb, color share%, page)`.
+    fn mixed(color: u32, share: u32, page: u32) -> u32 {
+        let channel = |shift: u32| {
+            let of = |color: u32| (color >> shift) & 0xff;
+            let mixed = of(color) * share + of(page) * (100 - share);
+            ((mixed + 50) / 100) << shift
+        };
+        channel(16) | channel(8) | channel(0)
+    }
+
+    /// What the rule of `selector` declares, which the styles hold once.
+    fn rule<'a>(styles: &'a str, selector: &str) -> &'a str {
+        let opening = format!("\n{selector} {{\n");
+        assert_eq!(styles.matches(&opening).count(), 1, "{selector}");
+        let (_, rest) = styles.split_once(&opening).unwrap();
+        rest.split_once("\n}").unwrap().0
+    }
+
+    /// The colors that text is written in, as the styles name them. Each is
+    /// measured by `the_colors_are_read_in_both_themes` on what it is written
+    /// on, and `text_takes_a_measured_color_and_is_never_dimmed` holds the
+    /// styles to them.
+    const WRITTEN_IN: [&str; 10] = [
+        // The color that it would have anyway: one of the others.
+        "inherit",
+        "CanvasText",
+        "var(--muted)",
+        "var(--ok)",
+        "var(--danger)",
+        "var(--caution)",
+        // On `CanvasText`, a button, and on `--ok`, the provider of a role
+        // at work.
+        "Canvas",
+        // On `--danger`: Live, and a button that destroys.
+        "var(--on-danger)",
+        // The browser's own, which it draws on its own `Canvas` and `Field`.
+        "LinkText",
+        "FieldText",
+    ];
+
+    /// How much of a color a tinted box takes, in a hundred: a message, a
+    /// warning, what stands in the way of an agent.
+    const TINT: u32 = 12;
+
+    /// THM-004, USE-002: what a page says is read in both themes, on whatever
+    /// it is written on. WCAG 2.1 AA asks a contrast of 4.5 to 1 of text, and
+    /// of 3 to 1 of the boundary of a control.
+    ///
+    /// Text is written on the page, or in a box that is tinted with one of
+    /// the three colors. So each color of text is measured on all four, in
+    /// Light and in Dark. The colors of the browser are not measured: a link
+    /// and what a field holds are drawn in them on the browser's own ground.
     #[test]
     fn the_colors_are_read_in_both_themes() {
-        const ENOUGH: f64 = 4.5;
+        const TEXT: f64 = 4.5;
+        const BOUNDARY: f64 = 3.0;
         // `Canvas`, which a page is drawn on: white in Light, and in Dark
-        // what Chrome, Firefox and Safari each take.
+        // what Chrome, Firefox and Safari each take. `CanvasText` is black
+        // on the one and white on the others.
         const LIGHT: u32 = 0xff_ff_ff;
         const DARK: [u32; 3] = [0x12_12_12, 0x1c_1b_22, 0x1e_1e_1e];
+        const BLACK: u32 = 0x00_00_00;
+        const WHITE: u32 = 0xff_ff_ff;
 
         // The measure itself, by what WCAG 2.1 says of black and white.
-        assert!((contrast(0x00_00_00, LIGHT) - 21.0).abs() < 1e-9);
+        assert!((contrast(BLACK, LIGHT) - 21.0).abs() < 1e-9);
         assert!((contrast(LIGHT, LIGHT) - 1.0).abs() < 1e-9);
-        assert!(contrast(0x77_77_77, LIGHT) < ENOUGH);
-        assert!(contrast(0x76_76_76, LIGHT) >= ENOUGH);
+        assert!(contrast(0x77_77_77, LIGHT) < TEXT);
+        assert!(contrast(0x76_76_76, LIGHT) >= TEXT);
+        // And the mixing, by a half and by the two ends.
+        assert_eq!(mixed(BLACK, 50, WHITE), 0x80_80_80);
+        assert_eq!(mixed(0xb3_26_1e, 100, WHITE), 0xb3_26_1e);
+        assert_eq!(mixed(0xb3_26_1e, 0, WHITE), WHITE);
 
         let styles = include_str!("../static/app.css");
-        for name in ["ok", "danger", "caution"] {
-            let (light, dark) = pair(styles, name);
-            let on_light = contrast(light, LIGHT);
-            assert!(on_light >= ENOUGH, "--{name} in Light: {on_light:.2}");
-            for page in DARK {
-                let on_dark = contrast(dark, page);
+        let mut themes = vec![("Light".to_owned(), LIGHT, BLACK, false)];
+        for page in DARK {
+            themes.push((format!("Dark on #{page:06x}"), page, WHITE, true));
+        }
+
+        let mut measured = 0;
+        for (theme, page, text, in_dark) in themes {
+            // The color of a pair in this theme.
+            let of = |name: &str| {
+                let (light, dark) = pair(styles, name);
+                if in_dark { dark } else { light }
+            };
+            let mut check = |what: &str, one: u32, other: u32, enough: f64| {
+                let found = contrast(one, other);
                 assert!(
-                    on_dark >= ENOUGH,
-                    "--{name} in Dark, on #{page:06x}: {on_dark:.2}"
+                    found >= enough,
+                    "{theme}: {what}, #{one:06x} on #{other:06x}: {found:.2}"
                 );
+                measured += 1;
+            };
+            // What text is written on.
+            let mut grounds = vec![("the page".to_owned(), page)];
+            for tint in ["ok", "danger", "caution"] {
+                let ground = mixed(of(tint), TINT, page);
+                grounds.push((format!("a box tinted with --{tint}"), ground));
+            }
+            for (on, ground) in grounds {
+                check(&format!("the text of the page on {on}"), text, ground, TEXT);
+                for name in ["muted", "ok", "danger", "caution"] {
+                    check(&format!("--{name} on {on}"), of(name), ground, TEXT);
+                }
+            }
+            // What is written on a color itself: a button, the provider of a
+            // role at work, Live and a button that destroys.
+            check("Canvas on CanvasText", page, text, TEXT);
+            check("Canvas on --ok", page, of("ok"), TEXT);
+            check(
+                "--on-danger on --danger",
+                of("on-danger"),
+                of("danger"),
+                TEXT,
+            );
+            // The boundary of a field, and the outline of where the keyboard
+            // is, which is in the color of the text.
+            check("--edge on the page", of("edge"), page, BOUNDARY);
+            check("the outline of the focus", text, page, BOUNDARY);
+        }
+        // Four pages, each with twenty colors of text on a ground and five
+        // more.
+        assert_eq!(measured, 4 * (4 * 5 + 5));
+
+        // The colors above are the ones that the styles write text in: the
+        // other test holds them to that. Here: none of them is forgotten.
+        for name in ["muted", "ok", "danger", "caution", "on-danger"] {
+            assert!(WRITTEN_IN.contains(&format!("var(--{name})").as_str()));
+        }
+    }
+
+    /// USE-002: text is written in a color that is measured, on a ground that
+    /// is measured, and nothing makes it fainter than that.
+    ///
+    /// - Nothing is made less opaque. That would dim a link and a state with
+    ///   the text around them, and twice where one such thing is in another.
+    ///   What is to be quieter takes `--muted`.
+    /// - A color of text is one of [`WRITTEN_IN`], and a tinted box takes
+    ///   [`TINT`] in a hundred of a color: what the test above measures.
+    /// - A field is outlined with `--edge`, and the place of the keyboard
+    ///   with the color of the text. Nothing takes that outline away.
+    ///
+    /// Whoever adds a color of text, or a ground, adds it to that test.
+    #[test]
+    fn text_takes_a_measured_color_and_is_never_dimmed() {
+        let styles = include_str!("../static/app.css");
+        let (still, _) = still_and_moving(styles);
+
+        // Above the section of what moves, nothing is less than opaque. In
+        // it, a frame is, for the 400 ms at most that a movement lasts
+        // (ANI-004).
+        for (property, value) in declarations(still) {
+            assert_ne!(property, "opacity", "{property}: {value}");
+            assert_ne!(property, "filter", "{property}: {value}");
+            assert!(!value.contains("opacity("), "{property}: {value}");
+        }
+
+        let mut written = 0;
+        for (property, value) in declarations(styles) {
+            if property == "color" {
+                assert!(WRITTEN_IN.contains(&value), "{property}: {value}");
+                written += 1;
             }
         }
-        // Live, and a button that destroys: written on the color itself.
-        let (danger_light, danger_dark) = pair(styles, "danger");
-        let (on_light, on_dark) = pair(styles, "on-danger");
-        for (on, danger) in [(on_light, danger_light), (on_dark, danger_dark)] {
-            let written = contrast(on, danger);
-            assert!(
-                written >= ENOUGH,
-                "#{on:06x} on #{danger:06x}: {written:.2}"
-            );
+        assert!(written >= 40, "the styles are read: {written}");
+        // A link keeps the color of the browser wherever it is not given
+        // that of the text around it.
+        assert!(!styles.contains("VisitedText"), "{styles}");
+
+        // What is mixed: the three tints, the line that parts two things,
+        // and two shades that nothing is written on.
+        let tints = ["ok", "danger", "caution"]
+            .map(|name| format!("color-mix(in srgb, var(--{name}) {TINT}%, Canvas)"));
+        let plain = [
+            // `--line`.
+            "color-mix(in srgb, CanvasText 30%, Canvas)",
+            // The shadow of what is said over a page.
+            "color-mix(in srgb, CanvasText 18%, transparent)",
+            // The room of the candle that the pointer rests on.
+            "color-mix(in srgb, CanvasText 8%, transparent)",
+        ];
+        let mix = regex::Regex::new(r"color-mix\((?:[^()]|\([^()]*\))*\)").unwrap();
+        let mut tinted = 0;
+        for found in mix.find_iter(styles) {
+            let found = found.as_str();
+            let known = tints.iter().any(|tint| tint == found);
+            assert!(known || plain.contains(&found), "{found}");
+            tinted += usize::from(known);
         }
+        assert!(tinted >= 5, "{tinted}");
+        assert_eq!(
+            styles.matches("color-mix(").count(),
+            mix.find_iter(styles).count()
+        );
+
+        // A field: its boundary is the one that is measured, and what a
+        // field holds that cannot be changed is read like any other text.
+        let field = rule(styles, "input,\nselect,\ntextarea");
+        assert!(
+            field.contains("  border: 1px solid var(--edge);"),
+            "{field}"
+        );
+        let fixed = rule(styles, "input[readonly],\nselect:disabled");
+        assert!(fixed.contains("  color: var(--muted);"), "{fixed}");
+        // Where the keyboard is.
+        let focus = rule(styles, ":focus-visible");
+        assert!(
+            focus.contains("  outline: 0.15rem solid CanvasText;"),
+            "{focus}"
+        );
+        for (property, value) in declarations(styles) {
+            if property == "outline" || property == "outline-color" {
+                assert_eq!(value, "0.15rem solid CanvasText", "{property}: {value}");
+            }
+            assert_ne!(property, "outline-style", "{property}: {value}");
+            assert_ne!(property, "outline-width", "{property}: {value}");
+        }
+    }
+
+    /// USE-003: the interface is in English, and in no other language.
+    ///
+    /// - Every page says so to the browser: it is written from
+    ///   `templates/base.html`, whose document is in `en`. No template opens
+    ///   a document of its own, and none names another language.
+    /// - The script writes a time in English whatever the language of the
+    ///   browser is: its one formatter is pinned to `en`, and it asks the
+    ///   browser for no language.
+    /// - The service asks a request for no language either: there is one.
+    ///
+    /// No test tells whether a sentence is English. This one tells that the
+    /// pages and the script are written in its letters, so that a text in
+    /// another script does not go unnoticed.
+    #[test]
+    fn the_interface_is_in_english() {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/templates");
+        let (mut pages, mut parts) = (0, 0);
+        for file in std::fs::read_dir(folder).unwrap() {
+            let path = file.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            let template = std::fs::read_to_string(&path).unwrap();
+            if name == "base.html" {
+                assert!(
+                    template.starts_with("<!doctype html>\n<html lang=\"en\""),
+                    "{template}"
+                );
+                assert_eq!(template.matches("lang=").count(), 1, "{template}");
+            } else {
+                for part in ["<html", "<!doctype", "<body", "lang="] {
+                    assert!(!template.contains(part), "{name}: {part}");
+                }
+                if template.starts_with("{% extends \"base.html\" %}\n") {
+                    pages += 1;
+                } else {
+                    // A part of a page: it extends nothing.
+                    assert!(!template.contains("{% extends"), "{name}");
+                    parts += 1;
+                }
+            }
+            // The letters of English, the dot between two things, and the
+            // dash where there is nothing to say.
+            let other = |letter: &char| !letter.is_ascii() && !['·', '—'].contains(letter);
+            let found: String = template.chars().filter(other).collect();
+            assert_eq!(found, "", "{name}");
+        }
+        assert!(pages >= 26, "{pages}");
+        assert_eq!(parts, 3, "the parts of the Experience pages");
+
+        let script = include_str!("../static/app.js");
+        assert!(script.is_ascii(), "the script");
+        assert_eq!(script.matches("Intl.").count(), 1, "{script}");
+        assert!(
+            script.contains("new Intl.DateTimeFormat('en', {"),
+            "{script}"
+        );
+        for part in ["toLocale", "navigator.language", ".lang"] {
+            assert!(!script.contains(part), "{part}");
+        }
+
+        // A request is asked for no language, and an answer names none
+        // beside the one that its page is written in.
+        for (file, code) in testutil::sources() {
+            let code = code.to_lowercase();
+            for part in ["accept-language", "accept_language", "content_language"] {
+                assert!(!code.contains(part), "{file}: {part}");
+            }
+        }
+    }
+
+    /// USE-001: the home page tells a visitor the way to a first agent, and
+    /// leads to its first step. It leads a signed-in user to the Dashboard,
+    /// which shows the steps that are left.
+    #[test]
+    fn the_home_page_leads_to_the_first_step() {
+        let settings = testutil::settings();
+        let written = |account: Option<Account<'_>>| {
+            let page = Home {
+                account,
+                limits: &settings.limits,
+            };
+            page.render().unwrap()
+        };
+        const SIGN_UP: &str = r#"<a class="button" href="/sign-up">Create an account</a>"#;
+        const DASHBOARD: &str = r#"<a class="button" href="/agents">Open the Dashboard</a>"#;
+
+        let page = written(None);
+        assert!(page.contains(SIGN_UP), "{page}");
+        assert!(!page.contains(DASHBOARD), "{page}");
+        // The three steps, in their order.
+        let steps = [
+            "<li><strong>Create an account.</strong>",
+            "<li><strong>Store a key of an AI provider.</strong>",
+            "<li><strong>Create an agent and start it.</strong>",
+        ];
+        let places: Vec<usize> = steps
+            .iter()
+            .map(|step| page.find(step).unwrap_or_else(|| panic!("{step}: {page}")))
+            .collect();
+        assert!(places.is_sorted(), "{places:?}");
+        assert!(page.contains("sends no order to Binance"), "{page}");
+
+        let page = written(Some(testutil::account("ada@example.com")));
+        assert!(page.contains(DASHBOARD), "{page}");
+        assert!(!page.contains(SIGN_UP), "{page}");
+        assert!(page.contains(steps[1]), "{page}");
     }
 
     /// UI-003: every time that a page tells is written in UTC in one of

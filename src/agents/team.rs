@@ -41,6 +41,15 @@
 //! So nothing is recommended that is not measured, and no recommendation
 //! gives one provider a second role (TEAM-008).
 //!
+//! # The team of a new agent
+//!
+//! A new agent is proposed the default team: the initial role map of the
+//! configuration file with the default model of each provider, moved as the
+//! measurements say (TEAM-004). A user who does not hold a valid key for
+//! each of the four providers cannot use it, so the form of a new agent
+//! holds [`within_reach`] of it: a model that the user can use in each role
+//! (USE-001).
+//!
 //! Nothing here changes an agent: [`super::apply_recommended`] does.
 
 use std::{
@@ -509,6 +518,63 @@ pub async fn default_team(
         }
     }
     Ok(proposed)
+}
+
+/// What the form of a new agent holds in place of `proposed`, the default
+/// team, for a user who holds a valid key for `keys` only (USE-001): the
+/// roles that are proposed another model, each with that model.
+///
+/// A role takes a model only of a provider that its user holds a valid key
+/// for (TEAM-005), so the default team is of no use to a user who does not
+/// hold all four: the form would be refused, one role after the other.
+///
+/// - A role whose provider the user holds a key for keeps what it is
+///   proposed.
+/// - Any other role is proposed the default model of a provider that the user
+///   does hold a key for: of the one that holds the fewest roles so far, and
+///   of two that hold as many the first.
+/// - Where no such provider has a default model, and for a user who holds no
+///   key at all, the role keeps what it is proposed: there is nothing that
+///   the user could use in its place.
+///
+/// One provider then holds more than one role, which stays the user's to
+/// choose (TEAM-008): nothing here makes that choice.
+pub async fn within_reach(
+    db: &impl ConnectionTrait,
+    configuration: &config::Settings,
+    proposed: &[Proposed],
+    keys: &HashSet<ProviderId>,
+) -> Result<Vec<(Role, i64)>, DbErr> {
+    let kept = |role: &&Proposed| keys.contains(&role.provider);
+    // The default team as it is: nothing is asked of the catalog.
+    if proposed.iter().all(|role| kept(&role)) {
+        return Ok(Vec::new());
+    }
+    let mut held: HashMap<ProviderId, usize> = HashMap::new();
+    for role in proposed.iter().filter(kept) {
+        *held.entry(role.provider).or_default() += 1;
+    }
+    let mut usable = Vec::new();
+    for provider in ProviderId::ALL {
+        if !keys.contains(&provider) {
+            continue;
+        }
+        if let Some(model) = default_model(db, configuration, provider).await? {
+            usable.push((provider, model));
+        }
+    }
+    let mut stand_ins = Vec::new();
+    for role in proposed.iter().filter(|role| !kept(role)) {
+        let roles = |provider: &ProviderId| held.get(provider).copied().unwrap_or_default();
+        // Of two that hold as many, `min_by_key` takes the first.
+        let fewest = usable.iter().min_by_key(|(provider, _)| roles(provider));
+        let Some(&(provider, model)) = fewest else {
+            break;
+        };
+        *held.entry(provider).or_default() += 1;
+        stand_ins.push((role.role, model));
+    }
+    Ok(stand_ins)
 }
 
 /// The model of `provider` that the configuration file names as its default,
@@ -1273,5 +1339,85 @@ pub mod tests {
         assert_eq!(proposed(&state, &user).await, followed);
         // Another user has none of this experience.
         assert_eq!(proposed(&state, &keyless).await, by_the_map);
+    }
+
+    /// What the form of a new agent proposes `user` in place of the default
+    /// team: the roles that take another model, each with that model.
+    async fn reached(state: &crate::AppState, user: &user::Model) -> Vec<(Role, i64)> {
+        let db = &state.db;
+        let team = default_team(db, &state.settings, user.id, Mode::Paper).await;
+        let keys = valid_keys(db, user.id).await.unwrap();
+        within_reach(db, &state.settings, &team.unwrap(), &keys)
+            .await
+            .unwrap()
+    }
+
+    /// USE-001, TEAM-005: the form of a new agent proposes a model that its
+    /// user holds a key for in each role, so that it can be sent as it is. A
+    /// role whose provider the user holds a key for keeps the default team.
+    /// Any other is given to the provider with a key that holds the fewest
+    /// roles.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_new_agent_is_proposed_models_that_its_user_holds_a_key_for() {
+        use credential::Service;
+
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service_with(&crate::testutil::config_text()).await;
+        let db = &state.db;
+        let team = agents::tests::catalog(db).await;
+        let [gemini, _, gpt, claude] = &team;
+        let user = testing::account(db, "ada", now()).await;
+        keys(&state, &user, &[Service::Claude]).await;
+
+        // The template names no default model: there is none to propose in
+        // the place of another, and the user chooses.
+        assert_eq!(reached(&state, &user).await, []);
+
+        // With a default model for each provider, as an operator names it.
+        // The role map gives the roles to Gemini, Grok, GPT and Claude.
+        let named = with_default_models(crate::testutil::config_text(), &team);
+        let state = restarted(&state, &named);
+        // One key: its provider takes every role.
+        assert_eq!(
+            reached(&state, &user).await,
+            [
+                (MarketAnalyst, claude.id),
+                (SentimentNewsAnalyst, claude.id),
+                (Strategist, claude.id),
+            ]
+        );
+        // No key: nothing is within reach, and the default team stays.
+        let keyless = testing::account(db, "bob", now()).await;
+        assert_eq!(reached(&state, &keyless).await, []);
+
+        // Two keys: the Strategist and the Risk Reviewer keep GPT and
+        // Claude. The two other roles go one to each, to the first of two
+        // that hold as many.
+        keys(&state, &user, &[Service::Gpt]).await;
+        assert_eq!(
+            reached(&state, &user).await,
+            [(MarketAnalyst, claude.id), (SentimentNewsAnalyst, gpt.id)]
+        );
+
+        // Three keys: only the role of Grok is given to another.
+        keys(&state, &user, &[Service::Gemini]).await;
+        let without_grok = [(SentimentNewsAnalyst, claude.id)];
+        assert_eq!(reached(&state, &user).await, without_grok);
+
+        // A key that is not valid is no key.
+        keys(&state, &user, &[Service::Grok]).await;
+        assert_eq!(reached(&state, &user).await, []);
+        agents::tests::set_validity(db, &user, Service::Grok, ValidationState::Invalid).await;
+        assert_eq!(reached(&state, &user).await, without_grok);
+
+        // A provider whose default model is gone has none to stand in with:
+        // the next one does. Its own role keeps what it is proposed, which
+        // is nothing, and the user chooses.
+        agents::tests::set_status(db, claude, provider_model::Status::Removed).await;
+        assert_eq!(
+            reached(&state, &user).await,
+            [(SentimentNewsAnalyst, gemini.id)]
+        );
     }
 }

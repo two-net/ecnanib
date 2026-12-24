@@ -379,6 +379,15 @@ are Claude, Gemini, GPT and Grok, and no other.
   role that keeps its model is not asked again: if its key goes, the agent
   does not start until the key is back or the role has moved. The editor
   marks the providers without a valid key.
+- **Within reach.** A user who does not hold a key for each of the four
+  providers cannot use the team above. So the form of a new agent holds a
+  model that they can use in each role. A role whose provider they hold a key
+  for keeps what it is proposed. Any other role takes the default model of a
+  provider that they do hold a key for: of the one that holds the fewest
+  roles so far. One provider then holds more than one role, and the box for
+  that stays the user's to tick. With no key at all, and where no such
+  provider has a default model, the proposal stays as it is, and the page
+  says what is missing.
 - **One provider, one role.** One provider holds more than one role only if
   the user ticks the box for it in the editor. The editor and the page of the
   agent warn that this reduces independent review: a provider then checks its
@@ -1268,8 +1277,8 @@ element, which is absent for System, and its `color-scheme`. Every color in
 `light-dark()`. So the color scheme is all that a theme sets, and what is
 drawn with these colors is right in both. Add a color as a pair, for a chart
 or an animation as well, and give no template or script a color of its own.
-Tests hold the styles to this, and check that each pair is read on the page
-of its theme with a contrast of 4.5 to 1 at least.
+Tests hold the styles to this, and measure what is written in each color:
+see [Usability and accessibility](#usability-and-accessibility).
 
 Every movement is in the last section of `static/app.css`, and nowhere else.
 The section applies only where the device asks for no less motion and the
@@ -1718,6 +1727,66 @@ account first and `Desk::expire_entries` ends an entry with its candle,
 `scheduler` skips a close that is late, and `health::availability` records
 the runs and measures the months.
 
+## Usability and accessibility
+
+A new user gets to an agent that runs on paper by what the pages say, text
+and controls are read in both themes, and the interface is in English.
+
+- **The way to a first agent.** It has three steps: a key of an AI provider,
+  an agent, its start. Each page leads to the next one.
+  - The home page names the steps, and leads a visitor to the form of an
+    account. The recovery code that follows leads to the Dashboard.
+  - The Dashboard shows the steps under "Getting started" while no agent of
+    the account has ever been started. Each step says where it stands: Done,
+    Next or Then. The step that is next leads to its page.
+  - The Credentials page says that an agent on paper needs no Binance key
+    and that one provider's key is enough, and names who gives out the key
+    of each provider. Once a key is stored, it leads to the form of a first
+    agent.
+  - The form of a new agent asks for a name, a pair and the capital. All
+    else is proposed, with models that the user holds a key for: see
+    [Team](#team). Above the form the page says what is missing: that a key
+    comes first, or that one provider holds more than one role and which
+    box to tick for that.
+  - The page of a draft says what Start does. What stands in the way of a
+    start is listed there, with the way to the Credentials page and to the
+    editor.
+- **Contrast.** What a page says is read at the contrast that WCAG 2.1 AA
+  asks, in Light and in Dark: 4.5 to 1 for text, and 3 to 1 for the boundary
+  of a field.
+  - Text is written in the color of the page, in `--muted` where it is
+    quieter, or in one of `--ok`, `--danger` and `--caution`. Each is
+    measured on the page and on every tinted box: a message, a warning, what
+    stands in the way of an agent.
+  - Nothing is made less opaque to make it quieter. Opacity dims a link and
+    a state along with the text around them, and twice where one dimmed
+    thing is in another.
+  - A field is outlined with `--edge`. `--line` is for what tells nothing
+    alone: a rule between two lines, the outline of a card.
+  - Where the keyboard is, an outline is drawn in the color of the text.
+  - A button that was pressed has a dashed outline until its answer is
+    there, and a setting that cannot be changed now has one too.
+  - Dark is measured on the `Canvas` of Chrome, of Firefox and of Safari.
+    A link, what a field holds, a tick box and a list are in the browser's
+    own colors, on its own ground, and are not measured.
+- **English.** Every page is written from `templates/base.html`, which says
+  `lang="en"`. The service has one language: it asks a request for none.
+  - The script writes a local time in English whatever the language of the
+    browser is, in the shape that the server wrote it in.
+  - A browser words its own messages, such as the one for a field that is
+    left empty, in its own language. What the service answers to a form is
+    in English.
+  - What a model wrote, and what a user typed, is shown as it was written.
+
+In code, `web::agents::Guide` is the three steps and `team::within_reach`
+what a new agent is proposed. To add a color of text or a ground that text is
+written on, add it to `the_colors_are_read_in_both_themes` in `src/web.rs`,
+which measures each color on each ground:
+`text_takes_a_measured_color_and_is_never_dimmed` refuses one that is not
+there. `the_interface_is_in_english` holds the pages and the script to the
+one language, and `a_new_user_creates_and_starts_a_paper_agent_by_what_the_pages_say`
+goes the way of a new user by the links and the forms of the pages alone.
+
 ## Logging
 
 The service logs with `tracing`. `[logging]` in the configuration file sets
@@ -1815,13 +1884,13 @@ takes a few seconds.
 | `src/db/entity.rs`, `src/db/entity/` | The data model: one entity for each table |
 | `src/db/migration.rs`, `src/db/migration/` | The migrations that create and change the schema |
 | `src/db/retention.rs` | The job that removes records past their retention period |
-| `src/web.rs` | Web interface routes, the refusal of requests from other sites and of requests over plain HTTP, what every answer tells the browser to protect a page, the answer to a page that has not changed, how a page writes a time, and the tests that hold the styles to the rules of the themes and of motion |
+| `src/web.rs` | Web interface routes, the refusal of requests from other sites and of requests over plain HTTP, what every answer tells the browser to protect a page, the answer to a page that has not changed, how a page writes a time, and the tests that hold the styles to the rules of the themes, of contrast and of motion, and the pages to English |
 | `src/web/session.rs` | The session cookie, the signed-in user of a request, the client address that the proxy tells, and what every page shows of the user: its header, its theme, and whether it moves |
 | `src/web/account.rs` | Sign-up, sign-in, password reset and the Settings page: the theme, the motion, how times are shown, and the account |
-| `src/web/credentials.rs` | The Credentials page |
+| `src/web/credentials.rs` | The Credentials page, with what a new user needs of it |
 | `src/web/models.rs` | The Models page, with the Administrator's synchronization and prices |
 | `src/web/notifications.rs` | The Notifications page: the list, the mode of each agent's notification, and what marks a notification as read |
-| `src/web/agents.rs` | The agent pages: the Dashboard with trading results, the editor, the page of an agent with its team at work, its candles and its position, and the switch to Live |
+| `src/web/agents.rs` | The agent pages: the Dashboard with trading results and the way to a first agent, the editor, the page of an agent with its team at work, its candles and its position, and the switch to Live |
 | `src/web/orders.rs` | What the pages show of a position, an order and a closed trade |
 | `src/web/prompts.rs` | The Prompts page, the page of a prompt with the Administrator's form, and the prompts of an agent |
 | `src/web/decisions.rs` | The decisions of an agent, the page of a decision record, and what the page of an agent shows of a cycle: the team at work, and the candles as a drawing |
@@ -1837,7 +1906,7 @@ takes a few seconds.
 | `src/health.rs`, `src/health/` | Service health: what each background job last did, what the service measured of its own pace, the runs of the service and how available it was in a month, and the report that an Administrator reads |
 | `src/scheduler.rs` | The candle clock that starts decision cycles |
 | `src/agents.rs`, `src/agents/` | Agent rules: settings and their limits, the five states and what changes them, what an agent needs to run, Live activation, the pause by an AI budget, how many agents the service carries, and what a candle close does for every agent |
-| `src/agents/team.rs` | Team rules: the strength of a model in a role, the recommended team, and the team that a new agent is proposed |
+| `src/agents/team.rs` | Team rules: the strength of a model in a role, the recommended team, the team that a new agent is proposed, and what of it its user holds a key for |
 | `src/prompts.rs`, `src/prompts/` | Prompt rules: the thirty-two definitions and their versions, the built-in texts, what every prompt states, and the format of an answer with its check |
 | `src/decisions.rs`, `src/decisions/` | Decision cycles: the snapshot and its indicators, the order of the four roles, position sizing, the three gates before an order, and the decision record |
 | `src/experience.rs`, `src/experience/` | Provider experience. Decisions: the scoring rule, the job that scores stances after their horizon, the report, and the record that a prompt tells its model. Trading: the report of closed trades, the job that asks for post-trade reviews, and the trades and lessons that a prompt tells |
@@ -1847,7 +1916,7 @@ takes a few seconds.
 | `src/exchange.rs`, `src/exchange/` | Exchange contract and the Binance adapter: market data, trading rules, orders, and Binance's request limits |
 | `src/provider.rs`, `src/provider/` | AI provider contract, the Claude, Gemini, GPT and Grok adapters, and the turns of the calls with one key |
 | `templates/` | Pages, compiled into the binary |
-| `static/app.css`, `static/app.js` | The styles, in Dark and in Light, with every movement in their last section. The one script: local times, live updates, the mark of what changed, the line of a page on its way and the current screen in the header. Compiled into the binary |
+| `static/app.css`, `static/app.js` | The styles, in Dark and in Light, in colors that are measured, with every movement in their last section. The one script: local times, live updates, the mark of what changed, the line of a page on its way and the current screen in the header. Compiled into the binary |
 
 Agent logic uses the exchange and the providers only through the two contracts.
 A provider's protocol and quirks stay inside its adapter.

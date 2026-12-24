@@ -3,6 +3,19 @@
 {% block content %}
     <h1>Ecnanib</h1>
     <p class="lede">AI cryptocurrency trading agents.</p>
+    <div class="actions">
+{% if account.is_some() %}
+      <a class="button" href="/agents">Open the Dashboard</a>
+{% else %}
+      <a class="button" href="/sign-up">Create an account</a>
+      <a class="button quiet" href="/sign-in">Sign in</a>
+{% endif %}
+    </div>
+    <ol class="steps">
+      <li><strong>Create an account.</strong> An email address and a password are all that it takes.</li>
+      <li><strong>Store a key of an AI provider.</strong> Your agents decide with your own key for Claude, Gemini, GPT or Grok. One is enough to begin.</li>
+      <li><strong>Create an agent and start it.</strong> It trades one pair on paper: it decides at the close of every candle and sends no order to Binance. It trades with real funds only after you switch it to Live.</li>
+    </ol>
     <ul class="service" role="list">
       <li><strong>In your browser.</strong> Ecnanib is a hosted service. There is nothing to install.</li>
       <li><strong>Free.</strong> Ecnanib charges nothing. You pay your AI providers and Binance yourself, through your own keys.</li>

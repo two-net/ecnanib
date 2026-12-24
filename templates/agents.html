@@ -16,6 +16,33 @@
 {% if halted %}
       <p class="warning" role="note"><strong>New positions are halted</strong> for the whole service. Your agents open none, and go on managing the positions they hold. The <a href="/risk">Risk page</a> tells more.</p>
 {% endif %}
+{% if let Some(guide) = guide %}
+      <section class="start" aria-labelledby="start">
+        <h2 id="start">Getting started</h2>
+        <p>Three steps lead to an agent that trades on paper. It sends no order to Binance, and needs no Binance key.</p>
+        <ol class="steps">
+          <li{% if guide.next() == 1 %} aria-current="step"{% endif %}>
+            <strong>Store a key of an AI provider.</strong> <span class="state {{ guide.stands(1).0 }}">{{ guide.stands(1).1 }}</span>
+            <p>An agent decides with your own keys for Claude, Gemini, GPT and Grok. One key is enough to begin. With a key for each, every role of an agent has a provider of its own.{% if let Some(keys) = guide.keys %} You hold a valid key for {{ keys }}.{% endif %}</p>
+            <p><a href="/credentials">{% if guide.keys.is_some() %}Store another key{% else %}Store a key{% endif %}</a></p>
+          </li>
+          <li{% if guide.next() == 2 %} aria-current="step"{% endif %}>
+            <strong>Create an agent.</strong> <span class="state {{ guide.stands(2).0 }}">{{ guide.stands(2).1 }}</span>
+            <p>Give it a name, a pair such as BTCUSDT and the capital that it counts with. Everything else is proposed, and can be left as it is.</p>
+{% if guide.keys.is_some() && guide.draft.is_none() %}
+            <p><a href="/agents/new">Create an agent</a></p>
+{% endif %}
+          </li>
+          <li{% if guide.next() == 3 %} aria-current="step"{% endif %}>
+            <strong>Start it.</strong> <span class="state {{ guide.stands(3).0 }}">{{ guide.stands(3).1 }}</span>
+            <p>On the page of the agent, press Start. The agent then decides at the close of every candle of its timeframe, and this page shows what its trades come to.</p>
+{% if let Some(draft) = guide.draft %}
+            <p><a href="/agents/{{ draft.0 }}">Open {{ draft.1 }}</a></p>
+{% endif %}
+          </li>
+        </ol>
+      </section>
+{% endif %}
       <dl>
         <dt>Agents</dt>
         <dd>{{ in_use.0 }} of {{ in_use.1 }}</dd>

@@ -17,6 +17,14 @@
 {% endif %}
 {% if editing.is_none() %}
       <p>A new agent is a draft that trades on paper: it sends no order to the exchange. You start it, and switch it to Live, on its own page.</p>
+      <p>Give it a name, a pair and its capital. Everything else is proposed, and can be left as it is.</p>
+{% if no_key.is_some() %}
+{% if let Some(held) = held %}
+      <p class="warning" role="note">You hold a valid key for {{ held }} only, and a role takes a model only of a provider that you hold a key for. So one provider holds more than one role of this agent: tick the box for that under Team. To give every role a provider of its own, store a key for each of the four on the <a href="/credentials">Credentials page</a> first.</p>
+{% else %}
+      <p class="warning" role="note"><strong>Store a key of an AI provider first.</strong> A role takes a model only of a provider that you hold a valid key for, and you hold none yet. So this form cannot be saved as it is. Store your own key on the <a href="/credentials">Credentials page</a>, then come back: one key is enough to begin.</p>
+{% endif %}
+{% endif %}
 {% endif %}
       <form method="post" action="{% if let Some(agent) = editing %}/agents/{{ agent.0 }}{% else %}/agents{% endif %}">
         <label for="name">Name</label>
@@ -51,7 +59,7 @@
           <legend>Capital</legend>
           <label for="allocated_capital">Allocated capital</label>
           <input id="allocated_capital" name="allocated_capital" type="text" inputmode="decimal" value="{{ form.allocated_capital }}" autocomplete="off" aria-describedby="allocated_capital_hint" required{% if !changeable.capital %} readonly{% endif %}>
-          <p class="hint" id="allocated_capital_hint">The most that the agent may commit, in the quote asset of the pair: USDT for BTCUSDT.{% if !changeable.capital %} It changes only while the agent holds no position.{% endif %}</p>
+          <p class="hint" id="allocated_capital_hint">The most that the agent may commit, in the quote asset of the pair: USDT for BTCUSDT.{% if mode == Mode::Paper %} On paper it is an amount to count with: no funds are needed.{% endif %}{% if !changeable.capital %} It changes only while the agent holds no position.{% endif %}</p>
         </fieldset>
 
         <fieldset>

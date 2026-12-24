@@ -33,6 +33,9 @@
           <button type="submit" class="quiet">Duplicate</button>
         </form>
       </div>
+{% if state == AgentState::Draft && archived.is_none() && blockers.is_empty() %}
+      <p class="hint">Start lets the agent decide at the close of every candle of its timeframe.{% if mode == Mode::Paper %} It trades on paper: no order is sent to Binance.{% endif %}</p>
+{% endif %}
 {% if !blockers.is_empty() %}
 
       <section aria-labelledby="blockers">
@@ -42,6 +45,7 @@
           <li>{{ blocker }}</li>
 {% endfor %}
         </ul>
+        <p class="hint">A key is stored and checked on the <a href="/credentials">Credentials page</a>. A model and a setting are changed in the <a href="/agents/{{ id }}/edit">editor</a>.</p>
       </section>
 {% endif %}
       </div>
