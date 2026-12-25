@@ -25,17 +25,17 @@ use tracing::Instrument;
 
 use super::{
     agents::{Named, owned},
-    experience::{amount, counted, dollars_in_words},
+    experience::{counted, dollars_in_words, in_dollars, made},
     page,
     session::{Account, CurrentUser},
 };
 use crate::{
     AppState, agents,
+    amounts::{Shown, usd},
     costs::{
         self, ByPeriod, Figures, Period, Spend,
         budget::{self, Budget, Level, WARN_AT_PERCENT},
         export::{self, Scope},
-        usd,
     },
     db::entity::{
         agent::{self, Mode},
@@ -94,17 +94,17 @@ struct Row {
 /// A figure, with what is to be said of it.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Cell {
-    pub(super) figure: String,
+    pub(super) figure: Shown,
     /// More of the same figure, each on a line of its own: that of each
     /// further asset, where the trades are in more than one.
-    pub(super) others: Vec<String>,
+    pub(super) others: Vec<Shown>,
     pub(super) notes: Vec<String>,
 }
 
 impl Cell {
-    fn of(figure: String) -> Self {
+    fn of(figure: impl Into<Shown>) -> Self {
         Self {
-            figure,
+            figure: figure.into(),
             ..Self::default()
         }
     }
@@ -161,7 +161,7 @@ fn costs_of(spend: &ByPeriod<Spend>) -> Vec<Cell> {
 pub(super) struct BudgetView {
     /// "Daily budget".
     pub(super) name: &'static str,
-    /// "$2.8 of $3.5 used in this UTC day: 80%".
+    /// "$2.80 of $3.50 used in this UTC day: 80%".
     pub(super) used: String,
     /// How far it is used, as a word and as a class of the style sheet.
     pub(super) level: Option<(&'static str, &'static str)>,
@@ -335,17 +335,13 @@ fn for_each(count: u64, cost: Option<Decimal>) -> Cell {
 /// What the trades came to after their fees and their funding: an amount of
 /// each asset that they are in, never added up.
 fn result(figures: &Figures) -> Cell {
-    let mut amounts = figures
-        .money
-        .iter()
-        .map(|money| amount(money.net, &money.unit));
+    let mut amounts = figures.money.iter().map(|money| made(money, money.net));
     let Some(first) = amounts.next() else {
         return Cell::none();
     };
     Cell {
-        figure: first,
         others: amounts.collect(),
-        notes: Vec::new(),
+        ..Cell::of(first)
     }
 }
 
@@ -364,7 +360,7 @@ fn after_ai_cost(figures: &Figures) -> Cell {
             .noted(Some("AI cost not taken off".to_owned()));
     }
     match figures.net_of_ai_cost() {
-        Some(after) => Cell::of(usd(after)).noted(left_out(&figures.cost)),
+        Some(after) => Cell::of(in_dollars(&figures.money, after)).noted(left_out(&figures.cost)),
         None => Cell::of("Unknown".to_owned()).noted(Some("The AI cost is not known".to_owned())),
     }
 }
@@ -634,9 +630,21 @@ mod tests {
         }
     }
 
+    /// What a page shows as `text`, in the color that its sign asks for.
+    fn shown(text: &str) -> Shown {
+        Shown {
+            text: text.to_owned(),
+            tone: match text.chars().next() {
+                Some('+') => "rise",
+                Some('\u{2212}') => "fall",
+                _ => "",
+            },
+        }
+    }
+
     fn cell(figure: &str, notes: &[&str]) -> Cell {
         Cell {
-            figure: figure.to_owned(),
+            figure: shown(figure),
             others: Vec::new(),
             notes: notes.iter().map(|note| (*note).to_owned()).collect(),
         }
@@ -646,6 +654,10 @@ mod tests {
         Money {
             unit: Unit::Asset(asset.to_owned()),
             trades,
+            worth: match asset {
+                "BTC" => decimal("0.02"),
+                _ => Decimal::ONE_THOUSAND,
+            },
             won: 0,
             lost: 0,
             net: decimal(net),
@@ -661,10 +673,10 @@ mod tests {
     /// many.
     #[test]
     fn an_unknown_cost_is_never_shown_as_nothing() {
-        assert_eq!(cost(&spend(0, 0, None)), cell("$0", &[]));
+        assert_eq!(cost(&spend(0, 0, None)), cell("$0.00", &[]));
         assert_eq!(
             cost(&spend(12, 0, Some("1.20500"))),
-            cell("$1.205", &["12 calls"])
+            cell("$1.2050", &["12 calls"])
         );
         assert_eq!(cost(&spend(3, 3, None)), cell("Unknown", &["3 calls"]));
         assert_eq!(
@@ -702,7 +714,7 @@ mod tests {
 
         let within = BudgetView::of(&budget("1.05", 0));
         assert_eq!(within.name, "Daily budget");
-        assert_eq!(within.used, "$1.05 of $3.5 used in this UTC day: 30%");
+        assert_eq!(within.used, "$1.05 of $3.50 used in this UTC day: 30%");
         assert_eq!(within.level, None);
         assert_eq!(
             within.then,
@@ -712,7 +724,7 @@ mod tests {
         assert_eq!(within.not_counted, None);
 
         let warned = BudgetView::of(&budget("2.8", 1));
-        assert_eq!(warned.used, "$2.8 of $3.5 used in this UTC day: 80%");
+        assert_eq!(warned.used, "$2.80 of $3.50 used in this UTC day: 80%");
         assert_eq!(warned.level, Some(("Close to the budget", "paused")));
         assert_eq!(
             warned.not_counted.as_deref(),
@@ -720,7 +732,7 @@ mod tests {
         );
 
         let used_up = BudgetView::of(&budget("3.6204", 4));
-        assert_eq!(used_up.used, "$3.6204 of $3.5 used in this UTC day: 103%");
+        assert_eq!(used_up.used, "$3.6204 of $3.50 used in this UTC day: 103%");
         assert_eq!(used_up.level, Some(("Used up", "invalid")));
         assert_eq!(
             used_up.then,
@@ -737,7 +749,7 @@ mod tests {
             ..budget("0", 0)
         });
         assert_eq!(monthly.name, "Monthly budget");
-        assert_eq!(monthly.used, "$0 of $3.5 used in this UTC month: 0%");
+        assert_eq!(monthly.used, "$0.00 of $3.50 used in this UTC month: 0%");
     }
 
     /// COST-005: what a cycle and a trade cost, and what the trades made
@@ -809,28 +821,29 @@ mod tests {
             &[
                 cell("$0.05", &[]),
                 cell("Unknown", &[]),
-                cell("$0.1", &[]),
+                cell("$0.10", &[]),
                 cell("—", &[])
             ]
         );
         assert_eq!(
             line("AI cost per trade"),
             &[
-                cell("$0.8", &[]),
+                cell("$0.80", &[]),
                 cell("Unknown", &[]),
                 cell("$0.25", &[]),
                 cell("—", &[])
             ]
         );
         let result = line("Trading result");
-        assert_eq!(result[0], cell("12.5 USDT", &[]));
-        assert_eq!(result[2].figure, "0.001 BTC");
-        assert_eq!(result[2].others, ["3 USDT"]);
+        assert_eq!(result[0], cell("+12.50 USDT", &[]));
+        assert_eq!(result[1], cell("−4.00 USDT", &[]));
+        assert_eq!(result[2].figure, shown("+0.001000 BTC"));
+        assert_eq!(result[2].others, [shown("+3.00 USDT")]);
         assert_eq!(result[3], cell("—", &[]));
         assert_eq!(
             line("Trading result after AI cost"),
             &[
-                cell("$10.1", &[]),
+                cell("+$10.10", &[]),
                 cell("Unknown", &["The AI cost is not known"]),
                 cell("—", &["1 trade not in US dollars", "AI cost not taken off"]),
                 cell("—", &[]),
@@ -850,7 +863,7 @@ mod tests {
         };
         assert_eq!(
             after_ai_cost(&spent),
-            cell("-$0.3", &["2 calls of unknown cost left out"])
+            cell("−$0.30", &["2 calls of unknown cost left out"])
         );
     }
 
@@ -975,10 +988,10 @@ mod tests {
         assert!(page.contains("Your provider's own invoice is authoritative."));
         let budgets = section(&page, "budgets");
         assert!(
-            budgets.contains("$0 of $0.05 used in this UTC day: 0%"),
+            budgets.contains("$0.00 of $0.05 used in this UTC day: 0%"),
             "{budgets}"
         );
-        assert!(budgets.contains("$0 of $40 used in this UTC month: 0%"));
+        assert!(budgets.contains("$0.00 of $40.00 used in this UTC month: 0%"));
         assert_eq!(count(budgets, r#"<span class="state"#), 0, "{budgets}");
         // A name is text, whatever it holds.
         assert!(page.contains("=Scalper, &#34;fast&#34;"), "{page}");
@@ -1085,15 +1098,19 @@ mod tests {
             4
         );
         assert_eq!(
-            count(row("Trading result"), r#"<td class="number">9.5 USDT</td>"#),
+            count(
+                row("Trading result"),
+                r#"<td class="number"><span class="rise">+9.50 USDT</span></td>"#
+            ),
             4
         );
-        let after = r#"<td class="number">$9.47<span class="measured">1 call of unknown cost left out</span></td>"#;
+        let after = r#"<td class="number"><span class="rise">+$9.47</span><span class="measured">1 call of unknown cost left out</span></td>"#;
         assert_eq!(count(row("Trading result after AI cost"), after), 4);
         // The call of 40 days ago belongs to no cycle, and so to no mode.
         assert!(
-            section(&page, "measured")
-                .contains("for neither mode: Today $0, 7 days $0, 30 days $0, Lifetime $1.5."),
+            section(&page, "measured").contains(
+                "for neither mode: Today $0.00, 7 days $0.00, 30 days $0.00, Lifetime $1.50."
+            ),
             "{page}"
         );
 
@@ -1105,7 +1122,7 @@ mod tests {
             "{budgets}"
         );
         assert!(budgets.contains("1 call of unknown cost is not counted."));
-        assert!(budgets.contains("$0.03 of $40 used in this UTC month: 0%"));
+        assert!(budgets.contains("$0.03 of $40.00 used in this UTC month: 0%"));
 
         // The page of the agent tells the same in short, and leads here.
         let (_, _, page) = get(&state, &format!("{page_of}?tab=cost"), Some(&ada)).await;
@@ -1271,7 +1288,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(file, export::header());
         let (_, _, page) = get(&state, "/agents", Some(&grace)).await;
-        let whole = r#"<dt>AI cost so far</dt><dd><span class="veiled">$0</span>"#;
+        let whole = r#"<dt>AI cost so far</dt><dd><span class="veiled">$0.00</span>"#;
         assert_eq!(count(&page, whole), 1, "{page}");
         assert!(page.contains("No AI call has been made yet."), "{page}");
         // An address that names no agent names nothing.

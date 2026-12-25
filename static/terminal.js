@@ -98,12 +98,12 @@ export function start(page) {
   }
 
   // Adds or takes away rows until `holder` has as many of `wanted` as it has
-  // room for.
+  // room for at their least height: they may be drawn taller.
   function fit(holder, wanted, make) {
     if (!holder.firstElementChild && wanted > 0) {
       holder.append(make());
     }
-    const tall = holder.firstElementChild ? holder.firstElementChild.offsetHeight : 0;
+    const tall = holder.firstElementChild ? parseFloat(getComputedStyle(holder.firstElementChild).minHeight) : 0;
     const room = tall > 0 ? Math.max(1, Math.floor(holder.clientHeight / tall)) : 0;
     const rows = Math.min(wanted, room);
     while (holder.childElementCount < rows) {
@@ -570,10 +570,12 @@ export function start(page) {
     drawn = { low, high, left, end };
 
     const drawing = canvas(at);
-    for (const value of steps(0, most, 4)) {
+    const offered = steps(0, most, 4);
+    const names = page.scale_of(offered);
+    for (const [nth, value] of offered.entries()) {
       drawing.append(across(left, end, y(value), 'grid'));
       if (value > 0) {
-        drawing.append(shape('text', { x: end + 8, y: y(value) + 4 }, page.compact(value)));
+        drawing.append(shape('text', { x: end + 8, y: y(value) + 4 }, names[nth]));
       }
     }
     for (const value of steps(low, high, width < 560 ? 3 : 5)) {

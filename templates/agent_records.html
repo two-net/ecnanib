@@ -1,3 +1,4 @@
+{% import "signs.html" as signs %}
         <div>
 {% match records %}
 {% when Records::Positions with (position) %}
@@ -6,42 +7,49 @@
             <table class="orders cards">
               <thead>
                 <tr>
-                  <th scope="col">Pair</th>
-                  <th scope="col">Side</th>
+{% if position.futures %}
+                  <th scope="col">Symbol</th>
                   <th scope="col" class="number">Size</th>
                   <th scope="col" class="number">Entry price</th>
-                  <th scope="col" class="number">{% if position.futures %}Mark price{% else %}Last price{% endif %}</th>
-{% if position.futures %}
-                  <th scope="col" class="number">Liquidation price</th>
+                  <th scope="col" class="number">Mark price</th>
+                  <th scope="col" class="number">Liq. price</th>
                   <th scope="col" class="number">Margin</th>
+                  <th scope="col" class="number">PnL (ROI)</th>
+{% else %}
+                  <th scope="col">Pair</th>
+                  <th scope="col">Side</th>
+                  <th scope="col" class="number">Amount</th>
+                  <th scope="col" class="number">Entry price</th>
+                  <th scope="col" class="number">Last price</th>
+                  <th scope="col" class="number">Unrealized PnL</th>
 {% endif %}
-                  <th scope="col" class="number">Unrealized result</th>
-                  <th scope="col" class="number">Take-profit</th>
-                  <th scope="col" class="number">Stop-loss</th>
+                  <th scope="col" class="number">TP / SL</th>
                   <th scope="col">Proposed by</th>
                   <th scope="col">Approved by</th>
                   <th scope="col"><span class="unseen">Action</span></th>
                 </tr>
               </thead>
               <tbody>
-                <tr data-mode="{{ position.mode.slug() }}" data-of="{{ market.slug() }}:{{ pair }}" data-realized="0" data-side="{% if position.long %}long{% else %}short{% endif %}" data-quantity="{{ position.exact_quantity }}" data-entry="{{ position.exact_entry }}" data-tied="{{ position.tied }}" data-fine="{{ position.fine }}">
-                  <th scope="row"><b translate="no">{{ pair }}</b> <span class="mode {{ position.mode.slug() }}">{{ position.mode }}</span></th>
-                  <td data-label="Side"><span class="{% if position.long %}rise{% else %}fall{% endif %}">{% if position.long %}Long{% else %}Short{% endif %}</span></td>
-                  <td class="number" data-label="Size">{{ position.quantity }}{% if !assets.base.is_empty() %} {{ assets.base }}{% endif %}</td>
-                  <td class="number" data-label="Entry price">{{ position.entry }}</td>
+                <tr class="held" data-of="{{ market.slug() }}:{{ pair }}" data-realized="0" data-side="{% if position.long %}long{% else %}short{% endif %}" data-quantity="{{ position.exact_quantity }}" data-entry="{{ position.exact_entry }}" data-tied="{{ position.tied }}" data-fine="{{ position.fine }}">
+                  <th scope="row"><span class="way {% if position.long %}long{% else %}short{% endif %}"></span><span translate="no">{{ pair }}</span> <span class="sub">{% if position.futures %}Perpetual, isolated {{ position.leverage }}x{% else %}Spot{% endif %}</span></th>
 {% if position.futures %}
+                  <td class="number" data-label="Size"><span class="{% if position.long %}rise{% else %}fall{% endif %}"><span class="unseen">{% if position.long %}Long{% else %}Short{% endif %} </span>{% if !position.long %}&minus;{% endif %}{{ position.quantity }}{% if !assets.base.is_empty() %} {{ assets.base }}{% endif %}</span></td>
+                  <td class="number" data-label="Entry price">{{ position.entry }}</td>
                   <td class="number" data-label="Mark price"><span data-mark="price">—</span></td>
-                  <td class="number" data-label="Liquidation price">{{ position.liquidation.as_deref().unwrap_or("Not told yet") }}</td>
-                  <td class="number" data-label="Margin">{{ position.margin.as_deref().unwrap_or("Not told yet") }}</td>
+                  <td class="number" data-label="Liq. price">{% if let Some(price) = position.liquidation %}{% if position.estimated %}&asymp; {% endif %}{{ price }}{% else %}None{% endif %}</td>
+                  <td class="number" data-label="Margin">{{ position.margin }}</td>
+                  <td class="number" data-label="PnL (ROI)"><span data-show="open">—</span> <span data-show="return"></span></td>
 {% else %}
+                  <td data-label="Side"><span class="rise">Buy</span></td>
+                  <td class="number" data-label="Amount">{{ position.quantity }}{% if !assets.base.is_empty() %} {{ assets.base }}{% endif %}</td>
+                  <td class="number" data-label="Entry price">{{ position.entry }}</td>
                   <td class="number" data-label="Last price"><span class="price" data-show="last">—</span></td>
+                  <td class="number" data-label="Unrealized PnL"><span data-show="open">—</span> <span data-show="return"></span></td>
 {% endif %}
-                  <td class="number" data-label="Unrealized result"><span data-show="open">—</span> <span data-show="return"></span></td>
-                  <td class="number" data-label="Take-profit">{% if let Some(price) = position.take_profit.price %}{{ price }}<span class="measured">{% if position.take_profit.rests %}Its order rests{% else %}No order rests for it{% endif %}</span>{% else %}None{% endif %}</td>
-                  <td class="number" data-label="Stop-loss">{% if let Some(price) = position.stop_loss.price %}{{ price }}<span class="measured">{% if position.stop_loss.rests %}Its order rests{% else %}No order rests for it{% endif %}</span>{% else %}None{% endif %}</td>
+                  <td class="number" data-label="TP / SL">{{ position.take_profit.price.as_deref().unwrap_or("None") }} / {{ position.stop_loss.price.as_deref().unwrap_or("None") }}{% if position.take_profit.price.is_some() && !position.take_profit.rests && !position.closing %}<span class="measured">No take-profit order rests</span>{% endif %}</td>
                   <td data-label="Proposed by">{% if let Some(model) = position.proposed %}<span class="holder"><span class="key {{ model.1.hue() }}"></span>{{ model.0 }}</span>{% else %}—{% endif %}</td>
                   <td data-label="Approved by">{% if let Some(model) = position.approved %}<span class="holder"><span class="key {{ model.1.hue() }}"></span>{{ model.0 }}</span>{% else %}—{% endif %}</td>
-                  <td class="whole">{% if position.closing %}An order that closes it is on its way.{% else %}<form method="post" action="/agents/{{ id }}/close-position"><button type="submit" class="destructive small">Close at market</button></form>{% endif %}</td>
+                  <td class="whole">{% if position.closing %}An order that closes it is on its way.{% else %}<form method="post" action="/agents/{{ id }}/close-position"><button type="submit" class="quiet small">Close at market</button></form>{% endif %}</td>
                 </tr>
               </tbody>
             </table>
@@ -49,7 +57,7 @@
 {% if position.unprotected && !position.closing %}
           <p class="warning" role="note"><strong>No stop-loss order rests for this position.</strong> It is placed again every few seconds. A position that has none in time is closed.</p>
 {% endif %}
-          <p class="hint">{% for fact in position.facts %}{{ fact.0 }} {{ fact.1 }}. {% endfor %}Closing at market sells or buys it back at once{% if position.mode == Mode::Live %}, with real funds on your Binance account{% endif %}. The agent stays in the state it is in.</p>
+          <p class="hint">{% call signs::on_paper(position.mode) %}{% endcall %}{% for fact in position.facts %}{{ fact.0 }} {{ fact.1 }}. {% endfor %}Closing at market sells or buys it back at once{% if position.mode == Mode::Live %}, with real funds on your Binance account{% endif %}. The agent stays in the state it is in.{% if position.estimated %} The liquidation price is an estimate from the leverage: the exchange liquidates a little sooner.{% endif %}</p>
 {% else %}
           <div class="empty">{% call signs::sign("document") %}{% endcall %}<b>No open position</b><p class="hint">{% if market == MarketType::Futures %}The agent waits for a long or a short setup that passes review.{% else %}The agent holds cash until a setup to buy passes review.{% endif %}</p></div>
 {% endif %}
@@ -94,7 +102,7 @@
           <p class="hint">Select a decision to read what each provider said. <a href="/agents/{{ id }}/decisions">All decisions</a></p>
           <ol class="feed">
 {% for line in decisions %}
-            <li data-key="{{ line.id }}"><span class="when"><time>{{ line.close }}</time></span><span class="tags"><a href="/agents/{{ id }}/decisions/{{ line.id }}" data-dialog>{{ line.action }}</a> <span class="mode {{ line.mode.slug() }}">{{ line.mode }}</span> <span class="state {{ line.status.0 }}">{{ line.status.1 }}</span></span><span class="end">{{ line.cost }}</span><span class="why">{{ line.why }}</span></li>
+            <li data-key="{{ line.id }}"><span class="when"><time>{{ line.close }}</time></span><span class="tags"><a href="/agents/{{ id }}/decisions/{{ line.id }}" data-dialog>{{ line.action }}</a> {% call signs::on_paper(line.mode) %}{% endcall %}<span class="state {{ line.status.0 }}">{{ line.status.1 }}</span></span><span class="end">{{ line.cost }}</span><span class="why">{{ line.why }}</span></li>
 {% endfor %}
           </ol>
 {% endif %}
@@ -116,6 +124,7 @@
                   <th scope="col" class="number">Fees</th>
                   <th scope="col">Funding</th>
                   <th scope="col" class="number">After both</th>
+                  <th scope="col" class="number">In risk units</th>
                   <th scope="col">What closed it</th>
                   <th scope="col">Proposed by</th>
                   <th scope="col">Approved by</th>
@@ -123,31 +132,32 @@
               </thead>
               <tbody>
 {% for trade in trades %}
-                <tr data-mode="{{ trade.mode.slug() }}" data-key="{{ trade.id }}">
+                <tr data-key="{{ trade.id }}">
                   <th scope="row">{% if let Some(decision) = trade.decision %}<a href="/agents/{{ id }}/decisions/{{ decision }}" data-dialog><time>{{ trade.closed }}</time></a>{% else %}<time>{{ trade.closed }}</time>{% endif %}</th>
-                  <td data-label="Mode"><span class="mode {{ trade.mode.slug() }}">{{ trade.mode }}</span></td>
+                  <td data-label="Mode">{% call signs::told(trade.mode) %}{% endcall %}</td>
                   <td data-label="Side"><span class="{% if trade.direction == "Long" %}rise{% else %}fall{% endif %}">{{ trade.direction }}</span></td>
                   <td class="number" data-label="Quantity">{{ trade.quantity }}</td>
                   <td class="number" data-label="Entry">{{ trade.entry }}</td>
                   <td class="number" data-label="Exit">{{ trade.exit }}</td>
-                  <td class="number" data-label="Result">{{ trade.result }}</td>
+                  <td class="number" data-label="Result"><span class="{{ trade.result.tone }}">{{ trade.result }}</span></td>
                   <td class="number" data-label="Fees">{{ trade.fees }}</td>
                   <td data-label="Funding">{{ trade.funding }}</td>
-                  <td class="number" data-label="After both"><span class="{{ trade.tone }}">{{ trade.net }}</span></td>
+                  <td class="number" data-label="After both"><span class="{{ trade.net.tone }}">{{ trade.net }}</span></td>
+                  <td class="number" data-label="In risk units">{{ trade.in_risk_units.as_deref().unwrap_or("Unknown") }}</td>
                   <td data-label="What closed it">{{ trade.why }}</td>
                   <td data-label="Proposed by">{% if let Some(model) = trade.proposed %}<span class="holder"><span class="key {{ model.1.hue() }}"></span>{{ model.0 }}</span>{% else %}—{% endif %}</td>
                   <td data-label="Approved by">{% if let Some(model) = trade.approved %}<span class="holder"><span class="key {{ model.1.hue() }}"></span>{{ model.0 }}</span>{% else %}—{% endif %}</td>
                 </tr>
 {% if let Some(lesson) = trade.lesson %}
                 <tr class="lesson">
-                  <td colspan="13" class="whole"><strong>Lesson</strong> {{ lesson }}</td>
+                  <td colspan="14" class="whole"><strong>Lesson</strong> {{ lesson }}</td>
                 </tr>
 {% endif %}
 {% endfor %}
               </tbody>
             </table>
           </div>
-          <p class="hint">A result is in the quote asset of the pair, before fees and funding. A trade leads to the decision that opened it. A lesson is what the Strategist model wrote when it reviewed the trade after it had closed.</p>
+          <p class="hint">A result is in the quote asset of the pair, before fees and funding. One risk unit, 1R, is what the position stood to lose at the stop-loss that it was opened with: a trade of +1.25R made one and a quarter times that after fees and funding, and one of &minus;1R lost all of it. A trade leads to the decision that opened it. A lesson is what the Strategist model wrote when it reviewed the trade after it had closed.</p>
 {% endif %}
 {% when Records::Cost with (cost) %}
           <dl class="figures-line">
@@ -178,10 +188,10 @@
           <div class="side-by-side">
 {% if !cost.efficiency.is_empty() %}
             <section aria-labelledby="efficiency">
-              <h3 id="efficiency">For each cycle and trade <span class="mode {{ mode.slug() }}">{{ mode }}</span></h3>
+              <h3 id="efficiency">For each cycle and trade {% if mode == Mode::Paper %}<span class="mode paper">Paper</span>{% else %}in Live mode{% endif %}</h3>
               <dl class="facts">
 {% for row in cost.efficiency %}
-                <div><dt>{{ row.0 }}</dt><dd>{{ row.1.figure }}{% for other in row.1.others %}<br>{{ other }}{% endfor %}{% for note in row.1.notes %}<span class="measured">{{ note }}</span>{% endfor %}</dd></div>
+                <div><dt>{{ row.0 }}</dt><dd>{% if row.1.figure.tone.is_empty() %}{{ row.1.figure }}{% else %}<span class="{{ row.1.figure.tone }}">{{ row.1.figure }}</span>{% endif %}{% for other in row.1.others %}<span class="also {{ other.tone }}">{{ other }}</span>{% endfor %}{% for note in row.1.notes %}<span class="measured">{{ note }}</span>{% endfor %}</dd></div>
 {% endfor %}
               </dl>
             </section>
@@ -299,7 +309,7 @@
                 <p class="hint">The mode changes only while the agent is stopped and holds no position.</p>
 {% endif %}
 {% else %}
-                <p><span class="mode live">Live</span> When it runs, the agent trades with real funds on your Binance account.</p>
+                <p>The agent is in Live mode. When it runs, the agent trades with real funds on your Binance account.</p>
 {% if chosen.mode_changeable %}
                 <form method="post" action="/agents/{{ id }}/paper">
                   <button type="submit" class="quiet small">Switch to Paper</button>

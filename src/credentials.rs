@@ -44,7 +44,7 @@ use sea_orm::{
     sea_query::OnConflict,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use tracing::Instrument;
 use zeroize::Zeroizing;
 
@@ -234,11 +234,37 @@ struct Access {
     one_way: Option<bool>,
 }
 
+/// What a service tells of a key that it accepts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Told {
+    /// Binance: what the key may do.
+    Exchange(Access),
+    /// A provider: the models that it offers to the key.
+    Provider(Vec<String>),
+}
+
+impl Told {
+    fn access(&self) -> Option<Access> {
+        match self {
+            Self::Exchange(access) => Some(*access),
+            Self::Provider(_) => None,
+        }
+    }
+
+    /// The models as the database holds them.
+    fn models(&self) -> Option<Value> {
+        match self {
+            Self::Exchange(_) => None,
+            Self::Provider(models) => Some(json!(models)),
+        }
+    }
+}
+
 /// What a check of a key found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Verdict {
-    /// The service accepts the key. For Binance, with what the key may do.
-    Valid(Option<Access>),
+    /// The service accepts the key.
+    Valid(Told),
     Invalid(Refusal),
     /// The service could not be asked. This says nothing about the key.
     Unknown,
@@ -297,11 +323,12 @@ pub async fn save(
     now: DateTime<Utc>,
 ) -> Result<Saved, Error> {
     let plain = submitted(service, key, secret)?;
-    let access = match validate(state, user.id, service, &plain, now).await? {
-        Verdict::Valid(access) => access,
+    let told = match validate(state, user.id, service, &plain, now).await? {
+        Verdict::Valid(told) => told,
         Verdict::Invalid(reason) => return Err(reason.into()),
         Verdict::Unknown => return Err(Refusal::Unreachable(service).into()),
     };
+    let access = told.access();
     let binding = Binding {
         user_id: user.id,
         service,
@@ -327,6 +354,7 @@ pub async fn save(
         futures_trading: Set(access.map(|access| access.key.futures_trading)),
         ip_restricted: Set(access.map(|access| access.key.ip_restricted)),
         one_way: Set(access.and_then(|access| access.one_way)),
+        models: Set(told.models()),
         created_at: Set(now),
         updated_at: Set(now),
         ..Default::default()
@@ -344,6 +372,7 @@ pub async fn save(
             credential::Column::FuturesTrading,
             credential::Column::IpRestricted,
             credential::Column::OneWay,
+            credential::Column::Models,
             credential::Column::UpdatedAt,
         ])
         .to_owned();
@@ -383,7 +412,8 @@ pub async fn check(
     });
     let actor = Some(user.id);
     match asked.await?? {
-        Verdict::Valid(access) => {
+        Verdict::Valid(told) => {
+            let access = told.access();
             let transaction = state.db.begin().await?;
             hold_account(&transaction, user.id).await?;
             let found = this_value(&stored)
@@ -408,6 +438,7 @@ pub async fn check(
                     credential::Column::OneWay,
                     Expr::value(access.and_then(|access| access.one_way)),
                 )
+                .col_expr(credential::Column::Models, Expr::value(told.models()))
                 .col_expr(credential::Column::UpdatedAt, Expr::value(now))
                 .exec(&transaction)
                 .await?
@@ -652,8 +683,8 @@ pub async fn apply_master_key(state: &AppState, now: DateTime<Utc>) -> Result<u6
     Ok(count)
 }
 
-/// What is shown of a key once it is stored (KEY-003): its first and last
-/// four characters, fewer of a short key, and none of a very short one. The
+/// What is kept of a key to tell it from another once it is stored (KEY-003),
+/// and all of it that a page can show: its first and last four characters, fewer of a short key, and none of a very short one. The
 /// keys of the five services are longer than any of these.
 pub fn mask(key: &str) -> String {
     let characters: Vec<char> = key.chars().collect();
@@ -723,7 +754,7 @@ async fn validate(
                 } else {
                     None
                 };
-                Verdict::Valid(Some(Access { key, one_way }))
+                Verdict::Valid(Told::Exchange(Access { key, one_way }))
             }
             Err(ExchangeError::Auth) => Verdict::Invalid(Refusal::Rejected(service)),
             Err(error) => {
@@ -762,7 +793,11 @@ async fn ask_provider(
     let listed = adapter.list_models(key).await;
     let response_ms = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
     let (verdict, outcome) = match listed {
-        Ok(_) => (Verdict::Valid(None), ai_call::Outcome::Succeeded),
+        Ok(models) => {
+            let models = models.into_iter().map(|model| model.id).collect();
+            let valid = Verdict::Valid(Told::Provider(models));
+            (valid, ai_call::Outcome::Succeeded)
+        }
         Err(ProviderError::Auth) => (
             Verdict::Invalid(Refusal::Rejected(provider.into())),
             ai_call::Outcome::Failed,
@@ -1166,6 +1201,7 @@ mod tests {
             futures_trading: None,
             ip_restricted: None,
             one_way: None,
+            models: None,
             created_at: now(),
             updated_at: now(),
         }
@@ -1297,7 +1333,7 @@ mod tests {
                 key: TRADING,
                 one_way: None,
             };
-            assert_eq!(verdict, Verdict::Valid(Some(access)));
+            assert_eq!(verdict, Verdict::Valid(Told::Exchange(access)));
             // It rejects the key: that is told to the user, and not logged.
             fakes.exchange.answer(ExchangeAnswer::Rejected);
             let verdict = validate(&state, 7, Binance, &keys, now()).await.unwrap();
@@ -1383,14 +1419,14 @@ mod tests {
                 ExchangeAnswer::Permissions(TRADING),
                 // EXC-006: a key that trades on Futures is asked for the
                 // position mode of its account.
-                Verdict::Valid(Some(Access {
+                Verdict::Valid(Told::Exchange(Access {
                     key: TRADING,
                     one_way: Some(true),
                 })),
             ),
             (
                 ExchangeAnswer::Permissions(spot_only),
-                Verdict::Valid(Some(Access {
+                Verdict::Valid(Told::Exchange(Access {
                     key: spot_only,
                     one_way: None,
                 })),
@@ -1941,6 +1977,9 @@ mod tests {
             ),
             (None, None, None)
         );
+        // What it offers to the key is kept, for the page.
+        let offers = first.models.as_ref().and_then(Value::as_array).unwrap();
+        assert!(!offers.is_empty() && offers.iter().all(Value::is_string));
         assert!(!holds(&first.ciphertext, PROVIDER_KEY));
         let key = (PROVIDER_KEY.to_owned(), String::new());
         assert_eq!(opened(&state, &first).await.unwrap(), key);

@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "signs.html" as signs %}
 
 {% block title %}{% if let Some(agent) = editing %}Edit {{ agent.1 }}{% else %}Create agent{% endif %} · Ecnanib{% endblock %}
 
@@ -7,10 +8,10 @@
 {% if let Some(agent) = editing %}
       <p class="back"><a href="/agents/{{ agent.0 }}">{{ agent.1 }}</a></p>
       <h1>Edit {{ agent.1 }}</h1>
-      <p class="hint">The agent is in <span class="mode {{ mode.slug() }}">{{ mode }}</span> mode. It decides with the new settings from its next cycle on.</p>
+      <p class="lede">The agent is in {% call signs::told(mode) %}{% endcall %} mode. It decides with the new settings from its next cycle on.</p>
 {% else %}
       <h1>Create agent</h1>
-      <p class="hint">An agent trades one pair on one market and timeframe, with a provider and a model for each role. Give it a name, a pair and its capital. Everything else is proposed, and can be left as it is.</p>
+      <p class="lede">An agent trades one pair on one market and timeframe, with a provider and a model for each role.</p>
 {% endif %}
     </div>
     <div class="sheet form">
@@ -27,7 +28,7 @@
       <form method="post" action="{% if let Some(agent) = editing %}/agents/{{ agent.0 }}{% else %}/agents{% endif %}" data-agent-form>
         <div class="field">
           <label for="name">Name</label>
-          <input id="name" name="name" type="text" value="{{ form.name }}" maxlength="{{ longest_name }}" autocomplete="off" required>
+          <input id="name" name="name" type="text" value="{{ form.name }}" maxlength="{{ longest_name }}" autocomplete="off" placeholder="For example, BTC breakout" required>
         </div>
 {% if !changeable.market %}
         <p class="hint">The market, the pair and the timeframe change only while the agent is stopped and holds no position.</p>
@@ -41,37 +42,40 @@
             <label><input type="radio" name="market_type" value="{{ market.value }}"{% if market.selected %} checked{% endif %}{% if !changeable.market %} disabled{% endif %} required><span>{{ market.label }}</span></label>
 {% endfor %}
           </div>
-          <p class="hint">On Futures, contracts are margined in the quote asset, and the margin of a position is isolated. On Spot an agent trades long only.</p>
         </fieldset>
         <div class="field">
           <label for="pair">Trading pair</label>
-          <input id="pair" name="pair" type="text" value="{{ form.pair }}" maxlength="{{ longest_pair }}" list="pairs" autocomplete="off" autocapitalize="characters" spellcheck="false" translate="no" aria-describedby="pair_hint" required{% if !changeable.market %} readonly{% endif %}>
-          <datalist id="pairs"></datalist>
-          <p class="hint" id="pair_hint">One pair per agent. As Binance writes it: the two assets with nothing between them, such as BTCUSDT.</p>
+          <input id="pair" name="pair" type="text" value="{{ form.pair }}" maxlength="{{ longest_pair }}" autocomplete="off" autocapitalize="characters" spellcheck="false" translate="no" placeholder="For example, BTCUSDT" aria-describedby="pair_hint" required{% if !changeable.market %} readonly{% endif %}>
+          <p class="hint" id="pair_hint">One pair per agent.</p>
         </div>
         <fieldset class="field">
           <legend>Timeframe</legend>
           <div class="choices">
 {% for timeframe in timeframes %}
-            <label><input type="radio" name="timeframe" value="{{ timeframe.value }}"{% if timeframe.selected %} checked{% endif %}{% if !changeable.market %} disabled{% endif %} required><span>{{ timeframe.label }}</span></label>
+            <label><input type="radio" name="timeframe" value="{{ timeframe.choice.value }}"{% if timeframe.choice.selected %} checked{% endif %}{% if !changeable.market %} disabled{% endif %} required><span>{{ timeframe.choice.label }}</span></label>
 {% endfor %}
           </div>
-          <p class="hint">The agent decides once at the close of every candle of this length.</p>
+{% for timeframe in timeframes %}
+          <p class="hint" data-only="{{ timeframe.choice.value }}">Uses the <span data-only="spot">Spot</span><span data-only="futures">Futures</span> {{ timeframe.choice.label }} prompt set, with the {{ timeframe.context }} chart as context. Holds last {{ timeframe.holding }}.</p>
+{% endfor %}
         </fieldset>
 {% if editing.is_none() %}
-        <div class="field">
-          <b class="label">Mode</b>
-          <p><span class="mode paper">Paper</span></p>
-          <p class="hint">A new agent is a draft that trades on paper: orders are simulated against live prices and never reach the exchange. You start it, and switch it to Live, on its own page.</p>
-        </div>
+        <fieldset class="field">
+          <legend>Mode</legend>
+          <div class="choices">
+            <label><input type="radio" name="mode" value="paper"{% if !form.wants_live() || !live_open %} checked{% endif %}><span>Paper</span></label>
+            <label><input type="radio" name="mode" value="live"{% if form.wants_live() && live_open %} checked{% endif %}{% if !live_open %} disabled{% endif %}><span>Live</span></label>
+          </div>
+          <p class="hint">New agents start in Paper mode: orders are simulated against live prices and never reach the exchange.<span data-only="live"> You confirm the switch to Live, and to real funds, on the page that follows.</span>{% if !live_open %} Live mode is not open yet.{% endif %}</p>
+        </fieldset>
 {% endif %}
         <div class="field">
           <label for="allocated_capital">Allocated capital</label>
-          <input id="allocated_capital" name="allocated_capital" type="text" inputmode="decimal" value="{{ form.allocated_capital }}" autocomplete="off" aria-describedby="allocated_capital_hint" required{% if !changeable.capital %} readonly{% endif %}>
-          <p class="hint" id="allocated_capital_hint">The most that the agent may commit, in the quote asset of the pair: USDT for BTCUSDT.{% if mode == Mode::Paper %} On paper it is an amount to count with: no funds are needed.{% endif %}{% if !changeable.capital %} It changes only while the agent holds no position.{% endif %}</p>
+          <span class="unit"><input id="allocated_capital" name="allocated_capital" type="text" inputmode="decimal" value="{{ form.allocated_capital }}" autocomplete="off" aria-describedby="allocated_capital_unit allocated_capital_hint" required{% if !changeable.capital %} readonly{% endif %}><span id="allocated_capital_unit" translate="no">{{ paid_in }}</span></span>
+          <p class="hint" id="allocated_capital_hint">The agent never commits more than this.{% if !changeable.capital %} It changes only while the agent holds no position.{% endif %}<noscript> It is in the asset that the pair is paid in: USDT for BTCUSDT.</noscript></p>
         </div>
 
-        <fieldset class="group">
+        <fieldset class="field">
           <legend>Team: a provider and a model for each role</legend>
 {% if let Some(providers) = no_key %}
           <p class="warning" role="note">You hold no valid key for {{ providers }}. Store your own key on the <a href="/credentials">API keys page</a> before you give a role one of their models.</p>
@@ -79,62 +83,73 @@
 {% if catalog_empty %}
           <p class="warning" role="note">The catalog holds no model yet, so there is none to choose. Models appear here once the catalog is synchronized with the providers.</p>
 {% endif %}
+          <div class="team">
 {% for field in roles %}
-          <div class="field">
-            <label for="{{ field.role.slug() }}">{{ field.role }}</label>
-            <div class="by-provider">
-              <select id="{{ field.role.slug() }}" name="{{ field.role.slug() }}" aria-describedby="{{ field.role.slug() }}_hint" data-by-provider="{{ field.role }}" required>
-                <option value="">Choose a model</option>
+            <div class="field">
+              <label for="{{ field.role.slug() }}">{{ field.role }}</label>
+              <div class="by-provider">
+                <select id="{{ field.role.slug() }}" name="{{ field.role.slug() }}" aria-describedby="{{ field.role.slug() }}_hint" data-by-provider="{{ field.role }}" required>
+                  <option value="">Choose a model</option>
 {% for choices in field.providers %}
-                <optgroup label="{{ choices.provider }}{% if !choices.has_key %} · No valid key{% endif %}">
+                  <optgroup label="{{ choices.provider }}{% if !choices.has_key %} · No valid key{% endif %}">
 {% for model in choices.models %}
-                  <option value="{{ model.value }}"{% if model.selected %} selected{% endif %}>{{ model.label }}</option>
+                    <option value="{{ model.value }}"{% if model.selected %} selected{% endif %}>{{ model.label }}</option>
 {% endfor %}
-                </optgroup>
+                  </optgroup>
 {% endfor %}
-              </select>
-            </div>
-            <p class="hint" id="{{ field.role.slug() }}_hint">{{ field.role.responsibility() }} Suggested provider: {{ field.suggested }}.</p>
+                </select>
+              </div>
 {% if let Some(gone) = field.gone %}
-            <p class="warning" role="note">{{ gone }}</p>
+              <p class="warning" role="note">{{ gone }}</p>
 {% endif %}
-          </div>
+            </div>
 {% endfor %}
+          </div>
           <p class="hint" id="shared" role="status"></p>
-          <p class="hint">A role takes a model only of a provider that you hold a valid key for. Unpriced: no price is known for the model, so what its calls cost cannot be told. Deprecated: its provider is going to remove it.</p>
-          <label class="check"><input type="checkbox" name="same_provider" value="yes"{% if !form.same_provider.is_empty() %} checked{% endif %}> <span>Let one provider hold more than one role. This reduces independent review: a provider then checks its own work.</span></label>
-          <label class="check"><input type="checkbox" name="automatic_roles" value="yes"{% if !form.automatic_roles.is_empty() %} checked{% endif %}> <span>Reassign the roles automatically. Once enough decisions are scored, the page of the agent shows how strong each model has proved in its role and recommends a team. With this box ticked, a recommended team is applied at the next candle close while the agent runs. Without it, a recommended team waits for your confirmation.</span></label>
-          <label class="check"><input type="checkbox" name="experience_in_prompts" value="yes"{% if !form.experience_in_prompts.is_empty() %} checked{% endif %}> <span>Tell each role its own record. Its prompt then says how the latest stances of its model were scored for this agent: how many were correct, and how its stated confidence compared. Without this box ticked, the prompts say nothing of it. The <a href="/experience">record</a> is kept either way.</span></label>
-          <label class="check"><input type="checkbox" name="lessons_in_prompts" value="yes"{% if !form.lessons_in_prompts.is_empty() %} checked{% endif %}> <span>Tell the Strategist and the Risk Reviewer the latest trades. Their prompts then list the latest closed trades of this agent, each with its result and with the lesson that the Strategist model drew from it when it reviewed the trade. Without this box ticked, the prompts say nothing of them. Every closed trade is <a href="/experience/trading">reviewed</a> either way.</span></label>
+          <label class="check" id="same_provider"><input type="checkbox" name="same_provider" value="yes"{% if !form.same_provider.is_empty() %} checked{% endif %}> <span>Let one provider hold more than one role. It then checks its own work, which reduces independent review.</span></label>
         </fieldset>
 
-        <fieldset class="group">
+        <fieldset class="field">
           <legend>Risk: the Aggressive profile</legend>
 {% for field in risk %}
-          <div class="field"{% if field.name == "leverage" %} data-only="futures"{% endif %}>
+          <div class="slid"{% if field.name == "leverage" %} data-only="futures"{% endif %}>
             <label for="{{ field.name }}">{{ field.label }}</label>
-            <div class="slid">
 {% if let Some(slider) = field.slider %}
-              <input type="range" class="scripted" min="{{ slider[0] }}" max="{{ slider[1] }}" step="{{ slider[2] }}" value="{{ field.value }}" data-slides="{{ field.name }}" aria-label="{{ field.label }}, as a slider">
+            <input type="range" class="scripted" min="{{ slider[0] }}" max="{{ slider[1] }}" step="{{ slider[2] }}" value="{{ field.value }}" data-slides="{{ field.name }}" aria-label="{{ field.label }}, as a slider">
 {% endif %}
-              <span class="unit"><input id="{{ field.name }}" name="{{ field.name }}" type="text" inputmode="decimal" value="{{ field.value }}" autocomplete="off" aria-describedby="{{ field.name }}_hint"{% if field.required %} required{% endif %}><span>{{ field.unit }}</span></span>
-            </div>
-            <p class="hint" id="{{ field.name }}_hint">{{ field.hint }}</p>
+            <span class="unit"><input id="{{ field.name }}" name="{{ field.name }}" type="text" inputmode="decimal" value="{{ field.value }}" autocomplete="off" aria-describedby="limits"{% if field.required %} required{% endif %}><span>{{ field.unit }}</span></span>
           </div>
 {% endfor %}
-          <p class="hint">The Risk Guard enforces the limits in code, whatever a model answers. The <a href="/risk">Risk page</a> tells what each one does.</p>
+          <p class="hint" id="limits">Defaults are {{ defaults[0] }}%<span data-only="futures">, {{ defaults[1] }}x</span> and {{ defaults[2] }}%. The limits are {{ at_most[0] }}%<span data-only="futures">, {{ at_most[1] }}x</span> and {{ at_most[2] }}%, and the Risk Guard enforces them in code.</p>
         </fieldset>
 
-        <fieldset class="group">
-          <legend>AI budget</legend>
-{% for field in budgets %}
-          <div class="field">
-            <label for="{{ field.name }}">{{ field.label }}</label>
-            <span class="unit"><input id="{{ field.name }}" name="{{ field.name }}" type="text" inputmode="decimal" value="{{ field.value }}" autocomplete="off" aria-describedby="{{ field.name }}_hint"{% if field.required %} required{% endif %}><span>{{ field.unit }}</span></span>
-            <p class="hint" id="{{ field.name }}_hint">{{ field.hint }}</p>
-          </div>
+        <div class="field">
+          <label for="{{ daily_budget.name }}">{{ daily_budget.label }}</label>
+          <span class="unit"><input id="{{ daily_budget.name }}" name="{{ daily_budget.name }}" type="text" inputmode="decimal" value="{{ daily_budget.value }}" autocomplete="off" aria-describedby="{{ daily_budget.name }}_hint"><span>{{ daily_budget.unit }}</span></span>
+          <p class="hint" id="{{ daily_budget.name }}_hint">{{ daily_budget.hint }}</p>
+        </div>
+
+        <details class="more"{% if more_open %} open{% endif %}>
+          <summary>More settings <span class="hint">Drawdown, reward and confidence, a monthly budget, what each role does and what it is told</span></summary>
+          <div class="team">
+{% for field in more %}
+            <div class="field">
+              <label for="{{ field.name }}">{{ field.label }}</label>
+              <span class="unit"><input id="{{ field.name }}" name="{{ field.name }}" type="text" inputmode="decimal" value="{{ field.value }}" autocomplete="off" aria-describedby="{{ field.name }}_hint"><span>{{ field.unit }}</span></span>
+              <p class="hint" id="{{ field.name }}_hint">{{ field.hint }}</p>
+            </div>
 {% endfor %}
-        </fieldset>
+          </div>
+          <label class="check"><input type="checkbox" name="automatic_roles" value="yes"{% if !form.automatic_roles.is_empty() %} checked{% endif %}> <span>Reassign the roles automatically. Once enough decisions are scored, the page of the agent recommends a team by how strong each model has proved in its role. With this box ticked, it is applied at the next candle close while the agent runs. Without it, it waits for your confirmation.</span></label>
+          <label class="check"><input type="checkbox" name="experience_in_prompts" value="yes"{% if !form.experience_in_prompts.is_empty() %} checked{% endif %}> <span>Tell each role its own record: how many of its latest stances for this agent were correct, and how its stated confidence compared. The <a href="/experience">record</a> is kept either way.</span></label>
+          <label class="check"><input type="checkbox" name="lessons_in_prompts" value="yes"{% if !form.lessons_in_prompts.is_empty() %} checked{% endif %}> <span>Tell the Strategist and the Risk Reviewer the latest closed trades of this agent, each with its result and with the lesson that was drawn from it. Every closed trade is <a href="/experience/trading">reviewed</a> either way.</span></label>
+          <dl class="facts">
+{% for field in roles %}
+            <div><dt>{{ field.role }}</dt><dd id="{{ field.role.slug() }}_hint">{{ field.role.responsibility() }} Suggested provider: {{ field.suggested }}.</dd></div>
+{% endfor %}
+          </dl>
+          <p class="hint">A role takes a model only of a provider that you hold a valid key for. Unpriced: no price is known for the model, so what its calls cost cannot be told. Deprecated: its provider is going to remove it.</p>
+        </details>
 
         <button type="submit" class="button large">{% if editing.is_some() %}Save{% else %}Create agent{% endif %}</button>
       </form>

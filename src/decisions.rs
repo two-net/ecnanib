@@ -4933,7 +4933,7 @@ pub mod tests {
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(
             told[0].starts_with(
-                "Scalper is paused: it has used $0.012 of its daily AI budget of $0.012 in this \
+                "Scalper is paused: it has used $0.0120 of its daily AI budget of $0.0120 in this \
                  UTC day."
             ),
             "{}",
@@ -4964,10 +4964,10 @@ pub mod tests {
         assert_eq!(told.len(), 3, "{told:?}");
         assert_eq!(
             told[1],
-            "Scalper has used $0.024 of its daily AI budget of $0.028 in this UTC day: 85%. At \
+            "Scalper has used $0.0240 of its daily AI budget of $0.0280 in this UTC day: 85%. At \
              100% it is paused."
         );
-        assert!(told[2].starts_with("Scalper is paused: it has used $0.028 of"));
+        assert!(told[2].starts_with("Scalper is paused: it has used $0.0280 of"));
 
         // An agent without a budget is held to none.
         let mut without: agent::ActiveModel = agent.clone().into();

@@ -51,6 +51,7 @@ use super::{
 use crate::{
     AppState,
     agents::{self, settings::written},
+    amounts::usd,
     db::entity::{
         agent::{self, Mode},
         ai_call,
@@ -415,10 +416,16 @@ fn candle_rows(part: &Value) -> Option<Vec<Vec<String>>> {
 }
 
 /// A cost in US dollars. One that is not known is said to be unknown, and
-/// is never shown as nothing (COST-003).
+/// is never shown as nothing (COST-003). Neither is that of a call that cost
+/// less than the hundredth of a cent: it is told to the millionth of a
+/// dollar.
 fn dollars(cost: Option<Decimal>) -> String {
     match cost {
-        Some(cost) => format!("${}", written(cost.round_dp(6))),
+        Some(cost) if cost.round_dp(4).is_zero() => match cost.round_dp(6) {
+            small if small.is_zero() => usd(small),
+            small => format!("${}", written(small)),
+        },
+        Some(cost) => usd(cost),
         None => "Unknown".to_owned(),
     }
 }
@@ -589,6 +596,13 @@ fn told(value: &Value, name: &str) -> Option<String> {
     }
 }
 
+/// A number that a record holds under `name`, as `write` writes it. What is
+/// no number is told as it is.
+fn told_as(value: &Value, name: &str, write: impl Fn(Decimal) -> String) -> Option<String> {
+    let held = told(value, name)?;
+    Some(held.parse().map(write).unwrap_or(held))
+}
+
 fn or_dash(text: Option<String>) -> String {
     text.unwrap_or_else(|| "—".to_owned())
 }
@@ -604,9 +618,10 @@ pub(super) fn capitalized(word: &str) -> String {
 
 /// What a role answered beside its stance: the Strategist's proposal
 /// (DEC-007), or the Risk Reviewer's verdict (DEC-008).
-fn said(answer: &Value) -> Vec<(&'static str, String)> {
+fn said(answer: &Value, assets: &Assets) -> Vec<(&'static str, String)> {
     let mut said = Vec::new();
     let named = |name: &str| told(answer, name);
+    let priced = |name: &str| told_as(answer, name, |price| assets.price(price));
     if let Some(action) = named(output::name::ACTION) {
         let action = match action.as_str() {
             "open_long" => "Open a long position",
@@ -619,7 +634,7 @@ fn said(answer: &Value) -> Vec<(&'static str, String)> {
         said.push(("Proposal", action.to_owned()));
     }
     if let Some(entry) = named(output::name::ENTRY_TYPE) {
-        let entry = match named(output::name::ENTRY_PRICE) {
+        let entry = match priced(output::name::ENTRY_PRICE) {
             Some(price) => format!("{} at {price}", capitalized(&entry)),
             None => capitalized(&entry),
         };
@@ -629,7 +644,7 @@ fn said(answer: &Value) -> Vec<(&'static str, String)> {
         ("Stop-loss", output::name::STOP_LOSS),
         ("Take-profit", output::name::TAKE_PROFIT),
     ] {
-        if let Some(price) = named(name) {
+        if let Some(price) = priced(name) {
             said.push((label, price));
         }
     }
@@ -660,7 +675,7 @@ fn outcome(outcome: ai_call::Outcome) -> (&'static str, &'static str) {
     }
 }
 
-fn role_view(consulted: &Consultation) -> RoleView {
+fn role_view(consulted: &Consultation, assets: &Assets) -> RoleView {
     let Consultation {
         role,
         score,
@@ -710,7 +725,9 @@ fn role_view(consulted: &Consultation) -> RoleView {
         confidence: confidence.map(written),
         scored: score.as_ref().and_then(Scored::of),
         rationale: answer.and_then(|answer| told(answer, output::name::RATIONALE)),
-        said: answer.map(said).unwrap_or_default(),
+        said: answer
+            .map(|answer| said(answer, assets))
+            .unwrap_or_default(),
         reasons: reasons.unwrap_or_default(),
         failed: (asked && !answered && !ended.is_empty())
             .then(|| ended.join(", then ").to_lowercase()),
@@ -720,36 +737,44 @@ fn role_view(consulted: &Consultation) -> RoleView {
 }
 
 /// The plan of a final decision, as the system computed it.
-fn plan(decided: &Value) -> Vec<(&'static str, String)> {
+fn plan(decided: &Value, assets: &Assets) -> Vec<(&'static str, String)> {
     let Some(plan) = decided.get("plan") else {
         return Vec::new();
     };
-    let mut rows = Vec::new();
-    let mut row = |label: &'static str, from: &Value, name: &str, unit: &str| {
-        if let Some(value) = told(from, name) {
-            rows.push((label, format!("{}{unit}", capitalized(&value))));
-        }
-    };
-    row("Direction", plan, "direction", "");
-    row("Entry", plan, "entry_type", "");
-    row("Entry price", plan, "entry_price", "");
-    row("Stop-loss", plan, "stop_loss", "");
-    row("Take-profit", plan, "take_profit", "");
+    let word = |name: &str| told(plan, name).map(|word| capitalized(&word));
+    let price = |name: &str| told_as(plan, name, |price| assets.price(price));
+    let mut rows = vec![
+        ("Direction", word("direction")),
+        ("Entry", word("entry_type")),
+        ("Entry price", price("entry_price")),
+        ("Stop-loss", price("stop_loss")),
+        ("Take-profit", price("take_profit")),
+    ];
     if let Some(size) = plan.get("size").filter(|size| !size.is_null()) {
-        row("Quantity", size, "quantity", "");
-        row("Value at entry", size, "notional", "");
-        row("Margin", size, "margin", "");
-        row("Risk per trade", size, "risk_per_trade_percent", "%");
-        row("Loss at the stop-loss", size, "risk_amount", "");
-        row("Reward to risk", size, "reward_to_risk", "");
-        row("Leverage", size, "leverage", "x");
+        // What it comes to is told as finely as its value asks for.
+        let value = told(size, "notional").and_then(|value| value.parse().ok());
+        let value = value.unwrap_or_default();
+        let paid = |name: &str| told_as(size, name, |amount| assets.part(amount, value));
+        let quantity = told_as(size, "quantity", |quantity| assets.bought(quantity));
+        let risk = told(size, "risk_per_trade_percent").map(|risk| format!("{risk}%"));
+        let leverage = told(size, "leverage").map(|leverage| format!("{leverage}x"));
         // AGT-010: why the position loses less than the risk per trade.
-        if size.get("capped_by_capital").and_then(Value::as_bool) == Some(true) {
-            let held = "By the allocated capital, which carries less than the risk per trade";
-            rows.push(("Sized", held.to_owned()));
-        }
+        let capped = size.get("capped_by_capital").and_then(Value::as_bool) == Some(true);
+        let held = "By the allocated capital, which carries less than the risk per trade";
+        rows.extend([
+            ("Quantity", quantity),
+            ("Value at entry", paid("notional")),
+            ("Margin", paid("margin")),
+            ("Risk per trade", risk),
+            ("Loss at the stop-loss", paid("risk_amount")),
+            ("Reward to risk", told(size, "reward_to_risk")),
+            ("Leverage", leverage),
+            ("Sized", capped.then(|| held.to_owned())),
+        ]);
     }
-    rows
+    rows.into_iter()
+        .filter_map(|(label, told)| Some((label, told?)))
+        .collect()
 }
 
 fn guard(result: &Value) -> Guard {
@@ -807,12 +832,19 @@ const INDICATORS: [(&str, &str); 9] = [
     ("MACD 12/26/9 histogram", "macd_12_26_9"),
 ];
 
-fn snapshot(content: &Value) -> Snapshot {
+fn snapshot(content: &Value, assets: &Assets) -> Snapshot {
     let named = |name: &str| told(content, name);
     let within = |part: &str, name: &str| content.get(part).and_then(|part| told(part, name));
+    let price = |price: Decimal| assets.price(price);
+    let nothing = Value::Null;
+    let capital = content.get("capital").unwrap_or(&nothing);
+    let allocated = told(capital, "allocated").and_then(|allocated| allocated.parse().ok());
+    let allocated: Decimal = allocated.unwrap_or_default();
+    let paid = |amount: Decimal| assets.part(amount, allocated);
+    let made = |amount: Decimal| assets.made(amount, allocated);
     let mut facts = vec![
         ("Taken", moment(named("taken_at"))),
-        ("Price", or_dash(named("price"))),
+        ("Price", or_dash(told_as(content, "price", price))),
     ];
     let position = content
         .get("position")
@@ -824,9 +856,9 @@ fn snapshot(content: &Value) -> Snapshot {
             Some(position) => format!(
                 "{} {} at {}, unrealized result {}",
                 capitalized(&or_dash(told(position, "direction"))),
-                or_dash(told(position, "quantity")),
-                or_dash(told(position, "entry_price")),
-                or_dash(told(position, "unrealized_result")),
+                or_dash(told_as(position, "quantity", |held| assets.bought(held))),
+                or_dash(told_as(position, "entry_price", price)),
+                or_dash(told_as(position, "unrealized_result", made)),
             ),
         },
     ));
@@ -836,10 +868,11 @@ fn snapshot(content: &Value) -> Snapshot {
         ("Allocated capital", "allocated"),
         ("Committed", "committed"),
         ("Available", "available"),
-        ("Result so far", "realized_result"),
     ] {
-        facts.push((label, or_dash(within("capital", name))));
+        facts.push((label, or_dash(told_as(capital, name, paid))));
     }
+    let so_far = told_as(capital, "realized_result", made);
+    facts.push(("Result so far", or_dash(so_far)));
     let fee = |name: &str| or_dash(within("fees", name));
     facts.push((
         "Fees",
@@ -849,16 +882,17 @@ fn snapshot(content: &Value) -> Snapshot {
             fee("taker_percent")
         ),
     ));
-    if content.get("futures").is_some() {
+    if let Some(of_futures) = content.get("futures") {
         let futures = |name: &str| or_dash(within("futures", name));
-        facts.push(("Mark price", futures("mark_price")));
+        let mark = told_as(of_futures, "mark_price", price);
+        facts.push(("Mark price", or_dash(mark)));
         facts.push((
             "Funding rate",
             format!("{}%", futures("funding_rate_percent")),
         ));
         facts.push(("Next funding", moment(within("futures", "next_funding_at"))));
         facts.push(("Leverage", format!("{}x", futures("leverage"))));
-        let liquidation = within("futures", "liquidation_price");
+        let liquidation = told_as(of_futures, "liquidation_price", price);
         facts.push((
             "Liquidation price",
             liquidation.map_or_else(
@@ -875,7 +909,11 @@ fn snapshot(content: &Value) -> Snapshot {
     let indicator = |timeframe: &str, name: &str| {
         let of = content.get("indicators")?.get(timeframe)?;
         match name {
-            "macd_12_26_9" => told(of.get(name)?, "histogram"),
+            "macd_12_26_9" => told_as(of.get(name)?, "histogram", price),
+            "ema_20" | "ema_50" | "atr_14" | "highest_high_20" | "lowest_low_20" => {
+                told_as(of, name, price)
+            }
+            // A ratio, which is of no asset.
             name => told(of, name),
         }
     };
@@ -1011,11 +1049,15 @@ async fn decision_page(
                 line: Line::of(&decided),
                 started: second(decided.started_at),
                 took,
-                roles: record.roles.iter().map(role_view).collect(),
+                roles: record
+                    .roles
+                    .iter()
+                    .map(|consulted| role_view(consulted, &assets))
+                    .collect(),
                 plan: decided
                     .final_decision
                     .as_ref()
-                    .map(plan)
+                    .map(|decided| plan(decided, &assets))
                     .unwrap_or_default(),
                 guard: decided.risk_guard.as_ref().map(guard),
                 orders: record
@@ -1024,7 +1066,10 @@ async fn decision_page(
                     .map(|order| OrderRow::of(order, &assets))
                     .collect(),
                 calls: calls.collect(),
-                snapshot: record.snapshot.as_ref().map(|kept| snapshot(&kept.content)),
+                snapshot: record
+                    .snapshot
+                    .as_ref()
+                    .map(|kept| snapshot(&kept.content, &assets)),
                 snapshot_days: retention.snapshots_days.get(),
                 outputs_days: retention.provider_outputs_days.get(),
             };
@@ -1114,7 +1159,7 @@ pub(super) mod tests {
             line.why,
             "The Strategist proposed to open a short position, and the Risk Reviewer rejected it."
         );
-        assert_eq!(line.cost, "$0.016");
+        assert_eq!(line.cost, "$0.0160");
 
         let skipped = decision::Model {
             ai_cost: Some(Decimal::ZERO),
@@ -1127,7 +1172,7 @@ pub(super) mod tests {
         let line = Line::of(&skipped);
         assert_eq!(
             (line.status.1, line.action, line.cost.as_str()),
-            ("Skipped", "No decision", "$0")
+            ("Skipped", "No decision", "$0.00")
         );
         assert!(line.why.contains("was skipped"), "{}", line.why);
 
@@ -1146,8 +1191,15 @@ pub(super) mod tests {
         assert_eq!((line.status, line.action), (("failed", "Failed"), "Hold"));
         assert_eq!(line.cost, "Unknown");
         assert_eq!(dollars(None), "Unknown");
-        assert_eq!(dollars(Some("0.00000049".parse().unwrap())), "$0");
-        assert_eq!(dollars(Some("12.3456789".parse().unwrap())), "$12.345679");
+        for (cost, told) in [
+            ("0.055", "$0.0550"),
+            ("12.3456789", "$12.3457"),
+            ("0.000042", "$0.000042"),
+            ("0.00000049", "$0.00"),
+            ("0", "$0.00"),
+        ] {
+            assert_eq!(dollars(Some(cost.parse().unwrap())), told, "{cost}");
+        }
 
         // A cycle that runs has decided nothing, and cost nothing yet.
         let running = decision::Model {
@@ -1217,13 +1269,21 @@ pub(super) mod tests {
             "action": "open_short", "entry_type": "limit", "entry_price": "50100",
             "stop_loss": "50600", "take_profit": "48900", "leverage": 3
         });
+        // The prices are written as those of the pair are.
+        let assets = Assets {
+            base: "BTC".to_owned(),
+            quote: "USDT".to_owned(),
+            places: Some((2, 5)),
+        };
+        let said = |answer: &Value| said(answer, &assets);
+        let plan = |decided: &Value| plan(decided, &assets);
         assert_eq!(
             said(&proposal),
             [
                 ("Proposal", "Open a short position".to_owned()),
-                ("Entry", "Limit at 50100".to_owned()),
-                ("Stop-loss", "50600".to_owned()),
-                ("Take-profit", "48900".to_owned()),
+                ("Entry", "Limit at 50,100.00".to_owned()),
+                ("Stop-loss", "50,600.00".to_owned()),
+                ("Take-profit", "48,900.00".to_owned()),
                 ("Leverage", "3x".to_owned()),
             ]
         );
@@ -1254,6 +1314,30 @@ pub(super) mod tests {
         assert!(sized(true));
         assert!(!sized(false));
         assert!(plan(&json!({ "plan": { "size": { "quantity": "0.02" } } })).len() == 1);
+        let decided = json!({ "plan": {
+            "direction": "long", "entry_type": "market", "entry_price": null,
+            "stop_loss": "49145.0", "take_profit": "51035.2", "size": {
+                "quantity": "0.08230", "notional": "4111.4856", "margin": "822.29712",
+                "risk_per_trade_percent": "2", "risk_amount": "40.0189",
+                "reward_to_risk": "2.1", "leverage": 5, "capped_by_capital": false
+            }
+        } });
+        assert_eq!(
+            plan(&decided),
+            [
+                ("Direction", "Long".to_owned()),
+                ("Entry", "Market".to_owned()),
+                ("Stop-loss", "49,145.00".to_owned()),
+                ("Take-profit", "51,035.20".to_owned()),
+                ("Quantity", "0.0823 BTC".to_owned()),
+                ("Value at entry", "4,111.49 USDT".to_owned()),
+                ("Margin", "822.30 USDT".to_owned()),
+                ("Risk per trade", "2%".to_owned()),
+                ("Loss at the stop-loss", "40.02 USDT".to_owned()),
+                ("Reward to risk", "2.1".to_owned()),
+                ("Leverage", "5x".to_owned()),
+            ]
+        );
 
         // RSK-002: the Risk Guard's result, as it was recorded.
         let result = json!({
@@ -1820,7 +1904,7 @@ pub(super) mod tests {
             "{page}"
         );
         assert!(
-            page.contains("<dt>AI cost, estimated</dt><dd>$0.016</dd>"),
+            page.contains("<dt>AI cost, estimated</dt><dd>$0.0160</dd>"),
             "{page}"
         );
 
@@ -1882,8 +1966,8 @@ pub(super) mod tests {
         for told in [
             "<dt>Proposal</dt><dd>Open a long position</dd>",
             "<dt>Entry</dt><dd>Market</dd>",
-            "<dt>Stop-loss</dt><dd>49000</dd>",
-            "<dt>Take-profit</dt><dd>52000</dd>",
+            "<dt>Stop-loss</dt><dd>49,000.0</dd>",
+            "<dt>Take-profit</dt><dd>52,000.0</dd>",
             r#"<p class="said">A pullback to support.</p>"#,
         ] {
             assert!(strategist.contains(told), "{told}: {strategist}");
@@ -1905,17 +1989,17 @@ pub(super) mod tests {
         let decided = section(&page, "final");
         for told in [
             "<dt>Direction</dt><dd>Long</dd>",
-            "<dt>Entry price</dt><dd>50001.5</dd>",
+            "<dt>Entry price</dt><dd>50,001.5</dd>",
             // EXC-003: in whole steps of the quantity that Binance trades.
-            "<dt>Quantity</dt><dd>0.019</dd>",
+            "<dt>Quantity</dt><dd>0.019 BTC</dd>",
             "<dt>Risk per trade</dt><dd>2%</dd>",
-            "<dt>Loss at the stop-loss</dt><dd>19.0285</dd>",
+            "<dt>Loss at the stop-loss</dt><dd>19.03 USDT</dd>",
             "<dt>Leverage</dt><dd>1x</dd>",
             r#"<span class="state valid">Passed</span>"#,
             // The orders that came of it: the entry, filled on paper, and
             // the two that protect the position (RSK-004).
             "<td>Market</td>\n                <td>Buy</td>",
-            "<td>0.019 at 50,026.50075</td>\n                <td>Filled</td>",
+            "<td>0.019 at 50,026.5</td>\n                <td>Filled</td>",
             "<td>Stop-loss</td>\n                <td>Sell</td>",
             "<td>Triggers at 49,000.0</td>\n                <td>Nothing</td>\n                \
              <td>Resting</td>",
@@ -1946,7 +2030,7 @@ pub(super) mod tests {
             "{calls}"
         );
         assert_eq!(
-            count(calls, r#"<td class="number">$0.004</td>"#),
+            count(calls, r#"<td class="number">$0.0040</td>"#),
             4,
             "{calls}"
         );
@@ -1960,9 +2044,9 @@ pub(super) mod tests {
         let snapshot = section(&page, "snapshot");
         for told in [
             "<dt>Taken</dt>\n          <dd>2026-12-22 12:00:02 UTC</dd>",
-            "<dt>Price</dt>\n          <dd>50001.5</dd>",
+            "<dt>Price</dt>\n          <dd>50,001.5</dd>",
             "<dt>Position</dt>\n          <dd>None</dd>",
-            "<dt>Available</dt>\n          <dd>1000</dd>",
+            "<dt>Available</dt>\n          <dd>1,000.00 USDT</dd>",
             "<dt>Fees</dt>\n          <dd>0.1% maker, 0.1% taker</dd>",
             r#"<th scope="col" class="number">1H</th>"#,
             r#"<th scope="col" class="number">4H</th>"#,
@@ -1973,7 +2057,7 @@ pub(super) mod tests {
         }
         assert!(!snapshot.contains("Mark price"));
         let ema =
-            "<th scope=\"row\">EMA 20</th>\n                <td class=\"number\">49990.5</td>";
+            "<th scope=\"row\">EMA 20</th>\n                <td class=\"number\">49,990.5</td>";
         assert!(snapshot.contains(ema));
 
         // The page of the agent tells the decision, and leads to it. The
@@ -1996,28 +2080,28 @@ pub(super) mod tests {
             "{listed}"
         );
         assert!(
-            listed.contains(r#"<span class="end">$0.016</span>"#),
+            listed.contains(r#"<span class="end">$0.0160</span>"#),
             "{listed}"
         );
         // And the position that came of it, with its levels and the orders
         // that rest for them (RSK-004, EXC-010).
         let held = tab("positions").await;
         for told in [
-            r#"<span class="rise">Long</span>"#,
+            r#"<span class="way long"></span><span translate="no">BTCUSDT</span> <span class="sub">Spot</span></th>"#,
+            r#"<td><span class="rise">Buy</span></td>"#,
             r#"<td class="number">0.019 BTC</td>"#,
-            r#"<td class="number">50,026.50075</td>"#,
-            r#"<td class="number">49,000.0<span class="measured">Its order rests</span></td>"#,
-            r#"<td class="number">52,000.0<span class="measured">Its order rests</span></td>"#,
+            r#"<td class="number">50,026.5</td>"#,
+            r#"<td class="number">52,000.0 / 49,000.0</td>"#,
             "gpt-test-1 (test)</span>",
             "claude-test-1 (test)</span>",
-            "Fees 0.95050351.",
-            r#"<button type="submit" class="destructive small">Close at market</button>"#,
+            "Risk at entry 19.50 USDT. Fees so far 0.95. Opened ",
+            r#"<button type="submit" class="quiet small">Close at market</button>"#,
             "Closing at market sells or buys it back at once. The agent stays in the state it is in.",
         ] {
             assert!(held.contains(told), "{told}: {held}");
         }
         // Spot has no funding, and Paper has no margin at the exchange.
-        for untold in ["Funding", "Liquidation price", "Margin", "real funds"] {
+        for untold in ["Funding", "Liq. price", "liquidat", "Margin", "real funds"] {
             assert!(!held.contains(untold), "{untold}: {held}");
         }
         // A line for each of the two orders, told from the other by its key
@@ -2051,7 +2135,10 @@ pub(super) mod tests {
             format!(r#"<a href="{address}" data-dialog><time>2026-12-22 12:00 UTC</time></a>"#);
         assert_eq!(count(&list, &link), 1, "{list}");
         assert!(list.contains("<td>Open long</td>"), "{list}");
-        assert!(list.contains(r#"<td class="number">$0.016</td>"#), "{list}");
+        assert!(
+            list.contains(r#"<td class="number">$0.0160</td>"#),
+            "{list}"
+        );
         assert!(!list.contains(r#"<p class="pages">"#), "{list}");
 
         // DB-005: a record outlives its snapshot and its answers. The page
@@ -2211,7 +2298,7 @@ pub(super) mod tests {
             section(&page, "snapshot").contains("This record holds no snapshot."),
             "{page}"
         );
-        assert!(page.contains("<dd>$0</dd>"), "{page}");
+        assert!(page.contains("<dd>$0.00</dd>"), "{page}");
 
         // The list tells all three, the newest first.
         let (_, _, list) = get(

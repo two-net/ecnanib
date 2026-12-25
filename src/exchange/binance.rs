@@ -41,7 +41,7 @@ use self::{
 use super::{
     ApiKeys, Candle, Exchange, ExchangeError, Feed, Fill, Funding, FundingEvent, Holding, Interval,
     KeyPermissions, Listing, MarketTrade, MarketType, NewOrder, News, OrderBook, OrderRef,
-    OrderState, Protected, Protection, RequestStanding, Ticker, TradingRules,
+    OrderState, Pair, Protected, Protection, RequestStanding, Ticker, TradingRules,
 };
 use crate::{
     config::{BinanceSettings, Secret},
@@ -459,7 +459,7 @@ struct Day {
     quote_volume: String,
 }
 
-/// What Spot lists, by the names of its pairs alone.
+/// What Spot lists, by the names of its pairs and what they are paid in.
 #[derive(Deserialize)]
 struct Names {
     symbols: Vec<Name>,
@@ -469,6 +469,7 @@ struct Names {
 #[serde(rename_all = "camelCase")]
 struct Name {
     symbol: String,
+    quote_asset: String,
     #[serde(default)]
     is_spot_trading_allowed: bool,
 }
@@ -749,12 +750,17 @@ impl Exchange for Binance {
         Ok(trades)
     }
 
-    async fn pairs(&self, market: MarketType) -> Result<Vec<String>, ExchangeError> {
-        let mut pairs: Vec<String> = match market {
+    async fn pairs(&self, market: MarketType) -> Result<Vec<Pair>, ExchangeError> {
+        let mut pairs: Vec<Pair> = match market {
             MarketType::Futures => {
                 let listed = self.futures_listed().await?;
                 let trading = listed.iter().filter(|(_, listing)| listing.trading);
-                trading.map(|(pair, _)| pair.clone()).collect()
+                trading
+                    .map(|(pair, listing)| Pair {
+                        name: pair.clone(),
+                        quote_asset: listing.quote_asset.clone(),
+                    })
+                    .collect()
             }
             MarketType::Spot => {
                 let query = [
@@ -767,11 +773,14 @@ impl Exchange for Binance {
                 let trading = names.symbols.into_iter();
                 trading
                     .filter(|name| name.is_spot_trading_allowed)
-                    .map(|name| name.symbol)
+                    .map(|name| Pair {
+                        name: name.symbol,
+                        quote_asset: name.quote_asset,
+                    })
                     .collect()
             }
         };
-        pairs.sort();
+        pairs.sort_by(|one, other| one.name.cmp(&other.name));
         Ok(pairs)
     }
 
@@ -1889,9 +1898,9 @@ mod tests {
                   "T": 1_766_404_800_000_i64, "m": true }
             ])),
             "GET /api/v3/exchangeInfo" => answer(json!({ "symbols": [
-                { "symbol": "ETHUSDT", "isSpotTradingAllowed": true },
-                { "symbol": "BTCUSDT", "isSpotTradingAllowed": true },
-                { "symbol": "OLDUSDT", "isSpotTradingAllowed": false }
+                { "symbol": "ETHUSDT", "quoteAsset": "USDT", "isSpotTradingAllowed": true },
+                { "symbol": "ETHBTC", "quoteAsset": "BTC", "isSpotTradingAllowed": true },
+                { "symbol": "OLDUSDT", "quoteAsset": "USDT", "isSpotTradingAllowed": false }
             ] })),
             "GET /fapi/v1/exchangeInfo" => answer(json!({ "symbols": [
                 futures_symbol("BTCUSDT", "PERPETUAL", "TRADING"),
@@ -1929,9 +1938,20 @@ mod tests {
             assert_eq!(trades[1].quantity, decimal("0.01"));
             assert_eq!(trades[0].at.timestamp(), 1_766_404_800);
         }
-        // What does not trade is not named.
-        assert_eq!(exchange.pairs(SPOT).await.unwrap(), ["BTCUSDT", "ETHUSDT"]);
-        assert_eq!(exchange.pairs(FUTURES).await.unwrap(), ["BTCUSDT"]);
+        // What does not trade is not named. Each pair comes with the asset
+        // that it is paid in.
+        let pairs = async |market| {
+            let pairs = exchange.pairs(market).await.unwrap().into_iter();
+            pairs
+                .map(|pair| (pair.name, pair.quote_asset))
+                .collect::<Vec<_>>()
+        };
+        let named = |name: &str, paid_in: &str| (name.to_owned(), paid_in.to_owned());
+        assert_eq!(
+            pairs(SPOT).await,
+            [named("ETHBTC", "BTC"), named("ETHUSDT", "USDT")]
+        );
+        assert_eq!(pairs(FUTURES).await, [named("BTCUSDT", "USDT")]);
         // The deep book is asked for in a length that the market gives, and
         // nothing of all this was signed.
         exchange.book(FUTURES, "BTCUSDT", 300).await.unwrap();

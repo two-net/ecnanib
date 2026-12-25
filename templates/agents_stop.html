@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "signs.html" as signs %}
 
 {% block title %}Stop all agents · Ecnanib{% endblock %}
 
@@ -15,11 +16,14 @@
         <p>These agents stop, and decide nothing more until you start them again. A position that is open stays open, under the protective orders it has at the exchange.</p>
         <ul class="plain">
 {% for agent in stops %}
-          <li><strong>{{ agent.0 }}</strong> <span class="mode {{ agent.1.slug() }}">{{ agent.1 }}</span> <span class="state {{ agent.2.slug() }}">{{ agent.2 }}</span></li>
+          <li><strong>{{ agent.0 }}</strong> {% call signs::on_paper(agent.1) %}{% endcall %}<span class="state {{ agent.2.slug() }}">{{ agent.2 }}</span></li>
 {% endfor %}
         </ul>
         <form method="post" action="/agents/stop-all">
-          <button type="submit" class="destructive large">Stop all agents</button>
+          <div class="either">
+            <button type="submit" class="destructive large">Stop all agents</button>
+            <a class="button quiet large" href="/agents" data-stays>Keep them running</a>
+          </div>
         </form>
 {% endif %}
       </section>

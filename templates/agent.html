@@ -16,8 +16,8 @@
       <section class="pane symbol" aria-labelledby="name" data-of="{{ market.slug() }}:{{ pair }}">
         <div class="top-line" data-live="status">
           <h1 id="name">{{ name }}</h1>
-          <p class="tags"><b translate="no">{{ pair }}</b> <span class="tag">{{ market }}</span> <span class="tag">{{ timeframe }}</span> <span class="mode {{ mode.slug() }}">{{ mode }}</span>{% if market == MarketType::Futures %} <span class="tag">Isolated {{ leverage }}x</span>{% endif %}</p>
-          <p class="tags"><span class="state {{ state.slug() }}">{{ state }}</span>{% if let Some(at) = archived %} <span class="state archived">Archived {{ at }}</span>{% endif %}{% if let Some(next) = next_close %} <span class="hint">Next cycle <span data-until="{{ next.0 }}">{{ next.1 }}</span></span>{% endif %}</p>
+          <p class="tags"><b translate="no">{{ pair }}</b> <span class="tag">{{ market }}</span> <span class="tag">{{ timeframe }}</span> {% call signs::on_paper(mode) %}{% endcall %}{% if market == MarketType::Futures %} <span class="tag">Isolated {{ leverage }}x</span>{% endif %}</p>
+          <p class="tags"><span class="state {{ state.slug() }}">{{ state }}</span>{% if let Some(why) = halted_by %} <span class="hint">{{ why }}</span>{% endif %}{% if let Some(at) = archived %} <span class="state archived">Archived {{ at }}</span>{% endif %}{% if let Some(next) = next_close %} <span class="hint">Next cycle <span data-until="{{ next.0 }}">{{ next.1 }}</span></span>{% endif %}</p>
           <div class="actions">
 {% for action in actions %}
             <form method="post" action="/agents/{{ id }}/{{ action.slug() }}">
@@ -92,7 +92,7 @@
           <div class="intervals scripted" role="group" aria-label="Length of a candle">
             <span class="sub" aria-hidden="true">Time</span>
 {% for interval in intervals %}
-            <button type="button" data-interval="{{ interval }}" aria-pressed="{{ interval.to_string() == timeframe.to_string() }}"{% if interval.to_string() == timeframe.to_string() %} class="own" title="The agent decides on these candles"{% else %} class="other"{% endif %}>{{ interval }}</button>
+            <button type="button" data-interval="{{ interval }}" aria-pressed="{{ interval.to_string() == timeframe.to_string() }}"{% if interval.to_string() == timeframe.to_string() %} title="The agent decides on these candles"{% endif %} class="interval">{{ interval }}</button>
 {% endfor %}
             <span class="segments" role="group" aria-label="What the chart shows"><button type="button" class="plain-segment" data-view="candles" aria-pressed="true">Candles</button><button type="button" class="plain-segment" data-view="depth" aria-pressed="false">Depth</button></span>
           </div>
@@ -148,11 +148,11 @@
 {% endfor %}
             </ol>
           </div>
-          <p class="hint" data-live="cycle">{% if let Some(cycle) = cycle %}<span class="mode {{ cycle.mode.slug() }}">{{ cycle.mode }}</span> <span class="state {{ cycle.status.0 }}">{{ cycle.status.1 }}</span> The cycle at the candle close of {{ cycle.close }}. Select a step to read all of it.{% else %}A cycle runs at every candle close of the agent's timeframe, while the agent runs.{% endif %}</p>
+          <p class="hint" data-live="cycle">{% if let Some(cycle) = cycle %}{% call signs::on_paper(cycle.mode) %}{% endcall %}<span class="state {{ cycle.status.0 }}">{{ cycle.status.1 }}</span> The cycle at the candle close of {{ cycle.close }}. Select a step to read all of it.{% else %}A cycle runs at every candle close of the agent's timeframe, while the agent runs.{% endif %}</p>
         </section>
 
         <section class="pane ticket" aria-labelledby="ticket" data-live="ticket">
-          <div class="top-line"><h2 id="ticket">Agent order</h2> <span class="state {{ ticket.state.0 }}">{{ ticket.state.1 }}</span> <span class="mode {{ mode.slug() }}">{{ mode }}</span></div>
+          <div class="top-line"><h2 id="ticket">Agent order</h2> <span class="state {{ ticket.state.0 }}">{{ ticket.state.1 }}</span> {% call signs::on_paper(mode) %}{% endcall %}</div>
 {% if let Some(order) = ticket.order %}
           <div class="order">
             <div>

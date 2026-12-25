@@ -52,7 +52,6 @@ use sea_orm::{
 };
 
 use crate::{
-    agents::settings::written,
     config::ExperienceSettings,
     db::entity::{
         agent::Mode,
@@ -101,17 +100,6 @@ impl Spend {
             return None;
         }
         Some(self.amount()? / Decimal::from(count))
-    }
-}
-
-/// An amount of US dollars as a page and a notification write it: to the
-/// hundredth of a cent, without the zeros that end a fraction.
-pub fn usd(amount: Decimal) -> String {
-    let rounded = written(amount.abs().round_dp(4));
-    if amount < Decimal::ZERO && rounded != "0" {
-        format!("-${rounded}")
-    } else {
-        format!("${rounded}")
     }
 }
 
@@ -684,6 +672,8 @@ struct Traded {
     mode: Mode,
     pair: String,
     quote_asset: Option<String>,
+    quantity: Decimal,
+    entry_price: Decimal,
     result: Decimal,
     fees: Decimal,
     funding: Decimal,
@@ -767,6 +757,8 @@ pub async fn report(
             trade::Column::Mode,
             trade::Column::Pair,
             trade::Column::QuoteAsset,
+            trade::Column::Quantity,
+            trade::Column::EntryPrice,
             trade::Column::Result,
             trade::Column::Fees,
             trade::Column::Funding,
@@ -795,6 +787,8 @@ pub async fn report(
                 .map(|trade| Closed {
                     unit: Unit::of(trade.quote_asset.clone(), &trade.pair),
                     net: trading::net(trade.result, trade.fees, trade.funding),
+                    worth: trade.quantity * trade.entry_price,
+                    risked: None,
                     held: trade.closed_at - trade.opened_at,
                 })
                 .collect();
@@ -927,22 +921,6 @@ mod tests {
         assert_eq!(priced(1, "0").amount(), Some(Decimal::ZERO));
     }
 
-    #[test]
-    fn dollars_are_written_to_the_hundredth_of_a_cent() {
-        for (amount, written) in [
-            ("0", "$0"),
-            ("3.50", "$3.5"),
-            ("40", "$40"),
-            ("0.00335", "$0.0034"),
-            ("0.00004", "$0"),
-            ("-0.00004", "$0"),
-            ("-12.34567", "-$12.3457"),
-            ("1234.5", "$1234.5"),
-        ] {
-            assert_eq!(usd(decimal(amount)), written, "{amount}");
-        }
-    }
-
     /// COST-005: the trades made what they came to less the AI cost. That
     /// is told in US dollars or not at all, and never with an unknown cost
     /// taken as nothing.
@@ -951,6 +929,7 @@ mod tests {
         let money = |asset: &str, net: &str, trades| Money {
             unit: Unit::Asset(asset.to_owned()),
             trades,
+            worth: Decimal::ONE_THOUSAND,
             won: 0,
             lost: 0,
             net: decimal(net),

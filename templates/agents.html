@@ -30,7 +30,7 @@
             </li>
             <li{% if guide.next() == 2 %} aria-current="step"{% endif %}>
               <strong>Create an agent.</strong> <span class="state {{ guide.stands(2).0 }}">{{ guide.stands(2).1 }}</span>
-              <p>Give it a name, a pair such as BTCUSDT and the capital that it counts with. Everything else is proposed, and can be left as it is.</p>
+              <p>Give it a name. Its pair, its capital and everything else are proposed, and can be changed or left as they are.</p>
 {% if guide.keys.is_some() && guide.draft.is_none() %}
               <p><a href="/agents/new">Create an agent</a></p>
 {% endif %}
@@ -57,7 +57,7 @@
 {% endif %}
 {% for one in worth %}
           <div data-total="{{ one.key }}" data-fine="{{ one.places() }}"{% if let Some(cost) = one.cost %} data-cost="{{ cost.normalize() }}"{% endif %}>
-            <h2{% if loop.first %} id="balances"{% endif %}><span class="mode {{ one.mode.slug() }}">{{ one.mode }}</span> equity across agents{% if loop.first %} <button type="button" class="icon small scripted" data-veil aria-pressed="false" title="Hide the amounts">{% call signs::sign("eye") %}{% endcall %}<span class="unseen">Hide the amounts</span></button>{% endif %}</h2>
+            <h2{% if loop.first %} id="balances"{% endif %}>{% call signs::told(one.mode) %}{% endcall %} equity across agents{% if loop.first %} <button type="button" class="icon small scripted" data-veil aria-pressed="false" title="Hide the amounts">{% call signs::sign("eye") %}{% endcall %}<span class="unseen">Hide the amounts</span></button>{% endif %}</h2>
             <p class="balance"><span class="veiled" data-sum="worth">{% if let Some(worth) = one.worth() %}{{ worth }}{% else %}—{% endif %}</span><span class="veil" aria-label="Hidden">••••••</span> <small translate="no">{{ one.unit }}</small></p>
             <p class="sub">From <span class="veiled">{{ one.allocated() }}</span><span class="veil" aria-label="Hidden">••••</span> allocated to {{ one.agents }} agent{% if one.agents != 1 %}s{% endif %}{% if one.mode == Mode::Paper %}, in paper money{% endif %}</p>
             <dl class="figures-line">
@@ -112,8 +112,8 @@
               </thead>
               <tbody role="rowgroup">
 {% for agent in agents %}
-                <tr role="row" data-mode="{{ agent.mode.slug() }}" data-key="{{ agent.id }}" data-of="{{ agent.market.slug() }}:{{ agent.pair }}"{% if let Some(of) = agent.of %} data-in="{{ of }}"{% endif %} data-fine="{{ agent.places() }}" data-allocated="{{ agent.allocated.normalize() }}" data-realized="{{ agent.realized.normalize() }}"{% if let Some(holding) = agent.holding %} data-side="{% if holding.long %}long{% else %}short{% endif %}" data-quantity="{{ holding.quantity.1 }}" data-entry="{{ holding.entry }}"{% endif %}>
-                  <th scope="row" role="rowheader"><a class="name" href="/agents/{{ agent.id }}">{{ agent.name }}</a><span class="tags"><b translate="no">{{ agent.pair }}</b> <span class="tag">{{ agent.market }}{% if agent.market == MarketType::Futures %} {{ agent.leverage }}x{% endif %}</span> <span class="tag">{{ agent.timeframe }}</span> <span class="mode {{ agent.mode.slug() }}">{{ agent.mode }}</span></span></th>
+                <tr role="row" data-key="{{ agent.id }}" data-of="{{ agent.market.slug() }}:{{ agent.pair }}"{% if let Some(of) = agent.of %} data-in="{{ of }}"{% endif %} data-fine="{{ agent.places() }}" data-allocated="{{ agent.allocated.normalize() }}" data-realized="{{ agent.realized.normalize() }}"{% if let Some(holding) = agent.holding %} data-side="{% if holding.long %}long{% else %}short{% endif %}" data-quantity="{{ holding.quantity.1 }}" data-entry="{{ holding.entry }}"{% endif %}>
+                  <th scope="row" role="rowheader"><a class="name" href="/agents/{{ agent.id }}">{{ agent.name }}</a><span class="tags"><b translate="no">{{ agent.pair }}</b> <span class="tag">{{ agent.market }}{% if agent.market == MarketType::Futures %} {{ agent.leverage }}x{% endif %}</span> <span class="tag">{{ agent.timeframe }}</span> {% call signs::on_paper(agent.mode) %}{% endcall %}</span></th>
                   <td role="cell" class="number" data-label="Last price"><span class="price" data-show="last">—</span></td>
                   <td role="cell" class="number" data-label="24h change"><span data-show="percent">—</span></td>
                   <td role="cell" data-label="Position">{% if let Some(holding) = agent.holding %}<span class="{% if holding.long %}rise{% else %}fall{% endif %}">{% if holding.long %}Long{% else %}Short{% endif %}</span> {{ holding.quantity.0 }} <span translate="no">{{ agent.assets.base }}</span><span class="measured"><span class="veiled" data-show="open">—</span><span class="veil" aria-label="Hidden">••••</span> unrealized</span>{% else %}<span class="sub">None</span>{% endif %}</td>
@@ -121,7 +121,7 @@
                   <td role="cell" data-label="Equity"><svg class="trend{% if agent.trend.falls %} falls{% endif %}" viewBox="0 0 {{ Trend::WIDTH }} {{ Trend::HEIGHT }}" data-show="trend" data-points="{{ agent.trend.points }}" aria-hidden="true"><polygon class="under" points="{{ agent.trend.under }}"/><polyline class="line" points="{{ agent.trend.line }}"/><circle class="now" r="3.5"{% if !agent.trend.now.0.is_empty() %} cx="{{ agent.trend.now.0 }}" cy="{{ agent.trend.now.1 }}"{% else %} cx="-9" cy="-9"{% endif %}/></svg></td>
                   <td role="cell" class="number" data-label="AI cost, 30 days"><a href="/agents/{{ agent.id }}/cost">{{ agent.cost[0].figure }}</a>{% for note in agent.cost[0].notes %}<span class="measured">{{ note }}</span>{% endfor %}<span class="measured">{{ agent.cost[1].figure }} today</span></td>
                   <td role="cell" data-label="Team at work"><span class="lamps" aria-hidden="true">{% for step in agent.steps %}<span class="lamp {{ step.state }}{% if let Some(provider) = step.provider %} {{ provider }}{% endif %}"></span>{% endfor %}</span><span class="stage">{{ agent.stage }}{% if let Some(next) = agent.next %} <span data-until="{{ next.0 }}">{{ next.1 }}</span>{% endif %}</span></td>
-                  <td role="cell" data-label="State"><span class="state {{ agent.state.slug() }}">{{ agent.state }}</span>
+                  <td role="cell" data-label="State"><span class="state {{ agent.state.slug() }}">{{ agent.state }}</span>{% if let Some(why) = agent.halted_by %}<span class="measured">{{ why }}</span>{% endif %}
                     <div class="actions inline">
 {% for action in agent.actions %}
                       <form method="post" action="/agents/{{ agent.id }}/{{ action.slug() }}">
@@ -153,7 +153,7 @@
 {% else %}
                       <ul class="results" role="list">
 {% for came in agent.results %}
-                        <li><span class="mode {{ came.mode.slug() }}">{{ came.mode }}</span> <span class="veiled">{% for amount in came.amounts %}<span class="figure">{{ amount }}</span>{% if !loop.last %}, {% endif %}{% endfor %}</span><span class="veil" aria-label="Hidden">••••</span> <span class="measured">{{ came.trades }}</span></li>
+                        <li>{% call signs::told(came.mode) %}{% endcall %} <span class="veiled">{% for amount in came.amounts %}<span class="figure {{ amount.tone }}">{{ amount }}</span>{% if !loop.last %}, {% endif %}{% endfor %}</span><span class="veil" aria-label="Hidden">••••</span> <span class="measured">{{ came.trades }}</span></li>
 {% endfor %}
                       </ul>
 {% endif %}
@@ -190,7 +190,7 @@
 {% else %}
           <ol class="feed" role="list">
 {% for item in latest %}
-            <li data-key="{{ item.2.id }}"><time class="when">{{ item.2.close }}</time><span><a href="/agents/{{ item.0 }}">{{ item.1 }}</a>: <a href="/agents/{{ item.0 }}/decisions/{{ item.2.id }}" data-dialog>{{ item.2.action }}</a> <span class="mode {{ item.2.mode.slug() }}">{{ item.2.mode }}</span></span><span class="end">{{ item.2.cost }}</span><span class="why">{{ item.2.why }}</span></li>
+            <li data-key="{{ item.2.id }}"><time class="when">{{ item.2.close }}</time><span><a href="/agents/{{ item.0 }}">{{ item.1 }}</a>: <a href="/agents/{{ item.0 }}/decisions/{{ item.2.id }}" data-dialog>{{ item.2.action }}</a> {% call signs::on_paper(item.2.mode) %}{% endcall %}</span><span class="end">{{ item.2.cost }}</span><span class="why">{{ item.2.why }}</span></li>
 {% endfor %}
           </ol>
 {% endif %}
@@ -203,7 +203,7 @@
         <p class="hint">An archived agent keeps its records and takes no further action. It does not count against the number of agents your account may have.</p>
         <ul class="plain">
 {% for agent in archived %}
-          <li><a href="/agents/{{ agent.id }}">{{ agent.name }}</a> <span class="mode {{ agent.mode.slug() }}">{{ agent.mode }}</span> {{ agent.market }} <span translate="no">{{ agent.pair }}</span> {{ agent.timeframe }}</li>
+          <li><a href="/agents/{{ agent.id }}">{{ agent.name }}</a> {% call signs::on_paper(agent.mode) %}{% endcall %}{{ agent.market }} <span translate="no">{{ agent.pair }}</span> {{ agent.timeframe }}</li>
 {% endfor %}
         </ul>
       </section>

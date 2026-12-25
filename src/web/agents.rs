@@ -9,7 +9,7 @@
 //! signed-in user's: another user's agent does not exist here (ACC-004), for
 //! an Administrator either (ADM-002).
 //!
-//! Paper and Live are told apart by a word, a color and a shape wherever an
+//! Paper is told from Live by a badge, which Live has not, wherever an
 //! agent, a position or a result is shown (UI-004). The dashboard tells what
 //! the trades of each agent came to, for each mode apart (UI-005).
 //!
@@ -46,7 +46,9 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{DateTime, Utc};
-use sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, prelude::Decimal};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, prelude::Decimal,
+};
 use serde::Deserialize;
 
 use super::{
@@ -55,18 +57,18 @@ use super::{
     decisions::{Chart, Line, Working},
     minute,
     orders::is_closing,
-    page, places_of,
+    page,
     records::{self, Held, Measured, Records, Tab},
     session::{Account, CurrentUser},
-    signed_to,
 };
 use crate::{
     AppState,
     agents::{
         self, Action, Blocker, Changeable, Consent, Refusal, Submitted,
-        settings::{LONGEST_NAME, LONGEST_PAIR, written},
+        settings::{self, LONGEST_NAME, LONGEST_PAIR, written},
         team::{self, Strength},
     },
+    amounts::{places_of, signed_to},
     catalog::{self, Prices, in_words},
     costs::budget::{self, WARN_AT_PERCENT},
     db::entity::{
@@ -78,6 +80,7 @@ use crate::{
     exchange::{Interval, MarketType},
     experience::trading,
     orders::{self, Closing},
+    prompts::{self, Context},
     provider::{ProviderId, Role},
     risk,
     scheduler::Timeframe,
@@ -151,6 +154,8 @@ struct AgentPage<'a> {
     leverage: i32,
     mode: Mode,
     state: AgentState,
+    /// Why it does not run, in a few words, where that is known.
+    halted_by: Option<String>,
     /// When it was archived, in UTC.
     archived: Option<String>,
     actions: Vec<Action>,
@@ -266,9 +271,23 @@ struct EditorPage<'a> {
     form: &'a Submitted,
     changeable: Changeable,
     markets: Vec<Choice>,
-    timeframes: Vec<Choice>,
-    risk: Vec<Field>,
-    budgets: [Field; 2],
+    timeframes: Vec<TimeframeChoice>,
+    /// Live mode is open to the user (LEG-006), and so can be asked for.
+    live_open: bool,
+    /// The asset that the capital is counted in: the quote asset of the
+    /// pair. Empty while the exchange has not told it.
+    paid_in: String,
+    /// The limits that matter to every trade, each with a slider, and what
+    /// they are by default and at most, in the same order.
+    risk: [Field; 3],
+    defaults: [String; 3],
+    at_most: [String; 3],
+    daily_budget: Field,
+    /// What most agents leave as it is proposed: out of the way until it is
+    /// opened. It is open where something in it differs from what is
+    /// proposed, and where the form was refused: that may be about it.
+    more: [Field; 4],
+    more_open: bool,
     roles: Vec<RoleField>,
     /// The providers that the user holds no valid key for, in words
     /// (TEAM-005). None if there is a key for each.
@@ -288,6 +307,16 @@ struct Choice {
     value: String,
     label: String,
     selected: bool,
+}
+
+/// A timeframe to choose, and what the choice brings with it (PRM-001,
+/// PRM-002).
+struct TimeframeChoice {
+    choice: Choice,
+    /// The chart that the agent's own is read within.
+    context: Context,
+    /// How long a position is expected to be held.
+    holding: &'static str,
 }
 
 /// A setting that is a number.
@@ -336,6 +365,8 @@ struct StopPage<'a> {
 #[template(path = "agent_live.html")]
 struct LivePage<'a> {
     account: Option<Account<'a>>,
+    /// What was just done with the agent.
+    notice: Option<String>,
     error: Option<String>,
     id: i64,
     name: &'a str,
@@ -383,6 +414,9 @@ impl Done {
             "created" => format!(
                 "{name} is created: a draft that trades on paper. Start it when it is ready."
             ),
+            "on-paper" => {
+                format!("{name} is created, and trades on paper until you confirm the switch.")
+            }
             "copied" => format!("{name} is a copy: a draft that trades on paper."),
             "saved" => format!("The settings of {name} are saved."),
             "reassigned" => format!("The team of {name} is reassigned as recommended."),
@@ -579,6 +613,7 @@ async fn agent_view(
         leverage: agent.leverage,
         mode: agent.mode,
         state: agent.state,
+        halted_by: halted_by(db, agent).await?,
         archived: agent.archived_at.map(minute),
         actions: match archived {
             true => Vec::new(),
@@ -677,74 +712,139 @@ fn is_priced(prices: &HashMap<i64, Prices>, model: i64) -> bool {
     prices.get(&model).is_some_and(Prices::is_priced)
 }
 
+/// Why an agent changed its state, as the audit trail holds it (AGT-004).
+/// What it names that this build does not know is left out.
+struct Cause<'a> {
+    name: Option<&'a str>,
+    /// The service of the key that it is about.
+    service: Option<Service>,
+    /// When a pause ends by itself.
+    until: Option<DateTime<Utc>>,
+    /// The AI budget that was used up.
+    budget: Option<budget::Kind>,
+}
+
+impl<'a> Cause<'a> {
+    fn of(event: &'a audit_event::Model) -> Self {
+        let details = event.details.as_ref();
+        let detail = |name: &str| details?.get(name)?.as_str();
+        let until = detail("until").map(DateTime::parse_from_rfc3339);
+        Self {
+            name: detail("cause"),
+            service: detail("service").and_then(Service::named),
+            until: until.and_then(Result::ok).map(|until| until.to_utc()),
+            budget: detail("budget").and_then(budget::Kind::named),
+        }
+    }
+
+    /// The end of a sentence that says what happened to the agent. Nothing
+    /// where it is not known why.
+    fn sentence(&self) -> String {
+        match (self.name, self.service) {
+            (Some("user"), _) => " by you".to_owned(),
+            (Some("stop_all"), _) => " by you, with all your agents".to_owned(),
+            (Some("credential_deleted"), Some(service)) => {
+                format!(": your {service} key was deleted")
+            }
+            (Some("credential_invalid"), Some(service)) => {
+                format!(": your {service} key is no longer valid")
+            }
+            (Some("market_not_permitted"), Some(service)) => {
+                format!(": your {service} key may not trade on its market")
+            }
+            (Some("model_removed"), _) => {
+                ": a model it uses is no longer listed by its provider".to_owned()
+            }
+            // RSK-006.
+            (Some("daily_loss_limit"), _) => match self.until.map(agents::midnight) {
+                Some(until) => format!(": it reached its daily loss limit. Paused until {until}"),
+                None => ": it reached its daily loss limit".to_owned(),
+            },
+            (Some("max_drawdown"), _) => {
+                ": it reached its maximum drawdown. It runs again only when you start it".to_owned()
+            }
+            (Some("next_utc_day"), _) => {
+                ": the day in which it reached its daily loss limit has passed".to_owned()
+            }
+            // COST-006.
+            (Some("ai_budget"), _) => {
+                let budget = match self.budget {
+                    Some(kind) => format!("its {kind} AI budget"),
+                    None => "an AI budget".to_owned(),
+                };
+                format!(": it used up {budget}. It runs again when you resume it")
+            }
+            // ADM-001.
+            (Some("account_suspended"), _) => {
+                ": your account was suspended. It runs again when you resume it".to_owned()
+            }
+            // LEG-006.
+            (Some("live_mode_closed"), _) => ": Live mode is not open to your account".to_owned(),
+            // EXC-006.
+            (Some("hedge_mode"), _) => {
+                ": your Binance Futures account is in hedge mode, not in one-way mode".to_owned()
+            }
+            // EXC-007.
+            (Some("reconciliation"), _) => {
+                ": its records differed from Binance, by something that Ecnanib did not do"
+                    .to_owned()
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// The same in a few words, to stand next to the state that it led to.
+    /// None where it is not known why.
+    fn in_short(&self) -> Option<String> {
+        Some(match (self.name?, self.service) {
+            ("user", _) => "By you".to_owned(),
+            ("stop_all", _) => "By you, with all your agents".to_owned(),
+            ("credential_deleted", Some(service)) => format!("Your {service} key was deleted"),
+            ("credential_invalid", Some(service)) => {
+                format!("Your {service} key is no longer valid")
+            }
+            ("market_not_permitted", Some(service)) => {
+                format!("Your {service} key may not trade on its market")
+            }
+            ("model_removed", _) => "A model it uses is no longer listed".to_owned(),
+            ("daily_loss_limit", _) => match self.until {
+                Some(until) => format!("Daily loss limit reached, until {}", minute(until)),
+                None => "Daily loss limit reached".to_owned(),
+            },
+            ("max_drawdown", _) => "Maximum drawdown reached".to_owned(),
+            ("ai_budget", _) => match self.budget {
+                Some(budget::Kind::Daily) => "Daily AI budget used up".to_owned(),
+                Some(budget::Kind::Monthly) => "Monthly AI budget used up".to_owned(),
+                None => "AI budget used up".to_owned(),
+            },
+            ("account_suspended", _) => "Your account was suspended".to_owned(),
+            ("live_mode_closed", _) => "Live mode is not open to your account".to_owned(),
+            ("hedge_mode", _) => "Your Binance account is in hedge mode".to_owned(),
+            ("reconciliation", _) => "Its records differed from Binance".to_owned(),
+            _ => return None,
+        })
+    }
+}
+
+/// Why `agent` does not run, in a few words. None while it runs, for a
+/// draft, and where the audit trail does not say.
+pub(super) async fn halted_by(
+    db: &impl ConnectionTrait,
+    agent: &agent::Model,
+) -> Result<Option<String>, DbErr> {
+    let event = agents::halted_by(db, agent).await?;
+    Ok(event.and_then(|event| Cause::of(&event).in_short()))
+}
+
 /// What an event of the audit trail tells about an agent (AGT-004): what
 /// happened, and its cause. An event that the page has no words for is left
 /// out. Nothing of the event reaches the page but through these words.
 pub(super) fn told(event: &audit_event::Model) -> Option<Told> {
     let details = event.details.as_ref();
     let detail = |name: &str| details.and_then(|details| details.get(name));
-    let cause = detail("cause").and_then(|cause| cause.as_str());
-    let service = detail("service")
-        .and_then(|service| service.as_str())
-        .and_then(Service::named);
     // Why the service changed the state of the agent, or that the user did.
-    let why = match (cause, service) {
-        (Some("user"), _) => " by you".to_owned(),
-        (Some("stop_all"), _) => " by you, with all your agents".to_owned(),
-        (Some("credential_deleted"), Some(service)) => {
-            format!(": your {service} key was deleted")
-        }
-        (Some("credential_invalid"), Some(service)) => {
-            format!(": your {service} key is no longer valid")
-        }
-        (Some("market_not_permitted"), Some(service)) => {
-            format!(": your {service} key may not trade on its market")
-        }
-        (Some("model_removed"), _) => {
-            ": a model it uses is no longer listed by its provider".to_owned()
-        }
-        // RSK-006.
-        (Some("daily_loss_limit"), _) => {
-            let until = detail("until")
-                .and_then(|until| until.as_str())
-                .and_then(|until| DateTime::parse_from_rfc3339(until).ok())
-                .map(|until| agents::midnight(until.to_utc()));
-            match until {
-                Some(until) => format!(": it reached its daily loss limit. Paused until {until}"),
-                None => ": it reached its daily loss limit".to_owned(),
-            }
-        }
-        (Some("max_drawdown"), _) => {
-            ": it reached its maximum drawdown. It runs again only when you start it".to_owned()
-        }
-        (Some("next_utc_day"), _) => {
-            ": the day in which it reached its daily loss limit has passed".to_owned()
-        }
-        // COST-006.
-        (Some("ai_budget"), _) => {
-            let budget = detail("budget")
-                .and_then(|budget| budget.as_str())
-                .and_then(budget::Kind::named);
-            let budget = match budget {
-                Some(kind) => format!("its {kind} AI budget"),
-                None => "an AI budget".to_owned(),
-            };
-            format!(": it used up {budget}. It runs again when you resume it")
-        }
-        // ADM-001.
-        (Some("account_suspended"), _) => {
-            ": your account was suspended. It runs again when you resume it".to_owned()
-        }
-        // EXC-006.
-        (Some("hedge_mode"), _) => {
-            ": your Binance Futures account is in hedge mode, not in one-way mode".to_owned()
-        }
-        // EXC-007.
-        (Some("reconciliation"), _) => {
-            ": its records differed from Binance, by something that Ecnanib did not do".to_owned()
-        }
-        _ => String::new(),
-    };
+    let cause = Cause::of(event);
+    let why = cause.sentence();
     // What a reconciliation found (EXC-008), in the order it found it.
     let differed = || {
         let found = detail("differences").and_then(|found| found.as_array());
@@ -788,7 +888,7 @@ pub(super) fn told(event: &audit_event::Model) -> Option<Told> {
         "agent_created" if detail("copy_of").is_some() => "Created as a copy".to_owned(),
         "agent_created" => "Created".to_owned(),
         "agent_edited" => "Settings saved".to_owned(),
-        "agent_team_reassigned" if cause == Some("automatic") => {
+        "agent_team_reassigned" if cause.name == Some("automatic") => {
             format!("Team reassigned automatically{}", moved())
         }
         "agent_team_reassigned" => format!("Team reassigned by you, as recommended{}", moved()),
@@ -802,7 +902,7 @@ pub(super) fn told(event: &audit_event::Model) -> Option<Told> {
         "agent_resumed" => format!("Resumed{why}"),
         "agent_stopped" => format!("Stopped{why}"),
         // RSK-004.
-        "agent_error" if cause == Some("unprotected_position") => {
+        "agent_error" if cause.name == Some("unprotected_position") => {
             "In error: its position had no stop-loss on the exchange, and could not be closed"
                 .to_owned()
         }
@@ -911,9 +1011,13 @@ async fn editor(
     let markets = MarketType::ALL
         .into_iter()
         .map(|market| {
+            let label = match market {
+                MarketType::Spot => "Spot",
+                MarketType::Futures => "USD\u{24c8}-margined futures",
+            };
             choice(
                 market.slug().to_owned(),
-                market.to_string(),
+                label.to_owned(),
                 &form.market_type,
             )
         })
@@ -921,70 +1025,105 @@ async fn editor(
     let timeframes = Timeframe::ALL
         .into_iter()
         .map(|timeframe| {
-            choice(
-                timeframe.to_string(),
-                timeframe.to_string(),
-                &form.timeframe,
-            )
+            let horizon = prompts::horizon(timeframe);
+            let name = timeframe.to_string();
+            TimeframeChoice {
+                choice: choice(name.clone(), name, &form.timeframe),
+                context: horizon.context,
+                holding: horizon.holding,
+            }
         })
         .collect();
+    let paid_in = match (
+        MarketType::named(form.market_type.trim()),
+        settings::pair(&form.pair),
+    ) {
+        (Some(market), Some(pair)) => Assets::of_pair(state, market, &pair).await.quote,
+        _ => String::new(),
+    };
 
     let limits = &state.settings.risk;
-    let field = |name, label, unit, value: &str, hint: String, slider| Field {
+    let field = |name, label, unit, value: &str, hint: String| Field {
         name,
         label,
         unit,
         value: value.to_owned(),
         hint,
         required: true,
-        slider,
+        slider: None,
     };
     // A share is above 0, in steps of a tenth of a percent.
     let tenth = Decimal::new(1, 1);
     let up_to = |max: Decimal| Some([tenth, max, tenth].map(written));
-    let risk = vec![
-        field(
-            "risk_per_trade_percent",
-            "Risk per trade",
-            "% of capital",
-            &form.risk_per_trade_percent,
-            format!(
-                "The share of the allocated capital that is lost if the stop-loss is hit. Above \
-                 0, at most {}.",
-                limits.risk_per_trade_percent.max
-            ),
-            up_to(limits.risk_per_trade_percent.max),
-        ),
-        field(
-            "leverage",
-            "Leverage",
-            "x, isolated",
-            &form.leverage,
-            format!(
-                "On Futures. A whole number from 1 to {}.",
-                limits.leverage.max
-            ),
-            Some([
+    let risk = [
+        Field {
+            slider: up_to(limits.risk_per_trade_percent.max),
+            ..field(
+                "risk_per_trade_percent",
+                "Risk per trade",
+                "% of capital",
+                &form.risk_per_trade_percent,
+                String::new(),
+            )
+        },
+        Field {
+            slider: Some([
                 "1".to_owned(),
                 limits.leverage.max.to_string(),
                 "1".to_owned(),
             ]),
-        ),
-        field(
-            "daily_loss_percent",
-            "Daily loss limit",
-            "% of capital",
-            &form.daily_loss_percent,
-            format!("Above 0, at most {}.", limits.daily_loss_percent.max),
-            up_to(limits.daily_loss_percent.max),
-        ),
+            ..field(
+                "leverage",
+                "Leverage",
+                "x, isolated margin",
+                &form.leverage,
+                String::new(),
+            )
+        },
+        Field {
+            slider: up_to(limits.daily_loss_percent.max),
+            ..field(
+                "daily_loss_percent",
+                "Daily loss limit",
+                "% of capital",
+                &form.daily_loss_percent,
+                String::new(),
+            )
+        },
+    ];
+    let defaults = [
+        limits.risk_per_trade_percent.default.to_string(),
+        limits.leverage.default.to_string(),
+        limits.daily_loss_percent.default.to_string(),
+    ];
+    let at_most = [
+        limits.risk_per_trade_percent.max.to_string(),
+        limits.leverage.max.to_string(),
+        limits.daily_loss_percent.max.to_string(),
+    ];
+    // COST-006.
+    let daily_budget = Field {
+        required: false,
+        ..field(
+            "daily_ai_budget",
+            "Daily AI budget",
+            "USD",
+            &form.daily_ai_budget,
+            "The agent pauses when the budget is used up. Empty means no budget.".to_owned(),
+        )
+    };
+    // The service says what is missing in one of these: a browser cannot
+    // point at a field that is out of sight.
+    let more = [
         field(
             "max_drawdown_percent",
             "Maximum drawdown",
             "% of capital",
             &form.max_drawdown_percent,
-            format!("Above 0, at most {}.", limits.max_drawdown_percent.max),
-            up_to(limits.max_drawdown_percent.max),
+            format!(
+                "The agent stops when it has lost this much. At most {}.",
+                limits.max_drawdown_percent.max
+            ),
         ),
         field(
             "min_reward_to_risk",
@@ -992,7 +1131,6 @@ async fn editor(
             "to 1",
             &form.min_reward_to_risk,
             format!("At least {}.", limits.min_reward_to_risk.min),
-            None,
         ),
         field(
             "min_confidence",
@@ -1003,40 +1141,23 @@ async fn editor(
                 "How sure the Strategist must be to act. From {} to 1.",
                 limits.min_confidence.min
             ),
-            Some([
-                written(limits.min_confidence.min),
-                "1".to_owned(),
-                "0.01".to_owned(),
-            ]),
         ),
-    ];
-    // COST-006.
-    let budget = |period: &str| {
-        format!(
-            "In US dollars, for the estimated cost of the agent's AI calls in a UTC {period}. \
-             You are told at {WARN_AT_PERCENT}% of it, and at 100% the agent is paused. Leave it \
-             empty for no budget."
-        )
-    };
-    let budgets = [
-        (
-            "daily_ai_budget",
-            "Daily AI budget",
-            &form.daily_ai_budget,
-            budget("day"),
-        ),
-        (
+        field(
             "monthly_ai_budget",
             "Monthly AI budget",
+            "USD",
             &form.monthly_ai_budget,
-            budget("calendar month"),
+            format!(
+                "As the daily one, in a UTC calendar month. You are told at {WARN_AT_PERCENT}% \
+                 of either."
+            ),
         ),
-    ];
-    let budgets = budgets.map(|(name, label, value, hint)| Field {
+    ]
+    .map(|field| Field {
         required: false,
-        ..field(name, label, "USD", value, hint, None)
+        ..field
     });
-
+    let more_open = error.is_some() || !form.leaves_the_rest_as(&Submitted::new(limits));
     let view = EditorPage {
         account: Some(current.account()),
         error,
@@ -1046,8 +1167,14 @@ async fn editor(
         changeable,
         markets,
         timeframes,
+        live_open: agents::live_is_open_to(&state.settings, Some(&current.user)),
+        paid_in,
         risk,
-        budgets,
+        defaults,
+        at_most,
+        daily_budget,
+        more,
+        more_open,
         roles,
         no_key: (!without_key.is_empty()).then(|| in_words(&without_key)),
         held: (!with_key.is_empty()).then(|| in_words(&with_key)),
@@ -1128,6 +1255,7 @@ async fn live_view(
     current: &CurrentUser,
     agent: &agent::Model,
     status: StatusCode,
+    notice: Option<String>,
     error: Option<String>,
 ) -> Result<Response, DbErr> {
     let db = &state.db;
@@ -1155,14 +1283,16 @@ async fn live_view(
     } else {
         Vec::new()
     };
+    let assets = Assets::read(state, agent).await;
     let view = LivePage {
         account: Some(current.account()),
+        notice,
         error,
         id: agent.id,
         name: &agent.name,
         market: agent.market_type,
         pair: &agent.pair,
-        capital: written(agent.allocated_capital),
+        capital: assets.paid(agent.allocated_capital),
         fixed: fixed.map(|refusal| refusal.to_string()),
         acknowledged: current.user.risk_acknowledged_at.is_some(),
         blockers: blockers.iter().map(Blocker::to_string).collect(),
@@ -1227,6 +1357,14 @@ async fn create(
 ) -> Response {
     let created = agents::create(&state, &current.user, &form, Utc::now()).await;
     match created.map_err(refused) {
+        // AGT-006: the agent is on paper, and the page that switches it asks
+        // for the confirmation. Whoever leaves that page has it on paper.
+        Ok(agent)
+            if form.wants_live()
+                && agents::live_is_open_to(&state.settings, Some(&current.user)) =>
+        {
+            Redirect::to(&format!("/agents/{}/live?done=on-paper", agent.id)).into_response()
+        }
         Ok(agent) => done(agent.id, "created"),
         Err(Ok((status, refusal))) => {
             let error = Some(refusal.to_string());
@@ -1480,12 +1618,14 @@ async fn live_page(
     State(state): State<AppState>,
     current: CurrentUser,
     Named(id): Named,
+    Query(done): Query<Done>,
 ) -> Response {
     let found = async {
         let Some(agent) = owned(&state, &current, id).await? else {
             return Ok(StatusCode::NOT_FOUND.into_response());
         };
-        live_view(&state, &current, &agent, StatusCode::OK, None).await
+        let notice = done.with_agent(&agent.name);
+        live_view(&state, &current, &agent, StatusCode::OK, notice, None).await
     };
     or_failed(found.await)
 }
@@ -1512,7 +1652,7 @@ async fn go_live(
             };
             match owned(&state, &current, id).await {
                 Ok(Some(agent)) => {
-                    or_failed(live_view(&state, &current, &agent, status, error).await)
+                    or_failed(live_view(&state, &current, &agent, status, None, error).await)
                 }
                 Ok(None) => StatusCode::NOT_FOUND.into_response(),
                 Err(error) => or_failed(Err(error)),
@@ -1557,7 +1697,8 @@ mod tests {
     const PASSWORD: &str = "correct horse battery";
 
     const PAPER: &str = r#"<span class="mode paper">Paper</span>"#;
-    const LIVE: &str = r#"<span class="mode live">Live</span>"#;
+    /// How Live is told where a word is needed. It has no badge.
+    const LIVE: &str = "Live";
     const CANNOT_RUN: &str =
         "The agent cannot run as it is. What stands in the way is listed below.";
 
@@ -1802,6 +1943,12 @@ mod tests {
             assert_eq!(line("position_close_ended", closing(outcome)), None);
         }
 
+        // LEG-006.
+        assert_eq!(
+            said("agent_paused", by("live_mode_closed")),
+            "Paused: Live mode is not open to your account"
+        );
+
         // A cause that has no words is not told, and nothing of an event
         // reaches the page as it is.
         assert_eq!(said("agent_paused", by("<script>")), "Paused");
@@ -1813,6 +1960,64 @@ mod tests {
         // Nor an event that the page has no words for.
         assert_eq!(line("credential_saved", json!({ "agent": 3 })), None);
         assert_eq!(line("<script>", by("user")), None);
+    }
+
+    /// AGT-004: next to a state stands why the agent is in it, in a few
+    /// words. Every cause that the history has words for has them here.
+    #[test]
+    fn a_state_says_in_a_few_words_what_led_to_it() {
+        let why = |details: Value| {
+            let event = audit_event::Model {
+                id: 1,
+                actor_user_id: None,
+                action: "agent_paused".to_owned(),
+                details: Some(details),
+                occurred_at: DateTime::UNIX_EPOCH,
+            };
+            let cause = Cause::of(&event);
+            // Both have words for it, or neither has.
+            assert_eq!(cause.in_short().is_some(), !cause.sentence().is_empty());
+            cause.in_short()
+        };
+        for (cause, told) in [
+            ("user", "By you"),
+            ("stop_all", "By you, with all your agents"),
+            ("model_removed", "A model it uses is no longer listed"),
+            ("daily_loss_limit", "Daily loss limit reached"),
+            ("max_drawdown", "Maximum drawdown reached"),
+            ("ai_budget", "AI budget used up"),
+            ("account_suspended", "Your account was suspended"),
+            ("live_mode_closed", "Live mode is not open to your account"),
+            ("hedge_mode", "Your Binance account is in hedge mode"),
+            ("reconciliation", "Its records differed from Binance"),
+        ] {
+            assert_eq!(why(json!({ "cause": cause })).as_deref(), Some(told));
+        }
+        for (cause, told) in [
+            ("credential_deleted", "Your Binance key was deleted"),
+            ("credential_invalid", "Your Binance key is no longer valid"),
+            (
+                "market_not_permitted",
+                "Your Binance key may not trade on its market",
+            ),
+        ] {
+            let details = json!({ "cause": cause, "service": "binance" });
+            assert_eq!(why(details).as_deref(), Some(told));
+            // Nothing of an event reaches the page as it is.
+            assert_eq!(why(json!({ "cause": cause, "service": "<b>" })), None);
+        }
+        // COST-006, RSK-006: which budget it was, and until when it rests.
+        let budget = json!({ "cause": "ai_budget", "budget": "daily" });
+        assert_eq!(why(budget).as_deref(), Some("Daily AI budget used up"));
+        let budget = json!({ "cause": "ai_budget", "budget": "monthly" });
+        assert_eq!(why(budget).as_deref(), Some("Monthly AI budget used up"));
+        let until = json!({ "cause": "daily_loss_limit", "until": "2026-12-25T00:00:00Z" });
+        assert_eq!(
+            why(until).as_deref(),
+            Some("Daily loss limit reached, until 2026-12-25 00:00 UTC")
+        );
+        assert_eq!(why(json!({ "cause": "<script>" })), None);
+        assert_eq!(why(json!({ "agent": 3 })), None);
     }
 
     #[test]
@@ -1905,6 +2110,7 @@ mod tests {
             ("market_type", &form.market_type),
             ("pair", &form.pair),
             ("timeframe", &form.timeframe),
+            ("mode", &form.mode),
             ("allocated_capital", &form.allocated_capital),
             ("risk_per_trade_percent", &form.risk_per_trade_percent),
             ("leverage", &form.leverage),
@@ -2044,7 +2250,7 @@ mod tests {
         let worth = under(&page, "balances");
         assert!(worth.contains(&format!("{PAPER} equity across agents")));
         assert_eq!(count(worth, "allocated to 1 agent, in paper money"), 1);
-        assert!(!worth.contains(LIVE), "{worth}");
+        assert!(!worth.contains("Live equity"), "{worth}");
         assert_eq!(count(&page, r#"<span class="state draft">Draft</span>"#), 1);
         assert_eq!(
             count(&page, r#"<span class="state running">Running</span>"#),
@@ -2094,6 +2300,10 @@ mod tests {
             "{page}"
         );
         assert!(!page.contains("<strong>Scalper</strong>"), "{page}");
+        // The other way out is a button beside it: it changes nothing.
+        let stays =
+            r#"<a class="button quiet large" href="/agents" data-stays>Keep them running</a>"#;
+        assert_eq!(count(&page, stays), 1, "{page}");
         let (status, _, page) = get(&state, "/agents/stop-all", Some(&grace)).await;
         assert_eq!(status, StatusCode::OK);
         assert!(page.contains("there is nothing to stop."), "{page}");
@@ -2117,6 +2327,16 @@ mod tests {
         assert!(page.contains("1 agent is stopped."), "{page}");
         assert!(!page.contains("Stop all agents"), "{page}");
         assert_eq!(stored(db, second).await.state, AgentState::Stopped);
+        // AGT-004: under its state stands why it does not run. Nothing
+        // stands under that of a draft.
+        let stopped = r#"<span class="state stopped">Stopped</span><span class="measured">By you, with all your agents</span>"#;
+        assert_eq!(count(&page, stopped), 1, "{page}");
+        let draft = r#"<span class="state draft">Draft</span>"#;
+        assert_eq!(count(&page, draft), 1, "{page}");
+        assert_eq!(
+            count(&page, &format!(r#"{draft}<span class="measured">"#)),
+            0
+        );
 
         // An archived agent is listed apart, and no longer counted.
         let (status, headers, _) =
@@ -2141,6 +2361,11 @@ mod tests {
         assert!(!under(&page, "agents").contains("Scalper"), "{page}");
         assert_eq!(agent::Entity::find().count(db).await.unwrap(), 2);
     }
+
+    /// The two modes in the form of a new agent.
+    const PAPER_CHOSEN: &str =
+        r#"<input type="radio" name="mode" value="paper" checked><span>Paper</span>"#;
+    const LIVE_OFFERED: &str = r#"<input type="radio" name="mode" value="live"><span>Live</span>"#;
 
     /// AGT-002, AGT-003, CAT-005, CAT-007: the editor offers the settings of
     /// an agent and, for each role, the models of the catalog.
@@ -2214,14 +2439,50 @@ mod tests {
             ("max_drawdown_percent", "25"),
             ("min_reward_to_risk", "1.2"),
             ("min_confidence", "0.55"),
-            ("daily_ai_budget", ""),
+            // USE-001: what a new agent begins with.
+            ("allocated_capital", "2000"),
+            ("daily_ai_budget", "10"),
+            ("monthly_ai_budget", ""),
         ] {
             let field =
                 format!(r#"name="{name}" type="text" inputmode="decimal" value="{default}""#);
             assert_eq!(count(&page, &field), 1, "{name}");
         }
-        assert!(page.contains("Above 0, at most 5."), "{page}");
-        assert!(page.contains("A whole number from 1 to 10."), "{page}");
+        // The leverage only where there is one.
+        for limits in [
+            r#"Defaults are 2%<span data-only="futures">, 5x</span> and 6%."#,
+            r#"The limits are 5%<span data-only="futures">, 10x</span> and 15%,"#,
+        ] {
+            assert!(page.contains(limits), "{limits}: {page}");
+        }
+        // PRM-001, PRM-002: what each timeframe brings with it, of which the
+        // styles show the chosen one.
+        for (timeframe, context, holding) in [
+            ("15m", "1H", "30 minutes to 6 hours"),
+            ("1H", "4H", "2 hours to 2 days"),
+            ("4H", "1D", "half a day to a week"),
+            ("1D", "1W", "2 days to 4 weeks"),
+        ] {
+            let set = format!(
+                r#"<p class="hint" data-only="{timeframe}">Uses the <span data-only="spot">Spot</span><span data-only="futures">Futures</span> {timeframe} prompt set, with the {context} chart as context. Holds last {holding}.</p>"#
+            );
+            assert_eq!(count(&page, &set), 1, "{page}");
+            let shown =
+                format!(r#":not(:has([value="{timeframe}"]:checked)) [data-only="{timeframe}"]"#);
+            let styles = include_str!("../../static/app.css");
+            assert_eq!(count(styles, &shown), 1, "{timeframe}");
+        }
+        // The capital is counted in what the pair is paid in.
+        const PAID_IN: &str = r#"<span id="allocated_capital_unit" translate="no">USDT</span>"#;
+        assert_eq!(count(&page, PAID_IN), 1, "{page}");
+        // AGT-006: a new agent is on paper unless something else is asked
+        // for.
+        assert!(page.contains(PAPER_CHOSEN), "{page}");
+        assert!(page.contains(LIVE_OFFERED), "{page}");
+        // What most leave as it is proposed is folded away.
+        const FOLDED: &str = r#"<details class="more">"#;
+        const UNFOLDED: &str = r#"<details class="more" open>"#;
+        assert_eq!((count(&page, FOLDED), count(&page, UNFOLDED)), (1, 0));
         assert!(page.contains("From 0.5 to 1."), "{page}");
         assert!(page.contains(r#"action="/agents""#), "{page}");
 
@@ -2248,6 +2509,8 @@ mod tests {
         assert!(
             page.contains(r#"name="monthly_ai_budget" type="text" inputmode="decimal" value="40""#)
         );
+        // Every setting is in sight: what is refused may be any of them.
+        assert_eq!((count(&page, FOLDED), count(&page, UNFOLDED)), (0, 1));
         for chosen in &team {
             let selected = format!(r#"<option value="{}" selected>"#, chosen.id);
             assert_eq!(count(&page, &selected), 1, "{page}");
@@ -2279,7 +2542,7 @@ mod tests {
         let path = format!("/agents/{id}");
         let settings = opened(&state, &path, Tab::Settings, &ada).await;
         for told in [
-            "<dt>Allocated capital</dt><dd>2500.5</dd>",
+            "<dt>Allocated capital</dt><dd>2,500.50 USDT</dd>",
             "<dt>Monthly AI budget</dt><dd>$40.00</dd>",
             "<dt>Daily AI budget</dt><dd>None</dd>",
         ] {
@@ -2458,6 +2721,17 @@ mod tests {
             assert_eq!(status, StatusCode::SEE_OTHER, "{action}");
             assert_eq!(location(&headers), format!("{path}?done={word}"));
             assert_eq!(stored(db, id).await.state, now_in);
+            // Why it is in the state stands beside it, here and on the
+            // dashboard. An agent that runs has no reason to tell.
+            let state_of = format!(r#"<span class="state {0}">{now_in}</span>"#, now_in.slug());
+            let reason = usize::from(now_in != AgentState::Running);
+            let (_, _, page) = get(&state, &path, Some(&ada)).await;
+            assert_eq!(count(&page, &state_of), 1, "{page}");
+            let beside = format!(r#"{state_of} <span class="hint">By you</span>"#);
+            assert_eq!(count(&page, &beside), reason, "{page}");
+            let (_, _, page) = get(&state, "/agents", Some(&ada)).await;
+            let under_it = format!(r#"{state_of}<span class="measured">By you</span>"#);
+            assert_eq!(count(&page, &under_it), reason, "{page}");
         }
         let page = settings().await;
         for told in ["Stopped by you", "Resumed by you", "Paused by you"] {
@@ -2541,6 +2815,39 @@ mod tests {
         const ACKNOWLEDGE: &str =
             r#"<input type="checkbox" name="acknowledge" value="yes" required>"#;
 
+        // AGT-006: whoever asks for Live in the form of a new agent has one
+        // on paper all the same, and is led to the page that switches it.
+        let asked = Submitted {
+            name: "Straight to Live".to_owned(),
+            mode: "live".to_owned(),
+            ..form.clone()
+        };
+        let sent = fields(&asked);
+        let (status, headers, body) = post(&state, "/agents", Some(&ada), &sent).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        let to = location(&headers);
+        let made = to
+            .strip_prefix("/agents/")
+            .and_then(|rest| rest.strip_suffix("/live?done=on-paper"));
+        let made: i64 = made.expect(to).parse().unwrap();
+        let agent = stored(db, made).await;
+        assert_eq!((agent.state, agent.mode), (AgentState::Draft, Mode::Paper));
+        assert_eq!(acknowledged().await, None);
+        let (_, _, page) = get(&state, to, Some(&ada)).await;
+        let told = "Straight to Live is created, and trades on paper until you confirm the switch.";
+        assert!(page.contains(told), "{page}");
+        assert_eq!(count(&page, CONFIRM), 1, "{page}");
+        // A form that is refused still holds the choice.
+        let refused = Submitted {
+            allocated_capital: "0".to_owned(),
+            ..asked
+        };
+        let sent = fields(&refused);
+        let (status, _, page) = post(&state, "/agents", Some(&ada), &sent).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(page.contains(r#"name="mode" value="live" checked>"#));
+        assert_eq!(count(&page, PAPER_CHOSEN), 0, "{page}");
+
         // The page of the agent leads to the switch.
         let (_, _, page) = get(&state, &path, Some(&ada)).await;
         assert_eq!(
@@ -2566,11 +2873,13 @@ mod tests {
         assert!(page.contains("Ecnanib guarantees no profit."), "{page}");
         assert_eq!(count(&page, CONFIRM), 1, "{page}");
         assert_eq!(count(&page, ACKNOWLEDGE), 1, "{page}");
-        assert!(
-            page.contains(
-                "on the Spot market with real funds, up to its allocated capital of 1000."
-            )
-        );
+        assert!(page.contains(
+            "on the Spot market with real funds, up to its allocated capital of 1,000.00 USDT."
+        ));
+        // The other way out is a button beside it: it changes nothing.
+        let stays =
+            format!(r#"<a class="button quiet large" href="{path}" data-stays>Stay in Paper</a>"#);
+        assert_eq!(count(&page, &stays), 1, "{page}");
         // What it would still need in Live mode is told beforehand.
         assert!(page.contains("<li>No Binance key is stored."), "{page}");
 
@@ -2605,10 +2914,10 @@ mod tests {
         assert!(at.is_some());
         let (_, _, page) = get(&state, location(&headers), Some(&ada)).await;
         assert!(page.contains("Scalper is in Live mode. When it runs, it trades with real funds."));
-        // UI-004: Live does not look like Paper, beside the name of the agent
-        // and beside its order.
-        assert_eq!(count(&page, LIVE), 2, "{page}");
+        // UI-004: Live does not look like Paper: beside the name of the agent
+        // and beside its order the badge is gone, and none takes its place.
         assert_eq!(count(&page, PAPER), 0, "{page}");
+        assert_eq!(count(&page, r#"<span class="mode "#), 0, "{page}");
         let told = opened(&state, &path, Tab::Settings, &ada).await;
         assert!(told.contains("UTC</time> Switched to Live</li>"), "{told}");
         assert!(
@@ -2617,8 +2926,13 @@ mod tests {
         );
         // It does not run without a Binance key (AGT-005).
         assert!(page.contains("<li>No Binance key is stored."), "{page}");
+        // On the dashboard its row has no badge, and that of the agent beside
+        // it, which is on paper, has one.
         let (_, _, page) = get(&state, "/agents", Some(&ada)).await;
-        assert_eq!(count(&page, LIVE), 1, "{page}");
+        let (_, row) = page.split_once(r#"">Scalper</a>"#).unwrap();
+        let (row, _) = row.split_once("</th>").unwrap();
+        assert!(!row.contains(r#"class="mode"#), "{row}");
+        assert_eq!(count(under(&page, "agents"), PAPER), 1, "{page}");
 
         // It is Live already: there is nothing to confirm.
         let (status, _, page) = get(&state, &live, Some(&ada)).await;
@@ -2713,6 +3027,20 @@ mod tests {
             let account = user::Entity::find_by_id(id).one(db).await.unwrap();
             account.unwrap().risk_acknowledged_at
         };
+
+        // The form of a new agent: Live cannot be chosen, and why. One that
+        // is sent with it all the same creates an agent on paper.
+        let (_, _, page) = get(&state, "/agents/new", Some(&ada)).await;
+        assert!(page.contains(PAPER_CHOSEN), "{page}");
+        assert!(page.contains(r#"name="mode" value="live" disabled>"#));
+        assert!(page.contains("Live mode is not open yet."), "{page}");
+        let asked = Submitted {
+            mode: "live".to_owned(),
+            name: "Not yet".to_owned(),
+            ..form.clone()
+        };
+        let made = created(&state, &ada, &asked).await;
+        assert_eq!(stored(db, made).await.mode, Mode::Paper);
 
         // The page of the agent: no way to Live, and why.
         let (status, _, page) = get(&state, &path, Some(&ada)).await;
@@ -2924,7 +3252,7 @@ mod tests {
         use crate::decisions::tests::{close, desk_for};
 
         const BUTTON: &str =
-            r#"<button type="submit" class="destructive small">Close at market</button>"#;
+            r#"<button type="submit" class="quiet small">Close at market</button>"#;
         const NO_POSITION: &str = "<b>No open position</b>";
 
         let _turn = testing::TURN.lock().await;
@@ -2991,9 +3319,9 @@ mod tests {
             opened_by.as_str(),
             r#"<td><span class="rise">Long</span></td>"#,
             r#"<td class="number">0.019</td>"#,
-            r#"<td class="number">50,026.50075</td>"#,
-            r#"<td class="number">49,976.49925</td>"#,
-            r#"<td class="number">−0.9500285</td>"#,
+            r#"<td class="number">50,026.5</td>"#,
+            r#"<td class="number">49,976.5</td>"#,
+            r#"<td class="number"><span class="fall">−0.95</span></td>"#,
             "<td>None</td>",
             "<td>Closed by you</td>",
         ] {
@@ -3020,7 +3348,7 @@ mod tests {
         let page = opened(state, &path, Tab::Trades, &ada).await;
         assert!(
             page.contains(
-                r#"<td colspan="13" class="whole"><strong>Lesson</strong> The &#60;stop&#62; was too tight.</td>"#
+                r#"<td colspan="14" class="whole"><strong>Lesson</strong> The &#60;stop&#62; was too tight.</td>"#
             ),
             "{page}"
         );
@@ -3294,10 +3622,9 @@ mod tests {
             "{page}"
         );
         // UI-004: the position and the decision tell their mode.
-        let held = format!(r#"<b translate="no">BTCUSDT</b> {PAPER}</th>"#);
+        let held = format!(r#"<p class="hint">{PAPER} Risk at entry "#);
         let records = testutil::records(&page);
         assert_eq!(count(records, &held), 1, "{records}");
-        assert_eq!(count(records, r#"<tr data-mode="paper""#), 1, "{records}");
         let decisions = opened(state, &path, Tab::Decisions, &ada).await;
         let line = format!(
             r#"<a href="{record}" data-dialog>Open long</a> {PAPER} <span class="state completed">Decided</span>"#
@@ -3325,11 +3652,6 @@ mod tests {
         // The trade tells its mode too.
         let badge = format!(r#"<td data-label="Mode">{PAPER}</td>"#);
         let trades = opened(state, &path, Tab::Trades, &ada).await;
-        assert_eq!(
-            count(&trades, r#"<tr data-mode="paper" data-key=""#),
-            1,
-            "{trades}"
-        );
         assert_eq!(count(&trades, &badge), 1, "{trades}");
 
         // UI-005: the dashboard tells what the trades came to, after fees
@@ -3337,10 +3659,13 @@ mod tests {
         let closed = trade::Entity::find().one(db).await.unwrap().unwrap();
         let came_to = net(closed.result.unwrap(), closed.fees, closed.funding);
         let unit = Unit::of(closed.quote_asset.clone(), &closed.pair);
+        let places = places_of(closed.quantity * closed.entry_price);
+        let made = crate::amounts::Shown::made(came_to, places).of(&unit.to_string());
+        assert_ne!(made.tone, "", "{made}");
         let result = |mode: &str| {
             format!(
-                r#"<li>{mode} <span class="veiled"><span class="figure">{}</span></span><span class="veil" aria-label="Hidden">••••</span> <span class="measured">1 trade</span></li>"#,
-                crate::web::experience::amount(came_to, &unit)
+                r#"<li>{mode} <span class="veiled"><span class="figure {}">{made}</span></span><span class="veil" aria-label="Hidden">••••</span> <span class="measured">1 trade</span></li>"#,
+                made.tone
             )
         };
         let (_, _, page) = get(state, "/agents", Some(&ada)).await;
@@ -3362,12 +3687,12 @@ mod tests {
             let named = format!(r#" data-live="{region}""#);
             assert_eq!(count(&page, &named), 1, "{region}: {page}");
         }
-        let line = r#"<tr role="row" data-mode="paper" data-key=""#;
+        let line = r#"<tr role="row" data-key=""#;
         assert_eq!(count(&page, line), 1, "{page}");
         assert!(page.contains("USDT</span>"), "{page}");
         assert_eq!(count(&page, &result(PAPER)), 1, "{page}");
         assert!(!page.contains("No closed trade"), "{page}");
-        assert!(!page.contains(LIVE), "{page}");
+        assert_eq!(count(&page, &result(LIVE)), 0, "{page}");
         // What the script counts on from.
         let realized = format!(r#" data-realized="{}""#, came_to.normalize());
         assert_eq!(count(&page, &realized), 1, "{realized}: {page}");
@@ -3388,15 +3713,10 @@ mod tests {
         assert_eq!(count(&page, line), 1, "{page}");
         // The agent is on paper, and so is what it is worth.
         assert_eq!(count(&page, &realized), 1, "{realized}: {page}");
-        assert!(!under(&page, "balances").contains(LIVE), "{page}");
+        assert!(!under(&page, "balances").contains("Live equity"), "{page}");
         let trades = opened(state, &path, Tab::Trades, &ada).await;
-        assert_eq!(
-            count(&trades, r#"<tr data-mode="live" data-key=""#),
-            1,
-            "{trades}"
-        );
-        let badge = format!(r#"<td data-label="Mode">{LIVE}</td>"#);
-        assert_eq!(count(&trades, &badge), 1, "{trades}");
+        let word = format!(r#"<td data-label="Mode">{LIVE}</td>"#);
+        assert_eq!(count(&trades, &word), 1, "{trades}");
         // Nor does the chart of an agent on paper mark a trade that was
         // made with real funds.
         let (_, _, page) = get(state, &path, Some(&ada)).await;
@@ -3515,7 +3835,7 @@ mod tests {
         // DXP-007: the roles are told their record unless the user switches
         // that off.
         assert_eq!(ticked(&page, RECORD), Some(true), "{page}");
-        assert!(page.contains("This reduces independent review"), "{page}");
+        assert!(page.contains("reduces independent review"), "{page}");
 
         // Without a key no role takes a model: nothing is created, and the
         // form comes back with the reason.
@@ -4026,6 +4346,9 @@ mod tests {
         );
         assert!(!page.contains("create your first agent"), "{page}");
         let to_claude = format!("{credentials}/claude");
+        let way = format!(r#"href="{to_claude}" data-dialog>Store a key"#);
+        assert_eq!(count(&page, &way), 1, "{page}");
+        let (_, _, page) = get(&state, &to_claude, ada).await;
         let mut form = shown_form(&page, &to_claude);
         typed(&mut form, "api_key", PROVIDER_KEY);
         let (status, headers, page) = send(&state, &to_claude, ada, &form).await;

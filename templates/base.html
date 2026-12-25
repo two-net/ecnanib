@@ -61,6 +61,7 @@
     </nav>
 {% endif %}
   </header>
+{% block markets %}
 {% if let Some(account) = account %}
   <nav class="strip" aria-label="The markets of your agents" data-live="markets">
 {% for market in account.markets %}
@@ -68,6 +69,7 @@
 {% endfor %}
   </nav>
 {% endif %}
+{% endblock %}
   <main id="content" tabindex="-1">
 {% block content %}{% endblock %}
   </main>

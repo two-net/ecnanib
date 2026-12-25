@@ -257,6 +257,15 @@ impl fmt::Display for Interval {
     }
 }
 
+/// A pair that a market trades.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pair {
+    /// As the exchange writes it, such as `BTCUSDT`.
+    pub name: String,
+    /// The asset that it is priced and paid in, such as `USDT`.
+    pub quote_asset: String,
+}
+
 /// What the exchange lists of a pair on a market (EXC-001, EXC-003).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listing {
@@ -497,9 +506,9 @@ pub trait Exchange: Send + Sync {
         count: u32,
     ) -> Result<Vec<MarketTrade>, ExchangeError>;
 
-    /// The name of every pair that `market` trades now, in the order of the
-    /// alphabet. Public market data.
-    async fn pairs(&self, market: MarketType) -> Result<Vec<String>, ExchangeError>;
+    /// Every pair that `market` trades now, in the order of the alphabet.
+    /// Public market data.
+    async fn pairs(&self, market: MarketType) -> Result<Vec<Pair>, ExchangeError>;
 
     /// Follows the feeds that `wanted` names, for as long as it is polled,
     /// and sends what they bring to `news`. `wanted` changes as pages are
@@ -1315,9 +1324,13 @@ pub mod fake {
             Ok((1..=count).map(trade).collect())
         }
 
-        async fn pairs(&self, market: MarketType) -> Result<Vec<String>, ExchangeError> {
+        async fn pairs(&self, market: MarketType) -> Result<Vec<Pair>, ExchangeError> {
             self.read("pairs", market, "every pair")?;
-            Ok(PAIRS.map(str::to_owned).to_vec())
+            let pair = |name: &str| Pair {
+                name: name.to_owned(),
+                quote_asset: listing(name).quote_asset,
+            };
+            Ok(PAIRS.map(pair).to_vec())
         }
 
         async fn follow(

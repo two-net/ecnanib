@@ -16,7 +16,7 @@
 //! does not exist here (ACC-004), for an Administrator either (ADM-002).
 //!
 //! A report is of Paper or of Live, and never of both (DXP-008, TXP-003):
-//! the two are tabs, told apart by word, color and shape (UI-004). The
+//! the two are tabs, told apart by word and color (UI-004). The
 //! address narrows it by role, market type, timeframe, pair and period
 //! (DXP-005, TXP-003), and the three reports of one choice lead to each
 //! other. An address that names a report, a mode, a role, a market type, a
@@ -45,14 +45,14 @@ use serde::Deserialize;
 use super::{
     agents::owned,
     decisions::{identifier, seconds},
-    grouped, page,
+    page,
     session::{Account, CurrentUser},
 };
 use crate::{
     AppState,
-    agents::{settings::written, team},
+    agents::team,
+    amounts::{Shown, in_risk_units, places_of, to_places, usd},
     config::Settings,
-    costs::usd,
     db::entity::{
         agent::{self, Mode},
         credential::Service,
@@ -394,19 +394,26 @@ struct Measure {
 /// One figure of a model, with what it is taken from.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Cell {
-    pub(super) figure: String,
+    pub(super) figure: Shown,
     /// More of the same figure, each on a line of its own: that of each
     /// further asset, where the trades are in more than one.
-    pub(super) others: Vec<String>,
+    pub(super) others: Vec<Shown>,
     /// The sample: how many of how many.
     pub(super) sample: Option<String>,
     /// What else there is to say of it.
     pub(super) note: Option<String>,
     /// Whether the sample is below the minimum (DXP-006).
     pub(super) unreliable: bool,
-    /// How long the bar beside the figure is, in a hundred, where the figure
-    /// is drawn too.
-    pub(super) bar: Option<Decimal>,
+    /// The bar beside the figure, where the figure is drawn too.
+    pub(super) bar: Option<Share>,
+}
+
+/// A share as a bar draws it: how long it is, in a hundred, and the hue of
+/// the provider that it is of, as the styles name it.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Share {
+    pub(super) share: Decimal,
+    pub(super) hue: &'static str,
 }
 
 impl Cell {
@@ -416,9 +423,9 @@ impl Cell {
     }
 
     /// A figure that there is nothing to say of.
-    fn of(figure: String) -> Self {
+    fn of(figure: impl Into<Shown>) -> Self {
         Self {
-            figure,
+            figure: figure.into(),
             others: Vec::new(),
             sample: None,
             note: None,
@@ -548,7 +555,7 @@ const REJECTED: [&str; 2] = ["Rejected, would have lost", "Rejected, would have 
 /// Reviewer, [`REJECTED`].
 fn cells(line: &Line, min_sample: NonZeroU32) -> Vec<Cell> {
     let mut cells = vec![
-        drawn(line.correct, min_sample),
+        drawn(line.correct, line.subject.provider(), min_sample),
         confidence(line.calibration, min_sample),
         rate(line.agreement, min_sample),
         rate(line.failures, min_sample),
@@ -563,10 +570,11 @@ fn cells(line: &Line, min_sample: NonZeroU32) -> Vec<Cell> {
     cells
 }
 
-/// [`rate`], drawn as a bar too.
-fn drawn(share: Rate, min_sample: NonZeroU32) -> Cell {
+/// [`rate`], drawn as a bar of `provider` too.
+fn drawn(share: Rate, provider: ProviderId, min_sample: NonZeroU32) -> Cell {
+    let hue = provider.hue();
     Cell {
-        bar: share.share().map(points),
+        bar: share.share().map(points).map(|share| Share { share, hue }),
         ..rate(share, min_sample)
     }
 }
@@ -613,30 +621,43 @@ fn tables(lines: &[Line], min_sample: NonZeroU32) -> Vec<Table> {
 }
 
 /// What every role is measured by on its trades (TXP-002).
-const TRADED: [&str; 8] = [
+const TRADED: [&str; 9] = [
     "Won",
     "Net result",
     "Average win",
     "Average loss",
+    "In risk units",
     "Profit factor",
     "Maximum drawdown",
     "Average holding time",
     "After AI cost",
 ];
 
-/// An amount of `unit`, to the eighth decimal place.
-pub(super) fn amount(amount: Decimal, unit: &Unit) -> String {
-    let amount = grouped(amount.round_dp(8));
+/// `amount` of what the trades of `money` made or lost, with its unit: as
+/// finely as those trades ask for.
+pub(super) fn made(money: &Money, amount: Decimal) -> Shown {
+    Shown::made(amount, places_of(money.worth)).of(&in_words(&money.unit))
+}
+
+/// What is left in US dollars of what the trades of `money` made, as finely
+/// as the smallest of them asks for.
+pub(super) fn in_dollars(money: &[Money], left: Decimal) -> Shown {
+    let places = money.iter().map(|money| places_of(money.worth)).max();
+    Shown::made_in_dollars(left, places.unwrap_or(2))
+}
+
+/// What an amount of `unit` says that it is of.
+fn in_words(unit: &Unit) -> String {
     match unit {
-        Unit::Asset(asset) => format!("{amount} {asset}"),
-        Unit::QuoteOf(pair) => format!("{amount} in the quote asset of {pair}"),
+        Unit::Asset(asset) => asset.clone(),
+        Unit::QuoteOf(pair) => format!("in the quote asset of {pair}"),
     }
 }
 
 /// A figure of the trades of one unit: what it is, and what it is taken
 /// from where that is to be told.
 struct Figure {
-    figure: String,
+    figure: Shown,
     of: Option<(u64, &'static str)>,
 }
 
@@ -668,7 +689,7 @@ fn figures(
         };
     }
     let mut lines = told.iter().map(|figure| match sample(figure) {
-        Some(sample) => format!("{} ({sample})", figure.figure),
+        Some(sample) => figure.figure.clone().of(&format!("({sample})")),
         None => figure.figure.clone(),
     });
     let Some(first) = lines.next() else {
@@ -707,8 +728,11 @@ fn after_ai_cost(line: &trading::Line) -> Cell {
         };
     }
     let (figure, sample) = match (line.after_ai_cost(), line.ai_cost.known) {
-        (Some(after), Some(cost)) => (usd(after), format!("{} of AI cost taken off", usd(cost))),
-        _ => ("Unknown".to_owned(), unknown()),
+        (Some(after), Some(cost)) => (
+            in_dollars(&line.figures.money, after),
+            format!("{} of AI cost taken off", usd(cost)),
+        ),
+        _ => ("Unknown".to_owned().into(), unknown()),
     };
     Cell {
         sample: Some(sample),
@@ -724,22 +748,36 @@ fn traded(line: &trading::Line, min_sample: NonZeroU32) -> Vec<Cell> {
     let marked = Some(min_sample);
     let of_unit = |money: &Money, value: Option<Decimal>, of: Option<(u64, &'static str)>| {
         Some(Figure {
-            figure: amount(value?, &money.unit),
+            figure: made(money, value?),
             of,
         })
     };
     let factor = |money: &Money| {
-        let factor = written(money.profit_factor?.round_dp(2));
+        let factor = to_places(money.profit_factor?, 2);
         Some(Figure {
             // A ratio has no unit: where there are several, it says which
             // trades it is of.
             figure: match (&money.unit, alone) {
                 (_, true) => factor,
                 (Unit::Asset(asset), false) => format!("{factor} in {asset}"),
-                (Unit::QuoteOf(pair), false) => format!("{factor} in the quote asset of {pair}"),
-            },
+                (unit, false) => format!("{factor} {}", in_words(unit)),
+            }
+            .into(),
             of: Some((money.trades, "trade")),
         })
+    };
+    // It has no unit: one figure is of the trades in every asset.
+    let of_risked = match line.figures.in_risk_units {
+        Some((average, known)) => {
+            let unknown = line.figures.trades - known;
+            Cell {
+                sample: Some(counted(known, "trade")),
+                note: (unknown > 0).then(|| format!("{unknown} of unknown risk left out")),
+                unreliable: !reliable(known, min_sample),
+                ..Cell::of(in_risk_units(average))
+            }
+        }
+        None => Cell::none(),
     };
     let holding = match line.figures.average_holding {
         Some(held) => Cell {
@@ -783,10 +821,18 @@ fn traded(line: &trading::Line, min_sample: NonZeroU32) -> Vec<Cell> {
             },
             marked,
         ),
+        of_risked,
         profit_factor,
+        // How far it fell is no loss of its own: it has no sign.
         figures(
             money,
-            |money| of_unit(money, Some(money.max_drawdown), None),
+            |money| {
+                let fell = to_places(money.max_drawdown, places_of(money.worth));
+                Some(Figure {
+                    figure: Shown::from(fell).of(&in_words(&money.unit)),
+                    of: None,
+                })
+            },
             None,
         ),
         holding,
@@ -827,7 +873,7 @@ pub(super) async fn of_team(
         let line = lines.find(|line| line.role == role && is(&line.subject, id));
         let mut cells = match line {
             Some(line) => vec![
-                rate(line.correct, min_sample),
+                drawn(line.correct, line.subject.provider(), min_sample),
                 confidence(line.calibration, min_sample),
                 rate(line.failures, min_sample),
                 median(line.median_response_ms, line.failures.of),
@@ -840,7 +886,7 @@ pub(super) async fn of_team(
             Some(line) => {
                 let net = |money: &Money| {
                     Some(Figure {
-                        figure: amount(money.net, &money.unit),
+                        figure: made(money, money.net),
                         of: None,
                     })
                 };
@@ -1343,9 +1389,47 @@ mod tests {
         testutil::settings().experience.min_sample
     }
 
+    impl Cell {
+        /// The same without a color, whatever its sign.
+        fn plain(mut self) -> Self {
+            self.figure.tone = "";
+            self
+        }
+    }
+
+    /// What a page shows as `text`, in the color that its sign asks for: a
+    /// figure without a sign has none.
+    fn shown(text: &str) -> Shown {
+        Shown {
+            text: text.to_owned(),
+            tone: match text.chars().next() {
+                Some('+') => "rise",
+                Some('\u{2212}') => "fall",
+                _ => "",
+            },
+        }
+    }
+
+    /// What marks a figure from too few.
+    const UNRELIABLE: &str = r#"<span class="unreliable">Not yet reliable</span>"#;
+
+    /// The cell of a page that shows `text`, with what stands under it.
+    fn figure(text: &str, under: &[&str], unreliable: bool) -> String {
+        let figure = match shown(text).tone {
+            "" => text.to_owned(),
+            tone => format!(r#"<span class="{tone}">{text}</span>"#),
+        };
+        let under: String = under
+            .iter()
+            .map(|line| format!(r#"<span class="measured">{line}</span>"#))
+            .collect();
+        let mark = if unreliable { UNRELIABLE } else { "" };
+        format!(r#"<td class="number">{figure}{under}{mark}</td>"#)
+    }
+
     fn cell(figure: &str, sample: Option<&str>, note: Option<&str>, unreliable: bool) -> Cell {
         Cell {
-            figure: figure.to_owned(),
+            figure: shown(figure),
             others: Vec::new(),
             sample: sample.map(str::to_owned),
             note: note.map(str::to_owned),
@@ -1451,7 +1535,7 @@ mod tests {
         assert_eq!(shown(2, 3), cell("67%", Some("2 of 3"), None, true));
         assert_eq!(shown(29, 29), cell("100%", Some("29 of 29"), None, true));
         // A half is rounded up.
-        assert_eq!(shown(1, 8).figure, "13%");
+        assert_eq!(shown(1, 8).figure.text, "13%");
         // Nothing is said of an empty sample: it is not a rate of 0.
         assert_eq!(shown(0, 0), cell("—", None, None, false));
     }
@@ -1609,7 +1693,7 @@ mod tests {
             page.contains(r#"<p class="back"><a href="/agents/12">Scalper &#60;1&#62;</a></p>"#)
         );
         assert!(
-            page.contains(r#"<span class="mode live">Live</span>"#),
+            page.contains("traded with real funds.") && !page.contains(r#"<span class="mode "#),
             "{page}"
         );
         assert!(
@@ -1711,11 +1795,18 @@ mod tests {
     }
 
     /// A trade of `unit` that came to `net` and was held for so many
-    /// minutes.
+    /// minutes. Its position was worth 1,000 of the unit, or 0.02 BTC, and
+    /// it is not known what it risked.
     fn closed(unit: &Unit, net: &str, minutes: i64) -> Closed {
+        let worth = match unit {
+            Unit::Asset(asset) if asset == "BTC" => "0.02",
+            _ => "1000",
+        };
         Closed {
             unit: unit.clone(),
             net: decimal(net),
+            worth: decimal(worth),
+            risked: None,
             held: TimeDelta::minutes(minutes),
         }
     }
@@ -1746,45 +1837,57 @@ mod tests {
     /// with its sample, and marked while the sample is below the minimum.
     #[test]
     fn what_the_trades_came_to_is_shown_with_its_samples() {
-        let few = [closed(&usdt(), "28.5", 120), closed(&usdt(), "-11", 60)];
+        let mut few = [closed(&usdt(), "28.5", 120), closed(&usdt(), "-11", 60)];
+        few[0].risked = Some(decimal("15"));
         let line = traded_line(&few, Some(("17.5", 2)), Some("9.12"), 3);
         assert_eq!(
             traded(&line, min_sample()),
             [
                 cell("50%", Some("1 of 2"), None, true),
-                cell("17.5 USDT", None, None, false),
-                cell("28.5 USDT", Some("1 winning trade"), None, true),
-                cell("−11 USDT", Some("1 losing trade"), None, true),
+                cell("+17.50 USDT", None, None, false),
+                cell("+28.50 USDT", Some("1 winning trade"), None, true),
+                cell("−11.00 USDT", Some("1 losing trade"), None, true),
+                cell(
+                    "+1.90R",
+                    Some("1 trade"),
+                    Some("1 of unknown risk left out"),
+                    true
+                )
+                .plain(),
                 cell("2.59", Some("2 trades"), None, true),
-                cell("11 USDT", None, None, false),
+                cell("11.00 USDT", None, None, false),
                 cell("1 h 30 min", Some("2 trades"), None, true),
                 cell(
-                    "$8.38",
+                    "+$8.38",
                     Some("$9.12 of AI cost taken off"),
                     Some("3 calls of unknown cost left out"),
                     false
                 ),
             ]
         );
-        assert_eq!(TRADED.len(), 8);
+        assert_eq!(TRADED.len(), 9);
 
         // From the minimum on, a figure is one to go by. An average is of
         // the trades that it is taken from: thirty that won, ten that lost.
         let mut many = vec![closed(&usdt(), "2", 45); 30];
         many.extend(vec![closed(&usdt(), "-3", 45); 10]);
+        for trade in &mut many {
+            trade.risked = Some(decimal("4"));
+        }
         let line = traded_line(&many, Some(("30", 40)), Some("40.5"), 0);
         assert_eq!(
             traded(&line, min_sample()),
             [
                 cell("75%", Some("30 of 40"), None, false),
-                cell("30 USDT", None, None, false),
-                cell("2 USDT", Some("30 winning trades"), None, false),
-                cell("−3 USDT", Some("10 losing trades"), None, true),
-                cell("2", Some("40 trades"), None, false),
-                cell("30 USDT", None, None, false),
+                cell("+30.00 USDT", None, None, false),
+                cell("+2.00 USDT", Some("30 winning trades"), None, false),
+                cell("−3.00 USDT", Some("10 losing trades"), None, true),
+                cell("+0.19R", Some("40 trades"), None, false).plain(),
+                cell("2.00", Some("40 trades"), None, false),
+                cell("30.00 USDT", None, None, false),
                 cell("45 min", Some("40 trades"), None, false),
                 // What the model cost was more than its trades made.
-                cell("-$10.5", Some("$40.5 of AI cost taken off"), None, false),
+                cell("−$10.50", Some("$40.50 of AI cost taken off"), None, false),
             ]
         );
 
@@ -1792,10 +1895,12 @@ mod tests {
         let won = traded_line(&[closed(&usdt(), "3", 10)], Some(("3", 1)), None, 2);
         let cells = traded(&won, min_sample());
         assert_eq!(cells[3], Cell::none());
-        assert_eq!(cells[4], cell("—", None, Some("No trade has lost"), false));
+        // Nor of what is not known: here of what the trade risked.
+        assert_eq!(cells[4], Cell::none());
+        assert_eq!(cells[5], cell("—", None, Some("No trade has lost"), false));
         // COST-003: a cost that is not known is never taken as nothing.
         assert_eq!(
-            cells[7],
+            cells[8],
             cell(
                 "Unknown",
                 Some("The cost of its calls is not known"),
@@ -1803,9 +1908,6 @@ mod tests {
                 false
             )
         );
-        assert_eq!(usd(decimal("0.00004")), "$0");
-        assert_eq!(usd(decimal("-0.00004")), "$0");
-        assert_eq!(usd(decimal("-12.34567")), "-$12.3457");
     }
 
     /// TXP-002: amounts of different assets are never added up. Each asset
@@ -1824,30 +1926,32 @@ mod tests {
         ];
         let line = traded_line(&mixed, Some(("6", 2)), Some("1"), 0);
         let also = |figure: &str, others: &[&str], unreliable: bool| Cell {
-            others: others.iter().map(|other| (*other).to_owned()).collect(),
+            others: others.iter().copied().map(shown).collect(),
             ..cell(figure, None, None, unreliable)
         };
         assert_eq!(
             traded(&line, min_sample()),
             [
                 cell("67%", Some("2 of 3"), None, true),
-                also("0.001 BTC (1 trade)", &["6 USDT (2 trades)"], false),
+                // Each to the places that its trades ask for.
+                also("+0.001000 BTC (1 trade)", &["+6.00 USDT (2 trades)"], false),
                 also(
-                    "0.001 BTC (1 winning trade)",
-                    &["10 USDT (1 winning trade)"],
+                    "+0.001000 BTC (1 winning trade)",
+                    &["+10.00 USDT (1 winning trade)"],
                     true
                 ),
                 // Only the trades in USDT lost.
-                cell("−4 USDT", Some("1 losing trade"), None, true),
-                cell("2.5 in USDT", Some("2 trades"), None, true),
-                also("0 BTC", &["4 USDT"], false),
+                cell("−4.00 USDT", Some("1 losing trade"), None, true),
+                Cell::none(),
+                cell("2.50 in USDT", Some("2 trades"), None, true),
+                also("0.000000 BTC", &["4.00 USDT"], false),
                 cell("1 h", Some("3 trades"), None, true),
                 // The cost is of the cycles behind all three trades: it is
                 // told, and not taken from the two in USDT.
                 cell(
                     "—",
                     Some("1 trade not in US dollars"),
-                    Some("$1 of AI cost not taken off"),
+                    Some("$1.00 of AI cost not taken off"),
                     false
                 ),
             ]
@@ -1857,19 +1961,22 @@ mod tests {
         // not known of the cost is said here too.
         let line = traded_line(&[closed(&unrecorded, "7", 5)], None, Some("1"), 2);
         let cells = traded(&line, min_sample());
-        assert_eq!(cells[1].figure, "7 in the quote asset of ETHUSDT");
         assert_eq!(
-            cells[7],
+            cells[1].figure,
+            shown("+7.00 in the quote asset of ETHUSDT")
+        );
+        assert_eq!(
+            cells[8],
             cell(
                 "—",
                 Some("1 trade not in US dollars"),
-                Some("$1 of AI cost not taken off. 2 calls of unknown cost left out"),
+                Some("$1.00 of AI cost not taken off. 2 calls of unknown cost left out"),
                 false
             )
         );
         let line = traded_line(&[closed(&unrecorded, "7", 5)], None, None, 2);
         assert_eq!(
-            traded(&line, min_sample())[7],
+            traded(&line, min_sample())[8],
             cell(
                 "—",
                 Some("1 trade not in US dollars"),
@@ -1947,7 +2054,7 @@ mod tests {
         // Each asset on a line of its own.
         assert!(
             page.contains(
-                r#"<td class="number">0.001 BTC (1 trade)<span class="also">10 USDT (1 trade)</span></td>"#
+                r#"<td class="number"><span class="rise">+0.001000 BTC (1 trade)</span><span class="also rise">+10.00 USDT (1 trade)</span></td>"#
             ),
             "{page}"
         );
@@ -2025,6 +2132,7 @@ mod tests {
                 "Net result",
                 "Average win",
                 "Average loss",
+                "In risk units",
                 "Profit factor",
                 "Maximum drawdown",
                 "Average holding time",
@@ -2043,14 +2151,18 @@ mod tests {
         assert_eq!(
             decisions.measures[1].cells[2],
             Cell {
-                bar: Some(decimal("62")),
+                // In the hue of its provider.
+                bar: Some(Share {
+                    share: decimal("62"),
+                    hue: ProviderId::Gpt.hue(),
+                }),
                 ..cell("62%", Some("28 of 45"), None, false)
             }
         );
         assert_eq!(trading.measures[0].cells[2], Cell::of("2".to_owned()));
         assert_eq!(
-            trading.measures[8].cells[2],
-            cell("$8.38", Some("$9.12 of AI cost taken off"), None, false)
+            trading.measures[9].cells[2],
+            cell("+$8.38", Some("$9.12 of AI cost taken off"), None, false)
         );
         // DXP-004: the Risk Reviewer is measured by what it rejected too,
         // and none of its trades has closed.
@@ -2107,7 +2219,7 @@ mod tests {
             assert_eq!(count(&page, &column), 2, "{provider}: {page}");
             // In a narrow window each cell tells whose it is.
             let cells = format!(r#"<td class="number" data-label="{}">"#, provider.name());
-            assert_eq!(count(&page, &cells), 8 + 9 + 10 + 9, "{provider}: {page}");
+            assert_eq!(count(&page, &cells), 8 + 10 + 10 + 10, "{provider}: {page}");
         }
         let page = testutil::unlabelled(&page);
         for (id, title) in [
@@ -2122,7 +2234,7 @@ mod tests {
         assert!(page.contains(r#"<th scope="row">Profit factor</th>"#));
         assert!(
             page.contains(
-                r#"<td class="number"><svg class="share" aria-hidden="true"><rect width="62%" height="8" rx="2"/></svg>62%<span class="measured">28 of 45</span></td>"#
+                r#"<td class="number"><svg class="share" aria-hidden="true"><rect class="violet" width="62%" height="8" rx="2"/></svg>62%<span class="measured">28 of 45</span></td>"#
             ),
             "{page}"
         );
@@ -2222,15 +2334,6 @@ mod tests {
         } = seeded_for(state, account, other).await;
         let [gemini, _, gpt, claude] = &team;
         let of_agent = format!("/agents/{}/experience", agent.id);
-        const UNRELIABLE: &str = r#"<span class="unreliable">Not yet reliable</span>"#;
-        let figure = |figure: &str, under: &[&str], unreliable: bool| {
-            let under: String = under
-                .iter()
-                .map(|line| format!(r#"<span class="measured">{line}</span>"#))
-                .collect();
-            let mark = if unreliable { UNRELIABLE } else { "" };
-            format!(r#"<td class="number">{figure}{under}{mark}</td>"#)
-        };
 
         // Nobody reads it without a session.
         for path in ["/experience", of_agent.as_str()] {
@@ -2349,7 +2452,7 @@ mod tests {
         let (status, _, page) = get(&state, &live, Some(&ada)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         assert!(
-            page.contains(r#"<span class="mode live">Live</span>"#),
+            page.contains("traded with real funds.") && !page.contains(r#"<span class="mode "#),
             "{page}"
         );
         let tab = format!(r#"<a href="{live}" aria-current="page">Live</a>"#);
@@ -2364,7 +2467,7 @@ mod tests {
             measured.contains(r#"<td class="number">1</td>"#),
             "{measured}"
         );
-        assert!(measured.contains(&figure("$0.5", &["1 decision"], false)));
+        assert!(measured.contains(&figure("$0.50", &["1 decision"], false)));
         let (_, _, page) = get(&state, "/experience?mode=live", Some(&grace)).await;
         assert!(
             page.contains("Nothing is recorded in Live mode yet."),
@@ -2475,15 +2578,6 @@ mod tests {
             format!("{of_agent}/trading"),
             format!("{of_agent}/comparison"),
         );
-        const UNRELIABLE: &str = r#"<span class="unreliable">Not yet reliable</span>"#;
-        let figure = |figure: &str, under: &[&str], unreliable: bool| {
-            let under: String = under
-                .iter()
-                .map(|line| format!(r#"<span class="measured">{line}</span>"#))
-                .collect();
-            let mark = if unreliable { UNRELIABLE } else { "" };
-            format!(r#"<td class="number">{figure}{under}{mark}</td>"#)
-        };
 
         // Nobody reads them without a session.
         for path in [
@@ -2531,14 +2625,14 @@ mod tests {
         for cell in [
             r#"<td class="number">2</td>"#.to_owned(),
             figure("50%", &["1 of 2"], true),
-            figure("17.5 USDT", &[], false),
-            figure("28.5 USDT", &["1 winning trade"], true),
-            figure("−11 USDT", &["1 losing trade"], true),
+            figure("+17.50 USDT", &[], false),
+            figure("+28.50 USDT", &["1 winning trade"], true),
+            figure("−11.00 USDT", &["1 losing trade"], true),
             figure("2.59", &["2 trades"], true),
-            figure("11 USDT", &[], false),
+            figure("11.00 USDT", &[], false),
             figure("1 h 30 min", &["2 trades"], true),
             figure(
-                "$8.38",
+                "+$8.38",
                 &[
                     "$9.12 of AI cost taken off",
                     "3 calls of unknown cost left out",
@@ -2548,11 +2642,11 @@ mod tests {
         ] {
             assert_eq!(count(measured, &cell), 1, "{cell}: {measured}");
         }
-        assert_eq!(count(measured, "<td"), 9, "{measured}");
+        assert_eq!(count(measured, "<td"), 10, "{measured}");
         // The Risk Reviewer approved the same two, and cost less.
         let approved = row(section(&page, "risk_reviewer"), &claude.display_name);
         assert!(
-            approved.contains(&figure("$17.475", &["$0.025 of AI cost taken off"], false)),
+            approved.contains(&figure("+$17.48", &["$0.0250 of AI cost taken off"], false)),
             "{approved}"
         );
         // COST-003: a model none of whose calls is kept has no known cost.
@@ -2585,7 +2679,7 @@ mod tests {
         );
         assert!(
             measured.contains(
-                r#"<td class="number">17.5 USDT (2 trades)<span class="also">6 in the quote asset of BTCUSDT (1 trade)</span></td>"#
+                r#"<td class="number"><span class="rise">+17.50 USDT (2 trades)</span><span class="also rise">+6.00 in the quote asset of BTCUSDT (1 trade)</span></td>"#
             ),
             "{measured}"
         );
@@ -2609,7 +2703,7 @@ mod tests {
         let (status, _, page) = get(&state, &live, Some(&ada)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         assert!(
-            page.contains(r#"<span class="mode live">Live</span>"#),
+            page.contains("traded with real funds.") && !page.contains(r#"<span class="mode "#),
             "{page}"
         );
         assert_eq!(
@@ -2619,11 +2713,11 @@ mod tests {
         );
         let measured = row(section(&page, "strategist"), &gpt.display_name);
         assert!(
-            measured.contains(&figure("4 USDT", &[], false)),
+            measured.contains(&figure("+4.00 USDT", &[], false)),
             "{measured}"
         );
         assert!(
-            measured.contains(&figure("$3.5", &["$0.5 of AI cost taken off"], false)),
+            measured.contains(&figure("+$3.50", &["$0.50 of AI cost taken off"], false)),
             "{measured}"
         );
 
@@ -2703,7 +2797,7 @@ mod tests {
             [
                 nothing.clone(),
                 nothing.clone(),
-                figure("17.5 USDT", &[], false),
+                figure("+17.50 USDT", &[], false),
                 nothing.clone()
             ]
         );
@@ -2719,7 +2813,7 @@ mod tests {
         );
         assert_eq!(
             measure(reviewer, "After AI cost")[0],
-            figure("$17.475", &["$0.025 of AI cost taken off"], false)
+            figure("+$17.48", &["$0.0250 of AI cost taken off"], false)
         );
         let analyst = section(&page, "market_analyst");
         assert_eq!(
@@ -2772,9 +2866,9 @@ mod tests {
             1,
             "{page}"
         );
-        assert!(page.contains(&figure("−100 USDT", &[], false)), "{page}");
+        assert!(page.contains(&figure("−100.00 USDT", &[], false)), "{page}");
         assert!(
-            page.contains(&figure("-$101", &["$1 of AI cost taken off"], false)),
+            page.contains(&figure("−$101.00", &["$1.00 of AI cost taken off"], false)),
             "{page}"
         );
         let (status, _, _) = get(&state, &trading, Some(&grace)).await;

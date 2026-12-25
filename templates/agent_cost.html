@@ -6,7 +6,9 @@
     <div class="head">
       <p class="back"><a href="/agents/{{ id }}">{{ name }}</a></p>
       <h1>AI cost</h1>
-      <p class="badges"><span class="mode {{ mode.slug() }}">{{ mode }}</span></p>
+{% if mode == Mode::Paper %}
+      <p class="badges"><span class="mode paper">Paper</span></p>
+{% endif %}
     </div>
     <div class="sheet">
       <p>What the AI calls for this agent cost, in US dollars: those of its decision cycles and of its post-trade reviews, whatever came of a call.</p>
@@ -130,7 +132,7 @@
 {% for apart in modes %}
 
       <section aria-labelledby="{{ apart.0.slug() }}">
-        <h2 id="{{ apart.0.slug() }}">For each cycle and each trade <span class="mode {{ apart.0.slug() }}">{{ apart.0 }}</span></h2>
+        <h2 id="{{ apart.0.slug() }}">For each cycle and each trade {% if apart.0 == Mode::Paper %}<span class="mode paper">Paper</span>{% else %}in Live mode{% endif %}</h2>
         <div class="scroll" role="region" aria-label="AI cost for each cycle and each trade in {{ apart.0 }} mode" tabindex="0">
           <table class="experience">
             <thead>
@@ -146,7 +148,7 @@
               <tr>
                 <th scope="row">{{ row.name }}{% if let Some(of) = row.of %} <small>{{ of }}</small>{% endif %}</th>
 {% for cell in row.cells %}
-                <td class="number">{{ cell.figure }}{% for other in cell.others %}<span class="also">{{ other }}</span>{% endfor %}{% for note in cell.notes %}<span class="measured">{{ note }}</span>{% endfor %}</td>
+                <td class="number">{% if cell.figure.tone.is_empty() %}{{ cell.figure }}{% else %}<span class="{{ cell.figure.tone }}">{{ cell.figure }}</span>{% endif %}{% for other in cell.others %}<span class="also {{ other.tone }}">{{ other }}</span>{% endfor %}{% for note in cell.notes %}<span class="measured">{{ note }}</span>{% endfor %}</td>
 {% endfor %}
               </tr>
 {% endfor %}

@@ -5,6 +5,12 @@
 //! the rules. No page shows one again (KEY-003), and a form that is refused
 //! comes back with the reason and with nothing that was typed (KEY-004).
 //!
+//! The page tells what the last check of each key found: what Binance allows
+//! it, and whether the models that the agents of the user have are among
+//! those that a provider offers to it. The form of a key and the question
+//! before one is deleted are pages of their own, which the script opens over
+//! this one.
+//!
 //! A credential is addressed by its service, never by an identifier, and
 //! always as the signed-in user's: there is no address for the credential
 //! of another user (ACC-004, ADM-002).
@@ -24,7 +30,7 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{DateTime, Utc};
-use sea_orm::{DerivePartialModel, PaginatorTrait};
+use sea_orm::{DerivePartialModel, PaginatorTrait, prelude::Json};
 use serde::Deserialize;
 
 use super::{
@@ -32,7 +38,8 @@ use super::{
     session::{Account, CurrentUser},
 };
 use crate::{
-    AppState,
+    AppState, agents,
+    catalog::in_words,
     config::Secret,
     credentials::{self, Checked, Refusal},
     db::entity::{
@@ -45,9 +52,12 @@ use crate::{
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/credentials", get(credentials_page))
-        .route("/credentials/{service}", post(save))
+        .route("/credentials/{service}", get(key_page).post(save))
         .route("/credentials/{service}/check", post(check))
-        .route("/credentials/{service}/delete", post(delete))
+        .route(
+            "/credentials/{service}/delete",
+            get(delete_page).post(delete),
+        )
 }
 
 /// The service that the address of a request names. An address that names
@@ -76,6 +86,9 @@ struct CredentialsPage<'a> {
     /// Where the service's requests come from (KEY-008).
     outbound_ips: &'a [IpAddr],
     services: Vec<ServiceView>,
+    /// Whether the user holds a valid key of an AI provider: one that an
+    /// agent can decide with.
+    decides: bool,
     /// Whether the page leads on to a first agent (USE-001): the user holds
     /// a valid key of an AI provider, and has no agent yet.
     next: bool,
@@ -94,15 +107,26 @@ struct Shown {
     futures_trading: Option<bool>,
     ip_restricted: Option<bool>,
     one_way: Option<bool>,
+    models: Option<Json>,
+}
+
+impl Shown {
+    fn is_valid(&self) -> bool {
+        self.validation_state == ValidationState::Valid
+    }
+
+    /// The last characters of the key, which tell it from another. All that
+    /// a page shows of it (KEY-003).
+    fn ending(&self) -> String {
+        let (_, last) = self.masked.rsplit_once('…').unwrap_or_default();
+        last.to_owned()
+    }
 }
 
 /// One service on the page, with what is shown of its stored key.
 struct ServiceView {
     service: Service,
-    /// Binance: the key has a secret key, permissions and addresses.
-    exchange: bool,
-    /// Who gives out the key of an AI provider (USE-001). None for Binance,
-    /// whose section says what its key has to allow.
+    /// Who gives out the key of an AI provider (USE-001). None for Binance.
     issuer: Option<&'static str>,
     stored: Option<StoredView>,
 }
@@ -113,52 +137,150 @@ fn issuer(service: Service) -> Option<&'static str> {
     service.provider().map(ProviderId::issuer)
 }
 
-/// All that a page shows of a stored credential (KEY-003).
+/// All that the page shows of a stored credential (KEY-003).
 struct StoredView {
-    masked: String,
+    ending: String,
     valid: bool,
     /// When its service was last asked about it, in UTC.
     checked: String,
-    /// What Binance allows the key. A provider's key has no such thing.
-    exchange: Option<ExchangeView>,
+    /// What that check found (KEY-006, KEY-007).
+    checks: Vec<Check>,
+    /// The Futures account of the key is not in the mode that an agent
+    /// needs there (EXC-006).
+    hedge_mode: bool,
+    /// The key works from any address (KEY-008).
+    unrestricted: bool,
 }
 
-struct ExchangeView {
-    spot_trading: bool,
-    futures_trading: bool,
-    ip_restricted: bool,
-    /// Whether the Futures account is in one-way mode, which an agent needs
-    /// there (EXC-006). None for a key that does not trade Futures, and
-    /// while the mode could not be read.
-    one_way: Option<bool>,
+/// One thing that a check found of a key.
+#[derive(Debug, PartialEq, Eq)]
+struct Check {
+    /// How it stands, by the mark of `signs.html` that shows it: `yes`, `no`
+    /// for what is to be put right, or `without` for what the key was not
+    /// given, which an agent may need or not.
+    mark: &'static str,
+    found: String,
 }
 
-impl StoredView {
-    fn of(stored: &Shown) -> Self {
-        let exchange = match (
-            stored.spot_trading,
-            stored.futures_trading,
-            stored.ip_restricted,
-        ) {
-            (Some(spot_trading), Some(futures_trading), Some(ip_restricted)) => {
-                Some(ExchangeView {
-                    spot_trading,
-                    futures_trading,
-                    ip_restricted,
-                    one_way: stored.one_way.filter(|_| futures_trading),
-                })
-            }
-            _ => None,
-        };
+impl Check {
+    fn new(mark: &'static str, found: impl Into<String>) -> Self {
         Self {
-            masked: stored.masked.clone(),
-            valid: stored.validation_state == ValidationState::Valid,
-            checked: stored
-                .validated_at
-                .map_or_else(|| "Never".to_owned(), minute),
-            exchange,
+            mark,
+            found: found.into(),
         }
     }
+
+    /// What Binance allows the key. A market that it may not trade on is no
+    /// fault of the key.
+    fn enabled(what: &str, enabled: bool) -> Self {
+        match enabled {
+            true => Self::new("yes", format!("{what} is enabled")),
+            false => Self::new("without", format!("{what} is not enabled")),
+        }
+    }
+
+    /// Whether the models `chosen`, those of this provider that the agents
+    /// of the user have, are among those that it `offers` to the key. Each
+    /// is its identifier and its name.
+    fn reach(offers: &[&str], chosen: &[(&str, &str)]) -> Self {
+        let missing: Vec<String> = chosen
+            .iter()
+            .filter(|(id, _)| !offers.contains(id))
+            .map(|(_, name)| (*name).to_owned())
+            .collect();
+        match (missing.is_empty(), chosen.len(), offers.len()) {
+            (false, ..) => Self::new("no", format!("Out of reach: {}", in_words(&missing))),
+            (true, 0, 0) => Self::new("no", "No model is reachable"),
+            (true, 0, 1) => Self::new("yes", "1 model is reachable"),
+            (true, 0, offered) => Self::new("yes", format!("{offered} models are reachable")),
+            (true, 1, _) => Self::new("yes", "The selected model is reachable"),
+            (true, ..) => Self::new("yes", "The selected models are reachable"),
+        }
+    }
+}
+
+/// A model that the agents of a user have: its provider, its identifier
+/// there and its name.
+type Chosen = (ProviderId, String, String);
+
+impl StoredView {
+    /// `chosen` holds the models that the agents of the user have, of every
+    /// provider.
+    fn of(stored: &Shown, chosen: &[Chosen]) -> Self {
+        let valid = stored.is_valid();
+        // Of a key that is not accepted, what was found before says nothing.
+        let known = |found: Option<bool>| found.filter(|_| valid);
+        let one_way = known(stored.one_way).filter(|_| stored.futures_trading == Some(true));
+        let mut checks = vec![match valid {
+            true => Check::new("yes", "Key accepted"),
+            false => Check::new("no", "Key not accepted"),
+        }];
+        if let Some(spot) = known(stored.spot_trading) {
+            checks.push(Check::enabled("Spot trading", spot));
+        }
+        if let Some(futures) = known(stored.futures_trading) {
+            checks.push(Check::enabled("Futures trading", futures));
+        }
+        if let Some(restricted) = known(stored.ip_restricted) {
+            // KEY-007: a key that could withdraw is not valid.
+            checks.push(Check::new("yes", "Withdrawals are disabled, as required"));
+            checks.push(match restricted {
+                true => Check::new("yes", "Restricted to IP addresses"),
+                false => Check::new("no", "Not restricted to IP addresses"),
+            });
+        }
+        if let Some(one_way) = one_way {
+            checks.push(match one_way {
+                true => Check::new("yes", "Futures account in one-way mode"),
+                false => Check::new("no", "Futures account in hedge mode"),
+            });
+        }
+        let offers = stored.models.as_ref().and_then(Json::as_array);
+        if let (true, Some(offers)) = (valid, offers) {
+            let offers: Vec<&str> = offers.iter().filter_map(Json::as_str).collect();
+            let chosen: Vec<(&str, &str)> = chosen
+                .iter()
+                .filter(|(provider, ..)| Some(*provider) == stored.service.provider())
+                .map(|(_, id, name)| (id.as_str(), name.as_str()))
+                .collect();
+            checks.push(Check::reach(&offers, &chosen));
+        }
+        Self {
+            ending: stored.ending(),
+            valid,
+            checked: stored
+                .validated_at
+                .map_or_else(|| "never".to_owned(), minute),
+            checks,
+            hedge_mode: one_way == Some(false),
+            unrestricted: known(stored.ip_restricted) == Some(false),
+        }
+    }
+}
+
+/// The page that takes a key, which is stored in place of the one before
+/// (KEY-009).
+#[derive(Template)]
+#[template(path = "credential_form.html")]
+struct KeyPage<'a> {
+    account: Option<Account<'a>>,
+    error: Option<String>,
+    service: Service,
+    issuer: Option<&'static str>,
+    /// The last characters of the key that is stored now.
+    ending: Option<String>,
+    /// Where the service's requests come from (KEY-008).
+    outbound_ips: &'a [IpAddr],
+}
+
+/// The page that asks before a key is deleted, with what follows from it
+/// (KEY-009).
+#[derive(Template)]
+#[template(path = "credential_delete.html")]
+struct DeletePage<'a> {
+    account: Option<Account<'a>>,
+    service: Service,
+    ending: String,
 }
 
 /// The form of a key. It cannot be printed, and what it held is wiped when
@@ -248,6 +370,32 @@ fn refused(error: credentials::Error) -> Result<(StatusCode, String), Response> 
     }
 }
 
+/// What is stored of the keys of `current`, as a page reads it, or the answer
+/// where that cannot be read.
+async fn shown(state: &AppState, current: &CurrentUser) -> Result<Vec<Shown>, Response> {
+    let shown = current
+        .find::<credential::Entity>()
+        .into_partial_model::<Shown>()
+        .all(&state.db)
+        .await;
+    shown.map_err(|error| {
+        tracing::error!(%error, "reading the credentials of an account");
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    })
+}
+
+/// The last characters of the key that `current` has stored for `service`.
+/// None without one.
+async fn stored_ending(
+    state: &AppState,
+    current: &CurrentUser,
+    service: Service,
+) -> Result<Option<String>, Response> {
+    let shown = shown(state, current).await?;
+    let stored = shown.iter().find(|stored| stored.service == service);
+    Ok(stored.map(Shown::ending))
+}
+
 /// The credentials of `current`, after an action that was carried out
 /// (`notice`), one that was not (`error`), or neither.
 async fn credentials(
@@ -257,15 +405,14 @@ async fn credentials(
     notice: Option<String>,
     error: Option<String>,
 ) -> Response {
-    let shown = current
-        .find::<credential::Entity>()
-        .into_partial_model::<Shown>()
-        .all(&state.db)
-        .await;
-    let stored = match shown {
+    let stored = match shown(state, current).await {
         Ok(stored) => stored,
+        Err(response) => return response,
+    };
+    let chosen = match agents::chosen_models(&state.db, current.user.id).await {
+        Ok(chosen) => chosen,
         Err(error) => {
-            tracing::error!(%error, "reading the credentials of an account");
+            tracing::error!(%error, "reading the models that the agents of an account have");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
@@ -273,19 +420,18 @@ async fn credentials(
         .into_iter()
         .map(|service| ServiceView {
             service,
-            exchange: service.provider().is_none(),
             issuer: issuer(service),
             stored: stored
                 .iter()
                 .find(|stored| stored.service == service)
-                .map(StoredView::of),
+                .map(|stored| StoredView::of(stored, &chosen)),
         })
         .collect();
     // USE-001: with a key that an agent can decide with, and no agent yet,
     // the next step is the agent.
-    let decides = stored.iter().any(|stored| {
-        stored.service.provider().is_some() && stored.validation_state == ValidationState::Valid
-    });
+    let decides = stored
+        .iter()
+        .any(|stored| stored.service.provider().is_some() && stored.is_valid());
     let next = decides
         && match current.find::<agent::Entity>().count(&state.db).await {
             Ok(agents) => agents == 0,
@@ -300,9 +446,62 @@ async fn credentials(
         error,
         outbound_ips: &state.settings.server.outbound_ips,
         services,
+        decides,
         next,
     };
     page(status, &view)
+}
+
+/// The form of a key of `service`, after one that was refused with `error`,
+/// or anew.
+async fn key_form(
+    state: &AppState,
+    current: &CurrentUser,
+    service: Service,
+    status: StatusCode,
+    error: Option<String>,
+) -> Response {
+    let ending = match stored_ending(state, current, service).await {
+        Ok(ending) => ending,
+        Err(response) => return response,
+    };
+    let view = KeyPage {
+        account: Some(current.account()),
+        error,
+        service,
+        issuer: issuer(service),
+        ending,
+        outbound_ips: &state.settings.server.outbound_ips,
+    };
+    page(status, &view)
+}
+
+async fn key_page(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Named(service): Named,
+) -> Response {
+    key_form(&state, &current, service, StatusCode::OK, None).await
+}
+
+async fn delete_page(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Named(service): Named,
+) -> Response {
+    match stored_ending(&state, &current, service).await {
+        Ok(Some(ending)) => {
+            let view = DeletePage {
+                account: Some(current.account()),
+                service,
+                ending,
+            };
+            page(StatusCode::OK, &view)
+        }
+        // There is nothing to delete: the page of the keys says so.
+        Ok(None) => Redirect::to("/credentials").into_response(),
+        Err(response) => response,
+    }
 }
 
 async fn credentials_page(
@@ -332,7 +531,7 @@ async fn save(
         Ok(saved) => done("saved", service, saved.agents_paused),
         Err(Ok((status, error))) => {
             let error = format!("{error} Nothing was stored.");
-            credentials(&state, &current, status, None, Some(error)).await
+            key_form(&state, &current, service, status, Some(error)).await
         }
         Err(Err(response)) => response,
     }
@@ -392,7 +591,7 @@ mod tests {
             fake::{Answer as ExchangeAnswer, TRADING},
         },
         logging,
-        provider::fake::Answer as ProviderAnswer,
+        provider::{ModelInfo, fake::Answer as ProviderAnswer},
         testutil::{self, Fakes},
     };
 
@@ -407,6 +606,13 @@ mod tests {
 
     const NOTHING_STORED: &str = r#"<span class="sub">No key is stored.</span>"#;
     const UNRESTRICTED: &str = "This key works from any address.";
+    /// What the page shows of [`KEY`], of [`OTHER_KEY`] and of
+    /// [`PROVIDER_KEY`].
+    const SHOWN: &str = "</span>Eh8A</code>";
+    const OTHER_SHOWN: &str = "</span>6Du9</code>";
+    const PROVIDER_SHOWN: &str = "</span>stuv</code>";
+    const ACCEPTED: &str = "<span>Key accepted</span>";
+    const NOT_ACCEPTED: &str = "<span>Key not accepted</span>";
 
     /// Only a fixed vocabulary of the address reaches the page.
     #[test]
@@ -460,6 +666,92 @@ mod tests {
                 "{done:?} {service:?}"
             );
         }
+    }
+
+    /// KEY-006, KEY-007: what the last check of a key found, in one line. Of
+    /// a key that is not accepted, nothing that was found before is told.
+    #[test]
+    fn what_a_check_found_is_told_of_a_valid_key_alone() {
+        let binance = Shown {
+            service: Service::Binance,
+            masked: "vmPU…Eh8A".to_owned(),
+            validation_state: ValidationState::Valid,
+            validated_at: Some(testutil::exchange_time()),
+            spot_trading: Some(true),
+            futures_trading: Some(true),
+            ip_restricted: Some(false),
+            one_way: Some(false),
+            models: None,
+        };
+        let told = |stored: &Shown, chosen: &[Chosen]| -> Vec<String> {
+            let checks = StoredView::of(stored, chosen).checks.into_iter();
+            checks
+                .map(|check| format!("{}: {}", check.mark, check.found))
+                .collect()
+        };
+        assert_eq!(
+            told(&binance, &[]),
+            [
+                "yes: Key accepted",
+                "yes: Spot trading is enabled",
+                "yes: Futures trading is enabled",
+                "yes: Withdrawals are disabled, as required",
+                "no: Not restricted to IP addresses",
+                "no: Futures account in hedge mode",
+            ]
+        );
+        let view = StoredView::of(&binance, &[]);
+        assert_eq!(view.ending, "Eh8A");
+        assert!(view.hedge_mode && view.unrestricted);
+        let refused = Shown {
+            validation_state: ValidationState::Invalid,
+            ..binance
+        };
+        assert_eq!(told(&refused, &[]), ["no: Key not accepted"]);
+        let view = StoredView::of(&refused, &[]);
+        assert!(!view.hedge_mode && !view.unrestricted);
+
+        // A provider: the models of the agents, among those that it offers.
+        let mut gpt = Shown {
+            service: Service::Gpt,
+            masked: "sk-t…stuv".to_owned(),
+            validation_state: ValidationState::Valid,
+            validated_at: Some(testutil::exchange_time()),
+            spot_trading: None,
+            futures_trading: None,
+            ip_restricted: None,
+            one_way: None,
+            models: Some(serde_json::json!(["gpt-a", "gpt-b"])),
+        };
+        let chosen = |provider: ProviderId, id: &str| (provider, id.to_owned(), id.to_uppercase());
+        let a = chosen(ProviderId::Gpt, "gpt-a");
+        let b = chosen(ProviderId::Gpt, "gpt-b");
+        let c = chosen(ProviderId::Gpt, "gpt-c");
+        let d = chosen(ProviderId::Gpt, "gpt-d");
+        // That one is asked with another key.
+        let other = chosen(ProviderId::Grok, "grok-a");
+        for (chosen, found) in [
+            (vec![], "yes: 2 models are reachable"),
+            (vec![other.clone()], "yes: 2 models are reachable"),
+            (
+                vec![a.clone(), other],
+                "yes: The selected model is reachable",
+            ),
+            (vec![a.clone(), b], "yes: The selected models are reachable"),
+            (vec![a.clone(), c.clone()], "no: Out of reach: GPT-C"),
+            (vec![c, d], "no: Out of reach: GPT-C and GPT-D"),
+        ] {
+            assert_eq!(told(&gpt, &chosen), ["yes: Key accepted", found]);
+        }
+        // A provider that offers the key nothing.
+        gpt.models = Some(serde_json::json!([]));
+        assert_eq!(
+            told(&gpt, &[]),
+            ["yes: Key accepted", "no: No model is reachable"]
+        );
+        // It was checked before the service kept what a provider offers.
+        gpt.models = None;
+        assert_eq!(told(&gpt, &[a]), ["yes: Key accepted"]);
     }
 
     // The tests below need the database of `config.toml`:
@@ -546,9 +838,6 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
     async fn what_a_user_does_with_keys_reaches_their_own_only() {
-        const HERS: &str = r#"<code translate="no">vmPU…Eh8A</code>"#;
-        const HIS: &str = r#"<code translate="no">Zq4f…6Du9</code>"#;
-
         let _turn = testing::TURN.lock().await;
         let (state, fakes) = service().await;
         let db = &state.db;
@@ -580,8 +869,15 @@ mod tests {
         let (status, _, page) = get(&state, "/credentials", bob).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(count(&page, NOTHING_STORED), 5, "{page}");
-        assert!(!page.contains("vmPU") && !page.contains("sk-t"), "{page}");
+        assert!(!page.contains("Eh8A") && !page.contains("stuv"), "{page}");
         shows_no_key(&page);
+        // Nor does the page that would delete one: there is none.
+        let (status, headers, _) = get(&state, "/credentials/claude/delete", bob).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers[header::LOCATION], "/credentials");
+        let (_, _, page) = get(&state, "/credentials/claude", bob).await;
+        assert!(page.contains("<h1>Store your Claude key</h1>"), "{page}");
+        assert!(!page.contains("stuv"), "{page}");
 
         // He checks and deletes the keys of those services: his own, of
         // which there are none. Hers are as they were.
@@ -590,7 +886,7 @@ mod tests {
                 let path = format!("/credentials/{service}/{action}");
                 let (status, _, page) = post(&state, &path, bob, &[]).await;
                 assert_ne!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}");
-                assert!(!page.contains("vmPU") && !page.contains("sk-t"), "{path}");
+                assert!(!page.contains("Eh8A") && !page.contains("stuv"), "{path}");
                 assert_eq!(keys_of(hers.id).await, stored, "{path}");
             }
         }
@@ -603,10 +899,16 @@ mod tests {
         assert_eq!(saved, "/credentials?done=saved&service=binance");
         assert_eq!(keys_of(hers.id).await, stored);
         let (_, _, page) = get(&state, &saved, bob).await;
-        assert!(page.contains(HIS) && !page.contains("vmPU"), "{page}");
+        assert!(
+            page.contains(OTHER_SHOWN) && !page.contains(SHOWN),
+            "{page}"
+        );
         assert_eq!(count(&page, NOTHING_STORED), 4, "{page}");
         let (_, _, page) = get(&state, "/credentials", ada).await;
-        assert!(page.contains(HERS) && !page.contains("Zq4f"), "{page}");
+        assert!(
+            page.contains(SHOWN) && !page.contains(OTHER_SHOWN),
+            "{page}"
+        );
         assert_eq!(count(&page, NOTHING_STORED), 3, "{page}");
 
         // He checks it, replaces it and deletes it: hers stays, with what
@@ -620,7 +922,7 @@ mod tests {
         assert!(keys_of(his.id).await.is_empty());
         assert_eq!(keys_of(hers.id).await, stored);
         let (_, _, page) = get(&state, "/credentials", ada).await;
-        assert!(page.contains(HERS), "{page}");
+        assert!(page.contains(SHOWN), "{page}");
         assert_eq!(count(&page, NOTHING_STORED), 3, "{page}");
 
         // SEC-009: each change is in the audit trail under who made it.
@@ -654,8 +956,8 @@ mod tests {
         let token = Some(token.as_str());
         let binance = [("api_key", KEY), ("api_secret", SECRET)];
 
-        // Nothing is stored yet. The page tells where the service's requests
-        // come from (KEY-008).
+        // Nothing is stored yet. The form of the Binance key tells where the
+        // service's requests come from (KEY-008).
         let (status, headers, page) = get(&state, "/credentials", token).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
@@ -663,19 +965,32 @@ mod tests {
             page.contains(r#"<a href="/credentials">API keys</a>"#),
             "{page}"
         );
-        assert!(page.contains("<code>203.0.113.10</code>"), "{page}");
+        const ADDRESS: &str = r#"<code translate="no">203.0.113.10</code>"#;
+        // They stand where a key is entered, and not on the page itself.
+        assert_eq!(count(&page, ADDRESS), 0, "{page}");
         assert_eq!(count(&page, NOTHING_STORED), 5, "{page}");
         for service in Service::ALL {
-            let form = format!(
-                r#"<form method="post" action="/credentials/{}">"#,
-                service.slug()
-            );
-            assert_eq!(count(&page, &form), 1, "{page}");
+            // The page leads to the form of each key, which its dialog shows.
+            let path = format!("/credentials/{}", service.slug());
+            let leads = format!(r#"<a class="button small" href="{path}" data-dialog>Store a key"#);
+            assert_eq!(count(&page, &leads), 1, "{page}");
+            let (status, headers, form) = get(&state, &path, token).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+            let heading = format!("<h1>Store your {service} key</h1>");
+            assert!(form.contains(&heading), "{form}");
+            let action = format!(r#"<form method="post" action="{path}">"#);
+            assert_eq!(count(&form, &action), 1, "{form}");
+            // A secret key is asked for where there is one: at Binance. So
+            // are the addresses that its key is to be restricted to.
+            let at_binance = usize::from(service == Service::Binance);
+            assert_eq!(count(&form, r#"name="api_key" type="password""#), 1);
+            let secret = r#"name="api_secret" type="password""#;
+            assert_eq!(count(&form, secret), at_binance);
+            assert_eq!(count(&form, r#"autocomplete="off""#), 1 + at_binance);
+            assert_eq!(count(&form, ADDRESS), at_binance);
+            assert_eq!(count(&form, "Do not allow withdrawals."), at_binance);
         }
-        // A secret key is asked for where there is one: at Binance.
-        assert_eq!(count(&page, r#"name="api_key" type="password""#), 5);
-        assert_eq!(count(&page, r#"name="api_secret" type="password""#), 1);
-        assert_eq!(count(&page, r#"autocomplete="off""#), 6);
 
         // A Binance key that trades on Spot only and works from anywhere.
         let spot_only = KeyPermissions {
@@ -703,34 +1018,38 @@ mod tests {
             "{page}"
         );
         // Masked, and nothing more of it (KEY-003).
-        assert!(
-            page.contains(r#"<code translate="no">vmPU…Eh8A</code>"#),
-            "{page}"
-        );
+        assert_eq!(count(&page, SHOWN), 1, "{page}");
+        for way in [
+            r#"<form method="post" action="/credentials/binance/check"><button type="submit" class="small">Validate"#,
+            r#"<a class="button quiet small" href="/credentials/binance" data-dialog>Replace"#,
+            r#"<a class="button quiet small" href="/credentials/binance/delete" data-dialog>Delete"#,
+        ] {
+            assert_eq!(count(&page, way), 1, "{way}: {page}");
+        }
         shows_no_key(&page);
+        assert!(page.contains(ACCEPTED), "{page}");
         assert!(
-            page.contains(r#"<span class="state valid">Valid</span>"#),
+            page.contains(r#"<span>Spot trading is enabled</span>"#),
             "{page}"
         );
         assert!(
-            page.contains("<span>Spot trading: Allowed</span>"),
+            page.contains(r#"<span>Futures trading is not enabled</span>"#),
             "{page}"
         );
         assert!(
-            page.contains("<span>Futures trading: Not allowed</span>"),
-            "{page}"
-        );
-        assert!(
-            page.contains("<span>IP addresses: Not restricted</span>"),
+            page.contains("<span>Not restricted to IP addresses</span>"),
             "{page}"
         );
         // KEY-007: a key that could withdraw is not stored, so none can.
         assert!(
-            page.contains("<span>Withdrawals: Not allowed</span>"),
+            page.contains("<span>Withdrawals are disabled, as required</span>"),
             "{page}"
         );
-        // KEY-008: a key that is not restricted to addresses is warned of.
+        // KEY-008: a key that is not restricted to addresses is warned of,
+        // with the addresses that it is to be restricted to.
         assert_eq!(count(&page, UNRESTRICTED), 1, "{page}");
+        let to = r#"at Binance to <code translate="no">203.0.113.10</code>: then it is"#;
+        assert_eq!(count(&page, to), 1, "{page}");
         assert_eq!(count(&page, NOTHING_STORED), 4, "{page}");
 
         // A provider's key.
@@ -743,14 +1062,17 @@ mod tests {
             page.contains("Your Claude key is stored. Claude accepts it."),
             "{page}"
         );
-        assert!(
-            page.contains(r#"<code translate="no">sk-t…stuv</code>"#),
+        assert!(page.contains(PROVIDER_SHOWN), "{page}");
+        shows_no_key(&page);
+        // What Claude offers to the key: nothing is chosen of it yet.
+        assert_eq!(
+            count(&page, "<span>1 model is reachable</span>"),
+            1,
             "{page}"
         );
-        shows_no_key(&page);
         assert_eq!(count(&page, NOTHING_STORED), 3, "{page}");
         // What Binance tells of a key is shown of the Binance key only.
-        assert_eq!(count(&page, "<span>Spot trading: "), 1, "{page}");
+        assert_eq!(count(&page, "<span>Spot trading is "), 1, "{page}");
         assert_eq!(count(&page, UNRESTRICTED), 1, "{page}");
 
         // A key that is refused is not stored, and the form comes back
@@ -767,7 +1089,7 @@ mod tests {
         assert!(page.contains("Nothing was stored.</p>"), "{page}");
         shows_no_key(&page);
         assert!(
-            page.contains(r#"<code translate="no">vmPU…Eh8A</code>"#),
+            page.contains(r#"<code translate="no">Eh8A</code> stays."#),
             "{page}"
         );
 
@@ -782,7 +1104,7 @@ mod tests {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(page.contains("This key can withdraw."), "{page}");
         assert!(
-            page.contains(r#"<code translate="no">vmPU…Eh8A</code>"#),
+            page.contains(r#"<code translate="no">Eh8A</code> stays."#),
             "{page}"
         );
 
@@ -835,13 +1157,13 @@ mod tests {
         let (_, _, page) = get(&state, location(&headers), token).await;
         assert!(page.contains("Binance accepts your key.</p>"), "{page}");
         assert!(
-            page.contains("<span>IP addresses: Restricted</span>"),
+            page.contains("<span>Restricted to IP addresses</span>"),
             "{page}"
         );
         assert_eq!(count(&page, UNRESTRICTED), 0, "{page}");
         // EXC-006: and the position mode of its Futures account.
         assert!(
-            page.contains("<span>Futures position mode: One-way</span>"),
+            page.contains("<span>Futures account in one-way mode</span>"),
             "{page}"
         );
         assert!(!page.contains("hedge mode"), "{page}");
@@ -855,10 +1177,7 @@ mod tests {
         let (status, _, page) = post(&state, "/credentials/binance/check", token, &[]).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(page.contains("so nothing was changed"), "{page}");
-        assert!(
-            page.contains(r#"<span class="state valid">Valid</span>"#),
-            "{page}"
-        );
+        assert!(page.contains(ACCEPTED), "{page}");
 
         // Binance no longer accepts the key: it is invalid, and the agent
         // that trades with it is paused (KEY-009).
@@ -873,10 +1192,7 @@ mod tests {
             ),
             "{page}"
         );
-        assert!(
-            page.contains(r#"<span class="state invalid">Invalid</span>"#),
-            "{page}"
-        );
+        assert!(page.contains(NOT_ACCEPTED), "{page}");
         assert!(
             page.contains("Binance does not accept this key as it is."),
             "{page}"
@@ -886,30 +1202,17 @@ mod tests {
         assert_eq!(paused.unwrap().unwrap().state, agent::State::Paused);
         // It stays so on the page that is read later.
         let (_, _, page) = get(&state, "/credentials", token).await;
-        assert!(
-            page.contains(r#"<span class="state invalid">Invalid</span>"#),
-            "{page}"
-        );
-        assert!(
-            page.contains(r#"<span class="state valid">Valid</span>"#),
-            "{page}"
-        );
+        assert!(page.contains(NOT_ACCEPTED), "{page}");
+        assert!(page.contains(ACCEPTED), "{page}");
 
         // Another key replaces it (KEY-009).
         fakes.exchange.answer(ExchangeAnswer::Permissions(TRADING));
         let (status, headers, _) = post(&state, "/credentials/binance", token, &other).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         let (_, _, page) = get(&state, location(&headers), token).await;
-        assert!(
-            page.contains(r#"<code translate="no">Zq4f…6Du9</code>"#),
-            "{page}"
-        );
-        assert!(!page.contains("vmPU…Eh8A"), "{page}");
-        assert_eq!(
-            count(&page, r#"<span class="state valid">Valid</span>"#),
-            2,
-            "{page}"
-        );
+        assert!(page.contains(OTHER_SHOWN), "{page}");
+        assert!(!page.contains("Eh8A"), "{page}");
+        assert_eq!(count(&page, ACCEPTED), 2, "{page}");
         shows_no_key(&page);
 
         // Another user sees none of it, and has no address for it.
@@ -917,10 +1220,7 @@ mod tests {
         let bobs_token = Some(bobs_token.as_str());
         let (_, _, page) = get(&state, "/credentials", bobs_token).await;
         assert_eq!(count(&page, NOTHING_STORED), 5, "{page}");
-        assert!(
-            !page.contains("Zq4f…6Du9") && !page.contains("sk-t…stuv"),
-            "{page}"
-        );
+        assert!(!page.contains("6Du9") && !page.contains("stuv"), "{page}");
         for path in ["/credentials/binance/check", "/credentials/binance/delete"] {
             let (status, _, page) = post(&state, path, bobs_token, &[]).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
@@ -943,7 +1243,18 @@ mod tests {
             "{page}"
         );
 
-        // The keys are deleted (KEY-009).
+        // The keys are deleted (KEY-009), once the page that says what
+        // follows is answered.
+        let (status, _, page) = get(&state, "/credentials/binance/delete", token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            page.contains("Your running Live agents are paused:"),
+            "{page}"
+        );
+        let confirm = r#"<form method="post" action="/credentials/binance/delete">"#;
+        assert_eq!(count(&page, confirm), 1, "{page}");
+        let stays = r#"<a class="button quiet large" href="/credentials" data-stays>Keep it</a>"#;
+        assert_eq!(count(&page, stays), 1, "{page}");
         let (status, headers, body) = post(&state, "/credentials/binance/delete", token, &[]).await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
         assert_eq!(
@@ -952,7 +1263,7 @@ mod tests {
         );
         let (_, _, page) = get(&state, location(&headers), token).await;
         assert!(page.contains("Your Binance key is deleted.</p>"), "{page}");
-        assert!(!page.contains("Zq4f…6Du9"), "{page}");
+        assert!(!page.contains("6Du9"), "{page}");
         assert_eq!(count(&page, NOTHING_STORED), 4, "{page}");
         let (status, _, page) = post(&state, "/credentials/binance/delete", token, &[]).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -969,6 +1280,62 @@ mod tests {
             assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
             assert_eq!(body, "", "{path}");
         }
+        for path in ["/credentials/openai", "/credentials/1/delete"] {
+            let (status, _, body) = get(&state, path, token).await;
+            assert_eq!((status, body.as_str()), (StatusCode::NOT_FOUND, ""));
+        }
+    }
+
+    /// KEY-006: the page tells whether the models that the agents of the
+    /// user have are among those that the provider offers to the key, by
+    /// what it said when the key was last checked.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_page_tells_whether_the_selected_models_are_reachable() {
+        let _turn = testing::TURN.lock().await;
+        let (state, fakes) = service().await;
+        let (token, ada) = signed_up(&state, "ada@example.com").await;
+        let token = Some(token.as_str());
+        let team = agents::tests::catalog(&state.db).await;
+        agents::tests::keys(&state, &ada, &agents::tests::PROVIDERS).await;
+        let form = agents::tests::form(&state, &team);
+        let agent = agents::create(&state, &ada, &form, testutil::exchange_time())
+            .await
+            .unwrap();
+        // The model of the agent that is of Claude, and a list with it.
+        let of_claude = team
+            .iter()
+            .find(|model| model.provider == ProviderId::Claude)
+            .unwrap();
+        let claude = &fakes.providers[&ProviderId::Claude];
+        let info = |id: &str| ModelInfo {
+            id: id.to_owned(),
+            display_name: id.to_owned(),
+            deprecated: false,
+            structured_output: None,
+            live_search: None,
+            context_tokens: None,
+            prices: Vec::new(),
+        };
+        let told = async |found: &str| {
+            let (status, _, body) = post(&state, "/credentials/claude/check", token, &[]).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+            let (_, _, page) = get(&state, "/credentials", token).await;
+            // The card of that key, and not of another.
+            let (_, card) = page.split_once("<h2>Claude API key</h2>").unwrap();
+            let (card, _) = card.split_once("<h2>").unwrap();
+            assert_eq!(count(card, found), 1, "{found}: {card}");
+        };
+        claude.list(vec![info("claude-other"), info(&of_claude.model_id)]);
+        told("<span>The selected model is reachable</span>").await;
+        claude.list(vec![info("claude-other")]);
+        let missing = format!("<span>Out of reach: {}</span>", of_claude.display_name);
+        told(&missing).await;
+        // An archived agent asks nobody again.
+        agents::archive(&state, &ada, agent.id, testutil::exchange_time())
+            .await
+            .unwrap();
+        told("<span>1 model is reachable</span>").await;
     }
 
     /// KEY-004: a key is never written to a log, whatever becomes of it, and
@@ -1115,7 +1482,6 @@ mod tests {
                 .into_iter()
                 .map(|service| ServiceView {
                     service,
-                    exchange: service.provider().is_none(),
                     issuer: issuer(service),
                     stored: None,
                 })
@@ -1126,20 +1492,19 @@ mod tests {
                 error: None,
                 outbound_ips: &[],
                 services,
+                decides: next,
                 next,
             };
             page.render().unwrap()
         };
         const NEXT: &str = r#"<p>Next: <a href="/agents/new">create your first agent</a>.</p>"#;
 
+        const BEGIN: &str = "An agent that trades on paper needs no Binance key: only a key for \
+                             the AI provider of each of its roles. One provider's key is enough \
+                             to begin.";
+
         let page = shown(false);
-        assert!(
-            page.contains(
-                "An agent that trades on paper needs no Binance key: only a key for the AI \
-                 provider of each of its roles. One provider's key is enough to begin."
-            ),
-            "{page}"
-        );
+        assert_eq!(page.matches(BEGIN).count(), 1, "{page}");
         for (provider, company) in [
             ("Claude", "Anthropic"),
             ("Gemini", "Google"),
@@ -1148,16 +1513,17 @@ mod tests {
         ] {
             let told = format!(
                 "<p class=\"hint\">A {provider} key is an API key of {company}. Create one in your {company} \
-                 account, and paste it here.</p>"
+                 account.</p>"
             );
             assert_eq!(page.matches(&told).count(), 1, "{told}: {page}");
         }
-        // Binance: its section says what its key has to allow.
+        // Binance: its form says what its key has to allow.
         assert!(!page.contains("A Binance key is"), "{page}");
         assert_eq!(page.matches("is an API key of").count(), 4, "{page}");
         assert!(!page.contains(NEXT), "{page}");
 
         let page = shown(true);
         assert_eq!(page.matches(NEXT).count(), 1, "{page}");
+        assert!(!page.contains(BEGIN), "{page}");
     }
 }

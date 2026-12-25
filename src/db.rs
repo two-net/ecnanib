@@ -909,8 +909,8 @@ mod tests {
         // What is stored beside it stays as it is.
         let at = Utc.with_ymd_and_hms(2026, 12, 24, 9, 0, 0).unwrap();
         testing::seed(&db, "ada", at).await;
-        // The one after it is taken back first.
-        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        // The two after it are taken back first.
+        migration::Migrator::down(&db, Some(2)).await.unwrap();
         assert_eq!(applied(&db).await.last(), Some(&last));
         assert_eq!(last_migration(&db).await.unwrap(), Some(last.clone()));
         let stored = "SELECT format('%s users, %s halts, %s orders', \
@@ -955,9 +955,9 @@ mod tests {
         let added = ["computed jsonb YES", "made numeric YES"];
         assert_eq!(defined[defined.len() - 2..], added);
         let all = applied(&db).await;
+        // It is taken back with the migration that came after it.
         let last = "m20261225_000018_live_interface".to_owned();
-        assert_eq!(all.last(), Some(&last));
-        assert_eq!(last_migration(&db).await.unwrap(), Some(last.clone()));
+        assert_eq!(all.get(all.len() - 2), Some(&last));
 
         let at = Utc.with_ymd_and_hms(2026, 12, 25, 9, 0, 0).unwrap();
         testing::seed(&db, "ada", at).await;
@@ -965,7 +965,7 @@ mod tests {
         let rows = testing::lines(&db, stored).await;
         assert!(!rows.is_empty());
 
-        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        migration::Migrator::down(&db, Some(2)).await.unwrap();
         let without = testing::lines(&db, columns).await;
         assert_eq!(without, defined[..defined.len() - 2]);
         assert!(!applied(&db).await.contains(&last));
@@ -976,6 +976,45 @@ mod tests {
         assert_eq!(applied(&db).await, all);
         assert_eq!(testing::lines(&db, stored).await, rows);
         let known = "SELECT (count(computed) + count(made))::text FROM decisions";
+        assert_eq!(testing::lines(&db, known).await, ["0"]);
+    }
+
+    /// The migration of what a provider offers to a key is taken back whole,
+    /// and applied again. A key that was stored before it stays as it was,
+    /// with nothing known of that.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_key_models_migration_is_reverted_and_applied_again() {
+        let _turn = testing::TURN.lock().await;
+        let db = testing::migrated_schema(testing::SCHEMA).await;
+        let columns = "SELECT format('%s %s %s', column_name, udt_name, is_nullable) \
+                       FROM information_schema.columns \
+                       WHERE table_schema = current_schema() AND table_name = 'credentials' \
+                       ORDER BY ordinal_position";
+        let defined = testing::lines(&db, columns).await;
+        assert_eq!(defined.last().unwrap(), "models jsonb YES");
+        let all = applied(&db).await;
+        let last = "m20261225_000019_key_models".to_owned();
+        assert_eq!(all.last(), Some(&last));
+        assert_eq!(last_migration(&db).await.unwrap(), Some(last.clone()));
+
+        let at = Utc.with_ymd_and_hms(2026, 12, 25, 9, 0, 0).unwrap();
+        testing::seed(&db, "ada", at).await;
+        let stored = "SELECT format('%s %s', service, masked) FROM credentials ORDER BY id";
+        let rows = testing::lines(&db, stored).await;
+        assert!(!rows.is_empty());
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        let without = testing::lines(&db, columns).await;
+        assert_eq!(without, defined[..defined.len() - 1]);
+        assert!(!applied(&db).await.contains(&last));
+        assert_eq!(testing::lines(&db, stored).await, rows);
+
+        migrate(&db).await.unwrap();
+        assert_eq!(testing::lines(&db, columns).await, defined);
+        assert_eq!(applied(&db).await, all);
+        assert_eq!(testing::lines(&db, stored).await, rows);
+        let known = "SELECT count(models)::text FROM credentials";
         assert_eq!(testing::lines(&db, known).await, ["0"]);
     }
 

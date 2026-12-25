@@ -58,14 +58,19 @@ use std::{
 use chrono::{DateTime, TimeDelta, Utc};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
-    QuerySelect,
+    QuerySelect, QueryTrait,
     prelude::{Decimal, Expr},
+    sea_query::{ExprTrait, SubQueryStatement},
 };
 
 use super::report::{self, By, CallGroup, Filter, Key, Rate, Subject};
 use crate::{
     config::ExperienceSettings,
-    db::entity::{agent::Mode, ai_call, experience_score, trade},
+    db::entity::{
+        agent::Mode,
+        ai_call, experience_score, order,
+        trade::{self, Direction},
+    },
     provider::{ProviderId, Role},
 };
 
@@ -105,6 +110,11 @@ pub struct Closed {
     pub unit: Unit,
     /// Its result after its fees and its funding.
     pub net: Decimal,
+    /// What its position was worth when it was opened.
+    pub worth: Decimal,
+    /// What it stood to lose then, at its first stop-loss: see [`risked`].
+    /// None where that is not known, or not asked for.
+    pub risked: Option<Decimal>,
     /// How long its position was held.
     pub held: TimeDelta,
 }
@@ -114,11 +124,31 @@ pub fn net(result: Decimal, fees: Decimal, funding: Decimal) -> Decimal {
     result - fees - funding
 }
 
+/// What a position of `quantity` that was opened at `entry` stood to lose at
+/// the stop-loss `stop`, before fees: one risk unit of its trade. None where
+/// the entry was filled at the stop-loss or beyond it: then nothing was at
+/// risk that a result could be measured by.
+pub fn risked(
+    direction: Direction,
+    quantity: Decimal,
+    entry: Decimal,
+    stop: Decimal,
+) -> Option<Decimal> {
+    let lost = match direction {
+        Direction::Long => entry - stop,
+        Direction::Short => stop - entry,
+    };
+    Some(quantity * lost).filter(|risked| *risked > Decimal::ZERO)
+}
+
 /// What the trades of one unit came to (TXP-002).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Money {
     pub unit: Unit,
     pub trades: u64,
+    /// What a position was worth when it was opened, on average. What the
+    /// trades came to is written as finely as that asks for.
+    pub worth: Decimal,
     /// The trades that won: whose net result is above 0.
     pub won: u64,
     /// The trades that lost: whose net result is below 0.
@@ -147,6 +177,11 @@ pub struct Figures {
     /// How long a position was held on average, to the second. None of no
     /// trade.
     pub average_holding: Option<TimeDelta>,
+    /// The net result of a trade in risk units, on average, and how many
+    /// trades that is of: those that it is known of what they risked. None
+    /// if it is of none. It has no unit, so it is of the trades in every
+    /// asset.
+    pub in_risk_units: Option<(Decimal, u64)>,
     /// What the trades came to in each unit, in the order of the units.
     pub money: Vec<Money>,
 }
@@ -158,6 +193,7 @@ pub fn figures(trades: &[Closed]) -> Figures {
     #[derive(Default)]
     struct Sum {
         trades: u64,
+        worth: Decimal,
         net: Decimal,
         won: (u64, Decimal),
         lost: (u64, Decimal),
@@ -167,10 +203,15 @@ pub fn figures(trades: &[Closed]) -> Figures {
 
     let mut sums: BTreeMap<&Unit, Sum> = BTreeMap::new();
     let (mut wins, mut held) = (0, TimeDelta::zero());
+    let mut in_risk_units = (0, Decimal::ZERO);
     for trade in trades {
         held += trade.held;
+        if let Some(risked) = trade.risked {
+            in_risk_units = (in_risk_units.0 + 1, in_risk_units.1 + trade.net / risked);
+        }
         let sum = sums.entry(&trade.unit).or_default();
         sum.trades += 1;
+        sum.worth += trade.worth;
         sum.net += trade.net;
         if trade.net > Decimal::ZERO {
             wins += 1;
@@ -188,6 +229,7 @@ pub fn figures(trades: &[Closed]) -> Figures {
         .map(|(unit, sum)| Money {
             unit: unit.clone(),
             trades: sum.trades,
+            worth: average((sum.trades, sum.worth)).unwrap_or_default(),
             won: sum.won.0,
             lost: sum.lost.0,
             net: sum.net,
@@ -207,6 +249,7 @@ pub fn figures(trades: &[Closed]) -> Figures {
             .ok()
             .filter(|count| *count > 0)
             .map(|count| TimeDelta::seconds((held / count).num_seconds())),
+        in_risk_units: average(in_risk_units).map(|average| (average, in_risk_units.0)),
         money,
     }
 }
@@ -284,6 +327,11 @@ struct Entry {
     provider_model_id: i64,
     pair: String,
     quote_asset: Option<String>,
+    direction: Direction,
+    quantity: Decimal,
+    entry_price: Decimal,
+    /// The stop-loss that it was opened with.
+    first_stop: Option<Decimal>,
     result: Decimal,
     fees: Decimal,
     funding: Decimal,
@@ -306,6 +354,16 @@ pub async fn report(
     use trade::Column as Trade;
 
     let of_trade = |column: Trade| Expr::col((trade::Entity, column));
+    // As the order that opened it asked for it: the one of the trade is the
+    // one in force, which may have been moved.
+    let first_stop: SubQueryStatement = order::Entity::find()
+        .select_only()
+        .column(order::Column::StopLoss)
+        .filter(Expr::col((order::Entity, order::Column::TradeId)).eq(of_trade(Trade::Id)))
+        .filter(order::Column::StopLoss.is_not_null())
+        .limit(1)
+        .into_query()
+        .into();
     let entries: Vec<Entry> = filter
         .entries(user_id)
         .select_only()
@@ -314,6 +372,10 @@ pub async fn report(
         .column(Score::ProviderModelId)
         .column_as(of_trade(Trade::Pair), "pair")
         .column_as(of_trade(Trade::QuoteAsset), "quote_asset")
+        .column_as(of_trade(Trade::Direction), "direction")
+        .column_as(of_trade(Trade::Quantity), "quantity")
+        .column_as(of_trade(Trade::EntryPrice), "entry_price")
+        .column_as(Expr::from(first_stop), "first_stop")
         .column_as(of_trade(Trade::Result), "result")
         .column_as(of_trade(Trade::Fees), "fees")
         .column_as(of_trade(Trade::Funding), "funding")
@@ -331,9 +393,14 @@ pub async fn report(
             By::Model => entry.provider_model_id,
             By::Provider => 0,
         };
+        let (quantity, price) = (entry.quantity, entry.entry_price);
         let trade = Closed {
             unit: Unit::of(entry.quote_asset, &entry.pair),
             net: net(entry.result, entry.fees, entry.funding),
+            worth: quantity * price,
+            risked: entry
+                .first_stop
+                .and_then(|stop| risked(entry.direction, quantity, price, stop)),
             held: entry.closed_at - entry.opened_at,
         };
         let key = (entry.role, entry.provider, model);
@@ -372,6 +439,8 @@ struct OfAgent {
     mode: Mode,
     pair: String,
     quote_asset: Option<String>,
+    quantity: Decimal,
+    entry_price: Decimal,
     result: Decimal,
     fees: Decimal,
     funding: Decimal,
@@ -397,6 +466,8 @@ pub async fn of_agents(
             trade::Column::Mode,
             trade::Column::Pair,
             trade::Column::QuoteAsset,
+            trade::Column::Quantity,
+            trade::Column::EntryPrice,
             trade::Column::Result,
             trade::Column::Fees,
             trade::Column::Funding,
@@ -417,6 +488,8 @@ pub async fn of_agents(
         let counted = Closed {
             unit: Unit::of(trade.quote_asset, &trade.pair),
             net: net(trade.result, trade.fees, trade.funding),
+            worth: trade.quantity * trade.entry_price,
+            risked: None,
             held: trade.closed_at - trade.opened_at,
         };
         let key = (trade.agent_id, trade.mode);
@@ -485,6 +558,8 @@ pub mod tests {
         let trade = |net: &&str| Closed {
             unit: unit.clone(),
             net: decimal(net),
+            worth: decimal("1000"),
+            risked: None,
             held: TimeDelta::hours(1),
         };
         nets.iter().map(trade).collect()
@@ -505,6 +580,7 @@ pub mod tests {
             [Money {
                 unit: usdt(),
                 trades: 6,
+                worth: decimal("1000"),
                 won: 3,
                 lost: 3,
                 net: decimal("3"),
@@ -514,6 +590,32 @@ pub mod tests {
                 max_drawdown: decimal("11"),
             }]
         );
+    }
+
+    /// A trade is measured by what it stood to lose at its first stop-loss,
+    /// whichever way it went. A position that was filled at its stop-loss or
+    /// beyond it risked nothing that can be measured by.
+    #[test]
+    fn a_result_is_measured_by_what_was_risked() {
+        let risked = |direction, entry: &str, stop: &str| {
+            risked(direction, decimal("0.02"), decimal(entry), decimal(stop))
+        };
+        let long = risked(Direction::Long, "50000", "49000");
+        assert_eq!(long, Some(decimal("20")));
+        let short = risked(Direction::Short, "50000", "50400");
+        assert_eq!(short, Some(decimal("8")));
+        assert_eq!(risked(Direction::Long, "49000", "49000"), None);
+        assert_eq!(risked(Direction::Short, "50500", "50400"), None);
+
+        // On average, of the trades that it is known of: +1.25, -1 and -0.5.
+        let mut closed = trades(&usdt(), &["25", "-8", "-10", "40"]);
+        closed[0].risked = long;
+        closed[1].risked = short;
+        closed[2].risked = long;
+        let average = figures(&closed).in_risk_units.unwrap();
+        assert_eq!((average.0.round_dp(4), average.1), (decimal("-0.0833"), 3));
+        assert_eq!(figures(&closed[3..]).in_risk_units, None);
+        assert_eq!(figures(&[]).in_risk_units, None);
     }
 
     /// The highest point of a net result is 0 before the first trade: what
@@ -769,6 +871,43 @@ pub mod tests {
         }
     }
 
+    /// Records that `opened` was entered with the stop-loss `stop`, which
+    /// was moved to 67,200 since.
+    async fn entered_with(
+        db: &DatabaseConnection,
+        opened: trade::Model,
+        stop: &str,
+    ) -> trade::Model {
+        order::ActiveModel {
+            user_id: Set(opened.user_id),
+            agent_id: Set(opened.agent_id),
+            decision_id: Set(opened.entry_decision_id),
+            trade_id: Set(Some(opened.id)),
+            mode: Set(opened.mode),
+            market_type: Set(opened.market_type),
+            pair: Set(opened.pair.clone()),
+            client_order_id: Set(format!("entry-of-{}", opened.id)),
+            side: Set(order::Side::Buy),
+            kind: Set(order::Kind::Market),
+            reduce_only: Set(false),
+            quantity: Set(opened.quantity),
+            state: Set(order::State::Filled),
+            filled_quantity: Set(opened.quantity),
+            average_price: Set(Some(opened.entry_price)),
+            external: Set(false),
+            stop_loss: Set(Some(decimal(stop))),
+            created_at: Set(opened.opened_at),
+            updated_at: Set(opened.opened_at),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let mut moved: trade::ActiveModel = opened.into();
+        moved.stop_loss = Set(Some(decimal("67200")));
+        moved.update(db).await.unwrap()
+    }
+
     /// The role and the provider of each line, in their order.
     fn of(lines: &[Line]) -> Vec<(Role, ProviderId)> {
         lines
@@ -795,6 +934,19 @@ pub mod tests {
             agent: Some(seeded.agent.id),
             ..Filter::of(Mode::Paper)
         };
+        // The first of its trades was entered with a stop-loss 1,000 below
+        // its entry: it stood to lose 15, and made 28.5.
+        let first = trade::Entity::find()
+            .filter(trade::Column::Result.eq(decimal("30")))
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        let first = entered_with(db, first, "66123.4").await;
+        // The stop-loss was moved up later. That changes nothing of what was
+        // risked.
+        assert_eq!(first.stop_loss, Some(decimal("67200")));
+        let in_risk_units = Some((decimal("1.9"), 1));
         let lines = report(db, seeded.ada.id, &filter, By::Model, settings)
             .await
             .unwrap();
@@ -815,6 +967,7 @@ pub mod tests {
         let one = Money {
             unit: usdt(),
             trades: 1,
+            worth: decimal("1006.851"),
             won: 1,
             lost: 0,
             net: decimal("28.5"),
@@ -832,6 +985,7 @@ pub mod tests {
                     trades: 1,
                     wins: Rate { part: 1, of: 1 },
                     average_holding: Some(TimeDelta::hours(2)),
+                    in_risk_units,
                     money: vec![one],
                 },
                 ai_cost: AiCost::default(),
@@ -848,6 +1002,7 @@ pub mod tests {
         let both = Money {
             unit: usdt(),
             trades: 2,
+            worth: decimal("1006.851"),
             won: 1,
             lost: 1,
             net: decimal("17.5"),
@@ -860,6 +1015,8 @@ pub mod tests {
             trades: 2,
             wins: Rate { part: 1, of: 2 },
             average_holding: Some(TimeDelta::minutes(90)),
+            // That of the first alone: the other holds no entry order.
+            in_risk_units,
             money: vec![both],
         };
         let strategist = &lines[1];

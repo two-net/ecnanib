@@ -17,7 +17,10 @@ use serde::Deserialize;
 use crate::{
     catalog::plain_decimal,
     config::{AtLeast, AtMost, RiskSettings},
-    db::entity::{agent, credential::Service},
+    db::entity::{
+        agent::{self, Mode},
+        credential::Service,
+    },
     exchange::MarketType,
     provider::Role,
     scheduler::Timeframe,
@@ -48,6 +51,18 @@ const BUDGET_SCALE: u32 = 2;
 /// The timeframe that the form of a new agent proposes. The shortest one
 /// decides, and costs, the most often.
 const PROPOSED_TIMEFRAME: Timeframe = Timeframe::H1;
+
+/// The pair that it proposes: one that Binance trades on both markets. Its
+/// quote asset is what the two amounts below are counted in.
+const PROPOSED_PAIR: &str = "BTCUSDT";
+
+/// The capital that it proposes. On paper it is an amount to count with.
+const PROPOSED_CAPITAL: &str = "2000";
+
+/// The daily AI budget that it proposes, in US dollars (COST-006): the calls
+/// of an agent are paid by its user, so a new one does not run without a
+/// limit that nobody thought of.
+const PROPOSED_DAILY_AI_BUDGET: &str = "10";
 
 /// What is wrong with a setting. The text is for the user.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -115,6 +130,9 @@ pub struct Submitted {
     pub market_type: String,
     pub pair: String,
     pub timeframe: String,
+    /// What a new agent is meant to trade in. It is created on paper either
+    /// way, and [`wants_live`](Self::wants_live) leads on from there.
+    pub mode: String,
     pub allocated_capital: String,
     pub risk_per_trade_percent: String,
     pub leverage: String,
@@ -147,9 +165,10 @@ pub struct Submitted {
 const TICKED: &str = "yes";
 
 impl Submitted {
-    /// What the form of a new agent holds before anything is typed: the
-    /// defaults of the Aggressive profile (RSK-003). The name, the pair, the
-    /// capital and the models are the user's to give. Two boxes are ticked:
+    /// What the form of a new agent holds before anything is typed: a pair,
+    /// a capital and a daily AI budget to begin with, and the defaults of the
+    /// Aggressive profile (RSK-003). The name is the user's to give, and the
+    /// models are those of the team that it is proposed. Two boxes are ticked:
     /// the roles are told their record (DXP-007), and the Strategist and the
     /// Risk Reviewer the latest trades and lessons (TXP-005), unless the
     /// user switches that off. Automatic role assignment is off unless the
@@ -157,7 +176,10 @@ impl Submitted {
     pub fn new(risk: &RiskSettings) -> Self {
         Self {
             market_type: MarketType::Spot.slug().to_owned(),
+            pair: PROPOSED_PAIR.to_owned(),
             timeframe: PROPOSED_TIMEFRAME.to_string(),
+            allocated_capital: PROPOSED_CAPITAL.to_owned(),
+            daily_ai_budget: PROPOSED_DAILY_AI_BUDGET.to_owned(),
             risk_per_trade_percent: risk.risk_per_trade_percent.default.to_string(),
             leverage: risk.leverage.default.to_string(),
             daily_loss_percent: risk.daily_loss_percent.default.to_string(),
@@ -201,6 +223,31 @@ impl Submitted {
             *submitted.model_mut(*role) = model.to_string();
         }
         submitted
+    }
+
+    /// Whether the settings that most agents leave as they are proposed hold
+    /// what they hold in `proposed`.
+    pub fn leaves_the_rest_as(&self, proposed: &Self) -> bool {
+        let rest = |form: &Self| {
+            [
+                &form.max_drawdown_percent,
+                &form.min_reward_to_risk,
+                &form.min_confidence,
+                &form.monthly_ai_budget,
+                &form.automatic_roles,
+                &form.experience_in_prompts,
+                &form.lessons_in_prompts,
+            ]
+            .map(|typed| typed.trim().to_owned())
+        };
+        rest(self) == rest(proposed)
+    }
+
+    /// Whether the user wants the new agent to trade in Live mode. The form
+    /// alone never brings that about: a new agent starts in Paper mode, and
+    /// is switched with a confirmation of its own (AGT-006).
+    pub fn wants_live(&self) -> bool {
+        self.mode == Mode::Live.slug()
     }
 
     /// The model that was chosen for `role`, as the form sent it.
@@ -406,7 +453,7 @@ fn name(typed: &str) -> Option<String> {
 /// A pair as the exchange writes it, such as `BTCUSDT`: letters and digits,
 /// in upper case. Whether the exchange lists it is asked when the agent is
 /// stored (EXC-003).
-fn pair(typed: &str) -> Option<String> {
+pub fn pair(typed: &str) -> Option<String> {
     let pair = typed.trim().to_ascii_uppercase();
     let shaped = (SHORTEST_PAIR..=LONGEST_PAIR).contains(&pair.len())
         && pair.bytes().all(|byte| byte.is_ascii_alphanumeric());
@@ -452,13 +499,14 @@ pub mod tests {
     }
 
     /// A form that is valid: the proposals of a new agent, with what the
-    /// user has to give. The models are `1` to `4`, in the order of the
-    /// roles.
+    /// user has to give and without an AI budget. The models are `1` to `4`,
+    /// in the order of the roles.
     pub fn filled(risk: &RiskSettings) -> Submitted {
         let mut submitted = Submitted {
             name: "Scalper".to_owned(),
             pair: "BTCUSDT".to_owned(),
             allocated_capital: "1000".to_owned(),
+            daily_ai_budget: String::new(),
             ..Submitted::new(risk)
         };
         for (number, role) in Role::ALL.into_iter().enumerate() {
@@ -485,13 +533,16 @@ pub mod tests {
         assert_eq!(proposed.min_confidence, "0.55");
         assert_eq!(proposed.market_type, "spot");
         assert_eq!(proposed.timeframe, "1H");
-        // The rest is the user's to give.
+        // USE-001: a pair and a capital to begin with, and a limit to what
+        // its calls may cost (COST-006).
+        assert_eq!(proposed.pair, "BTCUSDT");
+        assert_eq!(proposed.allocated_capital, "2000");
+        assert_eq!(proposed.daily_ai_budget, "10");
+        // The rest is the user's to give, and the models are proposed where
+        // the catalog and the keys are known.
         assert_eq!(invalid(&proposed), Invalid::Name);
         for empty in [
             &proposed.name,
-            &proposed.pair,
-            &proposed.allocated_capital,
-            &proposed.daily_ai_budget,
             &proposed.monthly_ai_budget,
             &proposed.strategist,
             &proposed.same_provider,
@@ -503,6 +554,28 @@ pub mod tests {
         // that off. TXP-005: so are the latest trades and lessons.
         assert_eq!(proposed.experience_in_prompts, "yes");
         assert_eq!(proposed.lessons_in_prompts, "yes");
+
+        // What most leave as it is proposed differs once any of it does, and
+        // not by the settings that everybody sees.
+        let mut typed = proposed.clone();
+        typed.name = "BTC breakout".to_owned();
+        typed.pair = "ETHUSDT".to_owned();
+        typed.leverage = "3".to_owned();
+        typed.min_confidence = " 0.55 ".to_owned();
+        assert!(typed.leaves_the_rest_as(&proposed));
+        for change in [
+            (|form| form.max_drawdown_percent = "20".to_owned()) as fn(&mut Submitted),
+            |form| form.min_reward_to_risk = "2".to_owned(),
+            |form| form.min_confidence = String::new(),
+            |form| form.monthly_ai_budget = "100".to_owned(),
+            |form| form.automatic_roles = TICKED.to_owned(),
+            |form| form.experience_in_prompts = String::new(),
+            |form| form.lessons_in_prompts = String::new(),
+        ] {
+            let mut typed = proposed.clone();
+            change(&mut typed);
+            assert!(!typed.leaves_the_rest_as(&proposed), "{typed:?}");
+        }
 
         // Other defaults in the file, other proposals: none is fixed here.
         let text = testutil::config_text().replace(
@@ -522,6 +595,7 @@ pub mod tests {
             market_type: "futures".to_owned(),
             pair: " ethusdt ".to_owned(),
             timeframe: "4H".to_owned(),
+            mode: "live".to_owned(),
             allocated_capital: "2500.50".to_owned(),
             risk_per_trade_percent: "2.50".to_owned(),
             leverage: "10".to_owned(),
@@ -540,6 +614,9 @@ pub mod tests {
             experience_in_prompts: String::new(),
             lessons_in_prompts: String::new(),
         };
+        // AGT-006: what it is meant to trade in is no setting of it.
+        assert!(submitted.wants_live());
+        assert!(!Submitted::new(&risk).wants_live());
         let settings = validate(&submitted, &risk).unwrap();
         assert_eq!(settings.name, "Swing trader");
         assert_eq!(settings.market_type, MarketType::Futures);

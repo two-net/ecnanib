@@ -571,11 +571,12 @@ mod tests {
 
     /// UI-004: a notification about an agent tells the mode that the agent
     /// was in. One that is about no agent tells none, and neither does one
-    /// that was written before the mode was recorded.
+    /// that was written before the mode was recorded: so Live is a word here,
+    /// and not the lack of a badge.
     #[test]
     fn a_notification_about_an_agent_tells_paper_from_live() {
         const PAPER: &str = r#"<b>Position opened</b> <span class="mode paper">Paper</span> <span class="state unread">"#;
-        const LIVE: &str = r#"<b>Position closed</b> <span class="mode live">Live</span><br>"#;
+        const LIVE: &str = r#"<b>Position closed</b> Live<br>"#;
 
         let with_real_funds = notification::Model {
             mode: Some(Mode::Live),
@@ -597,7 +598,7 @@ mod tests {
         let page = list_view(ada(1), all(), &found, false).render().unwrap();
         assert_eq!(count(&page, PAPER), 1, "{page}");
         assert_eq!(count(&page, LIVE), 1, "{page}");
-        assert_eq!(count(&page, r#"<span class="mode "#), 2, "{page}");
+        assert_eq!(count(&page, r#"<span class="mode "#), 1, "{page}");
         assert!(page.contains(r#"<b>Agent paused</b><br>"#), "{page}");
     }
 

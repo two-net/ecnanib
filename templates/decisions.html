@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "signs.html" as signs %}
 
 {% block title %}Decisions of {{ agent_name }} · Ecnanib{% endblock %}
 
@@ -6,7 +7,7 @@
     <div class="head">
       <p class="back"><a href="/agents/{{ agent_id }}">{{ agent_name }}</a></p>
       <h1>Decisions of {{ agent_name }}</h1>
-      <p class="hint">The agent decides once at the close of every candle of its timeframe, while it runs. Each decision is kept with what the four roles said and why the agent acted or held. The agent is in <span class="mode {{ mode.slug() }}">{{ mode }}</span> mode now.</p>
+      <p class="hint">The agent decides once at the close of every candle of its timeframe, while it runs. Each decision is kept with what the four roles said and why the agent acted or held. The agent is in {% call signs::told(mode) %}{% endcall %} mode now.</p>
     </div>
     <section class="card" aria-label="Decisions" data-live="decisions">
 {% if lines.is_empty() %}
@@ -30,9 +31,9 @@
           </thead>
           <tbody>
 {% for line in lines %}
-            <tr data-mode="{{ line.mode.slug() }}" data-key="{{ line.id }}">
+            <tr data-key="{{ line.id }}">
               <th scope="row"><a href="/agents/{{ agent_id }}/decisions/{{ line.id }}" data-dialog><time>{{ line.close }}</time></a></th>
-              <td data-label="Mode"><span class="mode {{ line.mode.slug() }}">{{ line.mode }}</span></td>
+              <td data-label="Mode">{% call signs::told(line.mode) %}{% endcall %}</td>
               <td data-label="Status"><span class="state {{ line.status.0 }}">{{ line.status.1 }}</span></td>
               <td data-label="Decision">{{ line.action }}</td>
               <td class="why whole" data-label="Why">{{ line.why }}</td>

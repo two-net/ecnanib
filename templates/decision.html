@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "signs.html" as signs %}
 
 {% block title %}Decision of {{ line.close }} · {{ agent_name }} · Ecnanib{% endblock %}
 
@@ -9,7 +10,7 @@
     </div>
     <div class="sheet" data-live="record">
       <section aria-label="In short">
-        <p class="tags"><span class="mode {{ mode.slug() }}">{{ mode }}</span> <span class="state {{ line.status.0 }}">{{ line.status.1 }}</span></p>
+        <p class="tags">{% call signs::on_paper(mode) %}{% endcall %}<span class="state {{ line.status.0 }}">{{ line.status.1 }}</span></p>
         <p><strong>{{ line.action }}.</strong> {{ line.why }}</p>
         <dl class="figures-line">
           <div><dt>Started</dt><dd>{{ started }}</dd></div>

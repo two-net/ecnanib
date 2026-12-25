@@ -18,7 +18,8 @@
 //   a position and an agent are worth at that price is counted here.
 // - What is opened in place: a link with `data-dialog` shows its page in a
 //   dialog, and one with `data-swap` puts the regions of its page in the
-//   open one. Both are links to a page of its own.
+//   open one. Both are links to a page of its own. One with `data-stays`
+//   closes the dialog that it is in, and leads back on a page of its own.
 // - The header says which screen is open, and its menu changes the theme.
 // - The page of an agent draws its market with `static/terminal.js`.
 //
@@ -431,14 +432,26 @@
     return `${number > 0 ? '+' : ''}${grouped(number, decimals)}`;
   }
 
+  // What a volume of `number` is told in: how many of it, and its letter.
+  function unit_for(number) {
+    const units = [[1e9, 1e9, 'B'], [1e6, 1e6, 'M'], [1e4, 1e3, 'K']];
+    const [, size, letter] = units.find(([from]) => Math.abs(number) >= from) || [0, 1, ''];
+    return [size, letter];
+  }
+
   // A volume, in as few figures as tell it.
   function compact(number) {
-    for (const [size, letter] of [[1e9, 'B'], [1e6, 'M'], [1e4, 'K']]) {
-      if (Math.abs(number) >= size) {
-        return `${grouped(number / (letter === 'K' ? 1e3 : size), 2)}${letter}`;
-      }
-    }
-    return grouped(number, Math.abs(number) >= 100 ? 0 : 2);
+    const [size, letter] = unit_for(number);
+    return `${grouped(number / size, !letter && Math.abs(number) >= 100 ? 0 : 2)}${letter}`;
+  }
+
+  // The volumes along an axis, from 0 up and one step apart: all in the unit
+  // of the highest, and with as many decimals as the step takes.
+  function scale_of(volumes) {
+    const [size, letter] = unit_for(volumes.at(-1));
+    const step = (volumes[1] - volumes[0]) / size;
+    const decimals = Math.max(0, -Math.floor(Math.log10(step) + 1e-9));
+    return volumes.map((volume) => `${grouped(volume / size, decimals)}${letter}`);
   }
 
   const places = (text) => (text.includes('.') ? text.length - text.indexOf('.') - 1 : 0);
@@ -790,6 +803,8 @@
     document.getElementById('dialog-title').textContent = title.textContent;
     title.remove();
     content.querySelectorAll('.back').forEach((back) => back.remove());
+    // The dialog tells the title: a heading that held no more leaves no gap.
+    content.querySelectorAll('.head').forEach((head) => head.childElementCount || head.remove());
     document.getElementById('dialog-page').href = link.href;
     const within = dialog.querySelector('.within');
     within.replaceChildren(...content.children);
@@ -801,6 +816,12 @@
     if (part) {
       part.scrollIntoView({ block: 'center' });
     }
+  }
+
+  // Leaves the open page as it is: a link that keeps things as they are leads
+  // back to the page that is under its dialog.
+  async function stay() {
+    dialog.close();
   }
 
   // Puts the regions of the page that `link` leads to in the open one. The
@@ -818,6 +839,18 @@
     take(page);
     show_tab();
     soon(EVERY);
+  }
+
+  // How `link` is followed on the open page. Nothing for one that leads to
+  // another.
+  function way_of(link) {
+    if (dialog && link.matches('[data-dialog]')) {
+      return show;
+    }
+    if (dialog && link.matches('[data-stays]') && dialog.contains(link)) {
+      return stay;
+    }
+    return link.matches('[data-swap]') ? turn : null;
   }
 
   // ---- Loading ----
@@ -925,7 +958,7 @@
       return;
     }
     leave();
-    const open = link.matches('[data-dialog]') && dialog ? show : link.matches('[data-swap]') && turn;
+    const open = way_of(link);
     if (open) {
       event.preventDefault();
       // What cannot be opened in place is a page of its own.
@@ -1049,32 +1082,88 @@
 
   const agent_form = document.querySelector('[data-agent-form]');
 
-  // The pairs that the chosen market trades are offered as one is typed. The
-  // service checks the pair that is sent, whatever is offered here.
-  async function offer_pairs(market) {
-    const list = agent_form.querySelector('#pairs');
-    list.replaceChildren();
-    const response = await fetch(`/pairs/${market}`, { credentials: 'same-origin' });
-    if (!response.ok || market_of(agent_form) !== market) {
-      return;
-    }
-    list.append(...(await response.json()).map((pair) => new Option(pair, pair)));
-  }
-
   const market_of = (form) => new FormData(form).get('market_type');
 
-  // What is only for one market is shown for that market. A field that is
-  // out of sight must not keep the form from being sent.
-  function choose_market() {
-    const market = market_of(agent_form);
-    for (const part of agent_form.querySelectorAll('[data-only]')) {
-      part.hidden = part.dataset.only !== market;
-      const field = part.querySelector('[name]');
-      if (part.hidden && !field.checkValidity()) {
+  // The field of the pair as it is typed, and the list that takes its place.
+  // The list holds what the chosen market trades, by the asset that a pair is
+  // paid in. Where that cannot be read the pair is typed. The service checks
+  // the pair that is sent, whichever way it was chosen.
+  const typed_pair = agent_form && agent_form.querySelector('#pair');
+  const listed_pairs = document.createElement('select');
+
+  function pair_field() {
+    return listed_pairs.isConnected ? listed_pairs : typed_pair;
+  }
+
+  // The capital is counted in the asset that the pair is paid in. Only the
+  // list knows it: of a pair that is typed anew, none is told.
+  function tell_asset() {
+    if (pair_field() === typed_pair && typed_pair.value === typed_pair.defaultValue) {
+      return;
+    }
+    const chosen = pair_field() === listed_pairs && listed_pairs.selectedOptions[0];
+    const group = chosen && chosen.closest('optgroup');
+    say(agent_form.querySelector('#allocated_capital_unit'), group ? group.label : '');
+  }
+
+  function type_pair() {
+    if (listed_pairs.isConnected) {
+      typed_pair.value = listed_pairs.value;
+      listed_pairs.replaceWith(typed_pair);
+    }
+    tell_asset();
+  }
+
+  // `switched` says that the user chose another market. A pair that it does
+  // not trade is then no choice any more. One that the form came with is
+  // kept as it is, and the service says what is wrong with it.
+  async function offer_pairs(market, switched) {
+    if (typed_pair.readOnly) {
+      return;
+    }
+    const response = await fetch(`/pairs/${market}`, { credentials: 'same-origin' });
+    const groups = response.ok ? await response.json() : null;
+    if (market_of(agent_form) !== market) {
+      return;
+    }
+    if (!groups) {
+      type_pair();
+      return;
+    }
+    const before = pair_field();
+    const chosen = before.value.trim().toUpperCase();
+    const lists = groups.map(({ asset, pairs }) => {
+      const group = document.createElement('optgroup');
+      group.label = asset;
+      group.append(...pairs.map((pair) => new Option(pair, pair)));
+      return group;
+    });
+    let taken = chosen;
+    if (!groups.some(({ pairs }) => pairs.includes(chosen))) {
+      taken = switched ? '' : chosen;
+      lists.unshift(new Option(taken || 'Choose a pair', taken));
+    }
+    listed_pairs.replaceChildren(...lists);
+    listed_pairs.value = taken;
+    if (before === typed_pair) {
+      const held = document.activeElement === typed_pair;
+      typed_pair.replaceWith(listed_pairs);
+      if (held) {
+        listed_pairs.focus();
+      }
+    }
+    tell_asset();
+  }
+
+  // A field that is out of sight, because it is only for another market,
+  // must not keep the form from being sent.
+  function choose_market(switched) {
+    for (const field of agent_form.querySelectorAll('[data-only] [name]')) {
+      if (field.offsetParent === null && !field.checkValidity()) {
         field.value = field.defaultValue;
       }
     }
-    offer_pairs(market).catch(() => {});
+    offer_pairs(market_of(agent_form), switched).catch(type_pair);
   }
 
   // A model is chosen in two steps: its provider, then the model. The
@@ -1122,9 +1211,11 @@
       told = `${twice.join(' and ')} ${hold} more than one role. That reduces independent review.`
         + (allowed ? '' : ' Tick the box below to allow it.');
     } else if (names.length === chosen_providers.length) {
-      told = 'Every role has a provider of its own.';
+      told = 'All four providers are in use, one per role.';
     }
     say(agent_form.querySelector('#shared'), told);
+    // The box is asked for where it is of use, and stays where it is ticked.
+    agent_form.querySelector('#same_provider').hidden = twice.length === 0 && !allowed;
   }
 
   if (agent_form) {
@@ -1136,11 +1227,18 @@
     }
     agent_form.addEventListener('change', (event) => {
       if (event.target.name === 'market_type') {
-        choose_market();
+        choose_market(true);
+      } else if (event.target.name === 'pair') {
+        tell_asset();
       }
       shared();
     });
-    choose_market();
+    for (const name of ['id', 'name', 'aria-describedby']) {
+      listed_pairs.setAttribute(name, typed_pair.getAttribute(name));
+    }
+    listed_pairs.required = true;
+    listed_pairs.translate = false;
+    choose_market(false);
     shared();
   }
 
@@ -1170,7 +1268,7 @@
   // The terminal first: it says what is done with what its stream brings.
   if (document.querySelector('[data-terminal]')) {
     import('/static/terminal.js').then((terminal) => terminal.start({
-      compact, count_down, follow, grouped, local_time, places, say, signed, told, tone,
+      compact, count_down, follow, grouped, local_time, places, say, scale_of, signed, told, tone,
     })).finally(open_streams);
   } else {
     open_streams();

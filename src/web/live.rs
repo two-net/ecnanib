@@ -20,7 +20,13 @@
 //! nobody makes the service follow what they like (SEC-004). A stream ends
 //! when its session does, and when the service stops (REL-003).
 
-use std::{collections::VecDeque, convert::Infallible, sync::Arc, time::Duration};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, VecDeque},
+    convert::Infallible,
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
@@ -48,8 +54,9 @@ use super::{
 };
 use crate::{
     AppState, accounts,
+    agents::settings,
     db::entity::{Owned, agent},
-    exchange::{Candle, ExchangeError, Feed, Interval, Level, MarketType, OrderBook, Topic},
+    exchange::{Candle, ExchangeError, Feed, Interval, Level, MarketType, OrderBook, Pair, Topic},
     market::{Latest, Standing, Watching, Who},
     notifications,
 };
@@ -540,8 +547,8 @@ async fn depth(State(state): State<AppState>, current: CurrentUser, Named(id): N
     data(read.await, sides)
 }
 
-/// The pairs that a market trades, for the form of an agent. The form
-/// checks what is written there all the same.
+/// The pairs that a market trades, for the form of an agent. The service
+/// checks the one that is sent all the same.
 async fn pairs(
     State(state): State<AppState>,
     _current: CurrentUser,
@@ -550,7 +557,23 @@ async fn pairs(
     let Some(market) = MarketType::named(&market) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    data(state.market.pairs(market).await, |pairs| json!(pairs))
+    data(state.market.pairs(market).await, by_quote_asset)
+}
+
+/// The pairs by the asset that they are paid in, the one with the most pairs
+/// first. A pair whose name an agent cannot hold is not offered.
+fn by_quote_asset(pairs: &Vec<Pair>) -> Value {
+    let mut groups: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for pair in pairs {
+        if settings::pair(&pair.name).as_ref() == Some(&pair.name) {
+            let group = groups.entry(&pair.quote_asset).or_default();
+            group.push(&pair.name);
+        }
+    }
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    groups.sort_by_key(|(_, names)| Reverse(names.len()));
+    let group = |(asset, names)| json!({ "asset": asset, "pairs": names });
+    groups.into_iter().map(group).collect()
 }
 
 #[cfg(test)]
@@ -894,7 +917,11 @@ mod tests {
             let book = json_of(asks(&state, &token, &address).await).await;
             assert_eq!(book["bids"].as_array().unwrap().len(), 500);
             let pairs = json_of(asks(&state, &token, "/pairs/spot").await).await;
-            assert_eq!(pairs, json!(["BTCUSDT", "ETHUSDT", "SOLUSDT"]));
+            let paid_in = json!({
+                "asset": "USDT",
+                "pairs": ["BTCUSDT", "ETHUSDT", "SOLUSDT"],
+            });
+            assert_eq!(pairs, json!([paid_in]));
         }
         assert_eq!(fakes.exchange.market_reads().len() - before, 3);
 
@@ -914,9 +941,35 @@ mod tests {
     /// up for it.
     #[test]
     fn market_data_that_cannot_be_read_is_no_data() {
-        let read: Result<Arc<Vec<String>>, _> =
+        let read: Result<Arc<Vec<Pair>>, _> =
             Err(ExchangeError::Unavailable("HTTP 503".to_owned()));
-        let response = data(read, |pairs| json!(pairs));
+        let response = data(read, by_quote_asset);
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    /// The form of an agent offers the pairs by what they are paid in, most
+    /// of them first, and none that it would refuse.
+    #[test]
+    fn the_pairs_of_a_market_are_offered_by_their_quote_asset() {
+        let pair = |name: &str, quote_asset: &str| Pair {
+            name: name.to_owned(),
+            quote_asset: quote_asset.to_owned(),
+        };
+        let pairs = vec![
+            pair("BTCUSDT", "USDT"),
+            pair("ETHBTC", "BTC"),
+            pair("ETHUSDT", "USDT"),
+            pair("SOLBNB", "BNB"),
+            pair("\u{5e01}USDT", "USDT"),
+        ];
+        assert_eq!(
+            by_quote_asset(&pairs),
+            json!([
+                { "asset": "USDT", "pairs": ["BTCUSDT", "ETHUSDT"] },
+                { "asset": "BNB", "pairs": ["SOLBNB"] },
+                { "asset": "BTC", "pairs": ["ETHBTC"] },
+            ])
+        );
+        assert_eq!(by_quote_asset(&Vec::new()), json!([]));
     }
 }

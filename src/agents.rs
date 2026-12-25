@@ -107,7 +107,7 @@ use std::{
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    QueryFilter, QueryOrder, QuerySelect, Select, Set, TransactionTrait,
     prelude::{Decimal, Expr},
     sea_query::{ExprTrait, LockType, OnConflict},
 };
@@ -117,11 +117,10 @@ use tokio_util::sync::CancellationToken;
 
 pub use self::settings::{Invalid, Settings, Submitted};
 use crate::{
-    AppState, audit, catalog, config,
-    costs::{
-        self,
-        budget::{self, Level},
-    },
+    AppState,
+    amounts::usd,
+    audit, catalog, config,
+    costs::budget::{self, Level},
     db::{
         self,
         entity::{
@@ -135,10 +134,13 @@ use crate::{
     decisions,
     exchange::MarketType,
     notifications,
-    provider::Role,
+    provider::{ProviderId, Role},
     risk::limits::{self, Standing},
     scheduler::Timeframe,
 };
+
+/// The event of an agent that entered the state Error, in the audit trail.
+const IN_ERROR: &str = "agent_error";
 
 /// The cause of a change that the owner of the agent asked for.
 const BY_THE_USER: &str = "user";
@@ -440,8 +442,8 @@ impl fmt::Display for Blocker {
                 f,
                 "The agent has used up its {kind} AI budget: {} of {}. It can run again on {}, or \
                  once you raise or remove the budget.",
-                costs::usd(*used),
-                costs::usd(*limit),
+                usd(*used),
+                usd(*limit),
                 midnight(*until)
             ),
         }
@@ -1484,6 +1486,28 @@ pub async fn on_models(
     Ok(agents)
 }
 
+/// The models that the agents of the user `user_id` have in a role, each
+/// once: its provider, its identifier there and its name. An archived agent
+/// has none.
+pub async fn chosen_models(
+    db: &impl ConnectionTrait,
+    user_id: i64,
+) -> Result<Vec<(ProviderId, String, String)>, DbErr> {
+    role_assignment::Entity::owned_by(user_id)
+        .inner_join(agent::Entity)
+        .inner_join(provider_model::Entity)
+        .filter(agent::Column::ArchivedAt.is_null())
+        .select_only()
+        .column(provider_model::Column::Provider)
+        .column(provider_model::Column::ModelId)
+        .column(provider_model::Column::DisplayName)
+        .distinct()
+        .order_by_asc(provider_model::Column::DisplayName)
+        .into_tuple()
+        .all(db)
+        .await
+}
+
 /// Whether the agent `agent_id` holds a position: a trade of it is open.
 pub async fn holds_position(db: &impl ConnectionTrait, agent_id: i64) -> Result<bool, DbErr> {
     let open = trade::Entity::find()
@@ -1502,14 +1526,36 @@ pub async fn history(
     agent_id: i64,
     limit: u64,
 ) -> Result<Vec<audit_event::Model>, DbErr> {
+    about(agent_id).limit(limit).all(db).await
+}
+
+/// The events of the audit trail about the agent `agent_id`, the newest
+/// first.
+fn about(agent_id: i64) -> Select<audit_event::Entity> {
     // Written as the index of the migration writes it.
     let about = Expr::cust("(details -> 'agent')").eq(json!(agent_id));
     audit_event::Entity::find()
         .filter(about)
         .order_by_desc(audit_event::Column::OccurredAt)
         .order_by_desc(audit_event::Column::Id)
-        .limit(limit)
-        .all(db)
+}
+
+/// The event of the audit trail that says why `agent` does not run: the one
+/// of the change that took it to the state it is in (AGT-004). None for an
+/// agent that runs, and for a draft, which was never started.
+pub async fn halted_by(
+    db: &impl ConnectionTrait,
+    agent: &agent::Model,
+) -> Result<Option<audit_event::Model>, DbErr> {
+    let change = match agent.state {
+        State::Draft | State::Running => return Ok(None),
+        State::Paused => Action::Pause.recorded_as(),
+        State::Stopped => Action::Stop.recorded_as(),
+        State::Error => IN_ERROR,
+    };
+    about(agent.id)
+        .filter(audit_event::Column::Action.eq(change))
+        .one(db)
         .await
 }
 
@@ -1595,7 +1641,7 @@ pub async fn enter_error(
         "cause": cause,
         "from": was.slug(),
     });
-    audit::record(&transaction, None, "agent_error", Some(details), now).await?;
+    audit::record(&transaction, None, IN_ERROR, Some(details), now).await?;
     let message = format!("{} is in error: {why}.", agent.name);
     let event = notification::Event::AgentError;
     let about = Some((agent.id, agent.mode));
@@ -1958,9 +2004,9 @@ pub async fn apply_ai_budgets(
     let used_of = |budget: &budget::Budget| {
         format!(
             "{} of its {} AI budget of {} in {}",
-            costs::usd(budget.used()),
+            usd(budget.used()),
             budget.kind,
-            costs::usd(budget.limit),
+            usd(budget.limit),
             budget.kind.period(),
         )
     };
@@ -5602,7 +5648,7 @@ pub mod tests {
         called(db, agent, at(2), Some("0.0001")).await;
         let warned = budgeted(Level::Warned, None, false);
         assert_eq!(apply(at(2)).await.unwrap(), warned);
-        let message = "Scalper has used $2.8 of its daily AI budget of $3.5 in this UTC day: 80%. \
+        let message = "Scalper has used $2.80 of its daily AI budget of $3.50 in this UTC day: 80%. \
                        At 100% it is paused. 1 call of unknown cost is not counted.";
         assert_eq!(
             notified(db).await,
@@ -5623,7 +5669,7 @@ pub mod tests {
             .unwrap();
         assert_eq!(reload(db, agent).await.daily_budget_warned_at, None);
         assert_eq!(apply(at(4)).await.unwrap(), warned);
-        let message = "Scalper has used $2.9 of its daily AI budget of $3.6 in this UTC day: 80%. \
+        let message = "Scalper has used $2.90 of its daily AI budget of $3.60 in this UTC day: 80%. \
                        At 100% it is paused. 1 call of unknown cost is not counted.";
         let told = notified(db).await;
         assert_eq!(told.len(), 2);
@@ -5642,7 +5688,7 @@ pub mod tests {
         assert_eq!(apply(next_day).await.unwrap(), within);
         called(db, agent, next_day, Some("2.88")).await;
         assert_eq!(apply(next_day).await.unwrap(), warned);
-        let message = "Scalper has used $2.88 of its daily AI budget of $3.6 in this UTC day: \
+        let message = "Scalper has used $2.88 of its daily AI budget of $3.60 in this UTC day: \
                        80%. At 100% it is paused.";
         let told = notified(db).await;
         assert_eq!(told.len(), 3);
@@ -5703,7 +5749,7 @@ pub mod tests {
         let by_the_budget = ("agent_paused".to_owned(), None, at(2), details);
         assert_eq!(audited(db).await[events..], [by_the_budget]);
         // NTF-001: told once, by the pause.
-        let message = "Scalper is paused: it has used $3.5 of its daily AI budget of $3.5 in this \
+        let message = "Scalper is paused: it has used $3.50 of its daily AI budget of $3.50 in this \
                        UTC day. A position that it holds stays open, under its protective orders \
                        at the exchange. It can run again on 23 December 2026 at 00:00 UTC, or \
                        once you raise or remove the budget. 2 calls of unknown cost are not \
@@ -5732,8 +5778,8 @@ pub mod tests {
         assert_eq!(refusal(refused), in_the_way);
         assert_eq!(
             in_the_way.to_string(),
-            "The agent cannot run as it is. The agent has used up its daily AI budget: $3.5 of \
-             $3.5. It can run again on 23 December 2026 at 00:00 UTC, or once you raise or remove \
+            "The agent cannot run as it is. The agent has used up its daily AI budget: $3.50 of \
+             $3.50. It can run again on 23 December 2026 at 00:00 UTC, or once you raise or remove \
              the budget."
         );
         let before = midnight_after() - TimeDelta::seconds(1);
@@ -5778,7 +5824,7 @@ pub mod tests {
         assert!(
             told[2]
                 .2
-                .starts_with("Scalper is paused: it has used $5.1 of")
+                .starts_with("Scalper is paused: it has used $5.10 of")
         );
         assert_eq!(reload(db, agent).await.daily_budget_warned_at, Some(at(5)));
         // The next UTC day has room.
@@ -5829,7 +5875,7 @@ pub mod tests {
             apply(at(1)).await.unwrap(),
             budgeted(Level::Warned, None, false)
         );
-        let message = "Scalper has used $32 of its monthly AI budget of $40 in this UTC month: \
+        let message = "Scalper has used $32.00 of its monthly AI budget of $40.00 in this UTC month: \
                        80%. At 100% it is paused.";
         assert_eq!(
             notified(db).await,
@@ -5847,8 +5893,8 @@ pub mod tests {
             apply(at(2)).await.unwrap(),
             budgeted(Level::UsedUp, daily, true)
         );
-        let message = "Scalper is paused: it has used $14.5 of its daily AI budget of $9 in this \
-                       UTC day and $40.5 of its monthly AI budget of $40 in this UTC month. A \
+        let message = "Scalper is paused: it has used $14.50 of its daily AI budget of $9.00 in this \
+                       UTC day and $40.50 of its monthly AI budget of $40.00 in this UTC month. A \
                        position that it holds stays open, under its protective orders at the \
                        exchange. It can run again on 1 January 2027 at 00:00 UTC, or once you \
                        raise or remove the budget.";
@@ -5873,8 +5919,8 @@ pub mod tests {
         assert_eq!(refusal(refused), monthly(january));
         assert_eq!(
             monthly(january).to_string(),
-            "The agent cannot run as it is. The agent has used up its monthly AI budget: $40.5 \
-             of $40. It can run again on 1 January 2027 at 00:00 UTC, or once you raise or \
+            "The agent cannot run as it is. The agent has used up its monthly AI budget: $40.50 \
+             of $40.00. It can run again on 1 January 2027 at 00:00 UTC, or once you raise or \
              remove the budget."
         );
         let refused = act(
@@ -5948,7 +5994,7 @@ pub mod tests {
         );
         assert_eq!(state_of(db, agent).await, State::Stopped);
         assert_eq!(audited(db).await.len(), events);
-        let message = "Scalper has used $250 of its monthly AI budget of $200 in this UTC month: \
+        let message = "Scalper has used $250.00 of its monthly AI budget of $200.00 in this UTC month: \
                        125%. It does not run until the budget has room.";
         let event = notification::Event::BudgetThreshold;
         assert_eq!(

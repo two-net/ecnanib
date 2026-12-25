@@ -18,6 +18,7 @@ use crate::{
 
 mod accounts;
 mod agents;
+mod amounts;
 mod audit;
 mod catalog;
 mod changes;

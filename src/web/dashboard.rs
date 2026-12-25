@@ -2,7 +2,7 @@
 //! with its market, its position, what it made and spent and how far its team
 //! is, what each provider costs, and what was decided last.
 //!
-//! Paper and Live are told apart by a word, a color and a shape wherever an
+//! Paper is told from Live by a badge, which Live has not, wherever an
 //! agent or an amount is shown, and are never added up (UI-004). Neither are
 //! amounts of two assets, unless the configuration file counts both as US
 //! dollars. An amount that is not known is not told as nothing: a cost
@@ -25,18 +25,18 @@ use chrono::Utc;
 use sea_orm::{DbErr, QueryOrder, prelude::Decimal};
 
 use super::{
-    agents::allowed,
+    agents::{allowed, halted_by},
     costs::{Bar, Cell, bars, cost_alone},
     cycle::{self, Assets, Cycle, Station},
     decisions::{Line, Working},
-    experience::{amount, counted},
-    grouped, minute, money, page, places_of,
+    experience::{counted, made},
+    minute, page,
     session::{Account, CurrentUser},
-    signed_to, to_places,
 };
 use crate::{
     AppState,
     agents::{Action, team},
+    amounts::{Shown, grouped, money, places_of, signed_to, to_places, tone},
     catalog::in_words,
     costs::{self, Period, Spend},
     db::entity::{
@@ -189,20 +189,11 @@ impl Together {
     }
 
     fn tone(&self) -> &'static str {
-        tone(self.made)
+        self.made.map_or("", tone)
     }
 
     fn after(&self) -> Option<String> {
         Some(signed_to(self.made? - self.cost?, self.places()))
-    }
-}
-
-/// The class of the style sheet for an amount that was made.
-fn tone(amount: Option<Decimal>) -> &'static str {
-    match amount {
-        Some(amount) if amount > Decimal::ZERO => "rise",
-        Some(amount) if amount < Decimal::ZERO => "fall",
-        _ => "",
     }
 }
 
@@ -295,6 +286,8 @@ struct Row {
     leverage: i32,
     mode: Mode,
     state: AgentState,
+    /// Why it does not run, in a few words, where that is known.
+    halted_by: Option<String>,
     /// The assets of its pair that it trades in, once they are known.
     assets: Assets,
     /// The [`Together`] that it is of.
@@ -330,7 +323,7 @@ impl Row {
     }
 
     fn tone(&self) -> &'static str {
-        tone(self.made)
+        self.made.map_or("", tone)
     }
 
     fn share(&self) -> Option<String> {
@@ -344,7 +337,7 @@ impl Row {
 struct Came {
     mode: Mode,
     /// An amount of each asset that the trades are in.
-    amounts: Vec<String>,
+    amounts: Vec<Shown>,
     /// How many trades they are.
     trades: String,
 }
@@ -356,7 +349,7 @@ impl Came {
             amounts: figures
                 .money
                 .iter()
-                .map(|money| amount(money.net, &money.unit))
+                .map(|money| made(money, money.net))
                 .collect(),
             trades: counted(figures.trades, "trade"),
         }
@@ -489,7 +482,9 @@ pub(super) async fn dashboard(
         let nothing = [Spend::default(); 2];
         let spent = spent.get(&agent.id).unwrap_or(&nothing);
         let came_to = came_to.get(&agent.id).map_or(&[][..], Vec::as_slice);
-        rows.push(row(agent, assets, equity, &working, spent, came_to));
+        let halted_by = halted_by(db, &agent).await?;
+        let row = row(agent, assets, equity, &working, spent, came_to);
+        rows.push(Row { halted_by, ..row });
     }
     let in_modes = costs::of_modes(db, &listed).await?;
     let worth = together(state, &mut rows, &in_modes);
@@ -585,6 +580,7 @@ fn row(
         leverage: agent.leverage,
         mode: agent.mode,
         state: agent.state,
+        halted_by: None,
         of: None,
         allocated: agent.allocated_capital,
         realized: equity

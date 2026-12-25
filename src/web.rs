@@ -47,7 +47,6 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use rust_embed::Embed;
-use sea_orm::prelude::Decimal;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
@@ -58,7 +57,8 @@ use self::{
     session::{Account, CurrentUser},
 };
 use crate::{
-    AppState, config::LimitSettings, db::entity::credential::Service, logging, provider::Role,
+    AppState, amounts::grouped, config::LimitSettings, db::entity::credential::Service, logging,
+    provider::Role,
 };
 
 mod account;
@@ -170,78 +170,6 @@ fn minute(at: DateTime<Utc>) -> String {
 /// not be told in another time zone.
 fn second(at: DateTime<Utc>) -> String {
     at.format("%Y-%m-%d %H:%M:%S UTC").to_string()
-}
-
-/// A number as a page tells it, exact and with its thousands apart. The
-/// script writes a price that moves in the same way.
-fn grouped(number: Decimal) -> String {
-    grouped_to(number, 0)
-}
-
-/// [`grouped`], with `places` decimal places at least: prices that stand
-/// under one another are told alike.
-fn grouped_to(number: Decimal, places: u32) -> String {
-    let exact = number.normalize();
-    let mut padded = exact;
-    if exact.scale() < places {
-        padded.rescale(places);
-    }
-    let written = padded.to_string();
-    let (sign, digits) = match written.strip_prefix('-') {
-        Some(digits) => ("\u{2212}", digits),
-        None => ("", written.as_str()),
-    };
-    let (whole, part) = digits.split_at(digits.find('.').unwrap_or(digits.len()));
-    let mut told = String::from(sign);
-    for (nth, digit) in whole.char_indices() {
-        if nth > 0 && (whole.len() - nth) % 3 == 0 {
-            told.push(',');
-        }
-        told.push(digit);
-    }
-    told.push_str(part);
-    told
-}
-
-/// An amount of money as a page tells it: exact to the eighth decimal
-/// place, and with two at least.
-fn money(amount: Decimal) -> String {
-    grouped_to(amount.round_dp(8), 2)
-}
-
-/// A result as a page tells it: [`money`], with its sign whichever it is.
-fn with_sign(result: Decimal) -> String {
-    match result.round_dp(8) > Decimal::ZERO {
-        true => format!("+{}", money(result)),
-        false => money(result),
-    }
-}
-
-/// How many decimal places an amount takes that is a part of `whole`, such
-/// as what was made of a capital: as many as tell a hundredth of a percent
-/// of it, and two at least. So 1,000 dollars take two, and half a bitcoin
-/// takes five. The script of a page is told the number, and counts with it.
-fn places_of(whole: Decimal) -> u32 {
-    let least = whole.abs() / Decimal::from(10_000);
-    let tells = |places: &u32| Decimal::new(1, *places) <= least;
-    match whole.is_zero() {
-        true => 2,
-        false => (2..8).find(tells).unwrap_or(8),
-    }
-}
-
-/// `amount` to `places` decimal places, no more and no fewer.
-fn to_places(amount: Decimal, places: u32) -> String {
-    grouped_to(amount.round_dp(places), places)
-}
-
-/// The same with its sign, whichever it is.
-fn signed_to(amount: Decimal, places: u32) -> String {
-    let sign = match amount.round_dp(places) > Decimal::ZERO {
-        true => "+",
-        false => "",
-    };
-    format!("{sign}{}", to_places(amount, places))
 }
 
 /// Answers the script that asks for a page again with nothing, where the
@@ -691,12 +619,13 @@ pub mod tests {
         assert!(!page.contains("large-number"), "{page}");
         assert!(!page.contains("made so far"), "{page}");
         assert!(page.contains("working as one trading desk</h1>"), "{page}");
-        // A price is shown once the market has told it, and never before.
+        // A price is shown once the market has told it, and never before: not
+        // in the line under the header, and not in the card.
         let prices: Vec<&str> = page.split(r#"data-show="last">"#).skip(1).collect();
-        assert_eq!(prices.len(), live::SHOWN_PAIRS.len(), "{page}");
-        for price in prices {
-            assert!(price.starts_with("—<"), "{price}");
-        }
+        let (line, card) = prices.split_at(live::SHOWN_PAIRS.len());
+        assert_eq!(card.len(), live::SHOWN_PAIRS.len(), "{page}");
+        assert!(line.iter().all(|price| price.starts_with('<')), "{page}");
+        assert!(card.iter().all(|price| price.starts_with("—<")), "{page}");
     }
 
     /// SVC-001 to SVC-004: a visitor is told what kind of service this is,
@@ -936,11 +865,17 @@ pub mod tests {
 
         // The credentials, and what is done with them (KEY-004).
         let (state, fakes) = testutil::state_with_fakes();
-        let request = testutil::page("/credentials", None);
-        let (status, headers, body) = testutil::send(state.clone(), request).await;
-        assert_eq!(status, StatusCode::SEE_OTHER);
-        assert_eq!(headers[header::LOCATION], "/sign-in");
-        assert_eq!(body, "");
+        for path in [
+            "/credentials",
+            "/credentials/claude",
+            "/credentials/claude/delete",
+        ] {
+            let request = testutil::page(path, None);
+            let (status, headers, body) = testutil::send(state.clone(), request).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(headers[header::LOCATION], "/sign-in", "{path}");
+            assert_eq!(body, "", "{path}");
+        }
         for path in [
             "/credentials/binance",
             "/credentials/claude",
@@ -1824,40 +1759,39 @@ pub mod tests {
         }
         let unfilled = r#"<span class="price" data-show="last"></span>"#;
         assert_eq!(line.matches(unfilled).count(), 2, "{line}");
-        // That of a user without an agent is empty, and a visitor has none.
+        // That of a user without an agent is empty.
         let (_, line) = page(&[]).split_once(strip).map(own).unwrap();
         assert!(
             !line.split("</nav>").next().unwrap().contains("<a "),
             "{line}"
         );
-        let visitor = home(&settings, None).render().unwrap();
-        assert!(!visitor.contains(strip), "{visitor}");
     }
 
-    /// UI-005: what an agent made is told to a hundredth of a percent of
-    /// what it was given, whatever asset that is: a result in bitcoin is
-    /// not rounded to nothing.
+    /// UI-002: a visitor has no agents. On the home page their line is of the
+    /// pairs that everybody is shown, filled in from the same stream as the
+    /// card below it. It leads nowhere, and is not read out a second time.
     #[test]
-    fn an_amount_takes_the_places_that_its_whole_asks_for() {
-        let decimal = |text: &str| text.parse::<Decimal>().unwrap();
-        for (whole, places) in [
-            ("0", 2),
-            ("250000", 2),
-            ("1000", 2),
-            ("100", 2),
-            ("99", 3),
-            ("0.5", 5),
-            ("-0.5", 5),
-            ("0.0000001", 8),
-        ] {
-            assert_eq!(places_of(decimal(whole)), places, "{whole}");
+    fn a_visitor_sees_the_markets_that_everybody_is_shown() {
+        let settings = testutil::settings();
+        let page = home(&settings, None).render().unwrap();
+        assert!(page.contains(r#"data-stream="/prices/stream""#), "{page}");
+        let strip = r#"<ul class="strip scripted" role="list" aria-hidden="true">"#;
+        let (above, line) = page.split_once(strip).unwrap();
+        assert!(above.trim_end().ends_with("</header>"), "{above}");
+        let (line, _) = line.split_once("</ul>").unwrap();
+        for pair in live::SHOWN_PAIRS {
+            let shown = format!(
+                r#"<li data-of="spot:{pair}"><b translate="no">{pair}</b> <span class="sub">Spot</span> <span class="price" data-show="last"></span>"#
+            );
+            assert!(line.contains(&shown), "{shown}: {line}");
         }
-        assert_eq!(signed_to(decimal("0.0123456"), 5), "+0.01235");
-        assert_eq!(signed_to(decimal("-1234.5"), 2), "\u{2212}1,234.50");
-        // Nothing has no sign, and neither has what is rounded to nothing.
-        assert_eq!(signed_to(decimal("0.004"), 2), "0.00");
-        assert_eq!(signed_to(decimal("-0.004"), 2), "0.00");
-        assert_eq!(to_places(decimal("4111.4856"), 2), "4,111.49");
+        assert_eq!(line.matches("<li ").count(), live::SHOWN_PAIRS.len());
+        assert!(!line.contains("<a "), "{line}");
+        // A user has the line of their own agents there, and this one not.
+        let account = testutil::account("ada@example.com");
+        let own = home(&settings, Some(account)).render().unwrap();
+        assert!(!own.contains(strip), "{own}");
+        assert!(own.contains(r#"<nav class="strip""#), "{own}");
     }
 
     /// The Light and the Dark color of the pair that `styles` names `name`.
@@ -2028,8 +1962,10 @@ pub mod tests {
 
     /// What tells nothing: a line that parts two things, the rim of a
     /// panel, the track of a slider, a shadow, and what darkens the page
-    /// under a dialog.
-    const QUIET: [&str; 5] = ["line", "rim", "faint", "shadow", "shade"];
+    /// under a dialog. The outline of a field is among them by the choice of
+    /// the design: a device that asks for more contrast is shown
+    /// `--edge-strong` in its place, which is measured.
+    const QUIET: [&str; 6] = ["line", "rim", "faint", "edge", "shadow", "shade"];
 
     /// THM-004, USE-002: what a page says is read in both themes, on whatever
     /// it is written on. WCAG 2.1 AA asks a contrast of 4.5 to 1 of text, of
@@ -2071,9 +2007,13 @@ pub mod tests {
             }
         }
         check("large", "page", DRAWING);
-        // The boundary of a field, and of a choice.
-        check("edge", "page", DRAWING);
-        check("edge", "panel", DRAWING);
+        // The boundary of a field, and of a choice, for whoever asks for more
+        // contrast.
+        assert!(styles.contains(
+            "@media (prefers-contrast: more) {\n  :root {\n    --edge: var(--edge-strong);\n"
+        ));
+        check("edge-strong", "page", DRAWING);
+        check("edge-strong", "panel", DRAWING);
         // Where the keyboard is.
         for ground in ["page", "panel", "raised", "over"] {
             check("focus", ground, DRAWING);
@@ -2227,8 +2167,9 @@ pub mod tests {
         }
         assert!(pages >= 29, "{pages}");
         // The three of the Experience pages, the risk disclosure, the
-        // records of an agent, a bar, the prompt sets and the signs.
-        assert_eq!(parts, 8, "the parts of a page");
+        // records of an agent, a bar, the prompt sets, the signs, and the
+        // addresses that a Binance key is restricted to.
+        assert_eq!(parts, 9, "the parts of a page");
 
         let script = include_str!("../static/app.js");
         let terminal = include_str!("../static/terminal.js");

@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "signs.html" as signs %}
 
 {% block title %}Notifications · Ecnanib{% endblock %}
 
@@ -40,7 +41,7 @@
 {% for line in lines %}
         <li{% if line.unread %} class="unread"{% endif %} data-key="{{ line.id }}">
           <time class="when">{{ line.at }}</time>
-          <p><b>{{ line.kind }}</b>{% if let Some(mode) = line.mode %} <span class="mode {{ mode.slug() }}">{{ mode }}</span>{% endif %}{% if line.unread %} <span class="state unread">Unread</span>{% endif %}<br>{{ line.message }}</p>
+          <p><b>{{ line.kind }}</b>{% if let Some(mode) = line.mode %} {% call signs::told(mode) %}{% endcall %}{% endif %}{% if line.unread %} <span class="state unread">Unread</span>{% endif %}<br>{{ line.message }}</p>
           <div class="end">
 {% if let Some(link) = line.link %}
             <a href="{{ link.0 }}">{{ link.1 }}</a>

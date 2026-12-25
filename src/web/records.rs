@@ -163,7 +163,11 @@ pub(super) async fn read(
         Tab::Positions => Records::Positions(match held.position {
             Some((position, left)) => {
                 let models = holders(db, [position]).await?;
-                let view = PositionView::of(position, *left, held.open, &models, held.assets);
+                let first_stop = orders::first_stops(db, [position.id]).await?;
+                let first_stop = first_stop.get(&position.id).copied();
+                let (open, assets) = (held.open, held.assets);
+                let view =
+                    PositionView::of(agent, position, *left, first_stop, open, &models, assets);
                 Some(Box::new(view))
             }
             None => None,
@@ -182,8 +186,14 @@ pub(super) async fn read(
             let trades = orders::closed_trades(db, agent.id, LAST_TRADES).await?;
             let models = holders(db, &trades).await?;
             // TXP-004: what was learned from each.
-            let mut lessons = lessons::of_trades(db, trades.iter().map(|trade| trade.id)).await?;
-            let row = |trade| TradeRow::of(trade, lessons.remove(&trade.id), &models, held.assets);
+            let ids = || trades.iter().map(|trade| trade.id);
+            let mut lessons = lessons::of_trades(db, ids()).await?;
+            let first_stops = orders::first_stops(db, ids()).await?;
+            let row = |trade: &trade::Model| {
+                let first_stop = first_stops.get(&trade.id).copied();
+                let lesson = lessons.remove(&trade.id);
+                TradeRow::of(trade, first_stop, lesson, &models, held.assets)
+            };
             Records::Trades(trades.iter().map(row).collect())
         }
         Tab::Cost => Records::Cost(InShort::read(state, agent, now).await?),
@@ -221,7 +231,7 @@ pub(super) async fn read(
             let changeable = agents::Changeable::of(agent.state, holds);
             let history = agents::history(db, agent.id, HISTORY).await?;
             Records::Settings(SettingsView {
-                settings: shown_settings(agent),
+                settings: shown_settings(agent, held.assets),
                 mode_changeable: !archived && changeable.market,
                 can_archive: !archived && agent.state.is_at_rest() && !holds,
                 history: history.iter().filter_map(told).collect(),
@@ -234,7 +244,7 @@ pub(super) async fn read(
 pub(super) type Measured = Vec<Cell>;
 
 /// The settings of `agent` as its page lists them (AGT-002).
-fn shown_settings(agent: &agent::Model) -> Vec<(&'static str, String)> {
+fn shown_settings(agent: &agent::Model, assets: &Assets) -> Vec<(&'static str, String)> {
     let percent = |value| format!("{}%", written(value));
     // An amount of money, to the cent.
     let budget = |budget: Option<Decimal>| match budget {
@@ -245,7 +255,7 @@ fn shown_settings(agent: &agent::Model) -> Vec<(&'static str, String)> {
         ("Market", agent.market_type.to_string()),
         ("Pair", agent.pair.clone()),
         ("Timeframe", agent.timeframe.to_string()),
-        ("Allocated capital", written(agent.allocated_capital)),
+        ("Allocated capital", assets.paid(agent.allocated_capital)),
         ("Risk per trade", percent(agent.risk_per_trade_percent)),
         ("Leverage", format!("{}×", agent.leverage)),
         ("Daily loss limit", percent(agent.daily_loss_percent)),

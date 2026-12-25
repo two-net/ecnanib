@@ -25,5 +25,5 @@
 {% endfor %}
         </nav>
       </div>
-      <p class="hint"><span class="mode {{ head.mode.slug() }}">{{ head.mode }}</span> {% if head.mode == Mode::Paper %}What the agents decided and traded on paper. Live experience is kept and counted apart.{% else %}What the agents decided and traded with real funds. Paper experience is kept and counted apart.{% endif %}</p>
+      <p class="hint">{% if head.mode == Mode::Paper %}<span class="mode paper">Paper</span> What the agents decided and traded on paper. Live experience is kept and counted apart.{% else %}What the agents decided and traded with real funds. Paper experience is kept and counted apart.{% endif %}</p>
     </div>

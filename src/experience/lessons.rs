@@ -1496,7 +1496,7 @@ mod tests {
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(
             told[0].message.starts_with(
-                "Scalper is paused: it has used $0.014 of its daily AI budget of $0.014 in this \
+                "Scalper is paused: it has used $0.0140 of its daily AI budget of $0.0140 in this \
                  UTC day."
             ),
             "{}",

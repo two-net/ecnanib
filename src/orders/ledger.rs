@@ -23,6 +23,7 @@ use sea_orm::{
 
 use super::forming;
 use crate::{
+    amounts::{grouped, places_of, signed_to, to_places},
     db::entity::{
         agent, ai_call, notification, order,
         order::{Kind, Side, State},
@@ -513,8 +514,8 @@ async fn open(
         agent.name,
         direction.word(),
         opened.pair,
-        quantity.normalize(),
-        entry_price.normalize(),
+        grouped(quantity),
+        average(entry_price),
     );
     let event = notification::Event::PositionOpened;
     // UI-004: the mode of the position, which is the agent's while it holds one.
@@ -613,8 +614,8 @@ async fn close_when_sold(
         agent.name,
         direction.word(),
         pair,
-        exit_price.normalize(),
-        signed(result),
+        average(exit_price),
+        signed_to(result, places_of(closed.quantity * closed.entry_price)),
         listing.quote_asset,
         exit_reason.name(),
     );
@@ -631,14 +632,10 @@ async fn close_when_sold(
     Ok(Some(closed))
 }
 
-/// An amount with its sign, as a person reads a result.
-pub fn signed(amount: Decimal) -> String {
-    let rounded = amount.round_dp(8).normalize();
-    if rounded > Decimal::ZERO {
-        format!("+{rounded}")
-    } else {
-        rounded.to_string()
-    }
+/// The average price of what was filled, as a message tells it: as finely as
+/// it matters.
+fn average(price: Decimal) -> String {
+    to_places(price, places_of(price))
 }
 
 /// Records what closes `position` while the order that does is on its way,

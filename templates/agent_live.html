@@ -8,13 +8,16 @@
       <h1>Switch {{ name }} to Live</h1>
     </div>
     <div class="sheet">
+{% if let Some(notice) = notice %}
+      <p class="notice" role="status">{{ notice }}</p>
+{% endif %}
 {% if let Some(error) = error %}
       <p class="error" role="alert">{{ error }}</p>
 {% endif %}
 {% if let Some(fixed) = fixed %}
       <p class="warning" role="note">{{ fixed }}</p>
 {% else %}
-      <p><span class="mode live">Live</span> In Live mode the agent sends real orders to Binance with your key, and trades with your funds. Until now it has traded on paper.</p>
+      <p>In Live mode the agent sends real orders to Binance with your key, and trades with your funds. Until now it has traded on paper.</p>
 
       <section aria-labelledby="disclosure">
         <h2 id="disclosure">Risk disclosure</h2>
@@ -38,7 +41,10 @@
 {% if !acknowledged %}
         <label class="check"><input type="checkbox" name="acknowledge" value="yes" required> <span>I have read the risk disclosure, and I accept the risk.</span></label>
 {% endif %}
-        <button type="submit" class="destructive">Switch to Live</button>
+        <div class="either">
+          <button type="submit" class="destructive large">Switch to Live</button>
+          <a class="button quiet large" href="/agents/{{ id }}" data-stays>Stay in Paper</a>
+        </div>
       </form>
 {% endif %}
     </div>

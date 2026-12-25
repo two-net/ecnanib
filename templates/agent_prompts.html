@@ -6,7 +6,9 @@
     <div class="head">
       <p class="back"><a href="/agents/{{ id }}">{{ name }}</a></p>
       <h1>Prompts of {{ name }}</h1>
-      <p class="badges"><span class="mode {{ mode.slug() }}">{{ mode }}</span></p>
+{% if mode == Mode::Paper %}
+      <p class="badges"><span class="mode paper">Paper</span></p>
+{% endif %}
     </div>
     <div class="sheet">
       <p>What each role of this agent is told before it decides: the prompts for {{ market }} {{ timeframe }}, with the agent's own settings. An Administrator of the service writes the instructions, and the service adds everything after them.</p>

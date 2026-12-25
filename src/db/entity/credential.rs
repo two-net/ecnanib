@@ -38,6 +38,10 @@ pub struct Model {
     /// Whether the Futures account of the key is in one-way position mode
     /// (EXC-006). Null for a key that may not trade on Futures.
     pub one_way: Option<bool>,
+    /// The models that a provider offers to the key, by their identifiers:
+    /// what its last check found. Null for the Binance key.
+    #[sea_orm(column_type = "JsonBinary", nullable)]
+    pub models: Option<Json>,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
     #[sea_orm(belongs_to, from = "user_id", to = "id", on_delete = "Cascade")]

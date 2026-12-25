@@ -42,7 +42,7 @@ use crate::{
     AppState,
     exchange::{
         Candle, Exchange, ExchangeError, Feed, Funding, Interval, MarketTrade, MarketType, News,
-        OrderBook, Ticker, Topic,
+        OrderBook, Pair, Ticker, Topic,
     },
 };
 
@@ -231,7 +231,7 @@ pub struct Hub {
     streams: Mutex<HashMap<Who, usize>>,
     candles: Kept<(MarketType, String, Interval), Arc<Vec<Candle>>>,
     deep: Kept<OfPair, Arc<OrderBook>>,
-    pairs: Kept<MarketType, Arc<Vec<String>>>,
+    pairs: Kept<MarketType, Arc<Vec<Pair>>>,
     /// The service stops: every page that is open is let go.
     over: CancellationToken,
 }
@@ -329,8 +329,8 @@ impl Hub {
         self.deep.get((market, pair.to_owned()), read).await
     }
 
-    /// The names of the pairs that `market` trades.
-    pub async fn pairs(&self, market: MarketType) -> Result<Arc<Vec<String>>, ExchangeError> {
+    /// The pairs that `market` trades.
+    pub async fn pairs(&self, market: MarketType) -> Result<Arc<Vec<Pair>>, ExchangeError> {
         let read = async {
             let pairs = self.exchange.pairs(market).await?;
             Ok((Arc::new(pairs), PAIRS_FOR))

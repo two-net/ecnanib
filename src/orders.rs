@@ -500,6 +500,27 @@ pub async fn closed_trades(
         .await
 }
 
+/// The stop-loss that each of `trades` was opened with, as its entry order
+/// asked for it, by the identifier of the trade. The one in force may have
+/// been moved since. A trade whose entry holds none is not in it.
+pub async fn first_stops(
+    db: &impl ConnectionTrait,
+    trades: impl IntoIterator<Item = i64>,
+) -> Result<HashMap<i64, Decimal>, DbErr> {
+    let entries: Vec<(Option<i64>, Option<Decimal>)> = order::Entity::find()
+        .select_only()
+        .columns([order::Column::TradeId, order::Column::StopLoss])
+        .filter(order::Column::TradeId.is_in(trades))
+        .filter(order::Column::StopLoss.is_not_null())
+        .into_tuple()
+        .all(db)
+        .await?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|(trade, stop)| trade.zip(stop))
+        .collect())
+}
+
 /// Follows the orders and positions of every agent until `shutdown`
 /// (EXC-007), and watches whether the exchange is open (EXC-012).
 ///
@@ -1221,14 +1242,14 @@ mod tests {
             notified[0],
             (
                 notification::Event::PositionOpened,
-                "Scalper opened a long position on BTCUSDT: 0.02 at 50026.50075.".to_owned()
+                "Scalper opened a long position on BTCUSDT: 0.02 at 50,026.50.".to_owned()
             )
         );
         assert_eq!(
             notified[1],
             (
                 notification::Event::PositionClosed,
-                "Scalper closed its long position on BTCUSDT at 48975.5: -21.020015 USDT before \
+                "Scalper closed its long position on BTCUSDT at 48,975.50: \u{2212}21.02 USDT before \
                  fees and funding. Stop-loss."
                     .to_owned()
             )

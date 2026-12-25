@@ -2,6 +2,19 @@
 
 {% block stream %} data-stream="{% if account.is_some() %}/stream?shown=home{% else %}/prices/stream{% endif %}"{% endblock %}
 
+{% block markets %}
+{% if account.is_some() %}
+{{ super() }}
+{% else %}
+  {# The card below tells the same prices: a screen reader reads them once. #}
+  <ul class="strip scripted" role="list" aria-hidden="true">
+{% for pair in pairs %}
+    <li data-of="spot:{{ pair }}"><b translate="no">{{ pair }}</b> <span class="sub">Spot</span> <span class="price" data-show="last"></span> <span class="amount" data-show="percent"></span></li>
+{% endfor %}
+  </ul>
+{% endif %}
+{% endblock %}
+
 {% block content %}
     <section class="hero" aria-labelledby="desk-at-work">
       <div>

@@ -955,7 +955,7 @@ mod tests {
         assert_eq!(fresh.itself.started_at, now());
         assert_eq!(
             fresh.itself.migration.as_deref(),
-            Some("m20261225_000018_live_interface")
+            Some("m20261225_000019_key_models")
         );
         assert_eq!(fresh.itself.halt, None);
 

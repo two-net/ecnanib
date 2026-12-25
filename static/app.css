@@ -44,7 +44,8 @@
   --line: light-dark(#eaecef, #2b3139);
   --rim: light-dark(#eaecef, #181a20);
   --faint: light-dark(#d5d9de, #474d57);
-  --edge: light-dark(#868e9b, #7b8492);
+  --edge: light-dark(#d5d9de, #474d57);
+  --edge-strong: light-dark(#868e9b, #7b8492);
 
   /* What text is written in. */
   --ink: light-dark(#1e2329, #eaecef);
@@ -90,6 +91,14 @@
   font-family: var(--text);
   line-height: 1.5;
   text-size-adjust: 100%;
+}
+
+/* The outline of a field is quiet. A device that asks for more contrast is
+ * shown one that stands out. */
+@media (prefers-contrast: more) {
+  :root {
+    --edge: var(--edge-strong);
+  }
 }
 
 :root[data-theme="dark"] {
@@ -477,10 +486,14 @@ details[open] > .icon {
   color: var(--muted);
 }
 
-/* The markets of the user's agents. */
+/* The markets of the user's agents, and those that a visitor is shown. */
 .strip {
   display: flex;
+  align-items: center;
   gap: 0.375rem 1.75rem;
+  box-sizing: border-box;
+  min-height: 2.5625rem;
+  margin: 0;
   padding: 0.5rem 1.5rem;
   border-bottom: 1px solid var(--line);
   background: var(--panel);
@@ -489,7 +502,7 @@ details[open] > .icon {
   scrollbar-width: none;
 }
 
-.strip a {
+.strip :is(a, li) {
   display: flex;
   align-items: baseline;
   gap: 0.5rem;
@@ -506,7 +519,7 @@ details[open] > .icon {
 }
 
 /* An account without an agent has no markets. */
-.strip:not(:has(a)) {
+.strip:not(:has(a, li)) {
   display: none;
 }
 
@@ -618,6 +631,11 @@ section {
   margin: 1.5rem auto 0;
 }
 
+/* A form of a few fields, which a dialog shows as well. */
+.sheet.narrow-form {
+  max-width: 45rem;
+}
+
 .sheet.document {
   max-width: 52rem;
   margin: 0 auto;
@@ -723,10 +741,25 @@ button.small:not(.icon),
   font-size: 0.8125rem;
 }
 
+button.large,
 .button.large {
   min-height: 3rem;
   padding: 0.25rem 1.75rem;
   font-size: 1rem;
+}
+
+/* To do it, or to leave things as they are: one under the other, and as wide
+   as the dialog that asks. */
+.either {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.5rem;
+  justify-self: stretch;
+  max-width: 28rem;
+}
+
+dialog .either {
+  max-width: none;
 }
 
 /* What cannot be pressed now, by its edge and its text. */
@@ -782,7 +815,7 @@ button.plain {
 .state,
 .provider {
   display: inline-block;
-  padding: 0.1875rem 0.4375rem;
+  padding: 0.1875rem 0.375rem;
   border-radius: 0.25rem;
   background: var(--raised);
   color: var(--soft);
@@ -792,21 +825,11 @@ button.plain {
   white-space: nowrap;
 }
 
-/* UI-004: Paper and Live are told apart by the word, by the shape and by
- * the color, wherever one of them is shown. */
+/* UI-004: what is on paper has this badge wherever it is shown, and what is
+ * Live has none. */
 .mode.paper {
-  padding: 0.125rem 0.375rem;
-  border: 1px dashed var(--accent-deep);
   background: var(--accent-tint);
   color: var(--accent-text);
-}
-
-.mode.live {
-  background: var(--fall-fill);
-  color: var(--on-fill);
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
 }
 
 .state.valid,
@@ -1119,6 +1142,26 @@ tbody tr:hover > * {
   white-space: nowrap;
 }
 
+/* Which way an open position goes, before its pair. */
+.way {
+  display: inline-block;
+  width: 0.1875rem;
+  height: 0.875rem;
+  margin-inline-end: 0.5rem;
+  border-radius: 0.125rem;
+  vertical-align: -0.125rem;
+  background: var(--rise);
+}
+
+.way.short {
+  background: var(--fall);
+}
+
+/* The price beside it is read against its entry: it has no color. */
+.held [data-show="last"] {
+  color: inherit;
+}
+
 /* What is said of a number takes the lines that it needs. */
 .number .measured {
   width: max-content;
@@ -1182,7 +1225,8 @@ thead .over {
   font-weight: 400;
 }
 
-.experience .also {
+.experience .also,
+.facts .also {
   display: block;
 }
 
@@ -1226,16 +1270,6 @@ ul.plain,
 .results .figure {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-}
-
-/* UI-004: a line of what was done with real funds is told from one of what
- * was done on paper before anything of it is read. */
-tr[data-mode] > :first-child {
-  border-inline-start: 0.1875rem dashed var(--accent-deep);
-}
-
-tr[data-mode="live"] > :first-child {
-  border-inline-start: 0.1875rem solid var(--fall);
 }
 
 /* ---- Lists ---- */
@@ -1395,25 +1429,45 @@ ul.plain small,
   fill: var(--fall);
 }
 
-.checks {
+/* The keys of a user, one card each: which one it is, what can be done with
+ * it, and in one line what its last check found. */
+.keys {
   display: grid;
-  gap: 0.375rem;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.75rem;
+  margin: 0;
   padding: 0;
   list-style: none;
 }
 
-.changes {
+.keys h2 {
+  font-size: 1rem;
+}
+
+.keys .top-line code {
+  color: var(--muted);
+}
+
+.checks {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.75rem 2rem;
+  align-items: baseline;
+  gap: 0.375rem 1.375rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 
-.changes details[open] {
-  flex-basis: 100%;
+.checks .mark {
+  color: var(--muted);
 }
 
-.changes details > :not(summary) {
-  margin-top: 0.75rem;
+.checks .yes .mark {
+  color: var(--rise-text);
+}
+
+.checks .no .mark {
+  color: var(--fall-text);
 }
 
 .catalog details {
@@ -1432,7 +1486,6 @@ ul.plain small,
 
 .checks li {
   display: flex;
-  flex-wrap: wrap;
   align-items: baseline;
   gap: 0.5rem;
 }
@@ -1495,6 +1548,28 @@ textarea:hover {
   border-color: var(--accent-deep);
 }
 
+/* The arrow of a list stands as far from its edge as its text does from the
+ * other one. It is two strokes, in the color of the text. */
+select {
+  padding-inline-end: 2.125rem;
+  background-image:
+    linear-gradient(45deg, transparent 40%, currentcolor 40% 60%, transparent 60%),
+    linear-gradient(-45deg, transparent 40%, currentcolor 40% 60%, transparent 60%);
+  background-position:
+    right 1.0625rem center,
+    right 0.75rem center;
+  background-size: 0.3125rem 0.3125rem;
+  background-repeat: no-repeat;
+  appearance: none;
+}
+
+/* Colors that the device forces leave no gradient: the browser draws it. */
+@media (forced-colors: active) {
+  select {
+    appearance: auto;
+  }
+}
+
 textarea {
   max-width: none;
   min-height: 12rem;
@@ -1530,67 +1605,149 @@ select:disabled {
 /* A name, its field and what it means stand closer than two fields do. */
 .field {
   display: grid;
+  align-content: start;
   grid-template-columns: minmax(0, 1fr);
   gap: 0.375rem;
   width: 100%;
   min-width: 0;
 }
 
-/* A long form: its fields as wide as the form is. */
+/* A long form: a field is as wide as what it takes asks for, and an amount
+ * is narrower than a name. */
 .sheet.form {
-  max-width: 46rem;
+  max-width: 50.5rem;
 }
 
 .sheet.form > form {
-  gap: 1.25rem;
+  gap: 1.375rem;
 }
 
-.sheet.form :is(input, select, .unit) {
-  max-width: none;
+.sheet.form .field {
+  gap: 0.5rem;
+}
+
+.sheet.form .field > :is(input, select) {
+  max-width: 26.25rem;
+}
+
+.sheet.form .field > .unit {
+  max-width: 20rem;
 }
 
 .sheet.form .button.large {
   width: 100%;
 }
 
-.group {
-  padding-top: 1.25rem;
-  border-top: 1px solid var(--line);
-}
-
-/* The name of a group stands within it, and not in its line. */
-.group > legend {
-  float: inline-start;
-  width: 100%;
-  margin: 0;
-  font-weight: 600;
-}
-
-.label {
-  font-weight: 500;
+/* What is said of one choice is shown while that one is chosen. */
+[data-agent-form]:not(:has([value="spot"]:checked)) [data-only="spot"],
+[data-agent-form]:not(:has([value="futures"]:checked)) [data-only="futures"],
+[data-agent-form]:not(:has([value="live"]:checked)) [data-only="live"],
+[data-agent-form]:not(:has([value="15m"]:checked)) [data-only="15m"],
+[data-agent-form]:not(:has([value="1H"]:checked)) [data-only="1H"],
+[data-agent-form]:not(:has([value="4H"]:checked)) [data-only="4H"],
+[data-agent-form]:not(:has([value="1D"]:checked)) [data-only="1D"] {
+  display: none;
 }
 
 /* A provider, and the models that it has. */
 .by-provider {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
-  gap: 0.5rem;
+  grid-template-columns: repeat(auto-fit, minmax(7.5rem, 1fr));
+  gap: 0.375rem;
 }
 
-/* A slider, and the number that it sets. */
+.by-provider select {
+  max-width: none;
+}
+
+/* The roles of a team, and other short fields, two in a line. */
+.team {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(17rem, 100%), 1fr));
+  gap: 0.875rem 1.125rem;
+}
+
+.sheet.form .team .field {
+  gap: 0.375rem;
+}
+
+.sheet.form .team label {
+  font-size: 0.8125rem;
+  font-weight: 400;
+  color: var(--soft);
+}
+
+/* A limit in one line: its name, a slider and the number that it sets. */
 .slid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  grid-template-columns: 8.125rem minmax(0, 1fr) 10rem;
   align-items: center;
-  gap: 0.5rem 1rem;
+  gap: 0.375rem 0.875rem;
+}
+
+.slid label {
+  font-weight: 400;
 }
 
 .slid input[type="range"] {
   width: 100%;
 }
 
+.slid .unit {
+  grid-column: 3;
+}
+
 .slid .unit input {
-  padding-inline-end: 7rem;
+  padding-inline-end: 7.5rem;
+}
+
+/* Beside its slider the number reads as a text does, and is a field for
+ * whoever points at it or types into it. */
+@media (scripting: enabled) {
+  .slid .unit {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    color: var(--soft);
+    white-space: nowrap;
+  }
+
+  .slid .unit input {
+    width: 2.625rem;
+    min-height: 1.5rem;
+    padding: 0;
+    border-color: transparent;
+    border-radius: 0.25rem;
+    background: none;
+    color: inherit;
+    font-variant-numeric: tabular-nums;
+    text-align: end;
+  }
+
+  .slid .unit input:hover {
+    border-color: var(--accent-deep);
+  }
+
+  .slid .unit > span {
+    position: static;
+    height: auto;
+    font-size: inherit;
+    color: inherit;
+  }
+}
+
+/* What most forms leave as it is. */
+.more {
+  justify-self: stretch;
+  max-width: none;
+}
+
+.more > :not(summary) {
+  margin-top: 1rem;
+}
+
+.more > summary .hint {
+  font-weight: 400;
 }
 
 /* A field with the unit of what it holds. */
@@ -1676,6 +1833,10 @@ label.check input {
   border: 1px solid var(--edge);
   border-radius: 0.5rem;
   color: var(--soft);
+}
+
+.choices label:hover input:enabled:not(:checked) + span {
+  border-color: var(--muted);
 }
 
 .choices input:checked + span {
@@ -1840,14 +2001,10 @@ summary {
 
 .code code,
 .addresses code,
+.warning code,
 dd code {
   overflow-wrap: anywhere;
   user-select: all;
-}
-
-.addresses {
-  padding: 0;
-  list-style: none;
 }
 
 /* ---- The home page ---- */
@@ -2039,6 +2196,20 @@ dd code {
 
 .agents tbody th {
   min-width: 11rem;
+}
+
+/* An agent has the room for its pair and its tags in one line. How it stands
+ * has that of its two buttons and no more: the other columns share the rest. */
+.agents thead th:first-child {
+  width: 15rem;
+}
+
+.agents thead th:last-child {
+  width: 10rem;
+}
+
+.agents tr > :last-child {
+  padding-inline-end: 0;
 }
 
 .agents .stage {
@@ -2323,7 +2494,9 @@ dd code {
 }
 
 /* One side of the book. As many of its levels are drawn as it has room
- * for: `static/terminal.js` counts them. */
+ * for: `static/terminal.js` counts them by their least height. They share
+ * what is left of it, so that no gap stays where the exchange tells fewer
+ * than there is room for. */
 .levels {
   display: flex;
   flex: 1 1 0;
@@ -2346,6 +2519,12 @@ dd code {
 
 .level > span {
   position: relative;
+}
+
+.level {
+  flex: 1 0 auto;
+  align-items: center;
+  max-height: 1.875rem;
 }
 
 .level:hover {
@@ -2463,13 +2642,6 @@ dd code {
   background: var(--accent-tint);
   color: var(--accent-text);
   font-weight: 600;
-}
-
-/* The one that the agent decides on, whichever is shown. */
-.intervals > button.own {
-  text-decoration: underline;
-  text-decoration-thickness: 0.125rem;
-  text-underline-offset: 0.25rem;
 }
 
 .intervals .segments {
@@ -3287,15 +3459,6 @@ dialog .sheet > .panel {
     grid-column: 1 / -1;
   }
 
-  .cards tr[data-mode] {
-    padding-inline-start: 0.75rem;
-    border-inline-start: 0.1875rem dashed var(--accent-deep);
-  }
-
-  .cards tr[data-mode="live"] {
-    border-inline-start: 0.1875rem solid var(--fall);
-  }
-
   .cards tbody tr:first-child {
     padding-top: 0;
     border-top: 0;
@@ -3350,6 +3513,19 @@ dialog .sheet > .panel {
 
   .bars li {
     grid-template-columns: minmax(5rem, 7rem) minmax(0, 1fr) minmax(3.5rem, auto);
+  }
+
+  /* The name of a setting and its value on one line, its slider under them. */
+  .slid {
+    grid-template-columns: minmax(0, 1fr) 10rem;
+  }
+
+  .slid input[type="range"] {
+    grid-area: 2 / 1 / auto / -1;
+  }
+
+  .slid .unit {
+    grid-column: 2;
   }
 
   /* What happened stands under when it did, and what ends a line beside it. */

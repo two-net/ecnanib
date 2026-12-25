@@ -17,9 +17,10 @@ use std::collections::HashMap;
 use sea_orm::{ActiveEnum, prelude::Decimal};
 use serde_json::Value;
 
-use super::{decisions::AtWork, grouped, grouped_to, money};
+use super::decisions::AtWork;
 use crate::{
     AppState,
+    amounts::{grouped, grouped_to, money, places_of, signed_to, to_places},
     db::entity::{
         agent::{self, Mode},
         credential::Service,
@@ -49,8 +50,11 @@ pub(super) struct Assets {
 impl Assets {
     /// Those of the pair that `agent` trades.
     pub async fn read(state: &AppState, agent: &agent::Model) -> Self {
-        let read = orders::listing_for_a_page(state, agent.market_type, &agent.pair);
-        Self::of(read.await)
+        Self::of_pair(state, agent.market_type, &agent.pair).await
+    }
+
+    pub async fn of_pair(state: &AppState, market: MarketType, pair: &str) -> Self {
+        Self::of(orders::listing_for_a_page(state, market, pair).await)
     }
 
     fn of(listing: Option<Listing>) -> Self {
@@ -71,18 +75,38 @@ impl Assets {
         grouped_to(price.round_dp(8), self.places.map_or(0, |(price, _)| price))
     }
 
+    /// What several fills came to on average, in the places of a price of the
+    /// pair: the quotient of the two has no end.
+    pub fn average(&self, price: Decimal) -> String {
+        match self.places {
+            Some((places, _)) => to_places(price, places),
+            None => self.price(price),
+        }
+    }
+
     /// The same, with the asset that it is paid in.
     fn priced(&self, price: Decimal) -> String {
         in_units(self.price(price), &self.quote)
     }
 
     /// An amount of the asset that the pair is paid in.
-    fn paid(&self, amount: Decimal) -> String {
+    pub fn paid(&self, amount: Decimal) -> String {
         in_units(money(amount), &self.quote)
     }
 
+    /// The same of an amount that was computed from `whole`, such as the
+    /// margin of a position from its value: as finely as that asks for.
+    pub fn part(&self, amount: Decimal, whole: Decimal) -> String {
+        in_units(to_places(amount, places_of(whole)), &self.quote)
+    }
+
+    /// What was made of `whole`, or lost, with its sign.
+    pub fn made(&self, amount: Decimal, whole: Decimal) -> String {
+        in_units(signed_to(amount, places_of(whole)), &self.quote)
+    }
+
     /// An amount of the asset that is bought and sold.
-    fn bought(&self, quantity: Decimal) -> String {
+    pub fn bought(&self, quantity: Decimal) -> String {
         in_units(grouped(quantity), &self.base)
     }
 }
@@ -614,21 +638,23 @@ impl Cycle<'_> {
             .map_or("Waiting", verdict);
         facts.push(("Verdict", None, given.to_owned()));
         facts.push(("Risk Guard", None, self.guarding().came));
-        if let Some(value) = of_size("notional") {
-            facts.push(("Value at entry", None, assets.paid(value)));
+        let value = of_size("notional");
+        if let Some(value) = value {
+            facts.push(("Value at entry", None, assets.part(value, value)));
             if let Some(margin) = of_size("margin").filter(|_| futures) {
-                facts.push(("Margin", None, assets.paid(margin)));
+                facts.push(("Margin", None, assets.part(margin, value)));
             }
             let fee = self
                 .snapshot
                 .and_then(|snapshot| number(snapshot.get("fees")?, "taker_percent"));
             if let Some(fee) = fee {
-                let fee = (value * fee / Decimal::ONE_HUNDRED).round_dp(2);
-                facts.push(("Estimated entry fee", None, assets.paid(fee)));
+                let fee = value * fee / Decimal::ONE_HUNDRED;
+                facts.push(("Estimated entry fee", None, assets.part(fee, value)));
             }
         }
         if let Some(risk) = of_size("risk_amount") {
-            facts.push(("Loss at the stop-loss", None, assets.paid(risk)));
+            let lost = assets.part(risk, value.unwrap_or_default());
+            facts.push(("Loss at the stop-loss", None, lost));
         }
 
         let sides = match futures {

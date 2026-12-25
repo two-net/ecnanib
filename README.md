@@ -177,17 +177,22 @@ trade or to decide with, and nothing stands in for a key that is missing.
   changes the mode of an account. In hedge mode a Live agent on Futures does
   not start and a running one is paused: the user sets one-way mode at
   Binance and has the key checked again.
-- **Addresses.** The page shows `server.outbound_ips`, for the user to
-  restrict their Binance key to, and warns while a key works from any
-  address. Keep the setting true: Binance refuses a restricted key that is
+- **Addresses.** The form of the Binance key shows `server.outbound_ips`,
+  for the user to restrict the key to. While a key works from any address,
+  the page warns, and names them again. Keep the setting true: Binance refuses a restricted key that is
   used from another address.
 - **Encrypted.** A key is stored under AES-256-GCM with `security.master_key`.
   Every stored value has a nonce of its own and is bound to its user and its
   service, so it does not open in another row. The database holds no key in
   the clear, and neither does a backup of it. Whoever has the database and
   `config.toml` has the keys.
-- **Never shown again.** A page shows a stored key masked: its first and last
-  four characters. A key is in no log entry and no page, and goes to the
+- **What the check found** stands in one line under each key: that it is
+  accepted, what Binance allows it, and whether the models that the user's
+  agents have are among those that the provider offers to the key. The list
+  of a provider is kept from the last check. A key is replaced, and deleted,
+  in a dialog that says what follows.
+- **Never shown again.** A page shows a stored key masked: its last four
+  characters. A key is in no log entry and no page, and goes to the
   service it is for and nowhere else. It is decrypted for the call that needs
   it and wiped from memory after.
 - **Replaced, deleted, found invalid.** A user replaces or deletes a key at
@@ -283,7 +288,9 @@ resumes, stops and archives their agents on the Dashboard, at `/agents`.
   (15m, 1H, 4H or 1D), the allocated capital, the risk settings, an optional
   daily and monthly AI budget, and a model of the catalog for each of the four
   roles: its [team](#team). A new agent is proposed the defaults of `[risk]`,
-  and a value is taken anywhere within its limits. The pair is written as
+  and a value is taken anywhere within its limits. It is also proposed
+  `BTCUSDT`, a capital of 2,000 and a daily AI budget of 10 US dollars, which
+  are constants in `src/agents/settings.rs`. The pair is written as
   Binance writes it, such as `BTCUSDT`, and is one that Binance lists and
   trades on the market, on Futures as a perpetual contract. While Binance
   cannot be asked, a pair is taken as it is typed: an agent opens no position
@@ -299,7 +306,9 @@ resumes, stops and archives their agents on the Dashboard, at `/agents`.
   Every other action is refused. Each change of state is written to the audit
   trail with its time, its cause and its actor, whether the user or the
   service made it, and the page of the agent shows them as its history, under
-  its settings.
+  its settings. Beside the state of an agent that was paused, stopped or in
+  error stands what led to it, such as "Daily loss limit reached" with the
+  time that it ends, on the page of the agent and on the Dashboard.
 - **Starts only when it can run.** An agent starts, and resumes, only if each
   role has a model that its provider still lists, a valid key is stored for
   the provider of every role, and its settings are within the limits as they
@@ -321,10 +330,11 @@ resumes, stops and archives their agents on the Dashboard, at `/agents`.
   their user resumes them: see [Administration](#administration).
 - **Paper first.** A new agent, and a copy of one, trades on paper. Switching
   it to Live takes an explicit confirmation on a page of its own, which shows
-  the risk disclosure. Before a user's first Live activation it also takes
+  the risk disclosure. The form of a new agent offers Live too: the agent is
+  then created on paper, and that page opens. Before a user's first Live activation it also takes
   their acknowledgement of the disclosure, which is recorded with its time.
-  Paper and Live are told apart by a word and by a color wherever an agent is
-  shown.
+  An agent on paper has a badge that says so wherever it is shown, and a Live
+  agent has none.
 - **Live mode is closed at first.** Until the operator sets
   `legal.live_mode_open`, no user switches an agent to Live, and the pages
   say that Live mode is not open in place of the way to it. Only an
@@ -342,9 +352,10 @@ resumes, stops and archives their agents on the Dashboard, at `/agents`.
   start while the first runs, is paused, is in error or holds a position.
 - **Position.** The page of an agent shows the position it holds: its
   direction, quantity and entry price, what it makes at the last price, its
-  stop-loss and take-profit with whether an order rests for each, its fees
-  and funding, and for a Live position on Futures the margin and the
-  liquidation price as Binance holds them. The tabs beside it hold the orders
+  stop-loss and take-profit, and whether an order for one of them is missing,
+  its risk at entry, its fees and funding, and on Futures the margin and the
+  liquidation price: as Binance holds them for a Live position, and estimated
+  from the leverage for one on paper. The tabs beside it hold the orders
   that rest, and the last trades, each with its result and with what closed
   it.
 - **Close position.** One action on the page closes the position at once, at
@@ -721,6 +732,7 @@ Scores also feed the [strength](#team) of a model in a role.
   | Won | The trades whose net result is above 0, of all of them |
   | Net result | The results of the trades, after their fees and their funding |
   | Average win, average loss | The net result of a trade that won, and of one that lost |
+  | In risk units | The average net result, measured by what each trade stood to lose |
   | Profit factor | What the winning trades made for each unit that the losing ones lost. None while no trade has lost |
   | Maximum drawdown | The furthest that the net result fell from its highest point, as the trades closed. It starts at 0 |
   | Average holding time | How long a position was held |
@@ -728,6 +740,13 @@ Scores also feed the [strength](#team) of a model in a role.
 
   A trade counts by the time that it closed at. The report is of one agent or
   of all, of Paper or of Live, and narrowed like the Decisions report.
+- **In risk units.** One risk unit, 1R, is what a position stood to lose
+  between its entry and the stop-loss that it was opened with, which the
+  entry order records. A trade of +2R made twice as much as it risked after
+  its fees and funding, and one of −1R lost all of it, whatever its asset and
+  its size. A stop-loss that is moved later changes nothing of it. The trade
+  history of an agent tells it of each trade, and the report on average, with
+  how many trades it leaves out because their first stop-loss is not known.
 - **Each asset apart.** A result is an amount of the quote asset of its pair,
   which a trade records when it opens. Amounts of different assets are never
   added up: where the trades are in more than one, each has a line of its
@@ -1201,6 +1220,14 @@ The header of every page leads to the screens:
     told while the cost of a call is unknown.
   - "Hide balances" covers every amount of the page. The browser remembers
     it and tells nobody.
+- **Create agent.** The form says what each choice brings: the prompt set of
+  the market and the timeframe, its context chart and how long it holds.
+  - The pair is chosen from what the market trades now, by the asset that a
+    pair is paid in, and the capital is told in that asset. While Binance
+    cannot be asked, the pair is typed.
+  - A limit is set with a slider, or typed into the number beside it.
+  - Under the state of an agent that does not run stands why, in a few
+    words: "By you", or the limit, the budget or the key that paused it.
   - The line of an agent draws what it had made at its last 60 cycles. Each
     cycle notes that when it reads the price it decides at. A cycle of a
     version of the service that did not note it yet leaves it out.
@@ -1212,7 +1239,8 @@ The header of every page leads to the screens:
   what the agent does.
   - *Chart.* Candles of 15m, 1H, 4H or 1D with two moving averages and the
     volume, or the depth of the order book. The timeframe that the agent
-    decides on is marked, and the page says so while another is shown. It
+    decides on is the first that is shown, and the line below the chart
+    names it whichever is chosen. It
     draws the agent's last trades, and the entry, the stop-loss and the
     take-profit of its position. The arrow keys read the candles one by one,
     and the last twelve are there as a table.
@@ -1228,7 +1256,10 @@ The header of every page leads to the screens:
     is a proposal it says what is awaited.
   - *Records.* The open position, the orders that rest, the decisions, the
     trades, the AI cost, the experience, the prompts and the settings of the
-    agent, one tab at a time. A tab is an address of its own.
+    agent, one tab at a time. A tab is an address of its own. Of a position
+    on Futures the margin and the liquidation price are those that the
+    exchange told. On paper, and until they were read, they follow from the
+    leverage, and the price is marked as an estimate.
   - All of this is read from the records that a cycle leaves as it runs. A
     page that is opened in the middle of a cycle shows the same as one that
     was open from its start.
@@ -1250,10 +1281,22 @@ The header of every page leads to the screens:
     own.
 - **Home page.** A visitor reads what the service is, how to start, the
   prices of four pairs on Binance Spot, and how many decisions the agents of
-  the service have made. No user and no agent is named.
-- **In place.** A decision, the switch to Live, "Stop all agents" and a
-  prompt open in a dialog over the page. Each is a page of its own as well,
-  with its own address, and its link can be opened in a new tab.
+  the service have made. The prices stand in the line under the header as
+  well, where a user has the markets of their agents. No user and no agent is
+  named.
+- **In place.** A decision, the switch to Live, "Stop all agents", a prompt,
+  the form of a key and the question before one is deleted open in a dialog
+  over the page. Each is a page of its own as well,
+  with its own address, and its link can be opened in a new tab. What asks
+  before it acts has two buttons of one size: the one that does it, and the
+  one that leaves everything as it is, "Stay in Paper" or "Keep them running".
+- **Amounts.** An amount of money is told as finely as it matters, in the
+  units of its asset: to a hundredth of a percent of what it is a part of,
+  and to two decimal places at least. So a result on 1,000 USDT has cents,
+  and one on half a bitcoin has five places. What was made or lost has its
+  sign, and the color of it. A price has the places of its pair, and a cost
+  below 100 US dollars that is no whole number of cents has four. The exact
+  amount is what is stored, and what an export holds.
 - **Below every page.** The foot of every page says that Ecnanib gives no
   financial advice and guarantees no profit, that a user can lose all the
   capital allocated to an agent, and that Ecnanib is independent of Binance
@@ -1334,10 +1377,12 @@ The header of every page leads to the screens:
     for a frame. The SRS names reference devices for the target of 60 frames
     per second (ANI-006) and defines none, so the target is not measured on
     any.
-- **Paper and Live.** The mode is a badge of a word, a color and a shape:
-  Paper in a dashed outline, Live filled in the color of a warning and in
-  capitals. It stands wherever an agent, a position, a trade, a decision, a
-  result or a notification about an agent is shown. A trade, a decision and
+- **Paper and Live.** What is on paper has a badge, "Paper" in a tint of the
+  accent, wherever an agent, a position, a trade, a decision, a result or a
+  notification about an agent is shown. What has no badge is Live. Where
+  nothing at all could be taken for something else, Live stands as a plain
+  word: in a column of its own, at an amount that stands beside the one on
+  paper, and in a notification, since some are about no agent. A trade, a decision and
   a result tell the mode that they were made in, which need not be the mode
   that the agent is in now. An order on paper says that its fill is
   simulated.
@@ -1370,7 +1415,9 @@ where: a last price, a change, a result. The server writes a dash there, and
 never a price.
 
 `data-dialog` on a link opens its page in a dialog, and `data-swap` puts the
-parts of its page in the open one. Both stay links.
+parts of its page in the open one. `data-stays` on a link in a dialog closes
+it. All three stay links. `amounts` writes every amount of money of a page,
+and `amounts::Shown` one that was made or lost, with the class of its color.
 
 `templates/base.html` writes the theme of a page: `data-theme` on its `html`
 element, which is absent for System, and its `color-scheme`. Every color of
@@ -1455,8 +1502,8 @@ What the service does itself, and what it leaves to the proxy in front of it.
   follow: a page is told of the pairs of agents that its user owns, or of the
   four that the home page shows to everybody. A connection that brings it
   ends with its session, and one user has twelve at most, one address that is
-  not signed in 24. `/pairs/{market}` lists the names of the pairs to a
-  signed-in user, for the form of an agent.
+  not signed in 24. `/pairs/{market}` lists the pairs to a signed-in
+  user, by the asset that they are paid in, for the form of an agent.
 - **Outbound requests** go to the nine addresses under `[exchange.binance]`
   and `[providers]` of the configuration file, and nowhere else. One HTTP
   client makes every request. It follows no redirect and takes no proxy from
@@ -1870,22 +1917,25 @@ and controls are read in both themes, and the interface is in English.
   - The Dashboard shows the steps under "Getting started" while no agent of
     the account has ever been started. Each step says where it stands: Done,
     Next or Then. The step that is next leads to its page.
-  - The API keys page says that an agent on paper needs no Binance key
-    and that one provider's key is enough, and names who gives out the key
-    of each provider. Once a key is stored, it leads to the form of a first
-    agent.
-  - The form of a new agent asks for a name, a pair and the capital. All
-    else is proposed, with models that the user holds a key for: see
-    [Team](#team). Above the form the page says what is missing: that a key
+  - Until a provider's key is valid, the API keys page says that an agent
+    on paper needs no Binance key and that one provider's key is enough. It
+    names who gives out the key of each provider. Once a key is stored, it
+    leads to the form of a first agent.
+  - The form of a new agent asks for a name. All else is proposed, the pair
+    and the capital too, with models that the user holds a key for: see
+    [Team](#team). What most users leave as it is proposed is folded away
+    under "More settings", which is open once any of it differs or the form
+    was refused. The box that lets one provider hold more than one role is
+    shown once one does. Above the form the page says what is missing: that a key
     comes first, or that one provider holds more than one role and which
     box to tick for that.
   - The page of a draft says what Start does. What stands in the way of a
     start is listed there, with the way to the API keys page and to the
     editor.
 - **Contrast.** What a page says is read at the contrast that WCAG 2.1 AA
-  asks, in Light and in Dark: 4.5 to 1 for text, and 3 to 1 for the boundary
-  of a field and for what a drawing is made of: a candle, an average, the hue
-  of a provider.
+  asks, in Light and in Dark: 4.5 to 1 for text, and 3 to 1 for what a
+  drawing is made of: a candle, an average, the hue of a provider. The
+  outline of a field is the exception.
   - Text is written in `--ink`, in `--soft` or `--muted` where it is quieter,
     in `--rise-text` and `--fall-text` for what rose or went well and what
     fell or went wrong, and in `--accent-text`. Each is measured on every
@@ -1894,7 +1944,9 @@ and controls are read in both themes, and the interface is in English.
   - Nothing is made less opaque to make it quieter. Opacity dims a link and
     a state along with the text around them, and twice where one dimmed
     thing is in another.
-  - A field is outlined with `--edge`. `--line` is for what tells nothing
+  - A field is outlined with `--edge`, which is quieter than the 3 to 1 that
+    WCAG asks. Where the device asks for more contrast it is
+    `--edge-strong`, which has them. `--line` is for what tells nothing
     alone: a rule between two lines, the outline of a card.
   - Where the keyboard is, an outline is drawn in `--focus`.
   - A button that was pressed has a dashed outline until its answer is
@@ -2254,6 +2306,7 @@ it finds: see [Maintainability](#maintainability).
 | `src/prompts.rs`, `src/prompts/` | Prompt rules: the thirty-two definitions and their versions, the built-in texts, what every prompt states, and the format of an answer with its check |
 | `src/decisions.rs`, `src/decisions/` | Decision cycles: the snapshot and its indicators, the order of the four roles, position sizing, the three gates before an order, and the decision record |
 | `src/experience.rs`, `src/experience/` | Provider experience. Decisions: the scoring rule, the job that scores stances after their horizon, the report, and the record that a prompt tells its model. Trading: the report of closed trades, the job that asks for post-trade reviews, and the trades and lessons that a prompt tells |
+| `src/amounts.rs` | How an amount of money is written: its decimal places, its sign, and the color of what was made or lost |
 | `src/equity.rs` | What an agent has made: its closed trades, its open position at a price, and how it went from cycle to cycle |
 | `src/costs.rs`, `src/costs/` | AI cost: what the calls for an agent cost in each period, for each cycle and each trade, how an AI budget is measured, and the CSV export |
 | `src/orders.rs`, `src/orders/` | Orders: carrying out a plan in Paper and Live mode, protective orders, fills and trades, the loop that follows and reconciles them, what a stop of the service cancels, and outages |
