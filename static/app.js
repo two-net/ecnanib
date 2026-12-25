@@ -1167,7 +1167,9 @@
   }
 
   // A model is chosen in two steps: its provider, then the model. The
-  // groups of the list are the providers.
+  // groups of the list are the providers. While no model is chosen, the
+  // list may name the provider to set out with: the model is then still to
+  // choose.
   function by_provider(models) {
     const groups = [...models.querySelectorAll('optgroup')];
     const chosen = models.selectedOptions[0];
@@ -1187,11 +1189,12 @@
     groups.forEach((group, nth) => {
       groups[nth] = { label: group.label, children: held.get(group.label) };
     });
-    providers.value = chosen && chosen.parentElement.label ? chosen.parentElement.label : '';
+    const named = groups.find((group) => group.label.split(' \u00b7 ')[0] === models.dataset.provider);
+    providers.value = chosen && chosen.parentElement.label ? chosen.parentElement.label : (named ? named.label : '');
     show(providers.value, models.value);
+    // Another provider: which of its models is the user's to choose.
     providers.addEventListener('change', () => {
-      const [first] = held.get(providers.value) || [];
-      show(providers.value, first ? first.value : '');
+      show(providers.value, '');
       shared();
     });
     models.before(providers);

@@ -162,8 +162,9 @@ funding = true
 # API keys page. A provider that no Administrator holds a valid key for is
 # not synchronized.
 # default_model is the provider's model that a new agent is proposed, by the
-# identifier the provider gives it. Leave it empty to propose none: the user
-# then chooses one. A model that the catalog does not hold is not proposed.
+# identifier the provider gives it. Leave it empty to propose none: a role
+# then sets out with its provider only, and the user chooses the model. A
+# model that the catalog does not hold is not proposed.
 
 [providers.claude]
 base_url = "https://api.anthropic.com"

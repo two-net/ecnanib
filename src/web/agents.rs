@@ -340,6 +340,9 @@ struct RoleField {
     role: Role,
     /// The provider that the default team gives the role (TEAM-004).
     suggested: Service,
+    /// The provider that the role sets out with while no model is chosen
+    /// for it: the model is then the user's to choose.
+    sets_out: Option<Service>,
     /// Why the model that held the role is not among the choices.
     gone: Option<String>,
     providers: Vec<ProviderChoices>,
@@ -943,9 +946,10 @@ pub(super) fn told(event: &audit_event::Model) -> Option<Told> {
 /// The editor: of a new agent, or of `editing`. `form` is what it holds:
 /// what is stored, or what was typed and refused with `error`. Without one
 /// it holds what a new agent is proposed: the defaults of the risk profile
-/// and the default team (TEAM-004), with a model that the user holds a key
-/// for in each role where they hold none for the one of the default team
-/// (USE-001).
+/// and the default team (TEAM-004), with a provider that the user holds a
+/// key for in each role where they hold none for the one of the default team
+/// (USE-001). A role sets out with its provider, and with the default model
+/// of that provider where the configuration file names one.
 async fn editor(
     state: &AppState,
     current: &CurrentUser,
@@ -966,10 +970,17 @@ async fn editor(
             *new.model_mut(role.role) = model.to_string();
         }
     }
+    // The provider that each role sets out with, in the order of the roles.
+    let mut providers: Vec<ProviderId> = proposed.iter().map(|role| role.provider).collect();
     if form.is_none() {
         let stand_ins = team::within_reach(db, &state.settings, &proposed, &keys).await?;
-        for (role, model) in stand_ins {
-            *new.model_mut(role) = model.to_string();
+        for stand_in in stand_ins {
+            let model = stand_in.model.map(|model| model.to_string());
+            *new.model_mut(stand_in.role) = model.unwrap_or_default();
+            let role = proposed.iter().position(|role| role.role == stand_in.role);
+            if let Some(role) = role {
+                providers[role] = stand_in.provider;
+            }
         }
     }
     let form = form.unwrap_or(&new);
@@ -996,9 +1007,10 @@ async fn editor(
     let prices = catalog::prices_in_force(db, Utc::now()).await?;
     let roles = proposed
         .iter()
-        .map(|proposed| {
+        .zip(providers)
+        .map(|(proposed, provider)| {
             let chosen = form.model(proposed.role);
-            role_field(proposed, chosen, &models, &prices, &keys)
+            role_field(proposed, provider, chosen, &models, &prices, &keys)
         })
         .collect();
     let catalog_empty = !models.iter().any(|model| model.status.is_usable());
@@ -1190,9 +1202,11 @@ async fn editor(
 /// lists (CAT-007). A model without a price is flagged as unpriced, and a
 /// deprecated one as deprecated (CAT-005). A provider that is not among
 /// `keys` is flagged: the user holds no valid key for it (TEAM-005).
-/// `proposed` is what the default team gives the role (TEAM-004).
+/// `proposed` is what the default team gives the role (TEAM-004), and
+/// `provider` the one that the role sets out with while no model is chosen.
 fn role_field(
     proposed: &team::Proposed,
+    provider: ProviderId,
     chosen: &str,
     models: &[provider_model::Model],
     prices: &HashMap<i64, Prices>,
@@ -1240,6 +1254,7 @@ fn role_field(
     RoleField {
         role,
         suggested: Service::from(proposed.provider),
+        sets_out: chosen.is_empty().then(|| Service::from(provider)),
         gone,
         providers,
     }
@@ -2412,9 +2427,26 @@ mod tests {
             assert_eq!(count(&page, &group), 4, "{provider}");
         }
         // The template names no default model, so no model is chosen for
-        // the user: only the market and the timeframe have a value to start
-        // from.
+        // the user: each role sets out with the provider that the default
+        // team gives it (TEAM-004), and the market and the timeframe have a
+        // value to start from.
         assert_eq!(count(&page, " selected>"), 0, "{page}");
+        let sets_out = |provider: &str| format!(r#" data-provider="{provider}" required>"#);
+        for provider in ["Gemini", "Grok", "GPT", "Claude"] {
+            assert_eq!(count(&page, &sets_out(provider)), 1, "{provider}");
+        }
+        // USE-001: with a key for one provider only, every role sets out
+        // with that one.
+        let (bob, one_key) = signed_up(&state, "bob@example.com").await;
+        keys(&state, &one_key, &PROVIDERS[3..]).await;
+        let (_, _, within_reach) = get(&state, "/agents/new", Some(&bob)).await;
+        assert_eq!(
+            count(&within_reach, &sets_out("Claude")),
+            4,
+            "{within_reach}"
+        );
+        assert_eq!(count(&within_reach, " data-provider="), 4);
+        assert_eq!(count(&within_reach, " selected>"), 0, "{within_reach}");
         let chosen = |name: &str, value: &str| {
             format!(r#"<input type="radio" name="{name}" value="{value}" checked required>"#)
         };
@@ -3810,6 +3842,9 @@ mod tests {
             assert_eq!(count(&page, &selected(model)), 1, "{page}");
         }
         assert_eq!(count(&page, " selected>"), 4, "{page}");
+        // A role that holds a model sets out with it: no provider is named
+        // apart from it.
+        assert_eq!(count(&page, " data-provider="), 0, "{page}");
         // TEAM-005: the user holds no key, and the page says so.
         assert!(
             page.contains("You hold no valid key for Claude, Gemini, GPT and Grok."),

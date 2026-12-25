@@ -45,10 +45,12 @@
 //!
 //! A new agent is proposed the default team: the initial role map of the
 //! configuration file with the default model of each provider, moved as the
-//! measurements say (TEAM-004). A user who does not hold a valid key for
-//! each of the four providers cannot use it, so the form of a new agent
-//! holds [`within_reach`] of it: a model that the user can use in each role
-//! (USE-001).
+//! measurements say (TEAM-004). Where the file names no default model for a
+//! provider, a role is proposed its provider only, and the model is the
+//! user's to choose. A user who does not hold a valid key for each of the
+//! four providers cannot use the default team, so the form of a new agent
+//! holds [`within_reach`] of it: a provider that the user can use in each
+//! role (USE-001).
 //!
 //! Nothing here changes an agent: [`super::apply_recommended`] does.
 
@@ -546,7 +548,8 @@ pub async fn default_team(
 
 /// What the form of a new agent holds in place of `proposed`, the default
 /// team, for a user who holds a valid key for `keys` only (USE-001): the
-/// roles that are proposed another model, each with that model.
+/// roles that are proposed another provider, each with that provider and
+/// with its default model, if it has one.
 ///
 /// A role takes a model only of a provider that its user holds a valid key
 /// for (TEAM-005), so the default team is of no use to a user who does not
@@ -554,12 +557,12 @@ pub async fn default_team(
 ///
 /// - A role whose provider the user holds a key for keeps what it is
 ///   proposed.
-/// - Any other role is proposed the default model of a provider that the user
-///   does hold a key for: of the one that holds the fewest roles so far, and
-///   of two that hold as many the first.
-/// - Where no such provider has a default model, and for a user who holds no
-///   key at all, the role keeps what it is proposed: there is nothing that
-///   the user could use in its place.
+/// - Any other role is proposed a provider that the user does hold a key
+///   for: the one that holds the fewest roles so far, and of two that hold
+///   as many the first. A provider with a default model stands in before
+///   one without: its role can be sent as it is.
+/// - For a user who holds no key at all, the role keeps what it is proposed:
+///   there is nothing that the user could use in its place.
 ///
 /// One provider then holds more than one role, which stays the user's to
 /// choose (TEAM-008): nothing here makes that choice.
@@ -568,7 +571,7 @@ pub async fn within_reach(
     configuration: &config::Settings,
     proposed: &[Proposed],
     keys: &HashSet<ProviderId>,
-) -> Result<Vec<(Role, i64)>, DbErr> {
+) -> Result<Vec<Proposed>, DbErr> {
     let kept = |role: &&Proposed| keys.contains(&role.provider);
     // The default team as it is: nothing is asked of the catalog.
     if proposed.iter().all(|role| kept(&role)) {
@@ -580,12 +583,12 @@ pub async fn within_reach(
     }
     let mut usable = Vec::new();
     for provider in ProviderId::ALL {
-        if !keys.contains(&provider) {
-            continue;
+        if keys.contains(&provider) {
+            usable.push((provider, default_model(db, configuration, provider).await?));
         }
-        if let Some(model) = default_model(db, configuration, provider).await? {
-            usable.push((provider, model));
-        }
+    }
+    if usable.iter().any(|(_, model)| model.is_some()) {
+        usable.retain(|(_, model)| model.is_some());
     }
     let mut stand_ins = Vec::new();
     for role in proposed.iter().filter(|role| !kept(role)) {
@@ -596,7 +599,11 @@ pub async fn within_reach(
             break;
         };
         *held.entry(provider).or_default() += 1;
-        stand_ins.push((role.role, model));
+        stand_ins.push(Proposed {
+            role: role.role,
+            provider,
+            model,
+        });
     }
     Ok(stand_ins)
 }
@@ -1399,8 +1406,9 @@ pub mod tests {
     }
 
     /// What the form of a new agent proposes `user` in place of the default
-    /// team: the roles that take another model, each with that model.
-    async fn reached(state: &crate::AppState, user: &user::Model) -> Vec<(Role, i64)> {
+    /// team: the roles that take another provider, each with that provider
+    /// and its model.
+    async fn stand_ins(state: &crate::AppState, user: &user::Model) -> Vec<Proposed> {
         let db = &state.db;
         let team = default_team(db, &state.settings, user.id, Mode::Paper).await;
         let keys = valid_keys(db, user.id).await.unwrap();
@@ -1409,11 +1417,18 @@ pub mod tests {
             .unwrap()
     }
 
-    /// USE-001, TEAM-005: the form of a new agent proposes a model that its
-    /// user holds a key for in each role, so that it can be sent as it is. A
-    /// role whose provider the user holds a key for keeps the default team.
-    /// Any other is given to the provider with a key that holds the fewest
-    /// roles.
+    /// The same, of stand-ins that each have a model: the role and the model.
+    async fn reached(state: &crate::AppState, user: &user::Model) -> Vec<(Role, i64)> {
+        let stand_ins = stand_ins(state, user).await;
+        let with_model = |role: Proposed| (role.role, role.model.expect("a default model"));
+        stand_ins.into_iter().map(with_model).collect()
+    }
+
+    /// USE-001, TEAM-005: the form of a new agent proposes a provider that
+    /// its user holds a key for in each role, with its default model, so
+    /// that it can be sent as it is. A role whose provider the user holds a
+    /// key for keeps the default team. Any other is given to the provider
+    /// with a key that holds the fewest roles.
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
     async fn a_new_agent_is_proposed_models_that_its_user_holds_a_key_for() {
@@ -1427,9 +1442,17 @@ pub mod tests {
         let user = testing::account(db, "ada", now()).await;
         keys(&state, &user, &[Service::Claude]).await;
 
-        // The template names no default model: there is none to propose in
-        // the place of another, and the user chooses.
-        assert_eq!(reached(&state, &user).await, []);
+        // The template names no default model: the provider with a key
+        // takes every role, and the model is the user's to choose.
+        let only = |role| Proposed {
+            role,
+            provider: Claude,
+            model: None,
+        };
+        assert_eq!(
+            stand_ins(&state, &user).await,
+            [MarketAnalyst, SentimentNewsAnalyst, Strategist].map(only)
+        );
 
         // With a default model for each provider, as an operator names it.
         // The role map gives the roles to Gemini, Grok, GPT and Claude.
@@ -1468,9 +1491,9 @@ pub mod tests {
         agents::tests::set_validity(db, &user, Service::Grok, ValidationState::Invalid).await;
         assert_eq!(reached(&state, &user).await, without_grok);
 
-        // A provider whose default model is gone has none to stand in with:
-        // the next one does. Its own role keeps what it is proposed, which
-        // is nothing, and the user chooses.
+        // A provider whose default model is gone stands in after those
+        // that have one: the next one does. Its own role keeps what it is
+        // proposed, which is its provider, and the user chooses the model.
         agents::tests::set_status(db, claude, provider_model::Status::Removed).await;
         assert_eq!(
             reached(&state, &user).await,

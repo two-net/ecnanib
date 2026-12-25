@@ -88,7 +88,7 @@
             <div class="field">
               <label for="{{ field.role.slug() }}">{{ field.role }}</label>
               <div class="by-provider">
-                <select id="{{ field.role.slug() }}" name="{{ field.role.slug() }}" aria-describedby="{{ field.role.slug() }}_hint" data-by-provider="{{ field.role }}" required>
+                <select id="{{ field.role.slug() }}" name="{{ field.role.slug() }}" aria-describedby="{{ field.role.slug() }}_hint" data-by-provider="{{ field.role }}"{% if let Some(provider) = field.sets_out %} data-provider="{{ provider }}"{% endif %} required>
                   <option value="">Choose a model</option>
 {% for choices in field.providers %}
                   <optgroup label="{{ choices.provider }}{% if !choices.has_key %} · No valid key{% endif %}">
