@@ -56,6 +56,7 @@ use super::{
     dashboard::dashboard,
     decisions::{Chart, Line, Working},
     minute,
+    models::usd,
     orders::is_closing,
     page,
     records::{self, Held, Measured, Records, Tab},
@@ -81,7 +82,7 @@ use crate::{
     experience::trading,
     orders::{self, Closing},
     prompts::{self, Context},
-    provider::{ProviderId, Role},
+    provider::{ProviderId, Role, token_type},
     risk,
     scheduler::Timeframe,
 };
@@ -715,6 +716,30 @@ fn is_priced(prices: &HashMap<i64, Prices>, model: i64) -> bool {
     prices.get(&model).is_some_and(Prices::is_priced)
 }
 
+/// What the model asks to read a million tokens, and what to write a
+/// million, in US dollars: every call does both. Where a model is chosen, it
+/// is listed with the two, and the models of a provider are ordered by their
+/// sum. None for a model that is not priced (CAT-005).
+fn rates(prices: &HashMap<i64, Prices>, model: i64) -> Option<[Decimal; 2]> {
+    let prices = prices.get(&model)?;
+    let per_million = |token_type| prices.get(token_type).map(|price| price.usd_per_million);
+    Some([
+        per_million(token_type::INPUT)?,
+        per_million(token_type::OUTPUT)?,
+    ])
+}
+
+/// A price as the list of the models has room for it: whole dollars without
+/// their cents, and any other as the catalog writes it. $3, $1.25, $0.075.
+fn dollars(price: Decimal) -> String {
+    let price = price.normalize();
+    if price.scale() == 0 {
+        format!("${price}")
+    } else {
+        format!("${}", usd(price))
+    }
+}
+
 /// Why an agent changed its state, as the audit trail holds it (AGT-004).
 /// What it names that this build does not know is left out.
 struct Cause<'a> {
@@ -1199,8 +1224,12 @@ async fn editor(
 
 /// The choice of the model of a role, with `chosen` selected: the models of
 /// the catalog by provider, without those that their provider no longer
-/// lists (CAT-007). A model without a price is flagged as unpriced, and a
-/// deprecated one as deprecated (CAT-005). A provider that is not among
+/// lists (CAT-007). A model is listed with its price for one million
+/// tokens, input / output. The models of a provider are in the order of
+/// their price, the cheapest first, and `models` gives the order of those
+/// that cost the same. A model without a price comes after those that have
+/// one and is flagged as unpriced, and a deprecated one as deprecated
+/// (CAT-005). A provider that is not among
 /// `keys` is flagged: the user holds no valid key for it (TEAM-005).
 /// `proposed` is what the default team gives the role (TEAM-004), and
 /// `provider` the one that the role sets out with while no model is chosen.
@@ -1216,28 +1245,40 @@ fn role_field(
     let chosen = chosen.trim();
     let providers = ProviderId::ALL
         .into_iter()
-        .map(|provider| ProviderChoices {
-            provider: Service::from(provider),
-            has_key: keys.contains(&provider),
-            models: models
+        .map(|provider| {
+            let mut offered: Vec<_> = models
                 .iter()
                 .filter(|model| model.provider == provider && model.status.is_usable())
-                .map(|model| {
-                    let mut label = model.display_name.clone();
-                    if model.status == provider_model::Status::Deprecated {
-                        label.push_str(" · Deprecated");
-                    }
-                    if !is_priced(prices, model.id) {
-                        label.push_str(" · Unpriced");
-                    }
-                    let value = model.id.to_string();
-                    Choice {
-                        selected: value == chosen,
-                        value,
-                        label,
-                    }
-                })
-                .collect(),
+                .collect();
+            // The sort keeps the order of the models that cost the same.
+            offered.sort_by_key(|model| {
+                let price = rates(prices, model.id).map(|[input, output]| input + output);
+                (price.is_none(), price)
+            });
+            let choice = |model: &provider_model::Model| {
+                let mut label = model.display_name.clone();
+                let rates = rates(prices, model.id);
+                if let Some([input, output]) = rates {
+                    label.push_str(&format!(" · {} / {}", dollars(input), dollars(output)));
+                }
+                if model.status == provider_model::Status::Deprecated {
+                    label.push_str(" · Deprecated");
+                }
+                if rates.is_none() {
+                    label.push_str(" · Unpriced");
+                }
+                let value = model.id.to_string();
+                Choice {
+                    selected: value == chosen,
+                    value,
+                    label,
+                }
+            };
+            ProviderChoices {
+                provider: Service::from(provider),
+                has_key: keys.contains(&provider),
+                models: offered.into_iter().map(choice).collect(),
+            }
         })
         .filter(|choices: &ProviderChoices| !choices.models.is_empty())
         .collect();
@@ -2382,6 +2423,119 @@ mod tests {
         r#"<input type="radio" name="mode" value="paper" checked><span>Paper</span>"#;
     const LIVE_OFFERED: &str = r#"<input type="radio" name="mode" value="live"><span>Live</span>"#;
 
+    /// Where the model of a role is chosen, each is listed with its price for
+    /// one million tokens, input / output, and the models of a provider are
+    /// in the order of their price: the cheapest first, by what it costs to
+    /// read a million tokens and to write a million, and those without a
+    /// price last. Models that cost the same keep the order of their names.
+    #[test]
+    fn the_models_of_a_provider_are_offered_with_and_by_their_price() {
+        use provider_model::Status::{Active, Deprecated, Removed};
+        let model = |id: i64, provider, name: &str, status| provider_model::Model {
+            id,
+            provider,
+            model_id: name.to_lowercase(),
+            display_name: name.to_owned(),
+            status,
+            structured_output: None,
+            live_search: None,
+            context_tokens: None,
+            first_seen_at: now(),
+            last_seen_at: now(),
+        };
+        let priced = |model: i64, prices: &[(&str, &str)]| {
+            let price = |(token_type, usd): &(&str, &str)| model_price::Model {
+                id: 0,
+                provider_model_id: model,
+                token_type: (*token_type).to_owned(),
+                usd_per_million: testing::decimal(usd),
+                source: model_price::Source::Provider,
+                effective_from: now(),
+                created_at: now(),
+            };
+            (model, prices.iter().map(price).collect::<Prices>())
+        };
+        // By name, as the editor reads the catalog.
+        let models = [
+            model(1, ProviderId::Claude, "Fable", Active),
+            model(2, ProviderId::Claude, "Gone", Removed),
+            model(3, ProviderId::Claude, "Haiku", Active),
+            model(4, ProviderId::Claude, "Legacy", Deprecated),
+            model(5, ProviderId::Claude, "Lite", Active),
+            model(6, ProviderId::Claude, "Mini", Active),
+            model(7, ProviderId::Claude, "Opus", Active),
+            model(8, ProviderId::Claude, "Preview", Active),
+            model(9, ProviderId::Claude, "Sonnet", Active),
+            model(10, ProviderId::Gpt, "Large", Active),
+            model(11, ProviderId::Gpt, "Small", Active),
+        ];
+        let prices = HashMap::from([
+            priced(1, &[("input", "10"), ("output", "50")]),
+            priced(2, &[("input", "0.1"), ("output", "0.5")]),
+            priced(3, &[("input", "1.00"), ("output", "5.00")]),
+            priced(4, &[("input", "3"), ("output", "15")]),
+            // Lite reads for less than Mini and writes for more: the two
+            // prices count together.
+            priced(5, &[("input", "2"), ("output", "12")]),
+            priced(6, &[("input", "4"), ("output", "8")]),
+            // A model is priced by what it reads and what it writes: with
+            // one of the two only, what a call costs cannot be told.
+            priced(7, &[("input", "0.5")]),
+            priced(
+                9,
+                &[("input", "3"), ("output", "15"), ("cache_read", "0.3")],
+            ),
+            priced(10, &[("input", "20"), ("output", "80")]),
+            priced(11, &[("input", "0.075"), ("output", "0.3")]),
+        ]);
+        let proposed = team::Proposed {
+            role: Role::RiskReviewer,
+            provider: ProviderId::Claude,
+            model: None,
+        };
+        let keys = HashSet::from([ProviderId::Claude]);
+        let field = role_field(&proposed, ProviderId::Claude, "9", &models, &prices, &keys);
+
+        let offered: Vec<(String, Vec<&str>)> = field
+            .providers
+            .iter()
+            .map(|choices| {
+                let labels = choices.models.iter().map(|model| model.label.as_str());
+                (choices.provider.to_string(), labels.collect())
+            })
+            .collect();
+        // Whole dollars are told without their cents, and any other price
+        // with them and with every digit beyond that it has.
+        let claude = [
+            "Haiku · $1 / $5",
+            "Mini · $4 / $8",
+            "Lite · $2 / $12",
+            "Legacy · $3 / $15 · Deprecated",
+            "Sonnet · $3 / $15",
+            "Fable · $10 / $50",
+            "Opus · Unpriced",
+            "Preview · Unpriced",
+        ];
+        let gpt = ["Small · $0.075 / $0.30", "Large · $20 / $80"];
+        assert_eq!(
+            offered,
+            [
+                ("Claude".to_owned(), claude.to_vec()),
+                ("GPT".to_owned(), gpt.to_vec()),
+            ]
+        );
+        // The order moves no choice: the model that holds the role is the
+        // one that is selected.
+        let selected: Vec<&str> = field
+            .providers
+            .iter()
+            .flat_map(|choices| &choices.models)
+            .filter(|model| model.selected)
+            .map(|model| model.label.as_str())
+            .collect();
+        assert_eq!(selected, ["Sonnet · $3 / $15"]);
+    }
+
     /// AGT-002, AGT-003, CAT-005, CAT-007: the editor offers the settings of
     /// an agent and, for each role, the models of the catalog.
     #[tokio::test]
@@ -2416,11 +2570,14 @@ mod tests {
                 model.id, model.display_name
             )
         };
-        assert_eq!(count(&page, &option(&team[2], "")), 4, "{page}");
+        const PRICE: &str = " · $1.25 / $1.25";
+        assert_eq!(count(&page, &option(&team[2], PRICE)), 4, "{page}");
         for unpriced in [&team[0], &team[1], &team[3]] {
             assert_eq!(count(&page, &option(unpriced, " · Unpriced")), 4, "{page}");
         }
-        assert_eq!(count(&page, &option(&deprecated, " · Deprecated")), 4);
+        let flags = format!("{PRICE} · Deprecated");
+        assert_eq!(count(&page, &option(&deprecated, &flags)), 4, "{page}");
+        assert_eq!(count(&page, "for one million tokens: input / output"), 1);
         assert!(!page.contains("gpt-test-0"), "{page}");
         for provider in ["Claude", "Gemini", "GPT", "Grok"] {
             let group = format!(r#"<optgroup label="{provider}">"#);

@@ -105,6 +105,9 @@
             </div>
 {% endfor %}
           </div>
+{% if !catalog_empty %}
+          <p class="hint">A model is listed with its price in US dollars for one million tokens: input / output. The cheapest comes first.</p>
+{% endif %}
           <p class="hint" id="shared" role="status"></p>
           <label class="check" id="same_provider"><input type="checkbox" name="same_provider" value="yes"{% if !form.same_provider.is_empty() %} checked{% endif %}> <span>Let one provider hold more than one role. It then checks its own work, which reduces independent review.</span></label>
         </fieldset>

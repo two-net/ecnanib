@@ -247,7 +247,7 @@ impl ModelView {
 
 /// A price in US dollars, with its cents and with every digit beyond them
 /// that it has: 3.00, 1.25, 0.075.
-fn usd(price: Decimal) -> String {
+pub(super) fn usd(price: Decimal) -> String {
     let mut price = price.normalize();
     if price.scale() < 2 {
         price.rescale(2);
