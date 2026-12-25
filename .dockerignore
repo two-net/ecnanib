@@ -1,0 +1,7 @@
+# Only what the build reads. config.toml holds secrets and never enters an image.
+*
+!Cargo.toml
+!Cargo.lock
+!src
+!static
+!templates
