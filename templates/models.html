@@ -3,82 +3,59 @@
 {% block title %}Models · Ecnanib{% endblock %}
 
 {% block content %}
-    <div class="sheet wide">
+    <div class="head">
       <h1>Models</h1>
+      <p class="hint">The catalog of the models that {{ crate::provider::in_words("and") }} offer, as each provider lists them. An agent decides with the models you choose for it, with your own key for their provider.</p>
+    </div>
+    <div class="sheet">
 {% if let Some(notice) = notice %}
       <p class="notice" role="status">{{ notice }}</p>
 {% endif %}
 {% if let Some(error) = error %}
       <p class="error" role="alert">{{ error }}</p>
 {% endif %}
-      <p>The models that {{ crate::provider::in_words("and") }} offer, as each provider lists them. An agent decides with the models you choose for it, with your own key for their provider.</p>
-      <p>A price is in US dollars for one million tokens. A model marked <strong>Unpriced</strong> has no price for its input or for its output: what a call to it costs is unknown.</p>
-{% if administrator %}
-      <form method="post" action="/models/synchronize">
-        <button type="submit">Synchronize now</button>
-      </form>
-      <p class="hint">Asks every provider that has a catalog key for its models, now. The catalog is also synchronized when the service starts and on the schedule of the configuration file.</p>
-{% endif %}
+      <section aria-label="Model catalog">
+        <div class="top-line">
+          <ul class="figures-line" role="list">
 {% for item in providers %}
-
-      <section aria-labelledby="{{ item.provider }}">
-        <h2 id="{{ item.provider }}">{{ item.name }}</h2>
-{% if let Some(at) = item.synchronized %}
-        <p>Last synchronized: {{ at }}</p>
-{% else %}
-        <p>Not synchronized yet.</p>
-{% endif %}
+            <li><span class="holder"><span class="key {{ item.provider.hue() }}"></span>{{ item.name }}</span> <span class="sub">{% if let Some(at) = item.synchronized %}Last synchronized: {{ at }}{% else %}Not synchronized yet{% endif %}</span></li>
+{% endfor %}
+          </ul>
 {% if administrator %}
-{% if !item.configured %}
-        <p class="warning" role="note">No catalog key is configured for {{ item.name }}, so its models are not synchronized. Set <code>providers.{{ item.provider }}.catalog_api_key</code> in the configuration file and restart the service.</p>
+          <form class="end" method="post" action="/models/synchronize">
+            <button type="submit" class="small">Synchronize now</button>
+          </form>
 {% endif %}
-{% if let Some(last) = item.last %}
-        <dl>
-          <dt>Last attempt</dt>
-          <dd>{{ last.at }}</dd>
-          <dt>Outcome</dt>
-          <dd>{% if last.failed %}<span class="state invalid">Failed</span>{% else %}<span class="state valid">Succeeded</span>{% endif %}</dd>
-{% if let Some(reason) = last.reason %}
-          <dt>Reason</dt>
-          <dd>{{ reason }}</dd>
-{% endif %}
-        </dl>
-{% endif %}
-{% endif %}
-{% if !item.listed.is_empty() %}
-        <div class="scroll" role="region" aria-label="{{ item.name }} models" tabindex="0">
-          <table>
+        </div>
+{% if any_listed() %}
+        <div class="scroll" role="region" aria-label="Models" tabindex="0">
+          <table class="catalog cards">
             <thead>
               <tr>
                 <th scope="col">Model</th>
+                <th scope="col">Provider</th>
                 <th scope="col">Status</th>
+                <th scope="col" class="number">Input, per 1M tokens</th>
+                <th scope="col" class="number">Output, per 1M tokens</th>
+                <th scope="col" class="number">Cache, per 1M tokens</th>
+                <th scope="col" class="number">Context, tokens</th>
                 <th scope="col">Structured output</th>
                 <th scope="col">Live search</th>
-                <th scope="col" class="number">Context, tokens</th>
-                <th scope="col">Price for 1M tokens</th>
-                <th scope="col">First seen</th>
-                <th scope="col">Last seen</th>
+                <th scope="col">First and last seen</th>
+                <th scope="col" class="number">Used by</th>
               </tr>
             </thead>
             <tbody>
+{% for item in providers %}
 {% for model in item.listed %}
               <tr>
                 <th scope="row">{{ model.name }} <code translate="no">{{ model.model_id }}</code></th>
-                <td><span class="state {{ model.status.0 }}">{{ model.status.1 }}</span></td>
-                <td>{{ model.structured_output }}</td>
-                <td>{{ model.live_search }}</td>
-                <td class="number">{{ model.context }}</td>
-                <td>
-{% if !model.prices.is_empty() %}
-                  <ul class="prices">
-{% for price in model.prices %}
-                    <li>{{ price.label }} <strong>${{ price.usd }}</strong> <small>from {{ price.since }}</small></li>
+                <td data-label="Provider"><span class="holder"><span class="key {{ item.provider.hue() }}"></span>{{ item.name }}</span></td>
+                <td data-label="Status"><span class="state {{ model.status.0 }}">{{ model.status.1 }}</span></td>
+{% for rate in model.rates() %}
+                <td class="number" data-label="{{ rate.0 }}, per 1M tokens">{% if let Some(price) = rate.1 %}${{ price.usd }}<span class="measured">from {{ price.since }}</span>{% else %}<span class="state unpriced">Unpriced</span>{% endif %}</td>
 {% endfor %}
-                  </ul>
-{% endif %}
-{% if model.unpriced %}
-                  <span class="state unpriced">Unpriced</span>
-{% endif %}
+                <td class="number" data-label="Cache, per 1M tokens">{% for price in model.cache %}<span class="cached">{{ price.label }} ${{ price.usd }}<span class="measured">from {{ price.since }}</span></span>{% endfor %}{% if model.cache.is_empty() %}<span class="sub">—</span>{% endif %}
 {% if !model.settable.is_empty() %}
                   <details>
                     <summary>Set a price</summary>
@@ -91,51 +68,96 @@
                       </select>
                       <label for="usd_{{ model.id }}">US dollars for one million</label>
                       <input id="usd_{{ model.id }}" name="usd_per_million" inputmode="decimal" autocomplete="off" spellcheck="false" maxlength="14" placeholder="1.25" required>
-                      <button type="submit">Set the price</button>
+                      <button type="submit" class="small">Set the price</button>
                     </form>
                     <p class="hint">In force from now. The price before it is kept.</p>
                   </details>
 {% endif %}
                 </td>
-                <td>{{ model.first_seen }}</td>
-                <td>{{ model.last_seen }}</td>
+                <td class="number" data-label="Context, tokens">{{ model.context }}</td>
+                <td data-label="Structured output">{{ model.structured_output }}</td>
+                <td data-label="Live search">{{ model.live_search }}</td>
+                <td data-label="First and last seen">{{ model.first_seen }}<span class="measured">{{ model.last_seen }}</span></td>
+                <td class="number" data-label="Used by">{% if model.used_by == 0 %}<span class="sub">—</span>{% else %}{{ model.used_by }} agent{% if model.used_by != 1 %}s{% endif %}{% endif %}</td>
+              </tr>
+{% endfor %}
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+{% endif %}
+{% for item in providers %}
+{% if item.listed.is_empty() && item.synchronized.is_some() %}
+        <p>{{ item.name }} lists no model now.</p>
+{% endif %}
+{% endfor %}
+{% if never_filled() %}
+        <p>The catalog holds no model yet. Models appear here once it is synchronized with the providers.</p>
+{% endif %}
+        <p class="hint">A price is in US dollars for one million tokens. A model marked <strong>Unpriced</strong> has no price for its input or for its output: what a call to it costs is unknown, and is never told as nothing. A model that its provider no longer lists is marked removed and never deleted, so past decisions keep their reference.</p>
+      </section>
+{% if administrator %}
+
+      <section aria-labelledby="synchronization">
+        <h2 id="synchronization">Synchronization</h2>
+        <div class="scroll" role="region" aria-label="Synchronization" tabindex="0">
+          <table class="cards">
+            <thead>
+              <tr><th scope="col">Provider</th><th scope="col">Last attempt</th><th scope="col">Outcome</th><th scope="col">Reason</th></tr>
+            </thead>
+            <tbody>
+{% for item in providers %}
+              <tr>
+                <th scope="row"><span class="holder"><span class="key {{ item.provider.hue() }}"></span>{{ item.name }}</span></th>
+{% if let Some(last) = item.last %}
+                <td data-label="Last attempt">{{ last.at }}</td>
+                <td data-label="Outcome">{% if last.failed %}<span class="state invalid">Failed</span>{% else %}<span class="state valid">Succeeded</span>{% endif %}</td>
+                <td class="whole" data-label="Reason">{% if let Some(reason) = last.reason %}{{ reason }}{% else %}<span class="sub">—</span>{% endif %}</td>
+{% else %}
+                <td data-label="Last attempt">None yet</td>
+                <td data-label="Outcome"><span class="sub">—</span></td>
+                <td data-label="Reason"><span class="sub">—</span></td>
+{% endif %}
               </tr>
 {% endfor %}
             </tbody>
           </table>
         </div>
-{% else if item.synchronized.is_some() %}
-        <p>{{ item.name }} lists no model now.</p>
+{% for item in providers %}
+{% if !item.configured %}
+        <p class="warning" role="note">No catalog key is configured for {{ item.name }}, so its models are not synchronized. Set <code>providers.{{ item.provider }}.catalog_api_key</code> in the configuration file and restart the service.</p>
 {% endif %}
-{% if !item.removed.is_empty() %}
-        <details>
-          <summary>Removed models ({{ item.removed.len() }})</summary>
-          <p class="hint">{{ item.name }} no longer lists these. No agent can decide with them.</p>
-          <div class="scroll" role="region" aria-label="Removed {{ item.name }} models" tabindex="0">
-            <table>
-              <thead>
-                <tr>
-                  <th scope="col">Model</th>
-                  <th scope="col">Status</th>
-                  <th scope="col">First seen</th>
-                  <th scope="col">Last seen</th>
-                </tr>
-              </thead>
-              <tbody>
-{% for model in item.removed %}
-                <tr>
-                  <th scope="row">{{ model.name }} <code translate="no">{{ model.model_id }}</code></th>
-                  <td><span class="state {{ model.status.0 }}">{{ model.status.1 }}</span></td>
-                  <td>{{ model.first_seen }}</td>
-                  <td>{{ model.last_seen }}</td>
-                </tr>
 {% endfor %}
-              </tbody>
-            </table>
-          </div>
-        </details>
-{% endif %}
+        <p class="hint">Synchronize now asks every provider that has a catalog key for its models. The catalog is also synchronized when the service starts and on the schedule of the configuration file.</p>
       </section>
+{% endif %}
+{% if any_removed() %}
+
+      <section aria-labelledby="removed">
+        <h2 id="removed">Removed models</h2>
+        <p class="hint">Their providers no longer list these. No agent can decide with them.</p>
+        <div class="scroll" role="region" aria-label="Removed models" tabindex="0">
+          <table class="cards">
+            <thead>
+              <tr><th scope="col">Model</th><th scope="col">Provider</th><th scope="col">Status</th><th scope="col">First seen</th><th scope="col">Last seen</th><th scope="col" class="number">Used by</th></tr>
+            </thead>
+            <tbody>
+{% for item in providers %}
+{% for model in item.removed %}
+              <tr>
+                <th scope="row">{{ model.name }} <code translate="no">{{ model.model_id }}</code></th>
+                <td data-label="Provider"><span class="holder"><span class="key {{ item.provider.hue() }}"></span>{{ item.name }}</span></td>
+                <td data-label="Status"><span class="state {{ model.status.0 }}">{{ model.status.1 }}</span></td>
+                <td data-label="First seen">{{ model.first_seen }}</td>
+                <td data-label="Last seen">{{ model.last_seen }}</td>
+                <td class="number" data-label="Used by">{% if model.used_by == 0 %}<span class="sub">—</span>{% else %}{{ model.used_by }} agent{% if model.used_by != 1 %}s{% endif %}{% endif %}</td>
+              </tr>
 {% endfor %}
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+{% endif %}
     </div>
 {% endblock %}

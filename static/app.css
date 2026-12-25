@@ -1,35 +1,97 @@
-/* The themes (THM-001 to THM-004). Every color of this file is a color of
-   the system, such as `Canvas`, or a pair in `light-dark()`: one for Light
-   and one for Dark. So the color scheme of the page is all that a theme
-   sets, and whatever is drawn with these colors is right in both. A color
-   that is added is added as a pair.
+/* The styles of every page.
+ *
+ * Panels on a quieter page, one yellow for what is done and what is chosen,
+ * and green and red for the direction of a price and for what went well or
+ * wrong. Each AI provider has a hue of its own, kept clear of all three.
+ *
+ * Every color is a pair, one for Light and one for Dark (THM-004), and is
+ * named here once. The tests of `src/web.rs` measure the pairs: whoever
+ * changes one, or writes in another, changes it there as well (USE-002).
+ */
 
-   Contrast (USE-002). Text is read at 4.5 to 1 at least on what it is
-   written on, in both themes, and the boundary of a field at 3 to 1: WCAG
-   2.1 AA. So text is made quieter with `--muted`, a color that is measured,
-   and never by making it less opaque: that compounds, and takes a link and
-   a state along. A field is outlined with `--edge`. `--line` is for what
-   tells nothing alone: a rule between two lines, the outline of a card.
-
-   Motion (ANI-001 to ANI-006). Whatever moves is in the last section of
-   this file, and nowhere else. Above it every page is whole and still. */
-
-/* System, and a visitor: as the device is set, and it changes with it. */
-:root {
-  color-scheme: light dark;
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  line-height: 1.5;
-  --line: color-mix(in srgb, CanvasText 30%, Canvas);
-  --muted: light-dark(#4d4d4d, #b8b8b8);
-  --edge: light-dark(#757575, #8c8c8c);
-  --danger: light-dark(#b3261e, #ffb4ab);
-  --on-danger: light-dark(#ffffff, #410002);
-  --ok: light-dark(#1b6e3c, #86d9a0);
-  --caution: light-dark(#7a4f00, #f2c063);
+@font-face {
+  font-family: "IBM Plex Sans";
+  font-weight: 400;
+  font-display: swap;
+  src: url("/static/fonts/plex-sans-400.woff2") format("woff2");
 }
 
-/* The theme that the user chose. The server writes it into the page, so the
-   page is drawn in it from the start. */
+@font-face {
+  font-family: "IBM Plex Sans";
+  font-weight: 500;
+  font-display: swap;
+  src: url("/static/fonts/plex-sans-500.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "IBM Plex Sans";
+  font-weight: 600;
+  font-display: swap;
+  src: url("/static/fonts/plex-sans-600.woff2") format("woff2");
+}
+
+/* THM-001 to THM-003: System follows the device. A page of a user who chose
+ * a theme is written in it, by the server, before anything is drawn. */
+:root {
+  color-scheme: light dark;
+
+  /* What things are drawn on. */
+  --page: light-dark(#fafafa, #0b0e11);
+  --panel: light-dark(#ffffff, #181a20);
+  --raised: light-dark(#f5f5f5, #2b3139);
+  --pressed: light-dark(#eaecef, #474d57);
+  --over: light-dark(#ffffff, #2b3139);
+  --line: light-dark(#eaecef, #2b3139);
+  --rim: light-dark(#eaecef, #181a20);
+  --faint: light-dark(#d5d9de, #474d57);
+  --edge: light-dark(#868e9b, #7b8492);
+
+  /* What text is written in. */
+  --ink: light-dark(#1e2329, #eaecef);
+  --soft: light-dark(#474d57, #b7bdc6);
+  --muted: light-dark(#616a79, #929cab);
+  --accent-text: light-dark(#7a5c00, #f0b90b);
+  --rise-text: light-dark(#027a52, #0ecb81);
+  --fall-text: light-dark(#c62a43, #fa7082);
+  --on-accent: light-dark(#202630, #202630);
+  --on-fill: light-dark(#0b0e11, #0b0e11);
+  --large: light-dark(#a87e00, #f0b90b);
+
+  /* What is filled, and what text is written on. */
+  --accent: light-dark(#fcd535, #fcd535);
+  --accent-deep: light-dark(#f0b90b, #f0b90b);
+  --accent-tint: light-dark(#fdf4d8, #36301d);
+  --rise-fill: light-dark(#0ecb81, #0ecb81);
+  --fall-fill: light-dark(#f6465d, #f6465d);
+  --rise-tint: light-dark(#d8f7eb, #163630);
+  --fall-tint: light-dark(#fee5e8, #3c212a);
+
+  /* What a drawing is made of. */
+  --rise: light-dark(#0a9f65, #0ecb81);
+  --fall: light-dark(#f6465d, #f6465d);
+  --near: light-dark(#9a7300, #f0b90b);
+  --far: light-dark(#7e4fe0, #b385f8);
+  --blue: light-dark(#257de0, #338ced);
+  --orange: light-dark(#e8611c, #e76624);
+  --violet: light-dark(#6a4ce2, #9887ef);
+  --pink: light-dark(#e0608f, #e24d8b);
+
+  /* What lies over a page. */
+  --focus: light-dark(#1e2329, #f0b90b);
+  --tip: light-dark(#1e2329, #474d57);
+  --on-tip: light-dark(#ffffff, #eaecef);
+  --shadow: light-dark(rgb(30 35 41 / 12%), rgb(0 0 0 / 50%));
+  --shade: light-dark(rgb(0 0 0 / 60%), rgb(0 0 0 / 60%));
+
+  --text: "IBM Plex Sans", "Segoe UI", system-ui, -apple-system, Roboto, Arial, sans-serif;
+  --code: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  background: var(--page);
+  font-family: var(--text);
+  line-height: 1.5;
+  text-size-adjust: 100%;
+}
+
 :root[data-theme="dark"] {
   color-scheme: dark;
 }
@@ -38,881 +100,99 @@
   color-scheme: light;
 }
 
+/* ---- Text ---- */
+
 body {
   margin: 0;
   min-height: 100vh;
-  /* What a phone shows of the page, without the bars that it hides. */
   min-height: 100dvh;
-  display: grid;
-  /* Never wider than the screen, whatever a page holds. */
-  grid-template-columns: minmax(0, 1fr);
-  /* The header, the page, and what is said below it. */
-  grid-template-rows: auto 1fr auto;
-  background: Canvas;
-  color: CanvasText;
-}
-
-/* Where the keyboard is (USE-002): an outline in the color of the text, in
-   both themes, apart from what it is drawn around. */
-:focus-visible {
-  outline: 0.15rem solid CanvasText;
-  outline-offset: 0.15rem;
-}
-
-/* The name, the screens, and whose account it is. */
-.top {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.5rem 1.5rem;
-  padding: 0.75rem 1.25rem;
-}
-
-.top nav {
-  display: flex;
-  flex: 1;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 0.25rem 1rem;
-  order: 1;
-}
-
-/* The screen that is open: told to a screen reader, and by its weight. */
-.top nav a[aria-current] {
-  color: inherit;
-  font-weight: 650;
-  text-decoration: none;
-}
-
-.signed-in {
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-  min-width: 0;
-  order: 2;
-}
-
-.top form {
-  margin: 0;
-}
-
-.brand {
-  color: inherit;
-  font-weight: 650;
-  text-decoration: none;
-}
-
-.who {
-  max-width: 16rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--muted);
-}
-
-main {
-  place-self: center;
-  box-sizing: border-box;
-  max-width: 100%;
-  padding: 2rem clamp(1rem, 5vw, 2rem);
-  text-align: center;
-}
-
-h1 {
-  margin: 0;
-  font-size: clamp(2.5rem, 8vw, 4rem);
-  font-weight: 650;
-  letter-spacing: -0.02em;
-}
-
-.lede {
-  margin: 0.5rem 0 0;
-  font-size: 1.125rem;
-  color: var(--muted);
-}
-
-.service {
-  max-width: 34rem;
-  margin: 2.5rem auto 0;
-  padding: 0;
-  list-style: none;
-  text-align: start;
-}
-
-.service li + li {
-  margin-top: 1rem;
-}
-
-/* A page with a form: sign-up, sign-in, password reset, settings. */
-
-.sheet {
-  width: 26rem;
-  max-width: 100%;
-  text-align: start;
-}
-
-.sheet h1 {
-  margin-bottom: 1rem;
-  font-size: 1.75rem;
-  letter-spacing: -0.01em;
-}
-
-.sheet h2 {
-  margin: 0 0 0.5rem;
-  font-size: 1.125rem;
-}
-
-.sheet section {
-  margin-top: 2rem;
-  padding-top: 1.5rem;
-  border-top: 1px solid var(--line);
-}
-
-/* A document that is read from its start to its end: the terms of service,
-   the privacy notice and the risk disclosure (LEG-004). */
-.sheet.document {
-  width: 44rem;
-}
-
-.sheet.document ul {
-  padding-inline-start: 1.25rem;
-}
-
-.sheet.document li + li,
-.disclosure li + li {
-  margin-top: 0.5rem;
-}
-
-label {
-  display: block;
-  margin-top: 1rem;
-  font-weight: 600;
-}
-
-input,
-select,
-textarea {
-  display: block;
-  box-sizing: border-box;
-  width: 100%;
-  margin-top: 0.25rem;
-  padding: 0.55rem 0.65rem;
-  border: 1px solid var(--edge);
-  border-radius: 0.4rem;
-  background: Field;
-  color: FieldText;
-  font: inherit;
-}
-
-button,
-.button {
-  display: inline-block;
-  margin-top: 1.25rem;
-  padding: 0.55rem 1rem;
-  border: 1px solid CanvasText;
-  border-radius: 0.4rem;
-  background: CanvasText;
-  color: Canvas;
-  font: inherit;
-  font-weight: 600;
-  text-decoration: none;
-  cursor: pointer;
-}
-
-button.plain {
-  margin: 0;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: LinkText;
-  font-weight: inherit;
-  text-decoration: underline;
-}
-
-button.destructive {
-  border-color: var(--danger);
-  background: var(--danger);
-  color: var(--on-danger);
-}
-
-details {
-  margin-top: 1rem;
-}
-
-summary {
-  cursor: pointer;
-}
-
-.hint {
-  margin: 0.35rem 0 0;
+  flex-direction: column;
+  background: var(--page);
+  color: var(--ink);
   font-size: 0.875rem;
-  color: var(--muted);
 }
 
-form + .hint {
-  margin-top: 1.5rem;
-}
-
-.error,
-.notice {
-  margin: 0 0 1rem;
-  padding: 0.6rem 0.8rem;
-  border-inline-start: 0.25rem solid var(--danger);
-  background: color-mix(in srgb, var(--danger) 12%, Canvas);
-}
-
-.notice {
-  border-color: var(--ok);
-  background: color-mix(in srgb, var(--ok) 12%, Canvas);
-}
-
-/* What the user should mend, within a section. */
-.warning {
-  margin: 1rem 0 0;
-  padding: 0.6rem 0.8rem;
-  border-inline-start: 0.25rem solid var(--caution);
-  background: color-mix(in srgb, var(--caution) 12%, Canvas);
-}
-
-/* The state of a stored key. Told by its word, and by its color too. */
-.state {
+h1,
+h2,
+h3 {
+  margin: 0;
   font-weight: 600;
-}
-
-.state.valid {
-  color: var(--ok);
-}
-
-.state.invalid {
-  color: var(--danger);
-}
-
-/* The status of a model, and that no price is known of it. */
-.state.active {
-  color: var(--ok);
-}
-
-.state.deprecated,
-.state.unpriced {
-  color: var(--caution);
-}
-
-.state.removed {
-  color: var(--danger);
-}
-
-/* The addresses that the service's requests come from. */
-.addresses {
-  margin: 0.5rem 0 1rem;
-  padding: 0;
-  list-style: none;
-}
-
-.addresses code,
-dd code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  overflow-wrap: anywhere;
-  user-select: all;
-}
-
-details form {
-  margin-bottom: 0.5rem;
-}
-
-.code code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 1.125rem;
-  overflow-wrap: anywhere;
-  user-select: all;
-}
-
-.code {
-  padding: 1rem;
-  border: 1px solid var(--line);
-  border-radius: 0.4rem;
-  text-align: center;
-  /* Where the code does not fit on a line, in lines of the same length. */
+  line-height: 1.25;
   text-wrap: balance;
 }
 
-dl {
-  display: grid;
-  grid-template-columns: auto 1fr;
-  gap: 0.25rem 1rem;
+h1 {
+  font-size: 1.75rem;
+}
+
+h2 {
+  font-size: 1.125rem;
+}
+
+h3 {
+  font-size: 0.875rem;
+}
+
+p {
   margin: 0;
 }
 
-dt {
-  color: var(--muted);
+a {
+  color: inherit;
+  text-underline-offset: 0.2em;
 }
 
-dd {
-  margin: 0;
-  overflow-wrap: anywhere;
-}
-
-/* A page with a table: wider than one with a form. */
-
-.sheet.wide {
-  width: 72rem;
-}
-
-.sheet.wide > p,
-.sheet.wide section > p {
-  max-width: 44rem;
-}
-
-.sheet section dl {
-  margin-top: 0.75rem;
-}
-
-/* A table that is wider than the page scrolls within it. It keeps room at
-   its sides for the outline of what the keyboard is on (USE-002). */
-.scroll {
-  margin: 1rem -0.3rem 0;
-  padding: 0 0.3rem;
-  overflow-x: auto;
-}
-
-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 0.9375rem;
-}
-
-th,
-td {
-  padding: 0.5rem 0.75rem;
-  border-bottom: 1px solid var(--line);
-  text-align: start;
-  vertical-align: top;
-}
-
-th:first-child,
-td:first-child {
-  padding-inline-start: 0;
-}
-
-thead th {
-  font-weight: 600;
-  white-space: nowrap;
-  color: var(--muted);
-}
-
-tbody th {
-  min-width: 12rem;
+strong {
   font-weight: 600;
 }
 
-tbody th code {
-  display: block;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+small {
+  font-size: 0.75rem;
+}
+
+code,
+pre,
+.prompt {
+  font-family: var(--code);
   font-size: 0.8125rem;
-  font-weight: 400;
-  overflow-wrap: anywhere;
-  color: var(--muted);
 }
 
-.number {
-  text-align: end;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.prices {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.prices small {
-  color: var(--muted);
-}
-
-td details {
-  min-width: 14rem;
-  margin-top: 0.5rem;
-}
-
-/* Agents. */
-
-/* Paper and Live, wherever an agent is shown: told by the word, and by its
-   color and its shape too. */
-.mode {
-  display: inline-block;
-  padding: 0.05rem 0.5rem;
-  border: 1px solid var(--line);
-  border-radius: 0.4rem;
-  font-size: 0.8125rem;
-  font-weight: 650;
-  letter-spacing: 0.02em;
-  white-space: nowrap;
-}
-
-.mode.paper {
-  border-style: dashed;
-}
-
-.mode.live {
-  border-color: var(--danger);
-  background: var(--danger);
-  color: var(--on-danger);
-  text-transform: uppercase;
-}
-
-/* The state of an agent. */
-.state.running {
-  color: var(--ok);
-}
-
-.state.paused {
-  color: var(--caution);
-}
-
-/* A word in a line, where `.error` alone is the message of a refused form. */
-.state.error {
-  margin: 0;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--danger);
-}
-
-.state.draft,
-.state.stopped,
-.state.archived,
-.state.replaced {
-  color: var(--muted);
-}
-
-.badges {
-  margin: 0 0 1rem;
-}
-
-.back {
-  margin: 0 0 0.25rem;
-  font-size: 0.875rem;
-}
-
-.back a::before {
-  content: "\2190\00a0";
-}
-
-/* Buttons side by side. */
-.actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.5rem 0.75rem;
-  margin-top: 1.25rem;
-}
-
-.actions form {
-  margin: 0;
-}
-
-.actions button,
-.actions .button,
-section > .button {
-  margin-top: 0;
-}
-
-.actions.inline {
-  margin-top: 0;
-  gap: 0.35rem 0.5rem;
-}
-
-button.small {
-  padding: 0.2rem 0.6rem;
-  font-size: 0.875rem;
-}
-
-button.quiet,
-.button.quiet {
-  background: Canvas;
-  color: CanvasText;
-}
-
-fieldset {
-  min-width: 0;
-  margin: 1.5rem 0 0;
-  padding: 0 1rem 1rem;
-  border: 1px solid var(--line);
-  border-radius: 0.4rem;
-}
-
-legend {
-  padding: 0 0.4rem;
-  font-weight: 650;
-}
-
-fieldset > .hint:first-of-type {
-  margin-top: 0.75rem;
-}
-
-/* A setting that cannot be changed now: told by its outline, and by its
-   color too. It is read like any other. */
-input[readonly],
-select:disabled {
-  border-style: dashed;
-  color: var(--muted);
-}
-
-/* A box to tick, with what ticking it says. */
-label.check {
-  display: grid;
-  grid-template-columns: auto 1fr;
-  gap: 0.6rem;
-  align-items: start;
-  font-weight: 400;
-}
-
-label.check input {
-  width: auto;
-  margin-top: 0.3rem;
-}
-
-/* What is measured of a model in its role, and the model that the
-   measurements recommend in its place. Each on a line of its own. */
-.measured,
-.recommended {
-  display: block;
-  margin-top: 0.2rem;
-  font-size: 0.875rem;
-}
-
-.measured {
-  color: var(--muted);
-}
-
-/* What is said of a cost wraps under it, so that the actions of an agent
-   stay in view. */
-.agents .measured {
-  white-space: normal;
-}
-
-.recommended {
-  font-weight: 600;
-}
-
-/* What stands in the way of an agent running. */
-.blockers {
-  margin: 0;
-  padding: 0.6rem 0.8rem 0.6rem 2rem;
-  border-inline-start: 0.25rem solid var(--caution);
-  background: color-mix(in srgb, var(--caution) 12%, Canvas);
-}
-
-.blockers li + li {
-  margin-top: 0.35rem;
-}
-
-.history,
-ul.plain {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.history li,
-ul.plain li {
-  padding: 0.35rem 0;
-  border-bottom: 1px solid var(--line);
-}
-
-.history time {
-  margin-inline-end: 0.75rem;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  color: var(--muted);
-}
-
-dd small {
-  color: var(--muted);
-}
-
-/* Prompts. */
-
-/* A prompt as a provider reads it: every line as it is written, and a long
-   one on as many lines as it takes. */
+pre,
 .prompt {
   box-sizing: border-box;
-  max-width: 52rem;
-  margin: 1rem 0 0;
-  padding: 1rem;
-  border: 1px solid var(--line);
-  border-radius: 0.4rem;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 0.875rem;
+  margin: 0;
+  padding: 0.75rem;
+  border-radius: 0.5rem;
+  background: var(--raised);
+  line-height: 1.55;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
-/* The instructions of a prompt, as they are written. */
-textarea {
-  max-width: 52rem;
-  min-height: 12rem;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 0.875rem;
-  line-height: 1.5;
-  resize: vertical;
-}
-
-/* A row is named by a few words, not by a model. No cell breaks: a table
-   that is wider than the page scrolls. */
-.matrix tbody th,
-.versions tbody th {
-  min-width: 0;
-}
-
-.matrix th,
-.matrix td,
-.versions th,
-.versions td {
-  white-space: nowrap;
-}
-
-.sheet.wide > ul.plain {
-  max-width: 44rem;
-}
-
-ul.plain small {
-  color: var(--muted);
-}
-
-/* Decisions. */
-
-/* How a cycle ended. Told by its word, and by its color too. */
-.state.completed {
-  color: var(--ok);
-}
-
-.state.failed {
-  color: var(--danger);
-}
-
-.state.skipped {
-  color: var(--muted);
-}
-
-/* A list of decisions: the reason takes the room, and nothing else breaks. */
-.decisions th,
-.decisions td {
-  white-space: nowrap;
-}
-
-.decisions tbody th {
-  min-width: 0;
+/* A time stays on one line, with its zone. */
+time {
   font-variant-numeric: tabular-nums;
-}
-
-.decisions td.why {
-  min-width: 18rem;
-  white-space: normal;
-}
-
-/* Orders and trades: figures, none of which breaks. */
-.orders th,
-.orders td {
   white-space: nowrap;
 }
 
-.orders tbody th {
-  min-width: 0;
-  font-variant-numeric: tabular-nums;
-}
-
-.pages {
-  display: flex;
-  gap: 1.5rem;
-  margin-top: 1rem;
-}
-
-/* Provider experience. */
-
-/* Paper and Live: two reports, never one. */
-.tabs {
-  display: flex;
-  gap: 1.5rem;
-  margin: 1.25rem 0 1rem;
-  border-bottom: 1px solid var(--line);
-}
-
-.tabs a {
-  margin-bottom: -1px;
-  padding: 0.35rem 0;
-  border-bottom: 0.15rem solid transparent;
-  color: var(--muted);
-  text-decoration: none;
-}
-
-.tabs a[aria-current] {
-  border-bottom-color: currentColor;
-  color: CanvasText;
-  font-weight: 650;
-}
-
-/* What a report is narrowed by, side by side. */
-.filters {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: end;
-  gap: 0.75rem 1rem;
-}
-
-.filters label {
-  margin-top: 0;
-  font-size: 0.875rem;
-}
-
-.filters select {
-  width: auto;
-  min-width: 9rem;
-}
-
-.filters button {
-  margin-top: 0;
-}
-
-/* A figure with its sample under it. The figure stays on one line, and what
-   is said of it wraps, so that a table of eleven columns fits a page. */
-.experience thead th,
-.experience .measured,
-.experience .unreliable {
+h1 time {
   white-space: normal;
 }
 
-.experience th,
-.experience td {
-  padding-inline: 0.5rem;
-}
-
-.experience th:first-child {
-  padding-inline-start: 0;
-}
-
-.experience tbody th {
-  min-width: 9rem;
-}
-
-.experience tbody th small {
-  display: block;
-  font-weight: 400;
-  color: var(--muted);
-}
-
-/* The same figure of the trades in a further asset: a line of its own. */
-.experience .also {
-  display: block;
-  white-space: normal;
-}
-
-/* The four providers side by side: what is measured in the first column,
-   and what a group of rows is of above it. The four columns are as wide as
-   each other, whatever they hold, so that none stands apart. */
-.compared {
-  table-layout: fixed;
-}
-
-.compared thead th:first-child {
-  width: 24%;
-}
-
-.compared td {
-  white-space: normal;
-}
-
-.compared tbody th {
-  font-weight: 400;
-}
-
-.compared .group th {
-  padding-top: 1rem;
-  font-weight: 650;
-}
-
-/* What was learned from a trade, under the row of the trade. */
-.lesson td {
-  max-width: 44rem;
-  padding-top: 0;
-  white-space: normal;
-  font-size: 0.875rem;
-}
-
-.lesson strong {
-  margin-inline-end: 0.35rem;
-}
-
-/* A rate from a sample below the minimum: told by its words, and by its
-   color too. */
-.unreliable {
-  display: block;
-  margin-top: 0.2rem;
-  color: var(--caution);
-  font-size: 0.8125rem;
-  font-weight: 600;
-}
-
-/* What the agent did and why, before everything else of the record. */
-.decided {
-  max-width: 44rem;
-  font-size: 1.0625rem;
-}
-
-/* One role of a decision record. */
-.role {
-  max-width: 52rem;
-  margin-top: 1.5rem;
-  padding-top: 1rem;
-  border-top: 1px solid var(--line);
-}
-
-.role h3,
-.sheet section h3 {
-  margin: 1.25rem 0 0.25rem;
-  font-size: 1rem;
-}
-
-.role h3 {
-  margin-top: 0;
-}
-
-.role .by {
+ul,
+ol {
   margin: 0;
-  color: var(--muted);
+  padding-inline-start: 1.25rem;
 }
 
-/* What a provider wrote, as it wrote it. */
-.said {
-  max-width: 44rem;
-  overflow-wrap: anywhere;
+/* Where the keyboard is (USE-002). */
+:focus-visible {
+  outline: 0.125rem solid var(--focus);
+  outline-offset: 0.125rem;
 }
 
-/* Notifications. */
-
-/* How many are unread, beside the link in the header of every page. The
-   space before the number is for what reads the text: the gap is a margin,
-   so that the link is not underlined across it. */
-.count {
-  display: inline-block;
-  box-sizing: border-box;
-  min-width: 1.5em;
-  margin-inline-start: 0.35em;
-  padding: 0 0.4em;
-  border-radius: 1em;
-  background: CanvasText;
-  color: Canvas;
-  font-size: 0.8125rem;
-  font-weight: 650;
-  font-variant-numeric: tabular-nums;
-  line-height: 1.5;
-  text-align: center;
-}
-
-/* Said to a screen reader, and not shown. */
+/* What a screen reader says and nobody sees. */
 .unseen {
   position: absolute;
   width: 1px;
@@ -922,189 +202,2960 @@ ul.plain small {
   white-space: nowrap;
 }
 
-/* How many are unread, with the button that marks them all. */
-.actions.unread-count {
-  margin: 0 0 0.5rem;
+[hidden] {
+  display: none !important;
 }
 
-.notifications {
-  margin: 0;
+.lede {
+  max-width: 78ch;
+  font-size: 0.9375rem;
+  color: var(--soft);
+}
+
+.sub {
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.hint {
+  max-width: 84ch;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.rise {
+  color: var(--rise-text);
+}
+
+.fall {
+  color: var(--fall-text);
+}
+
+.amount {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- The top of a page ---- */
+
+.skip {
+  position: absolute;
+  inset-inline-start: 0.5rem;
+  top: -4rem;
+  z-index: 6;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.5rem;
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.skip:focus {
+  top: 0.5rem;
+}
+
+.top {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 0 1.75rem;
+  min-height: 4rem;
+  padding: 0 1.5rem;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.brand {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 1.25rem;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.brand svg {
+  flex: none;
+  width: 1.625rem;
+  height: 1.625rem;
+  fill: var(--accent-deep);
+}
+
+.top nav {
+  min-width: 0;
+}
+
+.top nav ul {
+  display: flex;
+  gap: 0.125rem;
   padding: 0;
   list-style: none;
 }
 
-/* Unread: told by its word, and by the line at its side too. */
-.notifications li {
-  padding: 0.75rem 0 0.75rem 0.75rem;
-  border-bottom: 1px solid var(--line);
-  border-inline-start: 0.25rem solid transparent;
+.top nav li a {
+  position: relative;
+  display: block;
+  padding: 1.3125rem 0.625rem;
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
 }
 
-.notifications li.unread {
-  border-inline-start-color: CanvasText;
+.top nav li a:hover {
+  color: var(--accent-text);
 }
 
-.notifications .about {
+/* The screen that is open: by the weight of its name and a line under it. */
+.top nav li a[aria-current] {
+  font-weight: 600;
+}
+
+.top nav li a[aria-current]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0.625rem 0;
+  height: 0.1875rem;
+  border-radius: 0.125rem 0.125rem 0 0;
+  background: var(--accent-deep);
+}
+
+.tools {
   display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 0.1rem 0.75rem;
+  flex: none;
+  align-items: center;
+  gap: 0.375rem;
+  margin-inline-start: auto;
 }
 
-.notifications time {
+/* What is counted there stands over the sign, and not under it. */
+.icon > [data-live] {
+  display: contents;
+}
+
+.icon {
+  position: relative;
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  box-sizing: border-box;
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: 0.5rem;
+  color: var(--ink);
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.icon:hover,
+.icon[aria-current],
+details[open] > .icon {
+  background: var(--raised);
+}
+
+.icon.small {
+  width: 1.75rem;
+  height: 1.75rem;
+}
+
+/* A line drawing of 20 by 20. */
+.sign {
+  display: block;
+  flex: none;
+  width: 1.25rem;
+  height: 1.25rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* A mark of 10 by 10, in a line of text. */
+.mark {
+  display: inline-block;
+  flex: none;
+  width: 0.5625rem;
+  height: 0.5625rem;
+  fill: currentColor;
+}
+
+.mark .stroke {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+}
+
+.count {
+  position: absolute;
+  top: 0.0625rem;
+  inset-inline-end: 0;
+  box-sizing: border-box;
+  min-width: 1rem;
+  height: 1rem;
+  padding: 0 0.25rem;
+  border-radius: 0.5rem;
+  background: var(--fall-fill);
+  color: var(--on-fill);
+  font-size: 0.6875rem;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
+  line-height: 1rem;
+  text-align: center;
+}
+
+.pop {
+  position: relative;
+}
+
+.pop > summary {
+  list-style: none;
+}
+
+.pop > summary::-webkit-details-marker {
+  display: none;
+}
+
+.menu {
+  position: absolute;
+  inset-inline-end: 0;
+  top: 2.75rem;
+  z-index: 4;
+  width: 13rem;
+  padding: 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  background: var(--over);
+  box-shadow: 0 0.375rem 1.5rem var(--shadow);
+}
+
+.menu fieldset {
+  display: grid;
+  gap: 0.125rem;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.menu legend {
+  padding: 0.25rem 0.5rem;
+  font-size: 0.75rem;
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.menu label,
+.menu a,
+.menu form > button {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  box-sizing: border-box;
+  width: 100%;
+  margin: 0;
+  padding: 0.5rem;
+  border-radius: 0.5rem;
+  font-weight: 400;
+  text-align: start;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.menu label:hover,
+.menu a:hover,
+.menu form > button:hover {
+  background: var(--pressed);
+}
+
+.menu .who {
+  overflow: hidden;
+  padding: 0.25rem 0.5rem 0.5rem;
+  font-size: 0.75rem;
+  text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--muted);
 }
 
-.notifications .kind {
+/* The markets of the user's agents. */
+.strip {
+  display: flex;
+  gap: 0.375rem 1.75rem;
+  padding: 0.5rem 1.5rem;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 0.8125rem;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.strip a {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.strip a:hover b {
+  color: var(--accent-text);
+}
+
+.strip b {
   font-weight: 600;
 }
 
-.state.unread {
-  padding: 0 0.45rem;
-  border: 1px solid CanvasText;
-  border-radius: 0.4rem;
+/* An account without an agent has no markets. */
+.strip:not(:has(a)) {
+  display: none;
+}
+
+/* The menu of the theme shows the one that is chosen. */
+#theme .of-light,
+#theme .of-dark,
+:root:is([data-theme="light"], [data-theme="dark"]) #theme .of-system {
+  display: none;
+}
+
+:root[data-theme="light"] #theme .of-light,
+:root[data-theme="dark"] #theme .of-dark {
+  display: block;
+}
+
+/* What only a browser that runs scripts can show. */
+@media (scripting: none) {
+  .scripted {
+    display: none !important;
+  }
+}
+
+/* A price that the market moves. The ground of its last move is drawn in
+ * the section on motion. */
+.price {
+  position: relative;
+  font-variant-numeric: tabular-nums;
+  isolation: isolate;
+}
+
+/* ---- What a page is made of ---- */
+
+main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1rem;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100rem;
+  min-width: 0;
+  margin: 0 auto;
+  padding: 1rem 1.5rem 2.5rem;
+  outline-offset: -0.125rem;
+}
+
+section {
+  min-width: 0;
+}
+
+/* The name of a screen, and what it is for. */
+.head {
+  display: grid;
+  gap: 0.375rem;
+  padding: 0.5rem 0 0.25rem;
+}
+
+.back {
   font-size: 0.8125rem;
 }
 
-.notifications p {
-  max-width: 52rem;
-  margin: 0.25rem 0 0;
-  overflow-wrap: anywhere;
+.back a {
+  color: var(--soft);
 }
 
-.notifications .actions {
+.back a::before {
+  content: "\2190\00a0";
+}
+
+.card,
+.sheet > section,
+.sheet > form,
+.sheet > .panel {
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 1.25rem 1.5rem;
+  border: 1px solid var(--rim);
+  border-radius: 0.75rem;
+  background: var(--panel);
+}
+
+/* A page of text and forms: one card under the other. */
+.sheet {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+  width: 100%;
+}
+
+.sheet > section,
+.sheet > section > section,
+.sheet > .panel,
+.card,
+.stack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 0.75rem;
+}
+
+.sheet > * > p,
+.sheet > p {
+  max-width: 84ch;
+}
+
+/* What a visitor fills in, and a page of text: as wide as a line is read. */
+.sheet.narrow {
+  max-width: 30rem;
+  margin: 1.5rem auto 0;
+}
+
+.sheet.document {
+  max-width: 52rem;
+  margin: 0 auto;
+}
+
+.sheet.document li + li,
+.disclosure li + li {
   margin-top: 0.5rem;
 }
 
-/* Administration. */
-
-/* How an account, a market or a job stands. Told by its word, and by its
-   color too. */
-.state.ok {
-  color: var(--ok);
+.sheet section section {
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--line);
 }
 
+.top-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+}
+
+.top-line > .actions,
+.top-line > .end {
+  margin-inline-start: auto;
+}
+
+.pair-of-cards {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 1rem;
+}
+
+/* ---- What is pressed ---- */
+
+button {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+button:where(:not([class])),
+button.quiet,
+button.small:not(.icon),
+button.destructive,
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.375rem;
+  box-sizing: border-box;
+  min-height: 2.5rem;
+  padding: 0.25rem 1rem;
+  border: 0;
+  border-radius: 0.5rem;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 500;
+  line-height: 1.2;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+button:where(:not([class])):hover,
+button.small:not(.icon):hover,
+.button:hover {
+  background: var(--accent-deep);
+}
+
+button.quiet:not(.icon),
+.button.quiet {
+  background: var(--raised);
+  color: var(--ink);
+}
+
+button.quiet:not(.icon):hover,
+.button.quiet:hover {
+  background: var(--pressed);
+}
+
+/* What takes something away, or puts real funds at work. */
+button.destructive,
+.button.destructive {
+  background: var(--fall-tint);
+  color: var(--fall-text);
+  font-weight: 600;
+}
+
+button.destructive:hover,
+.button.destructive:hover {
+  background: var(--fall-fill);
+  color: var(--on-fill);
+}
+
+button.small:not(.icon),
+.button.small {
+  min-height: 2rem;
+  padding: 0.25rem 0.75rem;
+  font-size: 0.8125rem;
+}
+
+.button.large {
+  min-height: 3rem;
+  padding: 0.25rem 1.75rem;
+  font-size: 1rem;
+}
+
+/* What cannot be pressed now, by its edge and its text. */
+button:disabled,
+button.quiet:disabled,
+button.small:disabled,
+button.quiet:disabled:hover {
+  border: 1px dashed var(--faint);
+  background: none;
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+button.plain {
+  display: inline;
+  color: inherit;
+  text-align: start;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.actions form {
+  display: contents;
+}
+
+.actions.inline {
+  width: 100%;
+}
+
+.actions > input {
+  flex: 0 1 26rem;
+  width: auto;
+}
+
+/* ---- What a thing is, and how it stands ---- */
+
+.tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.375rem;
+}
+
+.tag,
+.mode,
+.state,
+.provider {
+  display: inline-block;
+  padding: 0.1875rem 0.4375rem;
+  border-radius: 0.25rem;
+  background: var(--raised);
+  color: var(--soft);
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.1;
+  white-space: nowrap;
+}
+
+/* UI-004: Paper and Live are told apart by the word, by the shape and by
+ * the color, wherever one of them is shown. */
+.mode.paper {
+  padding: 0.125rem 0.375rem;
+  border: 1px dashed var(--accent-deep);
+  background: var(--accent-tint);
+  color: var(--accent-text);
+}
+
+.mode.live {
+  background: var(--fall-fill);
+  color: var(--on-fill);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.state.valid,
+.state.active,
+.state.completed,
+.state.ok,
+.state.done,
+.state.filled {
+  background: var(--rise-tint);
+  color: var(--rise-text);
+}
+
+.state.invalid,
+.state.removed,
+.state.failed,
 .state.down,
-.state.suspended {
-  color: var(--danger);
+.state.suspended,
+.state.blocked {
+  background: var(--fall-tint);
+  color: var(--fall-text);
 }
 
+.state.deprecated,
+.state.unpriced,
 .state.late,
-.state.locked {
-  color: var(--caution);
+.state.locked,
+.state.next,
+.state.busy {
+  background: var(--accent-tint);
+  color: var(--accent-text);
 }
 
-.state.waiting {
+/* The state of an agent: a sign, and the word next to it. */
+.state.running,
+.state.paused,
+.state.stopped,
+.state.draft,
+.state.error {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0;
+  background: none;
+  color: var(--ink);
+  font-size: inherit;
+}
+
+.state.running::before,
+.state.paused::before,
+.state.stopped::before,
+.state.draft::before,
+.state.error::before {
+  content: "";
+  flex: none;
+  box-sizing: border-box;
+  width: 0.5rem;
+  height: 0.5rem;
+}
+
+.state.running::before {
+  border-radius: 50%;
+  background: var(--rise);
+}
+
+.state.paused::before {
+  height: 0.5625rem;
+  border-inline: 0.1875rem solid var(--accent-deep);
+}
+
+.state.stopped::before {
+  border-radius: 1px;
+  background: var(--muted);
+}
+
+.state.draft::before {
+  border: 0.09375rem solid var(--muted);
+  border-radius: 50%;
+}
+
+.state.error {
+  color: var(--fall-text);
+}
+
+.state.error::before {
+  border-radius: 1px;
+  background: var(--fall);
+  transform: rotate(45deg);
+}
+
+/* The hue of a provider, next to its name and never alone. */
+.key {
+  display: inline-block;
+  flex: none;
+  width: 0.5625rem;
+  height: 0.5625rem;
+  border-radius: 0.125rem;
+  background: var(--muted);
+}
+
+.key.blue {
+  background: var(--blue);
+}
+
+.key.orange {
+  background: var(--orange);
+}
+
+.key.violet {
+  background: var(--violet);
+}
+
+.key.pink {
+  background: var(--pink);
+}
+
+.holder {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+/* ---- What a page says ---- */
+
+.notice,
+.error:not(.state),
+.warning,
+.blockers {
+  max-width: none;
+  padding: 0.625rem 0.875rem;
+  border-inline-start: 0.1875rem solid var(--rise);
+  border-radius: 0.5rem;
+  background: var(--rise-tint);
+  color: var(--ink);
+}
+
+.error:not(.state) {
+  border-color: var(--fall);
+  background: var(--fall-tint);
+}
+
+.warning,
+.blockers {
+  border-color: var(--accent-deep);
+  background: var(--accent-tint);
+}
+
+.blockers {
+  padding-inline-start: 2rem;
+}
+
+.blockers li + li {
+  margin-top: 0.375rem;
+}
+
+.empty {
+  display: grid;
+  justify-items: center;
+  gap: 0.375rem;
+  padding: 1.75rem 0;
+  text-align: center;
+}
+
+.empty .sign {
+  width: 2.75rem;
+  height: 2.75rem;
+  margin-bottom: 0.25rem;
+  color: var(--muted);
+  stroke-width: 1.1;
+}
+
+.empty b {
+  font-weight: 600;
+}
+
+/* ---- Names and what they are ---- */
+
+dl {
+  display: grid;
+  grid-template-columns: minmax(8rem, 14rem) minmax(0, 1fr);
+  margin: 0;
+}
+
+dt {
+  padding: 0.4375rem 1rem 0.4375rem 0;
   color: var(--muted);
 }
 
-/* What a line is about, under its name. */
-.functions tbody th small,
-.accounts td small {
+dd {
+  margin: 0;
+  padding: 0.4375rem 0;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+dt:not(:first-of-type),
+dd:not(:first-of-type) {
+  border-top: 1px solid var(--line);
+}
+
+dd small {
+  color: var(--muted);
+}
+
+/* In a narrow place: the name at one end, and what it is at the other. */
+.facts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.facts > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.875rem;
+  padding: 0.4375rem 0;
+}
+
+.facts > div + div {
+  border-top: 1px solid var(--line);
+}
+
+.facts dt,
+.facts dd {
+  padding: 0;
+  border: 0;
+}
+
+.facts dd {
+  text-align: end;
+}
+
+.measured,
+.recommended {
   display: block;
-  max-width: 28rem;
+  margin-top: 0.125rem;
+  font-size: 0.75rem;
+}
+
+.measured {
+  color: var(--muted);
+}
+
+.recommended {
+  font-weight: 600;
+}
+
+.unreliable {
+  display: block;
+  margin-top: 0.125rem;
+  color: var(--accent-text);
+  font-size: 0.75rem;
+}
+
+/* ---- Tables ---- */
+
+.scroll {
+  /* What is in it and not shown is cut off by it as well. */
+  position: relative;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
   font-size: 0.8125rem;
+}
+
+th,
+td {
+  padding: 0.6875rem 1rem 0.6875rem 0;
+  border-top: 1px solid var(--line);
+  text-align: start;
+  vertical-align: middle;
+}
+
+th:first-child,
+td:first-child {
+  padding-inline-start: 0.5rem;
+}
+
+thead th {
+  padding-block: 0.5rem;
+  border-top: 0;
+  font-size: 0.75rem;
+  font-weight: 400;
+  vertical-align: bottom;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+tbody th {
+  font-weight: 500;
+}
+
+tbody th code {
+  display: block;
+  font-size: 0.75rem;
   font-weight: 400;
   color: var(--muted);
+}
+
+tbody tr:hover > * {
+  background: var(--raised);
+}
+
+.number {
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* What is said of a number takes the lines that it needs. */
+.number .measured {
+  width: max-content;
+  max-width: 9rem;
+  margin-inline-start: auto;
+  white-space: normal;
+}
+
+td small,
+th small {
+  color: var(--muted);
+}
+
+/* What the columns under it are of. */
+thead .over {
+  padding-bottom: 0.25rem;
+  color: var(--soft);
+  text-align: start;
+}
+
+.orders th,
+.orders td,
+.decisions th,
+.decisions td,
+.matrix th,
+.matrix td,
+.versions th,
+.versions td,
+.accounts td,
+.health td {
+  white-space: nowrap;
+}
+
+.decisions td.why,
+.accounts td.why,
+.accounts td.act,
+.health td.why {
+  min-width: 16rem;
+  white-space: normal;
+}
+
+.lesson td {
+  padding-top: 0;
+  border-top: 0;
+  white-space: normal;
+}
+
+.lesson strong {
+  margin-inline-end: 0.375rem;
 }
 
 .accounts tbody th {
   overflow-wrap: anywhere;
 }
 
-/* A role, a time and a count do not break. The state, which tells since
-   when and why, and the form take the room. */
-.accounts td {
-  white-space: nowrap;
-}
-
-.accounts td.why,
-.accounts td.act {
-  min-width: 12rem;
-  white-space: normal;
-}
-
-.accounts td.why small {
-  overflow-wrap: anywhere;
-}
-
-/* Service health: a time, a length of time and a state do not break. What
-   tells why takes the room. */
-.health td {
-  white-space: nowrap;
-}
-
-.health td.why {
-  min-width: 12rem;
-  white-space: normal;
-}
-
-.accounts tbody th small {
+.accounts td small,
+.functions tbody th small,
+.experience tbody th small {
+  display: block;
+  max-width: 28rem;
   font-weight: 400;
-  color: var(--muted);
 }
 
-.accounts td form {
-  margin: 0;
+.experience .also {
+  display: block;
 }
 
-.accounts td button {
-  margin-top: 0;
+/* The name of a model is read in a line or two. A table without the room
+ * scrolls. */
+.catalog tbody th,
+.experience:not(.compared) tbody th {
+  min-width: 9.5rem;
 }
 
-.accounts td details {
-  margin-top: 0;
+.compared {
+  table-layout: fixed;
 }
 
-.accounts td details button {
-  margin-top: 0.75rem;
-  overflow-wrap: anywhere;
+.compared thead th:first-child {
+  width: 24%;
 }
 
-/* The search of a list: its field and its button on one line. */
-.search {
-  max-width: 32rem;
-  margin-bottom: 1rem;
+.compared .group th {
+  padding-top: 1rem;
+  font-weight: 600;
 }
 
-.search label {
-  margin-top: 0;
+.prices,
+.results,
+ul.plain,
+.history {
+  padding: 0;
+  list-style: none;
 }
 
-.search .actions {
-  flex-wrap: nowrap;
-  margin-top: 0.25rem;
-}
-
-.search input {
-  margin-top: 0;
-}
-
-/* The interface as a whole. */
-
-/* A time, whichever zone it is told in: on one line, and as wide as any
-   other. */
-time {
+.prices {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
-/* In a heading a time is as large as the heading, and wider than a phone. */
-h1 time {
+.results li + li {
+  margin-top: 0.25rem;
+}
+
+.results .figure {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* UI-004: a line of what was done with real funds is told from one of what
+ * was done on paper before anything of it is read. */
+tr[data-mode] > :first-child {
+  border-inline-start: 0.1875rem dashed var(--accent-deep);
+}
+
+tr[data-mode="live"] > :first-child {
+  border-inline-start: 0.1875rem solid var(--fall);
+}
+
+/* ---- Lists ---- */
+
+ul.plain li,
+.history li {
+  padding: 0.4375rem 0;
+}
+
+ul.plain li + li,
+.history li + li {
+  border-top: 1px solid var(--line);
+}
+
+ul.plain small,
+.history time {
+  color: var(--muted);
+}
+
+.history time {
+  margin-inline-end: 0.75rem;
+}
+
+.feed {
+  padding: 0;
+  list-style: none;
+}
+
+.feed li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 0.125rem 0.75rem;
+  padding: 0.625rem 0;
+}
+
+.feed li + li {
+  border-top: 1px solid var(--line);
+}
+
+.feed .when,
+.feed .end {
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.feed .why {
+  grid-column: 2 / -1;
+  font-size: 0.75rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.feed .actions {
+  grid-column: 2 / -1;
+}
+
+.feed .end {
+  display: grid;
+  align-content: start;
+  justify-items: end;
+  gap: 0.375rem;
+}
+
+.feed li.unread {
+  padding-inline-start: 0.75rem;
+  border-inline-start: 0.1875rem solid var(--accent-deep);
+}
+
+/* How much of a thing each provider has: a bar for each, from one line. */
+.bars {
+  display: grid;
+  gap: 0.625rem;
+  padding: 0;
+  list-style: none;
+}
+
+.bars li {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(6rem, 10.5rem) minmax(0, 1fr) minmax(4rem, auto);
+  align-items: center;
+  gap: 0.625rem;
+  border-radius: 0.25rem;
+}
+
+.bars .name {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.bars .value {
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+}
+
+.bar {
+  display: block;
+  width: 100%;
+  height: 0.875rem;
+  border-inline-start: 1px solid var(--faint);
+}
+
+.bar rect,
+.share rect {
+  fill: var(--muted);
+}
+
+.bar .blue,
+.share .blue {
+  fill: var(--blue);
+}
+
+.bar .orange,
+.share .orange {
+  fill: var(--orange);
+}
+
+.bar .violet,
+.share .violet {
+  fill: var(--violet);
+}
+
+.bar .pink,
+.share .pink {
+  fill: var(--pink);
+}
+
+/* A bar within a cell, before its figure. */
+.share {
+  display: inline-block;
+  width: 3.5rem;
+  height: 0.5rem;
+  margin-inline-end: 0.5rem;
+  vertical-align: middle;
+}
+
+/* How much of a limit is used. */
+.meter {
+  display: block;
+  width: 100%;
+  height: 0.375rem;
+  border-radius: 0.1875rem;
+  background: var(--raised);
+}
+
+.meter rect {
+  fill: var(--soft);
+}
+
+.meter.near rect {
+  fill: var(--accent-deep);
+}
+
+.meter.over rect {
+  fill: var(--fall);
+}
+
+.checks {
+  display: grid;
+  gap: 0.375rem;
+  padding: 0;
+  list-style: none;
+}
+
+.changes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 2rem;
+}
+
+.changes details[open] {
+  flex-basis: 100%;
+}
+
+.changes details > :not(summary) {
+  margin-top: 0.75rem;
+}
+
+.catalog details {
+  margin-top: 0.375rem;
+  text-align: start;
   white-space: normal;
 }
 
-/* Below a page: the zone of its times, and whether it updates. */
-.foot {
-  padding: 1rem 1.25rem 1.5rem;
+.catalog details > :not(summary) {
+  margin-top: 0.5rem;
+}
+
+.catalog .cached {
+  display: block;
+}
+
+.checks li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+
+/* What is said of a thing when the pointer or the keyboard rests on it. */
+[data-tip]:hover::after,
+[data-tip]:focus-visible::after {
+  content: attr(data-tip);
+  position: absolute;
+  inset: auto auto calc(100% + 0.375rem) 0;
+  z-index: 2;
+  box-sizing: border-box;
+  width: max-content;
+  max-width: 17.5rem;
+  padding: 0.4375rem 0.625rem;
+  border-radius: 0.375rem;
+  background: var(--tip);
+  color: var(--on-tip);
+  font-size: 0.75rem;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+  text-align: start;
+  white-space: normal;
+}
+
+/* ---- Fields ---- */
+
+label {
+  display: block;
+  font-weight: 500;
+}
+
+form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+input,
+select,
+textarea {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 26rem;
+  min-height: 2.5rem;
+  padding: 0.4375rem 0.75rem;
+  border: 1px solid var(--edge);
+  border-radius: 0.5rem;
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+}
+
+input:hover,
+select:hover,
+textarea:hover {
+  border-color: var(--accent-deep);
+}
+
+textarea {
+  max-width: none;
+  min-height: 12rem;
+  font-family: var(--code);
+  font-size: 0.8125rem;
+  resize: vertical;
+}
+
+input[type="checkbox"],
+input[type="radio"],
+input[type="range"] {
+  width: auto;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--accent-deep);
+}
+
+input[type="checkbox"],
+input[type="radio"] {
+  flex: none;
+  width: 1rem;
+  height: 1rem;
+}
+
+/* What cannot be changed as it stands. */
+input[readonly],
+select:disabled {
+  border-style: dashed;
+  color: var(--muted);
+}
+
+/* A name, its field and what it means stand closer than two fields do. */
+.field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.375rem;
+  width: 100%;
+  min-width: 0;
+}
+
+/* A long form: its fields as wide as the form is. */
+.sheet.form {
+  max-width: 46rem;
+}
+
+.sheet.form > form {
+  gap: 1.25rem;
+}
+
+.sheet.form :is(input, select, .unit) {
+  max-width: none;
+}
+
+.sheet.form .button.large {
+  width: 100%;
+}
+
+.group {
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--line);
+}
+
+/* The name of a group stands within it, and not in its line. */
+.group > legend {
+  float: inline-start;
+  width: 100%;
+  margin: 0;
+  font-weight: 600;
+}
+
+.label {
+  font-weight: 500;
+}
+
+/* A provider, and the models that it has. */
+.by-provider {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  gap: 0.5rem;
+}
+
+/* A slider, and the number that it sets. */
+.slid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  align-items: center;
+  gap: 0.5rem 1rem;
+}
+
+.slid input[type="range"] {
+  width: 100%;
+}
+
+.slid .unit input {
+  padding-inline-end: 7rem;
+}
+
+/* A field with the unit of what it holds. */
+.unit {
+  position: relative;
+  display: block;
+  max-width: 26rem;
+}
+
+.unit input {
+  padding-inline-end: 4.5rem;
+}
+
+.unit > span {
+  position: absolute;
+  inset: 0 0.75rem 0 auto;
+  display: grid;
+  align-items: center;
+  height: 2.5rem;
+  font-size: 0.8125rem;
+  color: var(--muted);
+}
+
+fieldset {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.75rem;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+legend {
+  margin-bottom: 0.5rem;
+  padding: 0;
+  font-weight: 500;
+}
+
+label.check {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.625rem;
+  align-items: start;
+  max-width: 84ch;
+  font-weight: 400;
+}
+
+label.check input {
+  margin-top: 0.1875rem;
+}
+
+/* One of a few: each choice is a button, and the chosen one is told by its
+ * edge, its ground and its weight. */
+.choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.choices label {
+  position: relative;
+  cursor: pointer;
+}
+
+.choices input[type="radio"] {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  border-radius: 0.5rem;
+  background: none;
+  appearance: none;
+  cursor: pointer;
+}
+
+.choices span {
+  display: block;
+  padding: 0.5625rem 1rem;
+  border: 1px solid var(--edge);
+  border-radius: 0.5rem;
+  color: var(--soft);
+}
+
+.choices input:checked + span {
+  border-color: var(--accent-deep);
+  background: var(--accent-tint);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.choices input:disabled + span {
+  border-style: dashed;
+  color: var(--muted);
+}
+
+/* A row of fields that narrows what a page shows. */
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.625rem 1.125rem;
+}
+
+.filters > .segments {
+  margin-inline-start: auto;
+}
+
+.filters label {
+  display: grid;
+  gap: 0.25rem;
+  font-size: 0.75rem;
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.filters select,
+.filters input {
+  width: auto;
+  min-width: 9rem;
   font-size: 0.875rem;
+}
+
+/* One of a few views of the same thing. */
+.segments {
+  display: inline-flex;
+  flex: none;
+  padding: 0.125rem;
+  border-radius: 0.5rem;
+  background: var(--raised);
+}
+
+.segments button,
+.segments a {
+  padding: 0.4375rem 0.625rem;
+  border-radius: 0.375rem;
+  color: var(--soft);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1;
+  text-decoration: none;
+}
+
+.segments [aria-pressed="true"],
+.segments [aria-current] {
+  background: var(--panel);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: 0 1px 0.1875rem var(--shadow);
+}
+
+.tabs {
+  display: flex;
+  gap: 1.5rem;
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tabs a {
+  position: relative;
+  padding: 0.8125rem 0 0.75rem;
+  color: var(--muted);
+  font-weight: 500;
+  line-height: 1.1;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.tabs a:hover {
+  color: var(--ink);
+}
+
+.tabs a:focus-visible {
+  outline-offset: -0.125rem;
+}
+
+.tabs a[aria-current] {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.tabs a[aria-current]::after {
+  content: "";
+  position: absolute;
+  inset: auto calc(50% - 0.5rem) 0;
+  height: 0.1875rem;
+  border-radius: 0.125rem;
+  background: var(--accent-deep);
+}
+
+.pages {
+  display: flex;
+  gap: 1.5rem;
+}
+
+summary {
+  padding: 0.375rem 0;
+  cursor: pointer;
+}
+
+/* Settings: what each one is, and next to it how it is set. */
+.set {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  padding-block: 0.5rem;
+}
+
+.set > * {
+  display: grid;
+  width: 100%;
+  grid-template-columns: 12.5rem minmax(0, 1fr);
+  align-items: start;
+  gap: 0.5rem 1.5rem;
+  padding: 1.125rem 0;
+}
+
+.set > * + * {
+  border-top: 1px solid var(--line);
+}
+
+.set > * > :first-child {
+  font-size: 0.875rem;
+}
+
+.set > * > :last-child {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  gap: 0.75rem;
+}
+
+.code {
+  padding: 1rem;
+  border-radius: 0.5rem;
+  background: var(--raised);
+  text-align: center;
+  text-wrap: balance;
+}
+
+.code code {
+  font-size: 1.125rem;
+}
+
+.code code,
+.addresses code,
+dd code {
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.addresses {
+  padding: 0;
+  list-style: none;
+}
+
+/* ---- The home page ---- */
+
+.hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(20rem, 1fr);
+  align-items: center;
+  gap: 2.5rem;
+  padding: 1.75rem 0 0.75rem;
+}
+
+.hero h1 {
+  max-width: 22ch;
+  font-size: clamp(1.375rem, 2.4vw, 1.875rem);
+  line-height: 1.3;
+}
+
+.hero .large-number {
+  display: block;
+  margin-bottom: 0.875rem;
+  color: var(--large);
+  font-size: clamp(3.25rem, 7vw, 5.25rem);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+  line-height: 1;
+}
+
+.hero > :first-child {
+  display: grid;
+  gap: 1.125rem;
+}
+
+.quotes {
+  padding: 0;
+  list-style: none;
+}
+
+.quotes li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 4.5rem;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.6875rem 0;
+}
+
+.quotes li + li {
+  border-top: 1px solid var(--line);
+}
+
+.quotes li > :last-child {
+  text-align: end;
+}
+
+.quotes.desk li {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.steps {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.steps li::marker {
+  font-weight: 600;
+}
+
+.service {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr));
+  gap: 1rem 2rem;
+  padding: 0;
+  list-style: none;
+}
+
+.service strong {
+  display: block;
+}
+
+/* ---- The dashboard ---- */
+
+.sheet > .balances {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 1rem 1.5rem;
+}
+
+.balances h2 {
+  display: flex;
+  align-items: center;
+  min-height: 1.75rem;
+  gap: 0.25rem;
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.balance {
+  margin-top: 0.25rem;
+  font-size: 2.125rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.balance small {
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.balances .equity {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.25rem 3.5rem;
+}
+
+.balances .figures-line {
+  margin-top: 0.75rem;
+}
+
+.balances > .hint,
+.balances > noscript {
+  grid-column: 1 / -1;
+}
+
+.balances .figures {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+  gap: 0.75rem 1.5rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--line);
+}
+
+.figures dt,
+.figures dd {
+  padding: 0;
+  border: 0;
+}
+
+.figures dt {
+  font-size: 0.75rem;
+}
+
+.figures dd {
+  margin-top: 0.25rem;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.figures dd small {
+  display: block;
+  font-weight: 400;
+}
+
+/* Amounts that their reader hides from whoever looks on. */
+.veil {
+  display: none;
+}
+
+:root[data-veiled] .veil {
+  display: inline;
+}
+
+:root[data-veiled] .veiled {
+  display: none;
+}
+
+/* Until the script knows whether they are hidden, they are not drawn. */
+@media (scripting: enabled) {
+  :root:not([data-ready]) .veiled {
+    visibility: hidden;
+  }
+}
+
+.agents .name {
+  display: inline-block;
+  margin-bottom: 0.25rem;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.agents .name:hover,
+.agents .name:focus-visible {
+  text-decoration: underline;
+}
+
+.agents tbody th {
+  min-width: 11rem;
+}
+
+.agents .stage {
+  font-size: 0.75rem;
+  color: var(--soft);
+}
+
+.agents .actions {
+  flex-wrap: nowrap;
+  gap: 0.375rem;
+  margin-top: 0.375rem;
+}
+
+/* How an agent's worth went: a line, and where it is now. */
+.trend {
+  display: block;
+  width: 8.25rem;
+  height: 2rem;
+}
+
+.trend .line {
+  fill: none;
+  stroke: var(--rise);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.trend .under {
+  fill: var(--rise-tint);
+}
+
+.trend.falls .line {
+  stroke: var(--fall);
+}
+
+.trend.falls .under {
+  fill: var(--fall-tint);
+}
+
+.trend .now {
+  fill: var(--ink);
+  stroke: var(--panel);
+  stroke-width: 2;
+}
+
+/* The seven steps of a cycle, as lamps. */
+.lamps {
+  display: inline-flex;
+  gap: 0.1875rem;
+  margin-inline-end: 0.5rem;
+  vertical-align: middle;
+}
+
+.lamp {
+  display: block;
+  position: relative;
+  flex: none;
+  box-sizing: border-box;
+  width: 0.625rem;
+  height: 0.625rem;
+  border: 0.125rem solid var(--faint);
+  border-radius: 50%;
+}
+
+.lamps .lamp {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-width: 0.09375rem;
+}
+
+.lamp.completed,
+.lamp.running {
+  border-color: var(--soft);
+  background: var(--soft);
+}
+
+.lamp.blue:is(.completed, .running) {
+  border-color: var(--blue);
+  background: var(--blue);
+}
+
+.lamp.orange:is(.completed, .running) {
+  border-color: var(--orange);
+  background: var(--orange);
+}
+
+.lamp.violet:is(.completed, .running) {
+  border-color: var(--violet);
+  background: var(--violet);
+}
+
+.lamp.pink:is(.completed, .running) {
+  border-color: var(--pink);
+  background: var(--pink);
+}
+
+.lamp.failed {
+  border-color: var(--fall);
+  background: var(--fall);
+}
+
+.lamp.skipped {
+  border-style: dotted;
+}
+
+/* ---- The page of an agent: a terminal ---- */
+
+.desk {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.pane {
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 0.75rem 0.875rem;
+  border: 1px solid var(--rim);
+  border-radius: 0.5rem;
+  background: var(--panel);
+}
+
+.pane h2 {
+  font-size: 0.875rem;
+}
+
+.pane h3 {
+  font-size: 0.8125rem;
+}
+
+/* What there is to say before the terminal: nothing takes no room. */
+.said-first {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.said-first:not(:has(*)) {
+  display: none;
+}
+
+.pane .top-line {
+  margin-bottom: 0.625rem;
+}
+
+.symbol {
+  display: grid;
+  gap: 0.625rem;
+}
+
+.symbol .top-line {
+  gap: 0.5rem 1.25rem;
+  margin: 0;
+}
+
+.symbol h1 {
+  font-size: 1.25rem;
+}
+
+.quote {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem 2rem;
+  padding-top: 0.625rem;
+  border-top: 1px solid var(--line);
+  overflow-x: auto;
+}
+
+.quote .last {
+  font-size: 1.375rem;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.quote dl {
+  display: flex;
+  gap: 1.75rem;
+}
+
+.quote dt,
+.quote dd {
+  padding: 0;
+  border: 0;
+  white-space: nowrap;
+}
+
+.quote dt {
+  font-size: 0.75rem;
+}
+
+.quote dd {
+  margin-top: 0.125rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+
+/* Whether the prices on the page are those of now. */
+.standing {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  margin-inline-start: auto;
+  font-size: 0.75rem;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.standing::before {
+  content: "";
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.standing[data-is="live"]::before {
+  background: var(--rise);
+}
+
+.standing[data-is="lost"] {
+  color: var(--fall-text);
+}
+
+.standing[data-is="lost"]::before {
+  border-radius: 1px;
+  background: var(--fall);
+}
+
+.terminal {
+  display: grid;
+  grid-template-areas:
+    "book chart team"
+    "book ticket trades";
+  grid-template-columns: 17.5rem minmax(0, 1fr) 21.25rem;
+  gap: 0.25rem;
+}
+
+.terminal .book {
+  grid-area: book;
+}
+
+.terminal .charted {
+  grid-area: chart;
+}
+
+.terminal .team {
+  grid-area: team;
+}
+
+.terminal .ticket {
+  grid-area: ticket;
+}
+
+.terminal .trades {
+  grid-area: trades;
+}
+
+.book,
+.charted,
+.trades {
+  display: flex;
+  flex-direction: column;
+}
+
+.columns,
+.level,
+.trade {
+  display: grid;
+  grid-template-columns: 1.1fr 1fr 0.9fr;
+  gap: 0.375rem;
+  font-size: 0.75rem;
+}
+
+.columns {
+  padding-bottom: 0.375rem;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+:is(.columns, .level, .trade) > span + span {
+  text-align: end;
+}
+
+/* One side of the book. As many of its levels are drawn as it has room
+ * for: `static/terminal.js` counts them. */
+.levels {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-height: 9.375rem;
+}
+
+.levels.asks {
+  justify-content: flex-end;
+}
+
+.level,
+.trade {
+  position: relative;
+  flex: none;
+  min-height: 1.25rem;
+  line-height: 1.25rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.level > span {
+  position: relative;
+}
+
+.level:hover {
+  background: var(--raised);
+}
+
+/* How much is offered from the best price to this one. */
+.level .depth {
+  position: absolute;
+  inset: 1px 0;
+  width: 100%;
+  height: calc(100% - 2px);
+}
+
+.asks .depth rect {
+  fill: var(--fall-tint);
+}
+
+.bids .depth rect {
+  fill: var(--rise-tint);
+}
+
+.asks .level > span:first-of-type {
+  color: var(--fall-text);
+}
+
+.bids .level > span:first-of-type {
+  color: var(--rise-text);
+}
+
+.between {
+  display: flex;
+  align-items: baseline;
+  gap: 0.625rem;
+  margin: 0.25rem 0;
+  padding: 0.5rem 0;
+  border-block: 1px solid var(--line);
+}
+
+.between .last {
+  font-size: 1.25rem;
+  font-weight: 600;
+}
+
+.balance-of {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding-top: 0.5rem;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.balance-of svg {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  height: 0.25rem;
+}
+
+.balance-of .bought {
+  fill: var(--rise);
+}
+
+.balance-of .sold {
+  fill: var(--fall);
+}
+
+.passing {
+  flex: 1 1 0;
+  min-height: 11.25rem;
+  overflow: hidden;
+}
+
+/* What a panel says while it has nothing to show. */
+.wait {
+  display: grid;
+  flex: 1;
+  place-items: center;
+  align-content: center;
+  gap: 0.375rem;
+  min-height: 6rem;
+  padding: 0.75rem;
+  text-align: center;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.intervals {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.125rem;
+  margin-bottom: 0.375rem;
+}
+
+.intervals .sub {
+  margin-inline-end: 0.375rem;
+}
+
+.intervals > button {
+  padding: 0.375rem 0.5rem;
+  border-radius: 0.25rem;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.intervals > button:hover {
+  color: var(--ink);
+}
+
+.intervals > button[aria-pressed="true"] {
+  background: var(--accent-tint);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+/* The one that the agent decides on, whichever is shown. */
+.intervals > button.own {
+  text-decoration: underline;
+  text-decoration-thickness: 0.125rem;
+  text-underline-offset: 0.25rem;
+}
+
+.intervals .segments {
+  margin-inline-start: auto;
+}
+
+.reading {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.125rem 0.875rem;
+  min-height: 1.125rem;
+  margin-bottom: 0.25rem;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.reading b {
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.reading b.rise {
+  color: var(--rise-text);
+}
+
+.reading b.fall {
+  color: var(--fall-text);
+}
+
+.reading .told {
+  color: var(--ink);
+}
+
+.reading .dash {
+  display: inline-block;
+  width: 0.75rem;
+  margin-inline-end: 0.3125rem;
+  border-top: 0.125rem solid var(--near);
+  vertical-align: middle;
+}
+
+.reading .dash.far {
+  border-color: var(--far);
+}
+
+.chart {
+  position: relative;
+  display: grid;
+  flex: 1 1 auto;
+  min-height: 22.5rem;
+  border-radius: 0.25rem;
+  cursor: crosshair;
+  touch-action: pan-y;
+}
+
+.chart > svg {
+  position: absolute;
+  inset: 0 auto auto 0;
+  display: block;
+}
+
+.chart .grid {
+  stroke: var(--line);
+}
+
+.chart text {
+  fill: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.chart .up {
+  fill: var(--rise);
+  stroke: var(--rise);
+}
+
+.chart .down {
+  fill: var(--fall);
+  stroke: var(--fall);
+}
+
+.chart .volume {
+  stroke: none;
+}
+
+.chart .volume.up {
+  fill: var(--rise-tint);
+}
+
+.chart .volume.down {
+  fill: var(--fall-tint);
+}
+
+.chart .average {
+  fill: none;
+  stroke: var(--near);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.chart .average.far {
+  stroke: var(--far);
+}
+
+.chart .level-line {
+  stroke: var(--muted);
+  stroke-dasharray: 6 4;
+}
+
+.chart .level-line.target {
+  stroke: var(--rise);
+}
+
+.chart .level-line.stop {
+  stroke: var(--fall);
+}
+
+.chart .level-name {
+  fill: var(--ink);
+  font-weight: 500;
+  paint-order: stroke;
+  stroke: var(--panel);
+  stroke-width: 4;
+  stroke-linejoin: round;
+}
+
+.chart .now-line {
+  stroke-dasharray: 2 3;
+}
+
+.chart .now-price {
+  fill: var(--on-fill);
+  font-weight: 600;
+}
+
+.chart .now-ground.up {
+  fill: var(--rise-fill);
+  stroke: none;
+}
+
+.chart .now-ground.down {
+  stroke: none;
+}
+
+.chart .entry {
+  fill: var(--ink);
+  stroke: var(--panel);
+  stroke-width: 2;
+  paint-order: stroke;
+}
+
+.chart .exit {
+  stroke: var(--panel);
+  stroke-width: 2;
+}
+
+.chart .cross {
+  stroke: var(--muted);
+  stroke-dasharray: 4 3;
+}
+
+.chart .area.up {
+  fill: var(--rise-tint);
+  stroke: none;
+}
+
+.chart .area.down {
+  fill: var(--fall-tint);
+  stroke: none;
+}
+
+.chart .outline {
+  fill: none;
+  stroke-width: 2;
+  stroke-linejoin: round;
+}
+
+.chart .point {
+  stroke: var(--panel);
+  stroke-width: 2;
+}
+
+/* The candles that the team was given, for a browser that runs no script. */
+.candles {
+  width: 100%;
+  height: 12rem;
+}
+
+.candles .grid {
+  stroke: var(--line);
+}
+
+.candles .slot {
+  fill: none;
+}
+
+.candles .up .wick,
+.candles .up .body {
+  stroke: var(--rise);
+  fill: var(--panel);
+}
+
+.candles .down .wick,
+.candles .down .body {
+  stroke: var(--fall);
+  fill: var(--fall);
+}
+
+/* ---- The team at work ---- */
+
+.line-up {
+  position: relative;
+  margin-bottom: 0.625rem;
+}
+
+.wires {
+  position: absolute;
+  inset: 0 auto auto 0;
+  overflow: visible;
+}
+
+.wire {
+  fill: none;
+  stroke: var(--faint);
+  stroke-width: 1.5;
+}
+
+/* The part of a wire that the cycle has come along. */
+.wire.lit {
+  stroke: var(--accent-deep);
+  stroke-width: 2;
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+}
+
+.wire.lit.on {
+  stroke-dashoffset: 0;
+}
+
+.stations {
+  position: relative;
+  display: grid;
+  gap: 1rem;
+  padding: 0;
+  list-style: none;
+}
+
+.stations > li {
+  display: grid;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  gap: 0.5rem;
+}
+
+.seat {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.0625rem 0.5rem;
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 0.5rem 0.625rem;
+  border: 1px solid var(--faint);
+  border-radius: 0.5rem;
+  background: var(--panel);
+  font-size: 0.75rem;
+  line-height: 1.3;
+  text-decoration: none;
+}
+
+a.seat:hover {
+  border-color: var(--muted);
+}
+
+.seat .lamp {
+  grid-row: 1 / 3;
+  margin-top: 0.1875rem;
+}
+
+.seat h3 {
+  font-size: 0.8125rem;
+}
+
+.seat .holder {
+  grid-column: 2;
+  color: var(--muted);
+}
+
+.seat .came {
+  grid-column: 1 / -1;
+  min-height: 1.3em;
+  margin-top: 0.25rem;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+/* A role at work, a role that failed, and one that was not reached: each by
+ * its edge, and by what it says. */
+.seat[data-state="running"] {
+  border-color: var(--accent-deep);
+  box-shadow: 0 0 0 1px var(--accent-deep);
+}
+
+.seat[data-state="running"] .came,
+.seat[data-state="waiting"] .came,
+.seat[data-state="skipped"] .came {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.seat[data-state="failed"] {
+  border-color: var(--fall);
+}
+
+.seat[data-state="waiting"],
+.seat[data-state="skipped"] {
+  border-style: dashed;
+}
+
+/* ---- The order of an agent, as its cycle fills it in ---- */
+
+.order {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 1.25rem;
+}
+
+.order > * {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.kinds {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.875rem;
+  font-size: 0.8125rem;
+  color: var(--muted);
+}
+
+.kinds .on {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.kinds .tags {
+  margin-inline-start: auto;
+}
+
+.sides {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  padding: 0.125rem;
+  border-radius: 0.5rem;
+  background: var(--raised);
+}
+
+.sides span {
+  padding: 0.4375rem 0.25rem;
+  border-radius: 0.375rem;
+  color: var(--muted);
+  font-weight: 500;
   text-align: center;
 }
 
-.foot p {
-  margin: 0.15rem 0;
+.sides .buy,
+.sent.buy {
+  background: var(--rise-fill);
+  color: var(--on-fill);
+}
+
+.sides .sell,
+.sent.sell {
+  background: var(--fall-fill);
+  color: var(--on-fill);
+}
+
+.entry-line {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5625rem 0.75rem;
+  border-radius: 0.5rem;
+  background: var(--raised);
+  font-size: 0.8125rem;
+}
+
+.entry-line > :first-child,
+.entry-line small {
+  color: var(--muted);
+}
+
+.entry-line b {
+  margin-inline-start: auto;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.slider {
+  display: block;
+  width: 100%;
+  height: 1rem;
+  overflow: visible;
+}
+
+.slider .track {
+  fill: var(--faint);
+}
+
+.slider .used {
+  fill: var(--soft);
+}
+
+.slider circle {
+  fill: var(--panel);
+  stroke: var(--faint);
+  stroke-width: 2;
+}
+
+.slider circle.on {
+  stroke: var(--soft);
+}
+
+.slider circle.at {
+  stroke: var(--soft);
+  stroke-width: 3;
+}
+
+.levels-set {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.8125rem;
+}
+
+.levels-set .mark {
+  box-sizing: border-box;
+  width: 0.875rem;
+  height: 0.875rem;
+  padding: 0.125rem;
+  border-radius: 0.1875rem;
+  background: var(--accent-deep);
+  color: var(--on-fill);
+}
+
+/* What the agent's order does, and whether it was sent. The agent presses
+ * it: it is no button. */
+.sent {
+  position: relative;
+  margin-top: 0.25rem;
+  padding: 0.6875rem;
+  border-radius: 0.5rem;
+  font-weight: 600;
+  text-align: center;
+  overflow: hidden;
+}
+
+.sent.off {
+  background: var(--raised);
+  color: var(--muted);
+}
+
+.came-of-it,
+.word {
+  padding: 0.625rem 0.75rem;
+  border-radius: 0.5rem;
+  background: var(--raised);
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+
+.word {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.625rem;
+  color: var(--soft);
+}
+
+.word .sign {
+  width: 1.125rem;
+  height: 1.125rem;
+  margin-top: 0.0625rem;
+}
+
+.records {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.75rem;
+  padding-top: 0.125rem;
+}
+
+.records > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.875rem;
+}
+
+.records section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 0.625rem;
+}
+
+/* A few figures in a line, each under its name. */
+.figures-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 2.25rem;
+}
+
+ul.figures-line {
+  padding: 0;
+  list-style: none;
+}
+
+.figures-line dt,
+.figures-line dd {
+  padding: 0;
+  border: 0;
+}
+
+.figures-line dt {
+  font-size: 0.75rem;
+}
+
+.figures-line dd {
+  margin-top: 0.125rem;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.figures-line dd small {
+  display: block;
+  font-size: 0.75rem;
+  font-weight: 400;
+}
+
+.records .side-by-side,
+.side-by-side {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
+  gap: 1rem 2rem;
+}
+
+/* ---- What a decision was made of ---- */
+
+.role {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.375rem;
+  padding: 0.75rem;
+  border-radius: 0.5rem;
+  background: var(--raised);
+}
+
+.role .by {
+  color: var(--muted);
+}
+
+.role .state:not(.running) {
+  background: var(--panel);
+}
+
+.said {
+  max-width: 84ch;
+  overflow-wrap: anywhere;
+}
+
+/* ---- What lies over a page ---- */
+
+dialog {
+  width: min(45rem, calc(100% - 1.5rem));
+  max-height: 86%;
+  padding: 0;
+  border: 0;
+  border-radius: 1rem;
+  background: var(--panel);
+  color: var(--ink);
+  box-shadow: 0 0.625rem 2rem var(--shadow);
+}
+
+dialog::backdrop {
+  background: var(--shade);
+}
+
+dialog > .top-line {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  flex-wrap: nowrap;
+  padding: 1.25rem 1.5rem 0.625rem;
+  background: var(--panel);
+}
+
+dialog > .top-line h2 {
+  font-size: 1.25rem;
+}
+
+dialog > .top-line form {
+  margin-inline-start: auto;
+}
+
+dialog > .within {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+  padding: 0.375rem 1.5rem 1.5rem;
+}
+
+dialog .sheet > section,
+dialog .sheet > form,
+dialog .sheet > .panel {
+  padding: 0.875rem 0 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+}
+
+.toasts {
+  position: fixed;
+  inset: auto 1rem 1rem auto;
+  z-index: 5;
+  display: grid;
+  gap: 0.5rem;
+  width: min(23.75rem, calc(100% - 2rem));
+}
+
+.toast,
+.foot #stalled:not(:empty) {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.625rem;
+  box-sizing: border-box;
+  padding: 0.75rem 0.875rem;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  background: var(--over);
+  color: var(--ink);
+  font-size: 0.8125rem;
+  box-shadow: 0 0.375rem 1.5rem var(--shadow);
+}
+
+.toast .sign {
+  width: 1.125rem;
+  height: 1.125rem;
+  margin-top: 0.0625rem;
+}
+
+.toast .icon {
+  margin-inline-start: auto;
+}
+
+/* ANI-003: a page that is on its way, told at the top of the one that is
+ * still shown. It keeps nobody from that page. */
+:root[data-loading]::before {
+  content: "";
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 7;
+  height: 0.1875rem;
+  background: var(--accent-deep);
+}
+
+[aria-busy="true"] {
+  cursor: progress;
+}
+
+/* ---- The foot of a page ---- */
+
+.foot {
+  display: grid;
+  gap: 0.375rem;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100rem;
+  margin: 0 auto;
+  padding: 1rem 1.5rem 1.5rem;
+  border-top: 1px solid var(--line);
+  font-size: 0.75rem;
 }
 
 .foot #zone,
@@ -1112,396 +3163,91 @@ h1 time {
   color: var(--muted);
 }
 
-/* What the service is not, and where its documents are: below every page,
-   for a visitor too (LEG-001, LEG-003, LEG-004). */
 .foot .stated {
-  max-width: 44rem;
-  margin: 0.75rem auto 0.4rem;
+  max-width: 88ch;
   color: var(--muted);
 }
 
 .foot nav {
   display: flex;
   flex-wrap: wrap;
-  justify-content: center;
   gap: 0.25rem 1rem;
 }
 
-/* The page no longer updates: said where it is seen, wherever the page is
-   scrolled to. What it shows may be out of date. */
 .foot #stalled:not(:empty) {
   position: fixed;
-  inset-inline: 1rem;
-  bottom: 1rem;
-  z-index: 1;
+  inset: auto 1rem 1rem;
+  z-index: 5;
   max-width: 38rem;
   margin: 0 auto;
-  padding: 0.6rem 0.9rem;
-  border: 1px solid var(--line);
-  border-inline-start: 0.25rem solid var(--caution);
-  border-radius: 0.4rem;
-  background: color-mix(in srgb, var(--caution) 12%, Canvas);
-  box-shadow: 0 0.25rem 1rem color-mix(in srgb, CanvasText 18%, transparent);
-  text-align: start;
+  border-inline-start: 0.1875rem solid var(--accent-deep);
 }
 
-/* Paper and Live beside a heading. */
-h2 .mode,
-h3 .mode {
-  margin-inline-start: 0.35rem;
-  vertical-align: middle;
+/* ---- Narrower windows ---- */
+
+@media (max-width: 80rem) {
+  .terminal {
+    grid-template-areas:
+      "chart team"
+      "ticket team"
+      "book trades";
+    grid-template-columns: minmax(0, 1fr) 20.625rem;
+  }
 }
 
-/* A line of a table that is of one mode: told by the badge in it, and by
-   the line at its side too. Live is the one that stands out. */
-tr[data-mode] > :first-child {
-  padding-inline-start: 0.75rem;
-  border-inline-start: 0.25rem dashed var(--line);
-}
-
-tr[data-mode="live"] > :first-child {
-  border-inline-start: 0.25rem solid var(--danger);
-}
-
-/* What the trades of an agent came to, in each mode: a line for each,
-   never added up. */
-.results {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.results li + li {
-  margin-top: 0.35rem;
-}
-
-.results .figure {
-  display: inline-block;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-/* The team at work (ANI-002): the roles in the order they are asked, each
-   on a card. The two analysts are asked together and share a step. An arrow
-   leads from a step to the next. */
-.team {
-  display: flex;
-  margin: 1rem 0 0;
-  padding: 0;
-  list-style: none;
-}
-
-.team > li {
-  display: flex;
-  flex: 1 1 0;
-  gap: 0.75rem;
-  min-width: 0;
-}
-
-/* The step of the two analysts is as wide as two. */
-.team > li:first-child {
-  flex-grow: 2;
-}
-
-/* Drawn, and not read out: the list is in the order already. */
-.team > li + li::before {
-  content: "\2192";
-  content: "\2192" / "";
-  align-self: center;
-  padding-inline: 0.6rem;
-  color: var(--muted);
-}
-
-.seat {
-  position: relative;
-  flex: 1 1 0;
-  min-width: 0;
-  padding: 0.85rem 0.9rem 0.9rem;
-  border: 1px solid var(--line);
-  border-radius: 0.4rem;
-  /* The line of a role at work stays within its card. */
-  overflow: clip;
-}
-
-.sheet .seat h3 {
-  margin: 0;
-}
-
-.seat p {
-  margin: 0.3rem 0 0;
-  overflow-wrap: anywhere;
-}
-
-.seat .holder {
-  font-size: 0.9375rem;
-}
-
-.seat small {
-  color: var(--muted);
-}
-
-/* What a role came to: a fact stays on one line where it fits on one, and
-   the dot that parts it from the next stays with it. */
-.seat .fact {
-  display: inline-block;
-}
-
-/* The provider of a model, beside its name. */
-.provider {
-  display: inline-block;
-  padding: 0.05rem 0.45rem;
-  border: 1px solid var(--line);
-  border-radius: 0.4rem;
-  font-size: 0.8125rem;
-  font-weight: 650;
-  white-space: nowrap;
-}
-
-/* A role at work: told by its word, and by the line along its card and by
-   its provider too. */
-.seat[data-state="running"] {
-  border-color: var(--ok);
-}
-
-.seat[data-state="running"]::before {
-  content: "";
-  position: absolute;
-  inset: 0 0 auto;
-  height: 0.2rem;
-  background: var(--ok);
-}
-
-.seat[data-state="running"] .provider {
-  border-color: var(--ok);
-  background: var(--ok);
-  color: Canvas;
-}
-
-/* A role that gave no valid answer. */
-.seat[data-state="failed"] {
-  border-color: var(--danger);
-}
-
-/* A role whose turn has not come, or never came. */
-.seat[data-state="waiting"],
-.seat[data-state="skipped"] {
-  border-style: dashed;
-}
-
-/* The place of what a role has still to come to (ANI-003): never a blank.
-   Its state says in a word that nothing is there yet. */
-.pending {
-  display: block;
-  position: relative;
-  width: min(100%, 11rem);
-  height: 0.7rem;
-  margin-top: 0.45rem;
-  border-radius: 0.4rem;
-  background: var(--line);
-  overflow: clip;
-}
-
-/* The candles that the team was given, as a drawing (ANI-001). It is as
-   wide as the page lets it be and always as tall: only its strokes keep
-   their width. Its colors are those of the page, so it is right in Dark and
-   in Light (THM-004). */
-.chart {
-  display: flex;
-  gap: 0.75rem;
-  margin-top: 1rem;
-}
-
-.candles {
-  flex: 1 1 0;
-  min-width: 0;
-  height: 12rem;
-}
-
-/* The highest and the lowest price, at the lines that they are drawn at. */
-.scale {
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  margin: 0;
-  font-size: 0.8125rem;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  color: var(--muted);
-}
-
-.candles .grid {
-  stroke: var(--line);
-  stroke-width: 1;
-  vector-effect: non-scaling-stroke;
-}
-
-/* The room of a candle: what the pointer rests on to read it. */
-.candles .slot {
-  fill: transparent;
-}
-
-.candles .candle:hover .slot {
-  fill: color-mix(in srgb, CanvasText 8%, transparent);
-}
-
-.candles .wick,
-.candles .body {
-  stroke-width: 1.5;
-  vector-effect: non-scaling-stroke;
-}
-
-/* A candle that closed at or above its open is an outline, and one that
-   closed below it is filled: told by its shape, and by its color too. */
-.candle.up .wick,
-.candle.up .body {
-  stroke: var(--ok);
-}
-
-.candle.up .body {
-  fill: Canvas;
-}
-
-.candle.down .wick,
-.candle.down .body {
-  stroke: var(--danger);
-  fill: var(--danger);
-}
-
-/* A page is on its way (ANI-003): a line along the top of the one that is
-   still shown, which stays as it is and takes every click. */
-:root[data-loading]::before {
-  content: "";
-  position: fixed;
-  inset: 0 0 auto;
-  z-index: 2;
-  height: 0.2rem;
-  background: CanvasText;
-}
-
-/* The button that was pressed, while what it asked for is on its way. It
-   can be pressed again. Told by its outline, which is dashed: what it says
-   is read as before (USE-002). */
-[aria-busy="true"] {
-  border-style: dashed;
-  background-clip: padding-box;
-  cursor: progress;
-}
-
-/* A choice of one among a few. */
-fieldset.choice {
-  padding-top: 0.25rem;
-}
-
-fieldset.choice label.check {
-  margin-top: 0.75rem;
-}
-
-/* The way to a first agent (USE-001): three steps, on the home page and on
-   the Dashboard of an account that has started no agent yet. Where a step
-   stands is told by a word, and by its color and its shape too. */
-.steps {
-  max-width: 44rem;
-  margin: 0.75rem 0 0;
-  padding-inline-start: 1.5rem;
-  text-align: start;
-}
-
-.steps li + li {
-  margin-top: 0.75rem;
-}
-
-.steps li::marker {
-  font-weight: 650;
-}
-
-.steps p {
-  margin: 0.2rem 0 0;
-}
-
-.state.done {
-  color: var(--ok);
-}
-
-.state.next {
-  padding: 0 0.45rem;
-  border: 1px solid CanvasText;
-  border-radius: 0.4rem;
-  font-size: 0.8125rem;
-}
-
-.state.later {
-  color: var(--muted);
-}
-
-/* On the home page, under the name. */
-main > .steps {
-  max-width: 32.5rem;
-  margin: 2rem auto 0;
-}
-
-main > .actions {
-  justify-content: center;
-}
-
-/* On the Dashboard: a box of its own, above the agents. */
-.sheet section.start {
-  margin: 1.25rem 0 1.5rem;
-  padding: 1rem;
-  border: 1px solid var(--line);
-  border-radius: 0.4rem;
-}
-
-/* A narrow screen: a phone, or a window beside another. */
-
-@media (max-width: 48rem) {
+@media (max-width: 75rem) {
   .top {
-    padding: 0.6rem 1rem 0;
-    justify-content: space-between;
+    flex-wrap: wrap;
+    row-gap: 0.25rem;
+    padding: 0.5rem 1rem 0;
   }
 
-  .who {
-    max-width: 11rem;
-  }
-
-  /* The screens in one row, which scrolls sideways. */
-  .top nav {
-    flex: 0 0 auto;
-    flex-wrap: nowrap;
-    justify-content: flex-start;
-    gap: 0.45rem;
+  .top nav:not(.tools) {
+    flex-basis: 100%;
     order: 3;
-    box-sizing: border-box;
-    width: calc(100% + 2rem);
-    margin-inline: -1rem;
-    padding: 0 0.6rem;
-    border-bottom: 1px solid var(--line);
     overflow-x: auto;
-    white-space: nowrap;
     scrollbar-width: none;
   }
 
-  .top nav::-webkit-scrollbar {
-    display: none;
+  .top nav li a {
+    padding: 0.625rem 0.625rem 0.75rem;
   }
 
-  /* As tall as a finger needs, and wider than its words: the row cuts off
-     what is drawn outside it, so the outline of the link that the keyboard
-     is on is drawn within the link (USE-002). */
-  .top nav a {
-    padding: 0.65rem 0.4rem;
+  .top nav li a:focus-visible {
+    outline-offset: -0.1875rem;
   }
 
-  .top nav a:focus-visible {
-    outline-offset: -0.3rem;
+  .strip {
+    padding-inline: 1rem;
+  }
+}
+
+@media (max-width: 56.25rem) {
+  .pair-of-cards,
+  .hero {
+    grid-template-columns: minmax(0, 1fr);
   }
 
-  main {
-    padding-block: 1.25rem;
+  .hero {
+    gap: 1.75rem;
   }
 
-  /* A table whose lines are cards, where a line is read as a whole: an
-     agent of the dashboard. The heads of the columns are not shown, so each
-     cell says what it is. */
+  .sheet > .balances {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .set > * {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .card,
+  .sheet > section,
+  .sheet > form,
+  .sheet > .panel {
+    padding: 1rem;
+  }
+
+  /* A table whose rows are cards: each cell tells the name of its column. */
   .cards thead {
     position: absolute;
     width: 1px;
@@ -1511,116 +3257,131 @@ main > .actions {
   }
 
   .cards,
-  .cards tbody,
-  .cards tr,
-  .cards th,
-  .cards td {
+  .cards tbody {
     display: block;
   }
 
-  .cards tr {
-    padding: 0.75rem 0;
-    border-bottom: 1px solid var(--line);
+  .cards tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 0.625rem 0.875rem;
+    padding: 0.875rem 0;
+    border-top: 1px solid var(--line);
   }
 
-  .cards tr[data-mode] {
-    padding-inline-start: 0.75rem;
-    border-inline-start: 0.25rem dashed var(--line);
-  }
-
-  .cards tr[data-mode="live"] {
-    border-inline-start: 0.25rem solid var(--danger);
-  }
-
-  .cards tbody th,
-  .cards td,
-  .cards tr[data-mode] > :first-child {
+  .cards tbody tr > :nth-child(n) {
+    display: block;
     min-width: 0;
-    padding: 0.2rem 0;
+    padding: 0;
     border: 0;
     text-align: start;
     white-space: normal;
   }
 
-  .cards tbody th {
-    font-size: 1.0625rem;
+  .cards tbody tr:hover > * {
+    background: none;
   }
 
-  .cards td[data-label] {
-    position: relative;
-    min-height: 1.5em;
-    padding-inline-start: 8.5rem;
+  .cards tbody tr > th,
+  .cards tbody tr > .whole {
+    grid-column: 1 / -1;
+  }
+
+  .cards tr[data-mode] {
+    padding-inline-start: 0.75rem;
+    border-inline-start: 0.1875rem dashed var(--accent-deep);
+  }
+
+  .cards tr[data-mode="live"] {
+    border-inline-start: 0.1875rem solid var(--fall);
+  }
+
+  .cards tbody tr:first-child {
+    padding-top: 0;
+    border-top: 0;
+  }
+
+  .cards .number .measured {
+    width: auto;
+    max-width: none;
+    margin-inline-start: 0;
   }
 
   .cards td[data-label]::before {
     content: attr(data-label);
-    position: absolute;
-    inset-inline-start: 0;
-    width: 8rem;
+    display: block;
+    margin-bottom: 0.125rem;
+    font-size: 0.75rem;
     color: var(--muted);
-  }
-
-  /* The team at work: one card under the other, and the arrows lead down. */
-  .team,
-  .team > li {
-    flex-direction: column;
-  }
-
-  .team > li,
-  .seat {
-    flex: none;
-  }
-
-  .team > li + li::before {
-    content: "\2193";
-    content: "\2193" / "";
-    padding: 0.3rem 0;
-  }
-
-  .candles {
-    height: 9rem;
   }
 }
 
-@media (max-width: 36rem) {
-  /* What a value is, above it. */
+@media (max-width: 51.25rem) {
+  .terminal {
+    grid-template-areas: "chart" "team" "ticket" "book" "trades";
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .symbol .actions {
+    margin-inline-start: 0;
+  }
+}
+
+@media (max-width: 38.75rem) {
+  main {
+    padding: 0.75rem 0.75rem 2rem;
+  }
+
+  .order {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   dl {
     grid-template-columns: minmax(0, 1fr);
-    gap: 0;
   }
 
   dt {
-    margin-top: 0.6rem;
-    font-size: 0.875rem;
+    padding-bottom: 0;
   }
 
-  dl > dt:first-child {
-    margin-top: 0;
+  dd:not(:first-of-type) {
+    border-top: 0;
   }
 
-  .pages,
-  .tabs {
-    gap: 1rem;
+  .bars li {
+    grid-template-columns: minmax(5rem, 7rem) minmax(0, 1fr) minmax(3.5rem, auto);
+  }
+
+  /* What happened stands under when it did, and what ends a line beside it. */
+  .feed li {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .feed li > .end {
+    grid-area: 1 / 2;
+  }
+
+  .feed li > :not(.when, .end, .why) {
+    grid-area: 2 / 1 / auto / -1;
+  }
+
+  .feed li > .why {
+    grid-area: 3 / 1 / auto / -1;
+  }
+
+  .foot {
+    padding-inline: 0.75rem;
   }
 }
 
 /* Motion (ANI-001 to ANI-006). Everything that moves is in this section.
-
-   - It shows a change that the page also tells without it (ANI-005): a
-     state in a word, a line in its list, a value in its place.
-   - It applies only where the device asks for no less motion, and where the
-     user has not turned it off in Settings: the server then writes
-     `data-motion="off"` on the page. Otherwise nothing above moves.
-   - What shows a change lasts 400 ms at most (ANI-004). What shows work
-     that goes on repeats for as long as the work does.
-   - Nothing here keeps a click or a key from what is moving: no layer lies
-     over a page, and what is put in next takes the place of what moves.
-   - Only `opacity` and `transform` change, which a browser draws without
-     laying the page out again (ANI-006).
-
-   `static/app.js` marks what a live region did not say before:
-   `data-arrived` on a line that is new, `data-changed` on a value that
-   changed. */
+ *
+ * A movement shows that something changed, and never tells it alone: with
+ * this section left out, a page says the same. It applies where the device
+ * asks for no less motion, and where the user has not turned animations off
+ * (ANI-005). What shows a change lasts 400 ms at most (ANI-004), and changes
+ * only how a thing is painted, never where another one lies (ANI-006). Only
+ * what shows work that goes on repeats. */
 @media (prefers-reduced-motion: no-preference) {
   :root:not([data-motion="off"]) {
     --quick: 150ms;
@@ -1628,68 +3389,119 @@ main > .actions {
     --slow: 400ms;
     --ease: cubic-bezier(0.2, 0, 0, 1);
 
-    /* A screen that opens. */
     main {
+      animation: arrive var(--quick) var(--ease);
+    }
+
+    [data-arrived],
+    .toast,
+    dialog[open] {
       animation: arrive var(--move) var(--ease);
     }
 
-    /* A line that is new: an agent, a decision, an order, a trade, a
-       notification. */
-    [data-arrived] {
-      animation: arrive var(--slow) var(--ease);
-    }
-
-    /* A value that changed settles into its place. */
     [data-changed] {
       animation: settle var(--move) var(--ease);
     }
 
-    /* The state of an agent or of a role that changed, a mode, and the
-       count of unread notifications in the header. */
-    .state[data-changed],
+    .state[data-changed]:not(.running, .paused, .stopped, .draft, .error),
     .mode[data-changed],
     .count[data-changed] {
-      display: inline-block;
       animation: pop var(--move) var(--ease);
     }
 
-    /* The team at work (ANI-002). The line of a role at work runs along
-       its card, and so does the light over the place of its answer. */
-    .seat[data-state="running"]::before {
-      animation: sweep 1.4s linear infinite;
-    }
-
-    .seat[data-state="running"] .pending::after {
+    /* The last move of a price: its ground lights up and goes out. */
+    [data-tick]::before {
       content: "";
       position: absolute;
-      inset: 0;
-      background: linear-gradient(90deg, transparent, Canvas, transparent);
-      animation: sweep 1.4s linear infinite;
+      inset: 0 -0.1875rem;
+      z-index: -1;
+      border-radius: 0.1875rem;
+      background: var(--rise-tint);
+      animation: go-out var(--slow) ease-out forwards;
     }
 
-    /* What a role came to is revealed when it has finished. */
-    .seat .came[data-changed] {
-      animation: arrive var(--slow) var(--ease);
+    [data-tick^="fall"]::before {
+      background: var(--fall-tint);
     }
 
-    /* A new candle: the others make room for it, and it grows from its
-       middle. */
-    .candles:has([data-arrived]) .plot {
-      animation: shift var(--slow) var(--ease);
+    /* The same again: another name starts it over. */
+    [data-tick$="again"]::before {
+      animation: go-out-again var(--slow) ease-out forwards;
     }
 
-    .candle[data-arrived] {
-      animation: none;
+    /* A role at work, and what a cycle has come along. */
+    .lamp.running::after {
+      content: "";
+      position: absolute;
+      inset: -0.375rem;
+      border-radius: 50%;
+      border: 0.1875rem solid var(--accent-deep);
+      animation: beat 1s ease-in-out infinite;
     }
 
-    .candle[data-arrived] .wick,
-    .candle[data-arrived] .body {
+    .lamps .lamp.running::after {
+      inset: -0.25rem;
+      border-width: 0.125rem;
+    }
+
+    .seat[data-state="running"]::before {
+      content: "";
+      position: absolute;
+      inset: auto 0 0;
+      height: 0.125rem;
+      border-radius: 0 0 0.5rem 0.5rem;
+      background: var(--accent-deep);
+      transform-origin: left;
+      animation: fill 1.4s ease-in-out infinite;
+    }
+
+    .wire.lit {
+      transition: stroke-dashoffset var(--slow) ease-out;
+    }
+
+    .word.busy .sign {
+      animation: turn 1.6s linear infinite;
+    }
+
+    /* The agent sends its order. */
+    .sent.going::after {
+      content: "";
+      position: absolute;
+      inset: auto 0 0;
+      height: 0.1875rem;
+      background: var(--on-fill);
+      transform-origin: left;
+      animation: fill 0.8s linear infinite;
+    }
+
+    .bar rect[data-arrived],
+    [data-changed] .bar rect {
+      transform-origin: left;
+      animation: fill var(--slow) var(--ease);
+    }
+
+    /* The chart moves on by one candle, and marks what the agent did. */
+    .chart .plot[data-arrived] {
+      animation: shift var(--move) ease-out;
+    }
+
+    .chart .entry[data-arrived],
+    .chart .exit[data-arrived] {
       transform-box: fill-box;
       transform-origin: center;
-      animation: grow var(--slow) var(--ease);
+      animation: pop var(--slow) cubic-bezier(0.2, 1.7, 0.4, 1);
     }
 
-    /* A page that is on its way. */
+    /* A theme that the user changes on an open page. */
+    &[data-turning] * {
+      transition:
+        background-color var(--move),
+        border-color var(--move),
+        color var(--move),
+        fill var(--move),
+        stroke var(--move);
+    }
+
     &[data-loading]::before {
       animation: sweep 1.4s linear infinite;
     }
@@ -1698,35 +3510,58 @@ main > .actions {
   @keyframes arrive {
     from {
       opacity: 0;
-      transform: translateY(0.5rem);
+      transform: translateY(0.375rem);
     }
   }
 
   @keyframes settle {
     from {
       opacity: 0;
-      transform: translateY(-0.3em);
+      transform: translateY(-0.25em);
     }
   }
 
   @keyframes pop {
     from {
       opacity: 0;
+      transform: scale(0.6);
+    }
+  }
+
+  @keyframes go-out {
+    to {
+      opacity: 0;
+    }
+  }
+
+  @keyframes go-out-again {
+    to {
+      opacity: 0;
+    }
+  }
+
+  @keyframes beat {
+    50% {
+      opacity: 0.2;
       transform: scale(0.8);
     }
   }
 
-  /* By the room of one candle, in the units of the drawing. */
-  @keyframes shift {
+  @keyframes fill {
     from {
-      transform: translateX(10px);
+      transform: scaleX(0);
     }
   }
 
-  @keyframes grow {
+  @keyframes turn {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  @keyframes shift {
     from {
-      opacity: 0;
-      transform: scaleY(0);
+      transform: translateX(10px);
     }
   }
 

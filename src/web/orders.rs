@@ -9,16 +9,38 @@
 //! trade tell the mode that they are of (UI-004): one agent can have traded
 //! on paper and with real funds.
 
-use sea_orm::prelude::Decimal;
+use std::collections::HashMap;
 
-use super::minute;
+use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, prelude::Decimal};
+
+use super::{cycle::Assets, grouped, minute, money, places_of, with_sign};
 use crate::{
     agents::settings::written,
-    db::entity::{agent::Mode, order, trade},
+    db::entity::{agent::Mode, credential::Service, order, provider_model, trade},
     exchange::MarketType,
-    orders::signed,
     risk,
 };
+
+/// The models that held the roles of `trades` when they were opened, by
+/// their identifiers.
+pub(super) async fn holders(
+    db: &impl ConnectionTrait,
+    trades: impl IntoIterator<Item = &trade::Model>,
+) -> Result<HashMap<i64, Holder>, DbErr> {
+    let ids: Vec<i64> = trades
+        .into_iter()
+        .flat_map(|trade| [trade.strategist_model_id, trade.risk_reviewer_model_id])
+        .flatten()
+        .collect();
+    let models = provider_model::Entity::find()
+        .filter(provider_model::Column::Id.is_in(ids))
+        .all(db)
+        .await?;
+    Ok(models
+        .into_iter()
+        .map(|model| (model.id, (model.display_name, model.provider.into())))
+        .collect())
+}
 
 /// An order as a table shows it.
 pub(super) struct OrderRow {
@@ -38,17 +60,17 @@ pub(super) struct OrderRow {
 }
 
 impl OrderRow {
-    pub(super) fn of(order: &order::Model) -> Self {
+    pub(super) fn of(order: &order::Model, assets: &Assets) -> Self {
         let price = match (order.price, order.stop_price) {
-            (Some(limit), _) => written(limit),
-            (None, Some(trigger)) => format!("Triggers at {}", written(trigger)),
+            (Some(limit), _) => assets.price(limit),
+            (None, Some(trigger)) => format!("Triggers at {}", assets.price(trigger)),
             (None, None) => "Market".to_owned(),
         };
         let filled = match order.average_price {
             Some(average) if order.filled_quantity > Decimal::ZERO => format!(
                 "{} at {}",
-                written(order.filled_quantity),
-                written(average.round_dp(8))
+                grouped(order.filled_quantity),
+                assets.price(average)
             ),
             _ => "Nothing".to_owned(),
         };
@@ -62,7 +84,7 @@ impl OrderRow {
             placed: minute(order.created_at),
             kind: order.kind.name(),
             side: order.side.name(),
-            quantity: written(order.quantity),
+            quantity: grouped(order.quantity),
             price,
             filled,
             state,
@@ -70,10 +92,40 @@ impl OrderRow {
     }
 }
 
+/// Whether an order among `open` closes `position` and is on its way.
+pub(super) fn is_closing(position: &trade::Model, open: &[order::Model]) -> bool {
+    let exit = position.direction.entry_side().opposite();
+    open.iter().any(|order| {
+        order.trade_id == Some(position.id) && order.side == exit && !order.kind.protects()
+    })
+}
+
+/// A model that held a role, and its provider.
+pub(super) type Holder = (String, Service);
+
 /// The open position of an agent.
 pub(super) struct PositionView {
     /// Paper or Live (UI-004).
     pub(super) mode: Mode,
+    pub(super) futures: bool,
+    pub(super) long: bool,
+    /// What is left of it, as it is read and as the script counts with it.
+    pub(super) quantity: String,
+    pub(super) exact_quantity: String,
+    pub(super) entry: String,
+    pub(super) exact_entry: String,
+    /// What its return is a share of: its margin, or on Spot what was paid.
+    pub(super) tied: String,
+    /// How many decimal places what it makes takes, beside that.
+    pub(super) fine: u32,
+    pub(super) margin: Option<String>,
+    pub(super) liquidation: Option<String>,
+    pub(super) take_profit: Level,
+    pub(super) stop_loss: Level,
+    /// The models that proposed and approved it.
+    pub(super) proposed: Option<Holder>,
+    pub(super) approved: Option<Holder>,
+    /// What else there is to say of it.
     pub(super) facts: Vec<(&'static str, String)>,
     /// Whether an order that closes it is on its way.
     pub(super) closing: bool,
@@ -81,61 +133,67 @@ pub(super) struct PositionView {
     pub(super) unprotected: bool,
 }
 
+/// A level that protects a position.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Level {
+    /// None where the position has none.
+    pub(super) price: Option<String>,
+    /// Whether an order rests for it.
+    pub(super) rests: bool,
+}
+
 impl PositionView {
     /// `held` is what is left of the position, and `open` are the orders of
-    /// the agent that rest or are on their way.
-    pub(super) fn of(position: &trade::Model, held: Decimal, open: &[order::Model]) -> Self {
+    /// the agent that rest or are on their way. `models` tells the models
+    /// that held the roles.
+    pub(super) fn of(
+        position: &trade::Model,
+        held: Decimal,
+        open: &[order::Model],
+        models: &HashMap<i64, Holder>,
+        assets: &Assets,
+    ) -> Self {
         let of_position = |order: &&order::Model| order.trade_id == Some(position.id);
-        let exit = position.direction.entry_side().opposite();
-        let closing = open
-            .iter()
-            .filter(of_position)
-            .any(|order| order.side == exit && !order.kind.protects());
         let resting = |kind: order::Kind| {
             let mut orders = open.iter().filter(of_position);
             orders.any(|order| order.kind == kind && order.state != order::State::Pending)
         };
-        let level = |level: Option<Decimal>, kind: order::Kind| match level {
-            Some(level) if resting(kind) => format!("{}, and its order rests", written(level)),
-            Some(level) => format!("{}, and no order rests for it", written(level)),
-            None => "None".to_owned(),
+        let level = |level: Option<Decimal>, kind: order::Kind| Level {
+            price: level.map(|level| assets.price(level)),
+            rests: resting(kind),
         };
-        let unprotected = risk::execution::resting_stop_loss(position, open).is_none();
+        let holder = |model: Option<i64>| models.get(&model?).cloned();
+        let futures = position.market_type == MarketType::Futures;
 
-        let mut facts = vec![
-            ("Direction", direction(position.direction).to_owned()),
-            ("Quantity", written(held)),
-        ];
+        let tied = position.margin.unwrap_or(held * position.entry_price);
+
+        let mut facts = vec![("Opened", minute(position.opened_at))];
         if held != position.quantity {
-            facts.push(("Opened with", written(position.quantity)));
+            facts.push(("Opened with", grouped(position.quantity)));
         }
-        facts.extend([
-            ("Entry price", written(position.entry_price)),
-            ("Opened", minute(position.opened_at)),
-            (
-                "Stop-loss",
-                level(position.stop_loss, order::Kind::StopLoss),
-            ),
-            (
-                "Take-profit",
-                level(position.take_profit, order::Kind::TakeProfit),
-            ),
-            ("Fees", written(position.fees)),
-        ]);
-        if position.market_type == MarketType::Futures {
+        facts.push(("Fees", money(position.fees)));
+        if futures {
             facts.push(("Funding", funding(position.funding)));
-        }
-        if let Some(margin) = position.margin {
-            facts.push(("Margin", written(margin)));
-        }
-        if let Some(price) = position.liquidation_price {
-            facts.push(("Liquidation price", written(price)));
         }
         Self {
             mode: position.mode,
+            futures,
+            long: position.direction == trade::Direction::Long,
+            quantity: grouped(held),
+            exact_quantity: written(held),
+            entry: assets.price(position.entry_price),
+            exact_entry: written(position.entry_price),
+            tied: written(tied),
+            fine: places_of(tied),
+            margin: position.margin.map(money),
+            liquidation: position.liquidation_price.map(|price| assets.price(price)),
+            take_profit: level(position.take_profit, order::Kind::TakeProfit),
+            stop_loss: level(position.stop_loss, order::Kind::StopLoss),
+            proposed: holder(position.strategist_model_id),
+            approved: holder(position.risk_reviewer_model_id),
             facts,
-            closing,
-            unprotected,
+            closing: is_closing(position, open),
+            unprotected: risk::execution::resting_stop_loss(position, open).is_none(),
         }
     }
 }
@@ -160,6 +218,11 @@ pub(super) struct TradeRow {
     pub(super) funding: String,
     /// After fees and funding.
     pub(super) net: String,
+    /// Whether it made something or lost it, as the styles name it.
+    pub(super) tone: &'static str,
+    /// The models that proposed and approved it.
+    pub(super) proposed: Option<Holder>,
+    pub(super) approved: Option<Holder>,
     /// What closed it.
     pub(super) why: &'static str,
     /// What the Strategist model drew from it when it reviewed the trade
@@ -168,8 +231,14 @@ pub(super) struct TradeRow {
 }
 
 impl TradeRow {
-    pub(super) fn of(closed: &trade::Model, lesson: Option<String>) -> Self {
-        let amount = |amount: Option<Decimal>| amount.map_or_else(|| "Unknown".to_owned(), written);
+    pub(super) fn of(
+        closed: &trade::Model,
+        lesson: Option<String>,
+        models: &HashMap<i64, Holder>,
+        assets: &Assets,
+    ) -> Self {
+        let unknown = || "Unknown".to_owned();
+        let holder = |model: Option<i64>| models.get(&model?).cloned();
         let net = closed
             .result
             .map(|result| result - closed.fees - closed.funding);
@@ -179,16 +248,25 @@ impl TradeRow {
             closed: closed.closed_at.map_or_else(|| "Open".to_owned(), minute),
             decision: closed.entry_decision_id,
             direction: direction(closed.direction),
-            quantity: written(closed.quantity),
-            entry: written(closed.entry_price),
-            exit: amount(closed.exit_price.map(|price| price.round_dp(8))),
-            result: closed.result.map_or_else(|| "Unknown".to_owned(), signed),
-            fees: written(closed.fees),
+            quantity: grouped(closed.quantity),
+            entry: assets.price(closed.entry_price),
+            exit: closed
+                .exit_price
+                .map_or_else(unknown, |price| assets.price(price)),
+            result: closed.result.map_or_else(unknown, with_sign),
+            fees: money(closed.fees),
             funding: match closed.market_type {
                 MarketType::Futures => funding(closed.funding),
                 MarketType::Spot => "None".to_owned(),
             },
-            net: net.map_or_else(|| "Unknown".to_owned(), signed),
+            net: net.map_or_else(unknown, with_sign),
+            tone: match net {
+                Some(net) if net > Decimal::ZERO => "rise",
+                Some(net) if net < Decimal::ZERO => "fall",
+                _ => "",
+            },
+            proposed: holder(closed.strategist_model_id),
+            approved: holder(closed.risk_reviewer_model_id),
             why: closed
                 .exit_reason
                 .map_or("Unknown", trade::ExitReason::name),
@@ -207,7 +285,7 @@ fn direction(direction: trade::Direction) -> &'static str {
 /// Funding as a person reads it: what the position paid, or what it
 /// received.
 fn funding(funding: Decimal) -> String {
-    let amount = written(funding.abs().round_dp(8));
+    let amount = money(funding.abs());
     match funding {
         funding if funding > Decimal::ZERO => format!("{amount} paid"),
         funding if funding < Decimal::ZERO => format!("{amount} received"),
@@ -233,6 +311,30 @@ mod tests {
         text.parse().unwrap()
     }
 
+    /// The pair of the agents: prices in tenths, quantities in thousandths.
+    fn assets() -> Assets {
+        Assets {
+            base: "BTC".to_owned(),
+            quote: "USDT".to_owned(),
+            places: Some((1, 3)),
+        }
+    }
+
+    /// The models that held the roles of the position.
+    fn models() -> HashMap<i64, Holder> {
+        HashMap::from([
+            (3, ("Claude Opus".to_owned(), Service::Claude)),
+            (4, ("Gemini Pro".to_owned(), Service::Gemini)),
+        ])
+    }
+
+    fn level(price: &str, rests: bool) -> Level {
+        Level {
+            price: Some(price.to_owned()),
+            rests,
+        }
+    }
+
     fn fact<'a>(view: &'a PositionView, name: &str) -> Option<&'a str> {
         let mut facts = view.facts.iter();
         let found = facts.find(|(label, _)| *label == name)?;
@@ -251,24 +353,37 @@ mod tests {
         held.take_profit = Some(decimal("52000"));
         held.fees = decimal("0.500015");
         held.funding = decimal("-0.03");
+        held.strategist_model_id = Some(3);
+        held.risk_reviewer_model_id = Some(5);
         let mut stop = stop_loss(&agent);
         stop.trade_id = Some(held.id);
 
-        let view = PositionView::of(&held, held.quantity, std::slice::from_ref(&stop));
-        assert_eq!(fact(&view, "Direction"), Some("Long"));
-        assert_eq!(fact(&view, "Quantity"), Some("0.02"));
-        assert_eq!(fact(&view, "Opened with"), None);
-        assert_eq!(fact(&view, "Entry price"), Some("50001.5"));
-        assert_eq!(fact(&view, "Stop-loss"), Some("49000, and its order rests"));
-        assert_eq!(
-            fact(&view, "Take-profit"),
-            Some("52000, and no order rests for it")
+        let view = PositionView::of(
+            &held,
+            held.quantity,
+            std::slice::from_ref(&stop),
+            &models(),
+            &assets(),
         );
+        assert!(view.long && view.futures);
+        assert_eq!(view.quantity, "0.02");
+        assert_eq!(fact(&view, "Opened with"), None);
+        assert_eq!(view.entry, "50,001.5");
+        // The script counts with the exact numbers, and the page shows them
+        // as they are read.
+        assert_eq!(view.exact_entry, "50001.5");
+        assert_eq!(view.exact_quantity, "0.02");
+        assert_eq!(view.stop_loss, level("49,000.0", true));
+        assert_eq!(view.take_profit, level("52,000.0", false));
+        // What was paid for it, while its margin is not known.
+        assert_eq!((view.tied.as_str(), view.fine), ("1000.03", 2));
         assert_eq!(fact(&view, "Fees"), Some("0.500015"));
+        // Who proposed it, and that who approved it is not in the catalog.
+        assert_eq!(view.proposed, models().remove(&3));
+        assert_eq!(view.approved, None);
         assert_eq!(fact(&view, "Funding"), Some("0.03 received"));
         // What the exchange has not told is not shown.
-        assert_eq!(fact(&view, "Margin"), None);
-        assert_eq!(fact(&view, "Liquidation price"), None);
+        assert_eq!((view.margin, view.liquidation), (None, None));
         assert!(!view.unprotected && !view.closing);
 
         // A stop-loss that is on its way does not rest yet. An order that
@@ -281,25 +396,30 @@ mod tests {
         held.margin = Some(decimal("200.5"));
         held.liquidation_price = Some(decimal("40123.4"));
         held.funding = decimal("0.07");
-        let view = PositionView::of(&held, decimal("0.005"), &[stop, closing]);
-        assert_eq!(
-            fact(&view, "Stop-loss"),
-            Some("49000, and no order rests for it")
+        let view = PositionView::of(
+            &held,
+            decimal("0.005"),
+            &[stop, closing],
+            &models(),
+            &assets(),
         );
-        assert_eq!(fact(&view, "Quantity"), Some("0.005"));
+        assert_eq!(view.stop_loss, level("49,000.0", false));
+        assert_eq!(view.quantity, "0.005");
         assert_eq!(fact(&view, "Opened with"), Some("0.02"));
         assert_eq!(fact(&view, "Funding"), Some("0.07 paid"));
-        assert_eq!(fact(&view, "Margin"), Some("200.5"));
-        assert_eq!(fact(&view, "Liquidation price"), Some("40123.4"));
+        assert_eq!(view.margin.as_deref(), Some("200.50"));
+        assert_eq!(view.tied, "200.5");
+        assert_eq!(view.liquidation.as_deref(), Some("40,123.4"));
         assert!(view.unprotected && view.closing);
 
         // Spot has no funding.
         let on_spot = crate::decisions::snapshot::tests::agent(MarketType::Spot, Timeframe::H1);
         let mut held = position(&on_spot, Direction::Long);
         held.take_profit = None;
-        let view = PositionView::of(&held, held.quantity, &[]);
+        let view = PositionView::of(&held, held.quantity, &[], &models(), &assets());
         assert_eq!(fact(&view, "Funding"), None);
-        assert_eq!(fact(&view, "Take-profit"), Some("None"));
+        assert_eq!(view.take_profit, Level::default());
+        assert!(!view.futures);
     }
 
     /// EXC-008: an order tells its limit or its trigger, what of it is
@@ -309,19 +429,22 @@ mod tests {
         let agent = agent(MarketType::Futures, Timeframe::H1);
         let mut order = stop_loss(&agent);
         order.created_at = close() + TimeDelta::seconds(59);
-        let row = OrderRow::of(&order);
+        let row = OrderRow::of(&order, &assets());
         assert_eq!(row.placed, "2026-12-22 12:00 UTC");
         assert_eq!((row.kind, row.side), ("Stop-loss", "Sell"));
         assert_eq!(
             row.price,
-            format!("Triggers at {}", written(order.stop_price.unwrap()))
+            format!("Triggers at {}", assets().price(order.stop_price.unwrap()))
         );
         assert_eq!(row.filled, "Nothing");
         assert_eq!(row.state, "Resting");
 
         order.state = State::Canceled;
         order.external = true;
-        assert_eq!(OrderRow::of(&order).state, "Cancelled outside Ecnanib");
+        assert_eq!(
+            OrderRow::of(&order, &assets()).state,
+            "Cancelled outside Ecnanib"
+        );
 
         order.kind = Kind::Limit;
         order.side = Side::Buy;
@@ -332,16 +455,16 @@ mod tests {
         order.quantity = decimal("0.020");
         order.filled_quantity = decimal("0.008");
         order.average_price = Some(decimal("49899.123456789"));
-        let row = OrderRow::of(&order);
+        let row = OrderRow::of(&order, &assets());
         assert_eq!((row.kind, row.side), ("Limit", "Buy"));
         assert_eq!(row.quantity, "0.02");
-        assert_eq!(row.price, "49900");
-        assert_eq!(row.filled, "0.008 at 49899.12345679");
+        assert_eq!(row.price, "49,900.0");
+        assert_eq!(row.filled, "0.008 at 49,899.12345679");
         assert_eq!(row.state, "Partially filled");
 
         order.kind = Kind::Market;
         order.price = None;
-        assert_eq!(OrderRow::of(&order).price, "Market");
+        assert_eq!(OrderRow::of(&order, &assets()).price, "Market");
     }
 
     /// EXC-010: a closed trade tells its result before and after what it
@@ -359,29 +482,37 @@ mod tests {
         closed.exit_reason = Some(ExitReason::StopLoss);
         closed.closed_at = Some(close());
         closed.entry_decision_id = Some(31);
-        let row = TradeRow::of(&closed, Some("The stop was too tight.".to_owned()));
+        let row = TradeRow::of(
+            &closed,
+            Some("The stop was too tight.".to_owned()),
+            &models(),
+            &assets(),
+        );
         assert_eq!(row.lesson.as_deref(), Some("The stop was too tight."));
         assert_eq!(row.closed, "2026-12-22 12:00 UTC");
         assert_eq!(row.decision, Some(31));
         assert_eq!(row.direction, "Short");
         assert_eq!(
             (row.entry.as_str(), row.exit.as_str()),
-            ("50500", "51025.5")
+            ("50,500.0", "51,025.5")
         );
-        assert_eq!(row.result, "-10.51");
+        assert_eq!(row.result, "−10.51");
         assert_eq!(row.fees, "0.712255");
-        assert_eq!(row.funding, "0.1 received");
+        assert_eq!(row.funding, "0.10 received");
         // -10.51 - 0.712255 + 0.1.
-        assert_eq!(row.net, "-11.122255");
+        assert_eq!(row.net, "−11.122255");
         assert_eq!(row.why, "Stop-loss");
 
         closed.result = Some(decimal("12.5"));
         closed.fees = Decimal::ZERO;
         closed.funding = Decimal::ZERO;
         closed.exit_reason = Some(ExitReason::External);
-        let row = TradeRow::of(&closed, None);
+        let row = TradeRow::of(&closed, None, &models(), &assets());
         assert_eq!(row.lesson, None);
-        assert_eq!((row.result.as_str(), row.net.as_str()), ("+12.5", "+12.5"));
+        assert_eq!(
+            (row.result.as_str(), row.net.as_str()),
+            ("+12.50", "+12.50")
+        );
         assert_eq!(row.funding, "None");
         assert_eq!(row.why, "Closed outside Ecnanib");
     }

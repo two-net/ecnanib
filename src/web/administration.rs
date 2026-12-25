@@ -1,11 +1,12 @@
 //! The Administration screen (ADM-001 to ADM-003): what an Administrator
 //! does, from one place.
 //!
-//! - **Administration** (`/administration`) names each function of ADM-001,
-//!   tells in a line how it stands, and leads to the page where it is done:
-//!   the accounts here, the prompt versions on Prompts, the catalog and its
-//!   prices on Models, and the halt of new positions on Risk. Below them it
-//!   shows service health, with what the service has measured of its own
+//! - **Administration** (`/administration`) has each function of ADM-001,
+//!   with how it stands: the halt of new positions, the latest accounts, the
+//!   prompt versions, and the catalog with its prices. What takes a page of
+//!   its own has the link to it. Beside them is the audit trail of what
+//!   Administrators did (ADM-003), a page at a time. Below them it shows
+//!   service health, with what the service has measured of its own
 //!   pace (PRF-001, PRF-002, PRF-004), how much of a month it was available
 //!   (REL-004) and how many agents run of those it carries (PRF-005).
 //! - **Accounts** (`/administration/accounts`) lists the accounts, a page
@@ -23,6 +24,8 @@
 //!
 //! The rules are in [`suspension`] and [`health`].
 
+use std::collections::HashMap;
+
 use askama::Template;
 use axum::{
     Form, Router,
@@ -32,12 +35,17 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{DateTime, TimeDelta, Utc};
-use sea_orm::{ColumnTrait, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder};
+use sea_orm::{
+    ColumnTrait, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+};
 use serde::Deserialize;
 
 use super::{
     decisions::identifier,
-    minute, page,
+    minute,
+    models::TOKEN_TYPES,
+    page, prompts,
+    risk::{self, HaltView, halt_view},
     session::{Account, Administrator, CurrentUser},
 };
 use crate::{
@@ -46,15 +54,20 @@ use crate::{
         LONGEST_EMAIL,
         suspension::{self, Counts, Error, LONGEST_REASON, Listed, Refusal},
     },
-    catalog,
-    db::entity::{catalog_sync, credential::Service, prompt_version, provider_model, user},
+    audit, catalog,
+    db::entity::{
+        audit_event, catalog_sync, credential::Service, prompt_version, provider_model, user,
+    },
     decisions,
+    exchange::MarketType,
     health::{
         self, Standing,
         availability::{self, Before, Month},
     },
     notifications::PAGE,
     orders::outage::Down,
+    provider::{ProviderId, Role},
+    risk::halt::LONGEST_REASON as LONGEST_HALT_REASON,
     web,
 };
 
@@ -107,19 +120,40 @@ fn when(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
 #[template(path = "administration.html")]
 struct AdministrationPage<'a> {
     account: Option<Account<'a>>,
-    functions: Vec<Function>,
+    notice: Option<String>,
+    /// The halt of new positions in force.
+    halt: Option<HaltView>,
+    longest_reason: usize,
+    /// How the other functions of ADM-001 stand, each in a line.
+    stands: Stands,
+    /// The accounts that registered last.
+    users: Vec<Line>,
+    trail: Trail,
+    roles: [Role; 4],
+    prompts: Vec<prompts::Row>,
     health: HealthView,
 }
 
-/// A function of ADM-001, as the page leads to it.
-struct Function {
-    name: &'static str,
-    /// How it stands, in a line.
-    stands: String,
-    /// The page where it is done, and what the link says.
-    address: &'static str,
-    link: &'static str,
-    does: &'static str,
+struct Stands {
+    accounts: String,
+    prompts: String,
+    models: String,
+}
+
+/// What Administrators did (ADM-003), a page of it.
+struct Trail {
+    events: Vec<Event>,
+    /// Whether the page holds the latest.
+    latest: bool,
+    /// The address of the page of older ones, if there are any.
+    older: Option<String>,
+}
+
+struct Event {
+    id: i64,
+    at: String,
+    did: String,
+    by: String,
 }
 
 /// Service health, as the page shows it.
@@ -127,6 +161,8 @@ struct HealthView {
     /// When it was read.
     at: String,
     database: String,
+    /// How the streams of market data stand that open pages follow.
+    streams: String,
     markets: Vec<MarketView>,
     providers: Vec<ProviderView>,
     jobs: Vec<JobView>,
@@ -516,6 +552,19 @@ impl HealthView {
         Self {
             at: minute(now),
             database: format!("Answered in {} ms.", report.database.as_millis()),
+            streams: match report.streams {
+                (0, _) => "No open page follows a market now.".to_owned(),
+                (followed, 0) => {
+                    format!(
+                        "{} followed, none lost.",
+                        counted(followed as u64, "stream")
+                    )
+                }
+                (followed, lost) => format!(
+                    "{} followed, {lost} lost. The service connects again by itself.",
+                    counted(followed as u64, "stream")
+                ),
+            },
             markets: report.markets.iter().map(market).collect(),
             providers: report.providers.iter().map(provider).collect(),
             jobs: report.background.iter().map(job).collect(),
@@ -537,8 +586,8 @@ impl HealthView {
     }
 }
 
-/// The functions of ADM-001 that have a page, each with how it stands.
-async fn functions(state: &AppState, report: &health::Report) -> Result<Vec<Function>, DbErr> {
+/// How the functions of ADM-001 stand, each in a line.
+async fn stands(state: &AppState, report: &health::Report) -> Result<Stands, DbErr> {
     let db = &state.db;
     let Counts {
         accounts,
@@ -586,66 +635,200 @@ async fn functions(state: &AppState, report: &health::Report) -> Result<Vec<Func
         unpriced
     );
 
-    let positions = match &report.itself.halt {
-        Some(halt) => format!(
-            "New positions are halted since {}.",
-            minute(halt.changed_at)
-        ),
-        None => "Agents open new positions.".to_owned(),
-    };
+    Ok(Stands {
+        accounts: format!("{}, {suspended} suspended.", counted(accounts, "account")),
+        prompts,
+        models,
+    })
+}
 
-    Ok(vec![
-        Function {
-            name: "User accounts",
-            stands: format!("{}, {suspended} suspended.", counted(accounts, "account")),
-            address: ACCOUNTS,
-            link: "View accounts",
-            does: "View the accounts, suspend one and reactivate it.",
+/// How many accounts and how many events the page shows.
+const SHOWN: u64 = 8;
+
+/// The page of the audit trail before the event `before`, or its latest.
+async fn trail(state: &AppState, before: Option<i64>) -> Result<Trail, DbErr> {
+    let db = &state.db;
+    // One more than the page holds tells whether another follows.
+    let mut found = audit::administrative(db, before, SHOWN + 1).await?;
+    let more = found.len() as u64 > SHOWN;
+    found.truncate(SHOWN as usize);
+
+    // What an event is about it names by its number.
+    let named = |field: &str| {
+        let events = found.iter();
+        let numbers: Vec<i64> = events
+            .filter_map(|(event, _)| number(event, field))
+            .collect();
+        numbers
+    };
+    let accounts: HashMap<i64, String> = user::Entity::find()
+        .select_only()
+        .columns([user::Column::Id, user::Column::Email])
+        .filter(user::Column::Id.is_in(named("user")))
+        .filter(user::Column::DeletedAt.is_null())
+        .into_tuple::<(i64, String)>()
+        .all(db)
+        .await?
+        .into_iter()
+        .collect();
+    let models: HashMap<i64, String> = provider_model::Entity::find()
+        .select_only()
+        .columns([
+            provider_model::Column::Id,
+            provider_model::Column::DisplayName,
+        ])
+        .filter(provider_model::Column::Id.is_in(named("model")))
+        .into_tuple::<(i64, String)>()
+        .all(db)
+        .await?
+        .into_iter()
+        .collect();
+
+    let older = found.last().filter(|_| more);
+    Ok(Trail {
+        latest: before.is_none(),
+        older: older.map(|(last, _)| format!("{ADMINISTRATION}?before={}#audit", last.id)),
+        events: found
+            .iter()
+            .map(|(event, actor)| Event {
+                id: event.id,
+                at: minute(event.occurred_at),
+                did: did(event, &accounts, &models),
+                by: actor
+                    .clone()
+                    .unwrap_or_else(|| "A deleted account".to_owned()),
+            })
+            .collect(),
+    })
+}
+
+/// The number that the details of `event` hold as `field`.
+fn number(event: &audit_event::Model, field: &str) -> Option<i64> {
+    event.details.as_ref()?.get(field)?.as_i64()
+}
+
+/// What `event` tells of, in a sentence.
+fn did(
+    event: &audit_event::Model,
+    accounts: &HashMap<i64, String>,
+    models: &HashMap<i64, String>,
+) -> String {
+    let text = |field: &str| {
+        let details = event.details.as_ref();
+        details.and_then(|details| details.get(field)?.as_str())
+    };
+    let account = || {
+        let named = number(event, "user").and_then(|id| accounts.get(&id));
+        named.map_or("an account that is deleted since", String::as_str)
+    };
+    match event.action.as_str() {
+        "account_suspended" => match number(event, "agents_paused") {
+            Some(paused @ 1..) => format!(
+                "Suspended {}, and paused {}.",
+                account(),
+                counted(paused.unsigned_abs(), "agent")
+            ),
+            _ => format!("Suspended {}.", account()),
         },
-        Function {
-            name: "Prompt versions",
-            stands: prompts,
-            address: "/prompts",
-            link: "Manage prompts",
-            does: "Read what each role is told, and publish a new version of it.",
-        },
-        Function {
-            name: "Model catalog and pricing",
-            stands: models,
-            address: "/models",
-            link: "Manage models",
-            does: "Synchronize the catalog with the providers, and set the price of a model \
-                   that its provider tells none for.",
-        },
-        Function {
-            name: "New positions",
-            stands: positions,
-            address: "/risk",
-            link: "Halt or resume",
-            does: "Halt the opening of new positions for the whole service, and resume it.",
-        },
-    ])
+        "account_reactivated" => format!("Reactivated {}.", account()),
+        "new_positions_halted" => "Halted new positions for the whole service.".to_owned(),
+        "new_positions_resumed" => "Let agents open new positions again.".to_owned(),
+        "prompt_version_published" => {
+            let role = text("role").and_then(Role::named);
+            let market = text("market_type").and_then(MarketType::named);
+            let version = number(event, "version");
+            match (role, market, text("timeframe"), version) {
+                (Some(role), Some(market), Some(timeframe), Some(version)) => {
+                    format!("Published version {version} of {role}, {market} {timeframe}.")
+                }
+                _ => "Published a version of a prompt.".to_owned(),
+            }
+        }
+        "catalog_synchronized" => {
+            let ended = |provider: ProviderId| {
+                let word = match text(&provider.to_string())? {
+                    "succeeded" => "succeeded",
+                    "failed" => "failed",
+                    _ => return None,
+                };
+                Some(format!("{} {word}", Service::from(provider)))
+            };
+            let ended: Vec<String> = ProviderId::ALL.into_iter().filter_map(ended).collect();
+            match ended.as_slice() {
+                [] => "Asked for the model catalog, but no provider has a catalog key.".to_owned(),
+                ended => format!("Synchronized the model catalog: {}.", ended.join(", ")),
+            }
+        }
+        "model_price_set" => {
+            let model = number(event, "model").and_then(|id| models.get(&id));
+            let kinds = TOKEN_TYPES.into_iter();
+            let kind = text("token_type").and_then(|slug| {
+                let mut kinds = kinds;
+                kinds.find(|(known, _)| *known == slug)
+            });
+            match (model, kind, text("usd_per_million")) {
+                (Some(model), Some((_, kind)), Some(price)) => format!(
+                    "Set a price of {model}: {}, ${price} for one million tokens.",
+                    kind.to_lowercase()
+                ),
+                _ => "Set the price of a model.".to_owned(),
+            }
+        }
+        "administrator_claimed" => "Took the Administrator role.".to_owned(),
+        // No other action is read here: `audit::ADMINISTRATIVE`.
+        _ => "Did something that this page does not know.".to_owned(),
+    }
+}
+
+/// What the address of the page asks for.
+#[derive(Deserialize)]
+struct Turned {
+    /// The event that the page of the audit trail starts before.
+    before: Option<String>,
 }
 
 async fn administration_page(
     State(state): State<AppState>,
     Administrator(current): Administrator,
+    Query(done): Query<risk::Done>,
+    Query(turned): Query<Turned>,
 ) -> Response {
-    let read = async {
-        let report = health::report(&state, Utc::now()).await?;
-        let functions = functions(&state, &report).await?;
-        Ok::<_, DbErr>((functions, report))
+    let before = match turned.before.as_deref().map(identifier) {
+        None => None,
+        Some(Some(before)) => Some(before),
+        Some(None) => return StatusCode::NOT_FOUND.into_response(),
     };
-    let (functions, report) = match read.await {
+    let now = Utc::now();
+    let read = async {
+        let report = health::report(&state, now).await?;
+        let stands = stands(&state, &report).await?;
+        let halt = halt_view(&state, true).await?;
+        let users = suspension::list(&state.db, false, "", None, SHOWN).await?;
+        let trail = trail(&state, before).await?;
+        let versions = crate::prompts::in_force_numbers(&state.db).await?;
+        Ok::<_, DbErr>((report, stands, halt, users, trail, versions))
+    };
+    let (report, stands, halt, users, trail, versions) = match read.await {
         Ok(read) => read,
         Err(error) => {
             tracing::error!(%error, "reading how the service is doing");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
+    let reader = current.user.id;
     let view = AdministrationPage {
         account: Some(current.account()),
-        functions,
+        notice: done.notice(),
+        halt,
+        longest_reason: LONGEST_HALT_REASON,
+        stands,
+        users: users
+            .iter()
+            .map(|listed| Line::of(listed, reader, None, now))
+            .collect(),
+        trail,
+        roles: Role::ALL,
+        prompts: prompts::rows(&versions),
         health: HealthView::of(&report),
     };
     page(StatusCode::OK, &view)
@@ -1073,6 +1256,7 @@ mod tests {
     use axum::http::{HeaderMap, header};
     use chrono::TimeZone;
     use sea_orm::{ActiveModelTrait, Set};
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::{
@@ -1277,7 +1461,7 @@ mod tests {
             longest_reason: LONGEST_REASON,
             longest_address: LONGEST_EMAIL,
         };
-        page.render().unwrap()
+        testutil::unlabelled(&page.render().unwrap())
     }
 
     fn every_account() -> View {
@@ -1295,6 +1479,15 @@ mod tests {
             .unwrap_or_else(|| panic!("{email} is listed: {page}"));
         let end = page[start..].find("</tr>").expect("the line ends");
         &page[start..start + end]
+    }
+
+    /// The part of a page under the heading with `id`.
+    fn section<'a>(page: &'a str, id: &str) -> &'a str {
+        let labelled = format!(r#" aria-labelledby="{id}""#);
+        let (_, rest) = page
+            .split_once(&labelled)
+            .unwrap_or_else(|| panic!("{id}: {page}"));
+        rest.split_once("</section>").unwrap().0
     }
 
     /// ADM-001, ADM-002: the list tells of each account who it is, how it
@@ -1563,6 +1756,7 @@ mod tests {
                 market(MarketType::Spot, maintenance, unused),
                 market(MarketType::Futures, unanswered, banned),
             ],
+            streams: (9, 2),
             providers: vec![
                 provider(ProviderId::Claude, true, Some((false, ""))),
                 provider(
@@ -1660,19 +1854,144 @@ mod tests {
     }
 
     fn hub(report: &health::Report) -> String {
-        let functions = vec![Function {
-            name: "User accounts",
-            stands: "12 accounts, 1 suspended.".to_owned(),
-            address: ACCOUNTS,
-            link: "View accounts",
-            does: "View the accounts, suspend one and reactivate it.",
-        }];
-        let page = AdministrationPage {
-            account: Some(administrator()),
-            functions,
+        let page = written(Some(administrator()), report).render().unwrap();
+        testutil::unlabelled(&page)
+    }
+
+    /// The page of `account`, with one account of a user, one event of the
+    /// audit trail, and the health that `report` tells of.
+    fn written<'a>(
+        account: Option<Account<'a>>,
+        report: &health::Report,
+    ) -> AdministrationPage<'a> {
+        AdministrationPage {
+            account,
+            notice: None,
+            halt: None,
+            longest_reason: LONGEST_HALT_REASON,
+            stands: Stands {
+                accounts: "12 accounts, 1 suspended.".to_owned(),
+                prompts: "32 prompts, each as it is built in.".to_owned(),
+                models: "8 models listed, 1 without a price.".to_owned(),
+            },
+            users: vec![Line::of(&listed(7, "ada@example.com"), 1, None, now())],
+            trail: Trail {
+                events: vec![Event {
+                    id: 4,
+                    at: minute(ago(60)),
+                    did: "Suspended <ada@example.com>.".to_owned(),
+                    by: "grace@example.com".to_owned(),
+                }],
+                latest: true,
+                older: Some("/administration?before=4#audit".to_owned()),
+            },
+            roles: Role::ALL,
+            prompts: prompts::rows(&HashMap::new()),
             health: HealthView::of(report),
+        }
+    }
+
+    /// ADM-003: the audit trail is told in sentences. What an event names
+    /// that is no longer there is said to be gone, and nothing is made up
+    /// for what an event does not hold.
+    #[test]
+    fn an_event_of_the_audit_trail_is_told_in_a_sentence() {
+        let accounts = HashMap::from([(7, "ada@example.com".to_owned())]);
+        let models = HashMap::from([(3, "Opus".to_owned())]);
+        let said = |action: &str, details: Option<Value>| {
+            let event = audit_event::Model {
+                id: 1,
+                actor_user_id: Some(1),
+                action: action.to_owned(),
+                details,
+                occurred_at: now(),
+            };
+            did(&event, &accounts, &models)
         };
-        page.render().unwrap()
+        let suspended = json!({ "user": 7, "agents_paused": 2 });
+        let first = ProviderId::ALL[0];
+        let synchronized = json!({ first.to_string(): "failed" });
+        let priced = json!({
+            "model": 3, "token_type": TOKEN_TYPES[0].0, "usd_per_million": "2.5",
+        });
+        let published = json!({
+            "role": "risk_reviewer", "market_type": "futures", "timeframe": "1H", "version": 4,
+        });
+        for (action, details, told) in [
+            (
+                "account_suspended",
+                Some(suspended),
+                "Suspended ada@example.com, and paused 2 agents.".to_owned(),
+            ),
+            (
+                "account_suspended",
+                Some(json!({ "user": 7, "agents_paused": 0 })),
+                "Suspended ada@example.com.".to_owned(),
+            ),
+            (
+                "account_reactivated",
+                Some(json!({ "user": 8 })),
+                "Reactivated an account that is deleted since.".to_owned(),
+            ),
+            (
+                "new_positions_halted",
+                None,
+                "Halted new positions for the whole service.".to_owned(),
+            ),
+            (
+                "new_positions_resumed",
+                None,
+                "Let agents open new positions again.".to_owned(),
+            ),
+            (
+                "prompt_version_published",
+                Some(published),
+                "Published version 4 of Risk Reviewer, Futures 1H.".to_owned(),
+            ),
+            (
+                "prompt_version_published",
+                Some(json!({ "role": "nobody" })),
+                "Published a version of a prompt.".to_owned(),
+            ),
+            (
+                "catalog_synchronized",
+                Some(synchronized),
+                format!(
+                    "Synchronized the model catalog: {} failed.",
+                    Service::from(first)
+                ),
+            ),
+            (
+                "catalog_synchronized",
+                Some(json!({})),
+                "Asked for the model catalog, but no provider has a catalog key.".to_owned(),
+            ),
+            (
+                "model_price_set",
+                Some(priced),
+                format!(
+                    "Set a price of Opus: {}, $2.5 for one million tokens.",
+                    TOKEN_TYPES[0].1.to_lowercase()
+                ),
+            ),
+            (
+                "model_price_set",
+                Some(json!({ "model": 9 })),
+                "Set the price of a model.".to_owned(),
+            ),
+            (
+                "administrator_claimed",
+                None,
+                "Took the Administrator role.".to_owned(),
+            ),
+        ] {
+            assert_eq!(said(action, details), told);
+        }
+        // Every action that is read here has its own sentence.
+        for action in audit::ADMINISTRATIVE {
+            let told = said(action, None);
+            assert!(!told.contains("does not know"), "{action}: {told}");
+        }
     }
 
     /// PRF-001, PRF-002, PRF-004: service health tells what the service has
@@ -1887,7 +2206,9 @@ mod tests {
         let page = hub(&report());
         assert!(page.contains("<h1>Administration</h1>"), "{page}");
         assert!(
-            page.contains(r#"<a href="/administration/accounts">View accounts</a>"#),
+            page.contains(
+                r#"<a class="end" href="/administration/accounts">View all accounts</a>"#
+            ),
             "{page}"
         );
         assert!(page.contains("12 accounts, 1 suspended."), "{page}");
@@ -1903,9 +2224,14 @@ mod tests {
             "activity",
             "service",
         ] {
-            assert_eq!(count(&page, &format!(r#"<h3 id="{part}">"#)), 1, "{part}");
+            assert_eq!(count(&page, &format!(r#"<h2 id="{part}">"#)), 1, "{part}");
+            // UI-002: each is kept current for itself.
+            assert_eq!(count(&page, &format!(r#" data-live="{part}">"#)), 1);
         }
-        assert!(page.contains("Database: Answered in 3 ms."), "{page}");
+        assert!(
+            page.contains("<dt>Database</dt>\n          <dd>Answered in 3 ms.</dd>"),
+            "{page}"
+        );
 
         // EXC-012, EXC-009: each market, and its request limit.
         let spot = row(&page, "Binance Spot");
@@ -2078,14 +2404,8 @@ mod tests {
     /// else.
     #[test]
     fn the_header_leads_an_administrator_to_the_screen() {
-        let page = |account: Option<Account<'static>>| {
-            let page = AdministrationPage {
-                account,
-                functions: Vec::new(),
-                health: HealthView::of(&report()),
-            };
-            page.render().unwrap()
-        };
+        let page =
+            |account: Option<Account<'static>>| written(account, &report()).render().unwrap();
         assert_eq!(count(&page(Some(administrator())), LINK), 1);
         assert_eq!(
             count(&page(Some(testutil::account("ada@example.com"))), LINK),
@@ -2239,32 +2559,41 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         assert_eq!(count(&page, LINK), 1, "{page}");
-        for (name, stands, link) in [
+        for (part, stands, link) in [
             (
-                "User accounts",
+                "users",
                 "2 accounts, 0 suspended.",
-                r#"<a href="/administration/accounts">View accounts</a>"#,
+                r#"<a class="end" href="/administration/accounts">View all accounts</a>"#,
             ),
             (
-                "Prompt versions",
+                "prompts",
                 "each as it is built in. No version has been published.",
-                r#"<a href="/prompts">Manage prompts</a>"#,
+                r#"<a class="end" href="/prompts">Manage prompts</a>"#,
             ),
             (
-                "Model catalog and pricing",
+                "catalog",
                 "4 models listed, 4 without a price.",
-                r#"<a href="/models">Manage models</a>"#,
+                r#"<a class="end" href="/models">Manage models</a>"#,
             ),
             (
-                "New positions",
+                "halt",
                 "Agents open new positions.",
-                r#"<a href="/risk">Halt or resume</a>"#,
+                r#"<form method="post" action="/risk/halt?from=administration">"#,
+            ),
+            (
+                "audit",
+                "No administrative action is recorded yet.",
+                "What Administrators did.",
             ),
         ] {
-            let function = row(&page, name);
-            assert!(function.contains(stands), "{name}: {function}");
-            assert!(function.contains(link), "{name}: {function}");
+            let function = section(&page, part);
+            assert!(function.contains(stands), "{part}: {function}");
+            assert!(function.contains(link), "{part}: {function}");
         }
+        // The prompt sets are here to open, and the catalog to synchronize.
+        assert_eq!(count(section(&page, "prompts"), " data-dialog>"), 32);
+        let synchronize = r#"<form method="post" action="/models/synchronize">"#;
+        assert_eq!(count(section(&page, "catalog"), synchronize), 1);
         for part in [
             "external",
             "background",
@@ -2273,14 +2602,14 @@ mod tests {
             "activity",
             "service",
         ] {
-            assert_eq!(count(&page, &format!(r#"<h3 id="{part}">"#)), 1, "{part}");
+            assert_eq!(count(&page, &format!(r#"<h2 id="{part}">"#)), 1, "{part}");
         }
         assert!(
             page.contains("<dt>Accounts</dt>\n          <dd>2</dd>"),
             "{page}"
         );
         assert!(
-            page.contains("<dd>m20261224_000017_reliability</dd>"),
+            page.contains("<dd>m20261225_000018_live_interface</dd>"),
             "{page}"
         );
         assert!(page.contains("<dt>New positions</dt>\n          <dd>Open</dd>"));
@@ -2293,16 +2622,51 @@ mod tests {
         // Reading it asked nothing of Binance, and of no provider.
         assert_eq!(fakes.asked(), asked);
 
-        // What an Administrator did since shows in its line.
-        let (status, ..) = post(&state, "/risk/halt", token, &[("reason", "")]).await;
+        // What an Administrator does here shows here: the form leads back,
+        // the halt is told with who and why, and the trail holds it (ADM-003).
+        let halt = "/risk/halt?from=administration";
+        let (status, headers, _) =
+            post(&state, halt, token, &[("reason", "Upkeep <tonight>")]).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
-        let (_, _, page) = get(&state, "/administration", token).await;
-        let positions = row(&page, "New positions");
+        let back = headers[header::LOCATION].to_str().unwrap().to_owned();
+        assert!(back.starts_with("/administration?done="), "{back}");
+        let (_, _, page) = get(&state, &back, token).await;
+        assert!(page.contains(r#"<p class="notice" role="status">"#));
+        let halted = section(&page, "halt");
         assert!(
-            positions.contains("New positions are halted since "),
-            "{positions}"
+            halted.contains("<strong>New positions are halted</strong>"),
+            "{halted}"
         );
+        assert!(halted.contains("by admin@example.com"), "{halted}");
+        assert!(
+            halted.contains("Reason: Upkeep &#60;tonight&#62;"),
+            "{halted}"
+        );
+        assert!(!halted.contains("/risk/halt?"), "{halted}");
         assert!(page.contains("<dd>Halted since "), "{page}");
+        let resume = "/risk/resume?from=administration";
+        let form = format!(r#"<form method="post" action="{resume}">"#);
+        assert_eq!(count(halted, &form), 1, "{halted}");
+        let (status, headers, _) = post(&state, resume, token, &[]).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let back = headers[header::LOCATION].to_str().unwrap().to_owned();
+        assert!(back.starts_with("/administration?done="), "{back}");
+        let (_, _, page) = get(&state, &back, token).await;
+        assert!(
+            section(&page, "halt").contains("Agents open new positions."),
+            "{page}"
+        );
+        let trail = section(&page, "audit");
+        assert_eq!(count(trail, "<li data-key="), 2, "{trail}");
+        assert_eq!(
+            count(trail, r#"<span class="why">admin@example.com"#),
+            2,
+            "{trail}"
+        );
+        // From elsewhere they lead back to the Risk page, as they did.
+        let (_, headers, _) = post(&state, "/risk/halt", token, &[]).await;
+        let back = headers[header::LOCATION].to_str().unwrap();
+        assert!(back.starts_with("/risk?done="), "{back}");
     }
 
     /// ADM-001 to ADM-003: an Administrator suspends an account at the page
@@ -2335,7 +2699,10 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(page.contains("2 accounts, 0 suspended."), "{page}");
         let line = row(&page, "ada@example.com");
-        assert!(line.contains("<td>1, 1 running</td>"), "{line}");
+        assert!(
+            line.contains(r#"<td data-label="Agents">1, 1 running</td>"#),
+            "{line}"
+        );
         assert_eq!(count(line, &suspend), 1, "{line}");
         assert_eq!(count(row(&page, "admin@example.com"), "<form"), 0);
         // Nothing of the agent or of a key is on the page: neither a key
@@ -2382,8 +2749,11 @@ mod tests {
         assert_eq!(reload(&state, ada.id).await, ada);
         assert_eq!(reload(&state, grace.id).await, grace);
         assert_eq!(audited(&state).await, []);
+        assert_eq!(fakes.asked(), asked);
         let (status, ..) = get(&state, "/agents", Some(&ada_token)).await;
         assert_eq!(status, StatusCode::OK);
+        // Her Dashboard reads what her pair is traded in.
+        let asked = fakes.asked();
 
         // Suspended, from the list of a search, which the answer leads
         // back to.
@@ -2408,7 +2778,7 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("Reason: Payment is overdue."), "{line}");
-        assert!(line.contains("<td>1</td>"), "{line}");
+        assert!(line.contains(r#"<td data-label="Agents">1</td>"#), "{line}");
         assert_eq!((count(line, &reactivate), count(line, &suspend)), (1, 0));
         assert!(
             line.contains(r#"<input type="hidden" name="q" value="ada">"#),
@@ -2492,7 +2862,8 @@ mod tests {
         assert_eq!(status, StatusCode::SEE_OTHER);
         let ada_token = testutil::session_token(&headers).unwrap();
         let ada_token = Some(ada_token.as_str());
-        let (_, _, page) = get(&state, &format!("/agents/{}", agent.id), ada_token).await;
+        let history = format!("/agents/{}?tab=settings", agent.id);
+        let (_, _, page) = get(&state, &history, ada_token).await;
         assert!(
             page.contains("Paused: your account was suspended. It runs again when you resume it"),
             "{page}"

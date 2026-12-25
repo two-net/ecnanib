@@ -119,7 +119,7 @@ fn rejected(service: Service) -> String {
     match service {
         Service::Binance => "Binance did not accept this key. Check the API key and its secret \
                              key. If the key is restricted to IP addresses, it must list the \
-                             addresses that the Credentials page shows."
+                             addresses that the API keys page shows."
             .to_owned(),
         provider => format!(
             "{provider} did not accept this key. Check that it is whole, still active, and \

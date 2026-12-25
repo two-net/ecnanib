@@ -1,375 +1,207 @@
 {% extends "base.html" %}
+{% import "signs.html" as signs %}
 
 {% block title %}{{ name }} · Ecnanib{% endblock %}
 
+{% block stream %} data-stream="/agents/{{ id }}/stream?interval={{ timeframe }}"{% endblock %}
+
 {% block content %}
-    <div class="sheet wide" data-live-src="/agents/{{ id }}">
-      <p class="back"><a href="/agents">Dashboard</a></p>
-      <h1>{{ name }}</h1>
+    <div class="desk" data-live-src="/agents/{{ id }}?tab={{ tab.slug() }}">
 {% if let Some(notice) = notice %}
       <p class="notice" role="status">{{ notice }}</p>
 {% endif %}
 {% if let Some(error) = error %}
       <p class="error" role="alert">{{ error }}</p>
 {% endif %}
-      <div data-live="status">
-      <p class="badges"><span class="mode {{ mode.slug() }}">{{ mode }}</span> <span class="state {{ state.slug() }}">{{ state }}</span>{% if let Some(at) = archived %} <span class="state archived">Archived {{ at }}</span>{% endif %}</p>
+      <section class="pane symbol" aria-labelledby="name" data-of="{{ market.slug() }}:{{ pair }}">
+        <div class="top-line" data-live="status">
+          <h1 id="name">{{ name }}</h1>
+          <p class="tags"><b translate="no">{{ pair }}</b> <span class="tag">{{ market }}</span> <span class="tag">{{ timeframe }}</span> <span class="mode {{ mode.slug() }}">{{ mode }}</span>{% if market == MarketType::Futures %} <span class="tag">Isolated {{ leverage }}x</span>{% endif %}</p>
+          <p class="tags"><span class="state {{ state.slug() }}">{{ state }}</span>{% if let Some(at) = archived %} <span class="state archived">Archived {{ at }}</span>{% endif %}{% if let Some(next) = next_close %} <span class="hint">Next cycle <span data-until="{{ next.0 }}">{{ next.1 }}</span></span>{% endif %}</p>
+          <div class="actions">
+{% for action in actions %}
+            <form method="post" action="/agents/{{ id }}/{{ action.slug() }}">
+              <button type="submit" class="quiet small">{{ action }}</button>
+            </form>
+{% endfor %}
+{% if positions > 0 && !closing %}
+            <form method="post" action="/agents/{{ id }}/close-position">
+              <button type="submit" class="quiet small">Close position now</button>
+            </form>
+{% endif %}
+{% if archived.is_none() %}
+            <a class="button quiet small" href="/agents/{{ id }}/edit">Edit</a>
+{% if mode == Mode::Paper && live_open %}
+            <a class="button small" href="/agents/{{ id }}/live" data-dialog>Switch to Live</a>
+{% endif %}
+{% endif %}
+          </div>
+        </div>
+        <div class="quote scripted">
+          <span class="last price" data-show="last">—</span>
+          <dl>
+            <div><dt>24h change</dt><dd data-show="change">—</dd></div>
+            <div><dt>24h high</dt><dd data-show="high">—</dd></div>
+            <div><dt>24h low</dt><dd data-show="low">—</dd></div>
+            <div><dt>24h volume{% if !assets.base.is_empty() %} ({{ assets.base }}){% endif %}</dt><dd data-show="volume">—</dd></div>
+            <div><dt>24h volume{% if !assets.quote.is_empty() %} ({{ assets.quote }}){% endif %}</dt><dd data-show="quote">—</dd></div>
+{% if market == MarketType::Futures %}
+            <div><dt>Mark price</dt><dd data-mark="price">—</dd></div>
+            <div><dt>Funding, next</dt><dd><span data-mark="rate">—</span> <span data-mark="next"></span></dd></div>
+{% endif %}
+          </dl>
+          <span class="standing" role="status" data-standing data-is="opening">Connecting to the market</span>
+        </div>
+      </section>
+
+      <div class="said-first" data-live="warnings">
 {% if archived.is_some() %}
-      <p>This agent is archived. It keeps its records and takes no further action. Duplicate it to work with its settings again.</p>
+        <p class="warning" role="note">This agent is archived. It keeps its records and takes no further action. Duplicate it to work with its settings again.</p>
 {% endif %}
 {% if halted %}
-      <p class="warning" role="note"><strong>New positions are halted</strong> for the whole service. This agent opens none, and goes on managing a position that it holds. The <a href="/risk">Risk page</a> tells more.</p>
+        <p class="warning" role="note"><strong>New positions are halted</strong> for the whole service. This agent opens none, and goes on managing a position that it holds. The <a href="/risk">Risk page</a> tells more.</p>
 {% endif %}
-      <div class="actions">
-{% for action in actions %}
-        <form method="post" action="/agents/{{ id }}/{{ action.slug() }}">
-          <button type="submit">{{ action }}</button>
-        </form>
-{% endfor %}
-{% if archived.is_none() %}
-        <a class="button quiet" href="/agents/{{ id }}/edit">Edit</a>
-{% endif %}
-        <form method="post" action="/agents/{{ id }}/duplicate">
-          <button type="submit" class="quiet">Duplicate</button>
-        </form>
-      </div>
 {% if state == AgentState::Draft && archived.is_none() && blockers.is_empty() %}
-      <p class="hint">Start lets the agent decide at the close of every candle of its timeframe.{% if mode == Mode::Paper %} It trades on paper: no order is sent to Binance.{% endif %}</p>
+        <p class="notice" role="note">Start lets the agent decide at the close of every candle of its timeframe.{% if mode == Mode::Paper %} It trades on paper: no order is sent to Binance.{% endif %}</p>
 {% endif %}
 {% if !blockers.is_empty() %}
-
-      <section aria-labelledby="blockers">
-        <h2 id="blockers">{% if state == AgentState::Running %}What would keep it from starting again{% else %}Before it can run{% endif %}</h2>
-        <ul class="blockers">
+        <section class="pane stack" aria-labelledby="blockers">
+          <h2 id="blockers">{% if state == AgentState::Running %}What would keep it from starting again{% else %}Before it can run{% endif %}</h2>
+          <ul class="blockers">
 {% for blocker in blockers %}
-          <li>{{ blocker }}</li>
+            <li>{{ blocker }}</li>
 {% endfor %}
-        </ul>
-        <p class="hint">A key is stored and checked on the <a href="/credentials">Credentials page</a>. A model and a setting are changed in the <a href="/agents/{{ id }}/edit">editor</a>.</p>
-      </section>
+          </ul>
+          <p class="hint">A key is stored and checked on the <a href="/credentials">API keys page</a>. A model and a setting are changed in the <a href="/agents/{{ id }}/edit">editor</a>.</p>
+        </section>
 {% endif %}
       </div>
 
-      <section aria-labelledby="at-work" data-live="at-work">
-        <h2 id="at-work">Team at work</h2>
-{% if let Some(work) = at_work %}
-{% if work.running %}
-        <p><span class="mode {{ work.line.mode.slug() }}">{{ work.line.mode }}</span> <span class="state running">Deciding</span> The team is deciding at the candle close of <a href="/agents/{{ id }}/decisions/{{ work.line.id }}">{{ work.line.close }}</a>.</p>
-{% else %}
-        <p><span class="mode {{ work.line.mode.slug() }}">{{ work.line.mode }}</span> <span class="state {{ work.line.status.0 }}">{{ work.line.status.1 }}</span> The team last worked at the candle close of <a href="/agents/{{ id }}/decisions/{{ work.line.id }}">{{ work.line.close }}</a>. <strong>{{ work.line.action }}.</strong> {{ work.line.why }}</p>
-{% endif %}
-        <ol class="team" aria-label="The team, in the order it is asked">
-{% for step in work.steps() %}
-          <li>
-{% for seat in step %}
-            <div class="seat" data-key="{{ seat.role.slug() }}" data-state="{{ seat.state.0 }}">
-              <h3>{{ seat.role }}</h3>
-              <p class="holder">{% if let Some(model) = seat.model %}<span class="provider">{{ model.1 }}</span> {{ model.0 }}{% else %}No model{% endif %}</p>
-              <p><span class="state {{ seat.state.0 }}">{{ seat.state.1 }}</span></p>
-              <p class="came">{% if !seat.said.is_empty() %}{% for fact in seat.said %}<span class="fact"><small>{{ fact.0 }}</small> {{ fact.1 }}{% if !loop.last %}&nbsp;·{% endif %}</span>{% if !loop.last %} {% endif %}{% endfor %}{% else if seat.awaited() %}<span class="pending" aria-hidden="true"></span><span class="unseen">Nothing yet</span>{% else %}—{% endif %}</p>
+      <div class="terminal" data-terminal="{{ id }}" data-of="{{ market.slug() }}:{{ pair }}" data-interval="{{ timeframe }}" data-base="{{ assets.base }}" data-quote="{{ assets.quote }}"{% if let Some(places) = assets.places %} data-places="{{ places.0 }}" data-lots="{{ places.1 }}"{% endif %}>
+        <section class="pane book scripted" aria-labelledby="book">
+          <div class="top-line"><h2 id="book">Order book</h2></div>
+          <p class="columns" aria-hidden="true"><span>Price{% if !assets.quote.is_empty() %} ({{ assets.quote }}){% endif %}</span><span>Amount{% if !assets.base.is_empty() %} ({{ assets.base }}){% endif %}</span><span>Total</span></p>
+          <div class="levels asks" role="list" aria-label="Asks, the nearest last"></div>
+          <p class="between"><span class="last price" data-show="last">—</span>{% if market == MarketType::Futures %} <span class="sub">Mark <span data-mark="price">—</span></span>{% endif %}</p>
+          <div class="levels bids" role="list" aria-label="Bids, the nearest first"></div>
+          <p class="balance-of" hidden><span class="rise"></span><svg role="img" aria-label="" preserveAspectRatio="none"><rect class="bought" height="100%" rx="2"/><rect class="sold" height="100%" rx="2"/></svg><span class="fall"></span></p>
+        </section>
+
+        <section class="pane charted" aria-labelledby="chart-name">
+          <h2 class="unseen" id="chart-name">Chart of {{ pair }}</h2>
+          <div class="intervals scripted" role="group" aria-label="Length of a candle">
+            <span class="sub" aria-hidden="true">Time</span>
+{% for interval in intervals %}
+            <button type="button" data-interval="{{ interval }}" aria-pressed="{{ interval.to_string() == timeframe.to_string() }}"{% if interval.to_string() == timeframe.to_string() %} class="own" title="The agent decides on these candles"{% else %} class="other"{% endif %}>{{ interval }}</button>
+{% endfor %}
+            <span class="segments" role="group" aria-label="What the chart shows"><button type="button" class="plain-segment" data-view="candles" aria-pressed="true">Candles</button><button type="button" class="plain-segment" data-view="depth" aria-pressed="false">Depth</button></span>
+          </div>
+          <div class="reading scripted" id="reading"></div>
+          <p class="unseen" id="read-out" role="status"></p>
+          <div class="chart scripted" id="chart" tabindex="0" role="group" aria-label="Prices of {{ pair }}. The left and the right arrow key read the candles one by one."><p class="wait" id="chart-wait">Reading the candles</p></div>
+          <p class="hint scripted" id="chart-hint"></p>
+          <details class="scripted" id="chart-table">
+            <summary>Show the last candles as a table</summary>
+            <div class="scroll" role="region" aria-label="The last candles" tabindex="0">
+              <table>
+                <thead>
+                  <tr><th scope="col">Opened</th><th scope="col" class="number">Open</th><th scope="col" class="number">High</th><th scope="col" class="number">Low</th><th scope="col" class="number">Close</th><th scope="col" class="number">Volume{% if !assets.base.is_empty() %} ({{ assets.base }}){% endif %}</th></tr>
+                </thead>
+                <tbody></tbody>
+              </table>
             </div>
+          </details>
+          <div hidden data-live="traded">
+{% for trade in traded %}
+            <i data-trade="{{ trade.id }}" data-side="{% if trade.long %}long{% else %}short{% endif %}" data-opened="{{ trade.opened }}" data-entry="{{ trade.entry }}"{% if let Some(closed) = trade.closed %} data-closed="{{ closed.0 }}" data-exit="{{ closed.1 }}" data-made="{{ closed.2 }}"{% endif %}{% if let Some(stop) = trade.stop_loss %} data-stop="{{ stop }}"{% endif %}{% if let Some(target) = trade.take_profit %} data-target="{{ target }}"{% endif %}></i>
 {% endfor %}
-          </li>
-{% endfor %}
-        </ol>
-        <p class="hint">The two analysts are asked together. The Strategist is asked once both have answered, and the Risk Reviewer after the Strategist.{% if let Some(next) = next_close %} The agent decides next at the candle close of {{ next }}.{% endif %}</p>
-{% else %}
-        <p>The team has not worked yet. It decides at the close of every candle of the agent's timeframe, while the agent runs.{% if let Some(next) = next_close %} The next candle closes at {{ next }}.{% endif %}</p>
-{% endif %}
-      </section>
-
-      <section aria-labelledby="chart" data-live="chart">
-        <h2 id="chart">Candles</h2>
-{% if let Some(work) = at_work %}
+          </div>
+          <noscript>
+            <p class="hint">The market as it moves needs a browser that runs the scripts of this page.</p>
 {% if let Some(chart) = chart %}
-        <p>The {{ chart.sticks.len() }} latest candles of {{ chart.interval }} that the team was given at the candle close of <a href="/agents/{{ id }}/decisions/{{ work.line.id }}">{{ work.line.close }}</a>.</p>
-        <div class="chart">
-          <svg class="candles" viewBox="0 0 {{ Chart::WIDTH }} {{ Chart::HEIGHT }}" preserveAspectRatio="none" role="img" aria-label="{{ chart.sticks.len() }} candles of {{ chart.interval }}. The last closed at {{ chart.last }}. The highest price was {{ chart.high }}, and the lowest {{ chart.low }}.">
-            <line class="grid" x1="0" x2="{{ Chart::WIDTH }}" y1="{{ Chart::EDGE }}" y2="{{ Chart::EDGE }}"/>
-            <line class="grid" x1="0" x2="{{ Chart::WIDTH }}" y1="{{ Chart::HEIGHT - Chart::EDGE }}" y2="{{ Chart::HEIGHT - Chart::EDGE }}"/>
-            <g class="plot">
+            <p>The {{ chart.sticks.len() }} latest candles of {{ chart.interval }} that the team was given.</p>
+            <svg class="candles" viewBox="0 0 {{ Chart::WIDTH }} {{ Chart::HEIGHT }}" preserveAspectRatio="none" role="img" aria-label="{{ chart.sticks.len() }} candles of {{ chart.interval }}. The last closed at {{ chart.last }}. The highest price was {{ chart.high }}, and the lowest {{ chart.low }}.">
 {% for stick in chart.sticks %}
-              <g class="candle {% if stick.up %}up{% else %}down{% endif %}" data-key="{{ stick.key }}"><title>{{ stick.told }}</title><rect class="slot" x="{{ stick.x }}" y="0" width="{{ Chart::SLOT }}" height="{{ Chart::HEIGHT }}"/><line class="wick" x1="{{ stick.x + 5 }}" x2="{{ stick.x + 5 }}" y1="{{ stick.wick.0 }}" y2="{{ stick.wick.1 }}"/><rect class="body" x="{{ stick.x + 2 }}" y="{{ stick.body.0 }}" width="6" height="{{ stick.body.1 }}"/></g>
+              <g class="{% if stick.up %}up{% else %}down{% endif %}"><title>{{ stick.told }}</title><rect class="slot" x="{{ stick.x }}" y="0" width="{{ Chart::SLOT }}" height="{{ Chart::HEIGHT }}"/><line class="wick" x1="{{ stick.x + 5 }}" x2="{{ stick.x + 5 }}" y1="{{ stick.wick.0 }}" y2="{{ stick.wick.1 }}"/><rect class="body" x="{{ stick.x + 2 }}" y="{{ stick.body.0 }}" width="6" height="{{ stick.body.1 }}"/></g>
 {% endfor %}
-            </g>
-          </svg>
-          <p class="scale" aria-hidden="true"><span>{{ chart.high }}</span><span>{{ chart.low }}</span></p>
-        </div>
-        <dl>
-          <dt>Last close</dt>
-          <dd>{{ chart.last }}</dd>
-          <dt>Highest</dt>
-          <dd>{{ chart.high }}</dd>
-          <dt>Lowest</dt>
-          <dd>{{ chart.low }}</dd>
-        </dl>
-        <p class="hint">The oldest candle is at the left. A candle that closed at or above its open is an outline, and one that closed below it is filled. The line through a candle reaches from its high to its low. Rest the pointer on a candle to read it. <a href="/agents/{{ id }}/decisions/{{ work.line.id }}#snapshot">The record of the decision</a> lists every candle. The drawing takes its next candle when the team is next asked.</p>
-{% else %}
-        <p>The candles of the cycle at the candle close of <a href="/agents/{{ id }}/decisions/{{ work.line.id }}">{{ work.line.close }}</a> are not kept: the cycle broke off before it read them, or they are older than a snapshot is kept.</p>
+            </svg>
 {% endif %}
-{% else %}
-        <p>There are no candles yet. The candles that the team is given are drawn here, from the first cycle on.</p>
-{% endif %}
-      </section>
+          </noscript>
+        </section>
 
-      <section aria-labelledby="position" data-live="position">
-        <h2 id="position">Position{% if let Some(position) = position %} <span class="mode {{ position.mode.slug() }}">{{ position.mode }}</span>{% endif %}</h2>
-{% if let Some(position) = position %}
-        <dl>
-{% for fact in position.facts %}
-          <dt>{{ fact.0 }}</dt>
-          <dd>{{ fact.1 }}</dd>
+        <section class="pane team" aria-labelledby="at-work">
+          <div class="top-line"><h2 id="at-work">Team at work</h2></div>
+          <div class="line-up">
+            <svg class="wires" aria-hidden="true"></svg>
+            <ol class="stations" data-live="at-work" aria-label="The decision cycle, in order">
+{% for step in steps %}
+              <li>
+{% for station in step %}
+                {% if let Some(cycle) = cycle %}<a class="seat" href="/agents/{{ id }}/decisions/{{ cycle.id }}#{{ station.slug }}" data-dialog{% else %}<div class="seat"{% endif %} data-key="{{ station.slug }}" data-state="{{ station.state }}">
+                  <span class="lamp {{ station.provider.unwrap_or("system") }} {{ station.state }}"></span>
+                  <h3>{{ station.name }}</h3>
+                  <span class="sub">{{ station.holder }}</span>
+                  <span class="came">{% if station.mark.is_some() %}{% call signs::mark(station.mark.unwrap_or_default()) %}{% endcall %} {% endif %}{{ station.came }}</span>
+                {% if cycle.is_some() %}</a>{% else %}</div>{% endif %}
 {% endfor %}
-        </dl>
-{% if position.unprotected && !position.closing %}
-        <p class="warning" role="note"><strong>No stop-loss order rests for this position.</strong> It is placed again every few seconds. A position that has none in time is closed.</p>
-{% endif %}
-{% if position.closing %}
-        <p>An order that closes this position is on its way.</p>
-{% else %}
-        <form method="post" action="/agents/{{ id }}/close-position">
-          <button type="submit" class="destructive">Close position</button>
-        </form>
-        <p class="hint">Closes it at once, at the market price{% if position.mode == Mode::Live %}, with real funds on your Binance account{% endif %}. The agent stays in the state it is in.</p>
-{% endif %}
-{% else %}
-        <p>The agent holds no position.</p>
-{% endif %}
-{% if !resting.is_empty() %}
-        <h3>Orders that rest</h3>
-        <div class="scroll" role="region" aria-label="Orders that rest" tabindex="0">
-          <table class="orders">
-            <thead>
-              <tr>
-                <th scope="col">Placed</th>
-                <th scope="col">Order</th>
-                <th scope="col">Side</th>
-                <th scope="col" class="number">Quantity</th>
-                <th scope="col">Price</th>
-                <th scope="col">Filled</th>
-                <th scope="col">State</th>
-              </tr>
-            </thead>
-            <tbody>
-{% for order in resting %}
-              <tr data-key="{{ order.id }}">
-                <th scope="row"><time>{{ order.placed }}</time></th>
-                <td>{{ order.kind }}</td>
-                <td>{{ order.side }}</td>
-                <td class="number">{{ order.quantity }}</td>
-                <td>{{ order.price }}</td>
-                <td>{{ order.filled }}</td>
-                <td>{{ order.state }}</td>
-              </tr>
+              </li>
 {% endfor %}
-            </tbody>
-          </table>
-        </div>
-{% endif %}
-{% if !trades.is_empty() %}
-        <h3>Last trades</h3>
-        <div class="scroll" role="region" aria-label="Last trades" tabindex="0">
-          <table class="orders">
-            <thead>
-              <tr>
-                <th scope="col">Closed</th>
-                <th scope="col">Mode</th>
-                <th scope="col">Direction</th>
-                <th scope="col" class="number">Quantity</th>
-                <th scope="col" class="number">Entry</th>
-                <th scope="col" class="number">Exit</th>
-                <th scope="col" class="number">Result</th>
-                <th scope="col" class="number">Fees</th>
-                <th scope="col">Funding</th>
-                <th scope="col" class="number">After both</th>
-                <th scope="col">What closed it</th>
-              </tr>
-            </thead>
-            <tbody>
-{% for trade in trades %}
-              <tr data-mode="{{ trade.mode.slug() }}" data-key="{{ trade.id }}">
-                <th scope="row">{% if let Some(decision) = trade.decision %}<a href="/agents/{{ id }}/decisions/{{ decision }}"><time>{{ trade.closed }}</time></a>{% else %}<time>{{ trade.closed }}</time>{% endif %}</th>
-                <td><span class="mode {{ trade.mode.slug() }}">{{ trade.mode }}</span></td>
-                <td>{{ trade.direction }}</td>
-                <td class="number">{{ trade.quantity }}</td>
-                <td class="number">{{ trade.entry }}</td>
-                <td class="number">{{ trade.exit }}</td>
-                <td class="number">{{ trade.result }}</td>
-                <td class="number">{{ trade.fees }}</td>
-                <td>{{ trade.funding }}</td>
-                <td class="number">{{ trade.net }}</td>
-                <td>{{ trade.why }}</td>
-              </tr>
-{% if let Some(lesson) = trade.lesson %}
-              <tr class="lesson">
-                <td colspan="11"><strong>Lesson</strong> {{ lesson }}</td>
-              </tr>
-{% endif %}
-{% endfor %}
-            </tbody>
-          </table>
-        </div>
-        <p class="hint">A result is in the quote asset of the pair, before fees and funding. A trade leads to the decision that opened it. A lesson is what the Strategist model wrote when it reviewed the trade after it had closed.</p>
-{% endif %}
-      </section>
+            </ol>
+          </div>
+          <p class="hint" data-live="cycle">{% if let Some(cycle) = cycle %}<span class="mode {{ cycle.mode.slug() }}">{{ cycle.mode }}</span> <span class="state {{ cycle.status.0 }}">{{ cycle.status.1 }}</span> The cycle at the candle close of {{ cycle.close }}. Select a step to read all of it.{% else %}A cycle runs at every candle close of the agent's timeframe, while the agent runs.{% endif %}</p>
+        </section>
 
-      <section aria-labelledby="settings" data-live="settings">
-        <h2 id="settings">Settings</h2>
-        <dl>
-{% for setting in settings %}
-          <dt>{{ setting.0 }}</dt>
-          <dd>{{ setting.1 }}</dd>
-{% endfor %}
-        </dl>
-{% if holds_position %}
-        <p class="warning" role="note">This agent holds an open position. Its market, pair, timeframe, mode and allocated capital stay as they are until the position is closed.</p>
+        <section class="pane ticket" aria-labelledby="ticket" data-live="ticket">
+          <div class="top-line"><h2 id="ticket">Agent order</h2> <span class="state {{ ticket.state.0 }}">{{ ticket.state.1 }}</span> <span class="mode {{ mode.slug() }}">{{ mode }}</span></div>
+{% if let Some(order) = ticket.order %}
+          <div class="order">
+            <div>
+              <p class="kinds">{% for kind in order.kinds() %}<span{% if kind.1 %} class="on"{% else %} aria-hidden="true"{% endif %}>{{ kind.0 }}</span> {% endfor %}<span class="tags">{% for tag in order.tags %}<span class="tag">{{ tag }}</span> {% endfor %}</span></p>
+              <p class="sides"><span{% if order.buys %} class="buy"{% else %} aria-hidden="true"{% endif %}>{{ order.sides[0] }}</span><span{% if !order.buys %} class="sell"{% else %} aria-hidden="true"{% endif %}>{{ order.sides[1] }}</span></p>
+              <p class="entry-line"><span>Price</span> <b>{{ order.price }}</b></p>
+{% if let Some(size) = order.size %}
+              <p class="entry-line"><span>Size</span> <b class="figure">{{ size }}</b></p>
 {% endif %}
-      </section>
+{% if let Some(used) = order.used %}
+              <svg class="slider" role="img" aria-label="Uses {{ used }}% of the allocated capital"><rect class="track" y="6" width="100%" height="4" rx="2"/><rect class="used" y="6" width="{{ used }}%" height="4" rx="2"/>{% for mark in SCALE %}<circle{% if mark <= *used %} class="on"{% endif %} cx="{{ mark }}%" cy="8" r="4"/>{% endfor %}<circle class="at" cx="{{ used }}%" cy="8" r="6"/></svg>
+{% endif %}
+              <p class="levels-set">{% call signs::mark("yes") %}{% endcall %} {% if order.reduces %}Only reduces the position{% else %}Take-profit and stop-loss{% endif %}</p>
+{% if let Some(level) = order.take_profit %}
+              <p class="entry-line"><span>Take-profit</span> <b>{{ level }}</b></p>
+{% endif %}
+{% if let Some(level) = order.stop_loss %}
+              <p class="entry-line"><span>Stop-loss</span> <b>{{ level }}</b></p>
+{% endif %}
+              <p class="sent {% if order.buys %}buy{% else %}sell{% endif %} {{ order.sending }}">{{ order.does }}</p>
+            </div>
+            <div>
+              <dl class="facts">
+{% for fact in order.facts %}
+                <div><dt>{{ fact.0 }}</dt><dd>{% if let Some(provider) = fact.1 %}<span class="holder"><span class="key {{ provider }}"></span>{{ fact.2 }}</span>{% else %}{{ fact.2 }}{% endif %}</dd></div>
+{% endfor %}
+              </dl>
+              <p class="came-of-it">{{ order.came_of_it }}</p>
+            </div>
+          </div>
+{% else %}
+          <p class="word{% if ticket.busy %} busy{% endif %}">{% call signs::sign("told") %}{% endcall %} <span>{{ ticket.word }}</span></p>
+{% endif %}
+        </section>
 
-      <section aria-labelledby="team" data-live="team">
-        <h2 id="team">Team</h2>
-        <dl>
-{% for member in team %}
-          <dt>{{ member.role }}</dt>
-{% if let Some(model) = member.model %}
-          <dd>{{ model.name }} <small>{{ model.provider }}</small>{% if model.removed %} <span class="state removed">Removed</span>{% endif %}{% if model.deprecated %} <span class="state deprecated">Deprecated</span>{% endif %}{% if model.unpriced %} <span class="state unpriced">Unpriced</span>{% endif %}
-            <span class="measured">{{ member.measured }}</span>
-{% if let Some(recommended) = member.recommended %}
-            <span class="recommended">Recommended: {{ recommended }}.</span>
-{% endif %}
-          </dd>
-{% else %}
-          <dd><span class="state invalid">No model</span></dd>
-{% endif %}
-{% endfor %}
-        </dl>
-{% if let Some(provider) = shared %}
-        <p class="warning" role="note">{{ provider }} holds more than one role. This reduces independent review: a provider then checks its own work.</p>
-{% endif %}
-{% if !moves.is_empty() %}
-        <p>What is measured recommends another team: it scores higher in the roles that move. {% if automatic %}It is applied at the next candle close while the agent runs, or now.{% else %}Nothing changes until you apply it.{% endif %}</p>
-        <form method="post" action="/agents/{{ id }}/team">
-{% for moved in moves %}
-          <input type="hidden" name="{{ moved.0 }}" value="{{ moved.1 }}">
-{% endfor %}
-          <button type="submit">Apply the recommended team</button>
-        </form>
-{% endif %}
-        <p class="hint">Strength is the share of a model's scored stances and closed trades in the role that turned out well, in your own {{ mode }} experience. A model is measured once {{ min_scored }} of its decisions in the role are scored. Automatic role assignment is {% if automatic %}on: a recommended team is applied without your confirmation{% else %}off: a recommended team is applied only when you confirm it{% endif %}.</p>
-        <p><a href="/agents/{{ id }}/prompts">Read what each role is told</a></p>
-      </section>
-
-      <div data-live="mode">
-{% if archived.is_none() %}
-      <section aria-labelledby="mode">
-        <h2 id="mode">Mode</h2>
-{% if mode == Mode::Paper %}
-        <p><span class="mode paper">Paper</span> The agent decides as it would with real funds, and sends no order to the exchange.</p>
-{% if !live_open %}
-        <p class="hint">Live mode is not open yet. Until it is, an agent trades on paper.</p>
-{% else if mode_changeable %}
-        <a class="button quiet" href="/agents/{{ id }}/live">Switch to Live</a>
-{% else %}
-        <p class="hint">The mode changes only while the agent is stopped and holds no position.</p>
-{% endif %}
-{% else %}
-        <p><span class="mode live">Live</span> When it runs, the agent trades with real funds on your Binance account.</p>
-{% if mode_changeable %}
-        <form method="post" action="/agents/{{ id }}/paper">
-          <button type="submit" class="quiet">Switch to Paper</button>
-        </form>
-{% else %}
-        <p class="hint">The mode changes only while the agent is stopped and holds no position.</p>
-{% endif %}
-{% endif %}
-      </section>
-{% endif %}
+        <section class="pane trades scripted" aria-labelledby="passing">
+          <div class="top-line"><h2 id="passing">Market trades</h2></div>
+          <p class="columns" aria-hidden="true"><span>Price{% if !assets.quote.is_empty() %} ({{ assets.quote }}){% endif %}</span><span>Amount{% if !assets.base.is_empty() %} ({{ assets.base }}){% endif %}</span><span>Time</span></p>
+          <div class="passing" role="list" aria-label="Trades of the market, the newest first"></div>
+        </section>
       </div>
 
-      <section aria-labelledby="decisions" data-live="decisions">
-        <h2 id="decisions">Decisions</h2>
-{% if decisions.is_empty() %}
-        <p>The agent has decided nothing yet. It decides at the close of every candle of its timeframe while it runs.</p>
-{% else %}
-        <div class="scroll" role="region" aria-label="Latest decisions" tabindex="0">
-          <table class="decisions">
-            <thead>
-              <tr>
-                <th scope="col">Candle close</th>
-                <th scope="col">Mode</th>
-                <th scope="col">Status</th>
-                <th scope="col">Decision</th>
-                <th scope="col">Why</th>
-              </tr>
-            </thead>
-            <tbody>
-{% for line in decisions %}
-              <tr data-mode="{{ line.mode.slug() }}" data-key="{{ line.id }}">
-                <th scope="row"><a href="/agents/{{ id }}/decisions/{{ line.id }}"><time>{{ line.close }}</time></a></th>
-                <td><span class="mode {{ line.mode.slug() }}">{{ line.mode }}</span></td>
-                <td><span class="state {{ line.status.0 }}">{{ line.status.1 }}</span></td>
-                <td>{{ line.action }}</td>
-                <td class="why">{{ line.why }}</td>
-              </tr>
+      <section class="pane records" aria-label="Records of the agent" data-live="records">
+        <nav class="tabs" aria-label="Records of the agent">
+{% for item in Tab::ALL %}
+          <a href="/agents/{{ id }}?tab={{ item.slug() }}" data-swap{% if item == tab %} aria-current="page"{% endif %}>{{ item.label() }}{% if item == Tab::Positions %} ({{ positions }}){% endif %}{% if item == Tab::Orders %} ({{ resting }}){% endif %}</a>
 {% endfor %}
-            </tbody>
-          </table>
-        </div>
-        <p><a href="/agents/{{ id }}/decisions">All decisions</a></p>
-{% endif %}
+        </nav>
+{% include "agent_records.html" %}
       </section>
-
-      <section aria-labelledby="cost" data-live="cost">
-        <h2 id="cost">AI cost</h2>
-        <dl>
-{% for period in cost %}
-          <dt>{{ period.0 }}</dt>
-          <dd>{{ period.1.figure }}{% if !period.1.notes.is_empty() %} <small>{{ period.1.said() }}</small>{% endif %}</dd>
-{% endfor %}
-{% for budget in budgets %}
-          <dt>{{ budget.name }}</dt>
-          <dd>{{ budget.used }}{% if let Some(level) = budget.level %} <span class="state {{ level.1 }}">{{ level.0 }}</span>{% endif %}
-            <span class="measured">{{ budget.then }}{% if let Some(not_counted) = budget.not_counted %} {{ not_counted }}{% endif %}</span>
-          </dd>
-{% endfor %}
-        </dl>
-        <p class="hint">Estimates in US dollars, from the tokens that the provider reported and the prices in the model catalog when the call was made. Your provider's own invoice is authoritative. Unknown means that a price was missing, not that the calls were free.</p>
-        <p><a href="/agents/{{ id }}/cost">AI cost by provider, model and role</a>, with what a cycle and a trade cost and what the trades made after it.</p>
-      </section>
-
-      <section aria-labelledby="experience">
-        <h2 id="experience">Experience</h2>
-        <p><a href="/agents/{{ id }}/experience">Provider experience of this agent</a>, with what its <a href="/agents/{{ id }}/experience/trading">trades</a> came to for each model and a <a href="/agents/{{ id }}/experience/comparison">comparison</a> of the providers.</p>
-        <p class="hint">Paper and Live experience are kept and counted apart. The Team section above tells how strong each model has proved in its role.</p>
-      </section>
-
-      <section aria-labelledby="history" data-live="history">
-        <h2 id="history">History</h2>
-{% if history.is_empty() %}
-        <p>Nothing is recorded yet.</p>
-{% else %}
-        <ol class="history" reversed>
-{% for line in history %}
-          <li data-key="{{ line.id }}"><time>{{ line.at }}</time> {{ line.what }}</li>
-{% endfor %}
-        </ol>
-{% endif %}
-      </section>
-
-      <div data-live="archive">
-{% if archived.is_none() %}
-      <section aria-labelledby="archive">
-        <h2 id="archive">Archive</h2>
-        <p>An archived agent keeps its records and takes no further action. It cannot be brought back, but it can be duplicated.</p>
-{% if can_archive %}
-        <form method="post" action="/agents/{{ id }}/archive">
-          <button type="submit" class="destructive">Archive {{ name }}</button>
-        </form>
-{% else %}
-        <p class="hint">An agent is archived only while it is stopped and holds no position.</p>
-{% endif %}
-      </section>
-{% endif %}
-      </div>
     </div>
 {% endblock %}

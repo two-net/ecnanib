@@ -1,0 +1,341 @@
+        <div>
+{% match records %}
+{% when Records::Positions with (position) %}
+{% if let Some(position) = position %}
+          <div class="scroll" role="region" aria-label="Open position" tabindex="0">
+            <table class="orders cards">
+              <thead>
+                <tr>
+                  <th scope="col">Pair</th>
+                  <th scope="col">Side</th>
+                  <th scope="col" class="number">Size</th>
+                  <th scope="col" class="number">Entry price</th>
+                  <th scope="col" class="number">{% if position.futures %}Mark price{% else %}Last price{% endif %}</th>
+{% if position.futures %}
+                  <th scope="col" class="number">Liquidation price</th>
+                  <th scope="col" class="number">Margin</th>
+{% endif %}
+                  <th scope="col" class="number">Unrealized result</th>
+                  <th scope="col" class="number">Take-profit</th>
+                  <th scope="col" class="number">Stop-loss</th>
+                  <th scope="col">Proposed by</th>
+                  <th scope="col">Approved by</th>
+                  <th scope="col"><span class="unseen">Action</span></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr data-mode="{{ position.mode.slug() }}" data-of="{{ market.slug() }}:{{ pair }}" data-realized="0" data-side="{% if position.long %}long{% else %}short{% endif %}" data-quantity="{{ position.exact_quantity }}" data-entry="{{ position.exact_entry }}" data-tied="{{ position.tied }}" data-fine="{{ position.fine }}">
+                  <th scope="row"><b translate="no">{{ pair }}</b> <span class="mode {{ position.mode.slug() }}">{{ position.mode }}</span></th>
+                  <td data-label="Side"><span class="{% if position.long %}rise{% else %}fall{% endif %}">{% if position.long %}Long{% else %}Short{% endif %}</span></td>
+                  <td class="number" data-label="Size">{{ position.quantity }}{% if !assets.base.is_empty() %} {{ assets.base }}{% endif %}</td>
+                  <td class="number" data-label="Entry price">{{ position.entry }}</td>
+{% if position.futures %}
+                  <td class="number" data-label="Mark price"><span data-mark="price">—</span></td>
+                  <td class="number" data-label="Liquidation price">{{ position.liquidation.as_deref().unwrap_or("Not told yet") }}</td>
+                  <td class="number" data-label="Margin">{{ position.margin.as_deref().unwrap_or("Not told yet") }}</td>
+{% else %}
+                  <td class="number" data-label="Last price"><span class="price" data-show="last">—</span></td>
+{% endif %}
+                  <td class="number" data-label="Unrealized result"><span data-show="open">—</span> <span data-show="return"></span></td>
+                  <td class="number" data-label="Take-profit">{% if let Some(price) = position.take_profit.price %}{{ price }}<span class="measured">{% if position.take_profit.rests %}Its order rests{% else %}No order rests for it{% endif %}</span>{% else %}None{% endif %}</td>
+                  <td class="number" data-label="Stop-loss">{% if let Some(price) = position.stop_loss.price %}{{ price }}<span class="measured">{% if position.stop_loss.rests %}Its order rests{% else %}No order rests for it{% endif %}</span>{% else %}None{% endif %}</td>
+                  <td data-label="Proposed by">{% if let Some(model) = position.proposed %}<span class="holder"><span class="key {{ model.1.hue() }}"></span>{{ model.0 }}</span>{% else %}—{% endif %}</td>
+                  <td data-label="Approved by">{% if let Some(model) = position.approved %}<span class="holder"><span class="key {{ model.1.hue() }}"></span>{{ model.0 }}</span>{% else %}—{% endif %}</td>
+                  <td class="whole">{% if position.closing %}An order that closes it is on its way.{% else %}<form method="post" action="/agents/{{ id }}/close-position"><button type="submit" class="destructive small">Close at market</button></form>{% endif %}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+{% if position.unprotected && !position.closing %}
+          <p class="warning" role="note"><strong>No stop-loss order rests for this position.</strong> It is placed again every few seconds. A position that has none in time is closed.</p>
+{% endif %}
+          <p class="hint">{% for fact in position.facts %}{{ fact.0 }} {{ fact.1 }}. {% endfor %}Closing at market sells or buys it back at once{% if position.mode == Mode::Live %}, with real funds on your Binance account{% endif %}. The agent stays in the state it is in.</p>
+{% else %}
+          <div class="empty">{% call signs::sign("document") %}{% endcall %}<b>No open position</b><p class="hint">{% if market == MarketType::Futures %}The agent waits for a long or a short setup that passes review.{% else %}The agent holds cash until a setup to buy passes review.{% endif %}</p></div>
+{% endif %}
+{% when Records::Orders with (resting) %}
+{% if resting.is_empty() %}
+          <div class="empty">{% call signs::sign("document") %}{% endcall %}<b>No open orders</b><p class="hint">The take-profit and the stop-loss order appear here while a position is open.</p></div>
+{% else %}
+          <div class="scroll" role="region" aria-label="Open orders" tabindex="0">
+            <table class="orders cards">
+              <thead>
+                <tr>
+                  <th scope="col">Placed</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Side</th>
+                  <th scope="col" class="number">Amount{% if !assets.base.is_empty() %} ({{ assets.base }}){% endif %}</th>
+                  <th scope="col">Price</th>
+                  <th scope="col">Filled</th>
+                  <th scope="col">State</th>
+                </tr>
+              </thead>
+              <tbody>
+{% for order in resting %}
+                <tr data-key="{{ order.id }}">
+                  <th scope="row"><time>{{ order.placed }}</time></th>
+                  <td data-label="Type">{{ order.kind }}</td>
+                  <td data-label="Side"><span class="{% if order.side == "Buy" %}rise{% else %}fall{% endif %}">{{ order.side }}</span></td>
+                  <td class="number" data-label="Amount">{{ order.quantity }}</td>
+                  <td data-label="Price">{{ order.price }}</td>
+                  <td data-label="Filled">{{ order.filled }}</td>
+                  <td data-label="State">{{ order.state }}</td>
+                </tr>
+{% endfor %}
+              </tbody>
+            </table>
+          </div>
+          <p class="hint">{% if mode == Mode::Live %}The orders that protect a position rest on Binance, so it stays protected even while Ecnanib is down.{% else %}On paper, the service fills these orders itself when the price of the market reaches them. No order rests on Binance.{% endif %}</p>
+{% endif %}
+{% when Records::Decisions with (decisions) %}
+{% if decisions.is_empty() %}
+          <div class="empty">{% call signs::sign("document") %}{% endcall %}<b>No decisions yet</b><p class="hint">The agent decides at the close of every candle of its timeframe while it runs.</p></div>
+{% else %}
+          <p class="hint">Select a decision to read what each provider said. <a href="/agents/{{ id }}/decisions">All decisions</a></p>
+          <ol class="feed">
+{% for line in decisions %}
+            <li data-key="{{ line.id }}"><span class="when"><time>{{ line.close }}</time></span><span class="tags"><a href="/agents/{{ id }}/decisions/{{ line.id }}" data-dialog>{{ line.action }}</a> <span class="mode {{ line.mode.slug() }}">{{ line.mode }}</span> <span class="state {{ line.status.0 }}">{{ line.status.1 }}</span></span><span class="end">{{ line.cost }}</span><span class="why">{{ line.why }}</span></li>
+{% endfor %}
+          </ol>
+{% endif %}
+{% when Records::Trades with (trades) %}
+{% if trades.is_empty() %}
+          <div class="empty">{% call signs::sign("document") %}{% endcall %}<b>No closed trades yet</b><p class="hint">A trade appears here with its result once its position is closed.</p></div>
+{% else %}
+          <div class="scroll" role="region" aria-label="Last trades" tabindex="0">
+            <table class="orders cards">
+              <thead>
+                <tr>
+                  <th scope="col">Closed</th>
+                  <th scope="col">Mode</th>
+                  <th scope="col">Side</th>
+                  <th scope="col" class="number">Quantity</th>
+                  <th scope="col" class="number">Entry</th>
+                  <th scope="col" class="number">Exit</th>
+                  <th scope="col" class="number">Result</th>
+                  <th scope="col" class="number">Fees</th>
+                  <th scope="col">Funding</th>
+                  <th scope="col" class="number">After both</th>
+                  <th scope="col">What closed it</th>
+                  <th scope="col">Proposed by</th>
+                  <th scope="col">Approved by</th>
+                </tr>
+              </thead>
+              <tbody>
+{% for trade in trades %}
+                <tr data-mode="{{ trade.mode.slug() }}" data-key="{{ trade.id }}">
+                  <th scope="row">{% if let Some(decision) = trade.decision %}<a href="/agents/{{ id }}/decisions/{{ decision }}" data-dialog><time>{{ trade.closed }}</time></a>{% else %}<time>{{ trade.closed }}</time>{% endif %}</th>
+                  <td data-label="Mode"><span class="mode {{ trade.mode.slug() }}">{{ trade.mode }}</span></td>
+                  <td data-label="Side"><span class="{% if trade.direction == "Long" %}rise{% else %}fall{% endif %}">{{ trade.direction }}</span></td>
+                  <td class="number" data-label="Quantity">{{ trade.quantity }}</td>
+                  <td class="number" data-label="Entry">{{ trade.entry }}</td>
+                  <td class="number" data-label="Exit">{{ trade.exit }}</td>
+                  <td class="number" data-label="Result">{{ trade.result }}</td>
+                  <td class="number" data-label="Fees">{{ trade.fees }}</td>
+                  <td data-label="Funding">{{ trade.funding }}</td>
+                  <td class="number" data-label="After both"><span class="{{ trade.tone }}">{{ trade.net }}</span></td>
+                  <td data-label="What closed it">{{ trade.why }}</td>
+                  <td data-label="Proposed by">{% if let Some(model) = trade.proposed %}<span class="holder"><span class="key {{ model.1.hue() }}"></span>{{ model.0 }}</span>{% else %}—{% endif %}</td>
+                  <td data-label="Approved by">{% if let Some(model) = trade.approved %}<span class="holder"><span class="key {{ model.1.hue() }}"></span>{{ model.0 }}</span>{% else %}—{% endif %}</td>
+                </tr>
+{% if let Some(lesson) = trade.lesson %}
+                <tr class="lesson">
+                  <td colspan="13" class="whole"><strong>Lesson</strong> {{ lesson }}</td>
+                </tr>
+{% endif %}
+{% endfor %}
+              </tbody>
+            </table>
+          </div>
+          <p class="hint">A result is in the quote asset of the pair, before fees and funding. A trade leads to the decision that opened it. A lesson is what the Strategist model wrote when it reviewed the trade after it had closed.</p>
+{% endif %}
+{% when Records::Cost with (cost) %}
+          <dl class="figures-line">
+{% for period in cost.periods %}
+            <div><dt>{{ period.0 }}</dt><dd>{{ period.1.figure }}{% if !period.1.notes.is_empty() %} <small>{{ period.1.said() }}</small>{% endif %}</dd></div>
+{% endfor %}
+          </dl>
+{% if !cost.by_provider.is_empty() %}
+          <div class="side-by-side">
+            <section aria-labelledby="by-provider">
+              <h3 id="by-provider">By provider</h3>
+              <ul class="bars">
+{% for bar in cost.by_provider %}
+                {% include "bar.html" %}
+{% endfor %}
+              </ul>
+            </section>
+            <section aria-labelledby="by-role">
+              <h3 id="by-role">By role</h3>
+              <ul class="bars">
+{% for bar in cost.by_role %}
+                {% include "bar.html" %}
+{% endfor %}
+              </ul>
+            </section>
+          </div>
+{% endif %}
+          <div class="side-by-side">
+{% if !cost.efficiency.is_empty() %}
+            <section aria-labelledby="efficiency">
+              <h3 id="efficiency">For each cycle and trade <span class="mode {{ mode.slug() }}">{{ mode }}</span></h3>
+              <dl class="facts">
+{% for row in cost.efficiency %}
+                <div><dt>{{ row.0 }}</dt><dd>{{ row.1.figure }}{% for other in row.1.others %}<br>{{ other }}{% endfor %}{% for note in row.1.notes %}<span class="measured">{{ note }}</span>{% endfor %}</dd></div>
+{% endfor %}
+              </dl>
+            </section>
+{% endif %}
+            <section aria-labelledby="budgets">
+              <h3 id="budgets">Budgets</h3>
+{% if cost.budgets.is_empty() %}
+              <p>This agent has no AI budget.{% if archived.is_none() %} Set a daily or a monthly one in its <a href="/agents/{{ id }}/edit">settings</a>.{% endif %}</p>
+{% endif %}
+{% for budget in cost.budgets %}
+              <div class="stack">
+                <p><b>{{ budget.name }}</b> {{ budget.used }}{% if let Some(level) = budget.level %} <span class="state {{ level.1 }}">{{ level.0 }}</span>{% endif %}</p>
+                <svg class="meter{{ budget.drawn.1 }}" role="img" aria-label="{{ budget.drawn.0 }}% of the budget used"><rect width="{{ budget.drawn.0 }}%" height="100%" rx="3"/></svg>
+                <p class="hint">{{ budget.then }}{% if let Some(not_counted) = budget.not_counted %} {{ not_counted }}{% endif %}</p>
+              </div>
+{% endfor %}
+            </section>
+          </div>
+          <p class="hint">Estimates in US dollars, from the tokens that the provider reported and the prices in the model catalog when the call was made. Your provider's own invoice is authoritative. Unknown means that a price was missing, not that the calls were free. <a href="/agents/{{ id }}/cost">AI cost by model and period, and its export</a></p>
+{% when Records::Experience with (team) %}
+          <div class="scroll" role="region" aria-label="Experience of the team" tabindex="0">
+            <table class="experience cards">
+              <thead>
+                <tr>
+                  <th scope="col">Role</th>
+                  <th scope="col">Model</th>
+{% for column in team.columns %}
+                  <th scope="col" class="number">{{ column }}</th>
+{% endfor %}
+                </tr>
+              </thead>
+              <tbody>
+{% for member in team.members %}
+                <tr>
+                  <th scope="row">{{ member.role }}</th>
+{% if let Some(model) = member.model %}
+                  <td data-label="Model"><span class="holder"><span class="key {{ model.provider.hue() }}"></span>{{ model.name }}</span> <small>{{ model.provider }}</small>{% if model.removed %} <span class="state removed">Removed</span>{% endif %}{% if model.deprecated %} <span class="state deprecated">Deprecated</span>{% endif %}{% if model.unpriced %} <span class="state unpriced">Unpriced</span>{% endif %}
+                    <span class="measured">{{ member.measured }}</span>
+{% if let Some(recommended) = member.recommended %}
+                    <span class="recommended">Recommended: {{ recommended }}.</span>
+{% endif %}
+                  </td>
+{% else %}
+                  <td data-label="Model"><span class="state invalid">No model</span></td>
+{% endif %}
+{% if member.cells.is_empty() %}
+                  <td colspan="{{ team.columns.len() }}" class="whole">—</td>
+{% endif %}
+{% for cell in member.cells %}{% let named = team.columns[loop.index0] %}
+                  {% include "experience_cell.html" %}
+{% endfor %}
+                </tr>
+{% endfor %}
+              </tbody>
+            </table>
+          </div>
+{% if let Some(provider) = team.shared %}
+          <p class="warning" role="note">{{ provider }} holds more than one role. This reduces independent review: a provider then checks its own work.</p>
+{% endif %}
+{% if !team.moves.is_empty() %}
+          <form method="post" action="/agents/{{ id }}/team">
+            <p>What is measured recommends another team: it scores higher in the roles that move. {% if team.automatic %}It is applied at the next candle close while the agent runs, or now.{% else %}Nothing changes until you apply it.{% endif %}</p>
+{% for moved in team.moves %}
+            <input type="hidden" name="{{ moved.0 }}" value="{{ moved.1 }}">
+{% endfor %}
+            <button type="submit">Apply the recommended team</button>
+          </form>
+{% endif %}
+          <p class="hint">What each model did in its role for this agent, in {{ mode }} mode. Paper and Live experience are kept and counted apart. Strength is the share of a model's scored stances and closed trades in the role that turned out well, in your own {{ mode }} experience with all your agents. A model is measured once {{ team.min_scored }} of its decisions in the role are scored. Automatic role assignment is {% if team.automatic %}on: a recommended team is applied without your confirmation{% else %}off: a recommended team is applied only when you confirm it{% endif %}.</p>
+          <p><a href="/agents/{{ id }}/experience">Provider experience of this agent</a>, with what its <a href="/agents/{{ id }}/experience/trading">trades</a> came to for each model and a <a href="/agents/{{ id }}/experience/comparison">comparison</a> of the providers.</p>
+{% when Records::Prompts with (prompts) %}
+          <p class="hint">What each role of this agent is told before it decides, as a provider reads it: the prompts for {{ market }} {{ timeframe }}, with the agent's own settings. <a href="/agents/{{ id }}/prompts">Read them on a page of their own</a></p>
+{% if prompts.is_empty() %}
+          <p class="warning" role="note">No prompt is stored for {{ market }} {{ timeframe }}.</p>
+{% endif %}
+{% for item in prompts %}
+          <details{% if loop.first %} open{% endif %}>
+            <summary>{{ item.role }} <span class="tag">Version {{ item.version }}</span></summary>
+            <pre class="prompt">{{ item.prompt }}</pre>
+            <p class="hint">Published {{ item.at }}. <a href="{{ item.address }}" data-dialog>This prompt and its versions</a></p>
+          </details>
+{% endfor %}
+{% when Records::Settings with (chosen) %}
+          <div class="side-by-side">
+            <section aria-labelledby="settings">
+              <h3 id="settings">Settings</h3>
+              <dl class="facts">
+{% for setting in chosen.settings %}
+                <div><dt>{{ setting.0 }}</dt><dd>{{ setting.1 }}</dd></div>
+{% endfor %}
+              </dl>
+{% if positions > 0 %}
+              <p class="warning" role="note">This agent holds an open position. Its market, pair, timeframe, mode and allocated capital stay as they are until the position is closed.</p>
+{% endif %}
+              <div class="actions">
+{% if archived.is_none() %}
+                <a class="button quiet small" href="/agents/{{ id }}/edit">Edit the settings</a>
+{% endif %}
+                <form method="post" action="/agents/{{ id }}/duplicate">
+                  <button type="submit" class="quiet small">Duplicate</button>
+                </form>
+              </div>
+            </section>
+            <div class="stack">
+{% if archived.is_none() %}
+              <section aria-labelledby="mode">
+                <h3 id="mode">Mode</h3>
+{% if mode == Mode::Paper %}
+                <p><span class="mode paper">Paper</span> The agent decides as it would with real funds, and sends no order to the exchange.</p>
+{% if !live_open %}
+                <p class="hint">Live mode is not open yet. Until it is, an agent trades on paper.</p>
+{% else if chosen.mode_changeable %}
+                <p><a class="button quiet small" href="/agents/{{ id }}/live" data-dialog>Switch to Live</a></p>
+{% else %}
+                <p class="hint">The mode changes only while the agent is stopped and holds no position.</p>
+{% endif %}
+{% else %}
+                <p><span class="mode live">Live</span> When it runs, the agent trades with real funds on your Binance account.</p>
+{% if chosen.mode_changeable %}
+                <form method="post" action="/agents/{{ id }}/paper">
+                  <button type="submit" class="quiet small">Switch to Paper</button>
+                </form>
+{% else %}
+                <p class="hint">The mode changes only while the agent is stopped and holds no position.</p>
+{% endif %}
+{% endif %}
+              </section>
+{% endif %}
+              <section aria-labelledby="history">
+                <h3 id="history">History</h3>
+{% if chosen.history.is_empty() %}
+                <p>Nothing is recorded yet.</p>
+{% else %}
+                <ol class="history" reversed>
+{% for line in chosen.history %}
+                  <li data-key="{{ line.id }}"><time>{{ line.at }}</time> {{ line.what }}</li>
+{% endfor %}
+                </ol>
+{% endif %}
+              </section>
+{% if archived.is_none() %}
+              <section aria-labelledby="archive">
+                <h3 id="archive">Archive</h3>
+                <p>An archived agent keeps its records and takes no further action. It cannot be brought back, but it can be duplicated.</p>
+{% if chosen.can_archive %}
+                <form method="post" action="/agents/{{ id }}/archive">
+                  <button type="submit" class="destructive small">Archive {{ name }}</button>
+                </form>
+{% else %}
+                <p class="hint">An agent is archived only while it is stopped and holds no position.</p>
+{% endif %}
+              </section>
+{% endif %}
+            </div>
+          </div>
+{% endmatch %}
+        </div>

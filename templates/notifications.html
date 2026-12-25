@@ -3,20 +3,21 @@
 {% block title %}Notifications · Ecnanib{% endblock %}
 
 {% block content %}
-    <div class="sheet wide">
+    <div class="head">
       <h1>Notifications</h1>
-      <p>What Ecnanib tells you about your agents, your positions, your keys and the models that your agents use. A notification stays unread until you mark it as read.</p>
-      <nav class="tabs" aria-label="Notifications">
+      <p class="hint">What Ecnanib tells you about your agents, your positions, your keys and the models that your agents use. A notification stays unread until you mark it as read.</p>
+    </div>
+    <nav class="tabs" aria-label="Notifications">
 {% for tab in tabs %}
-        <a href="{{ tab.address }}"{% if tab.current %} aria-current="page"{% endif %}>{{ tab.label }}</a>
+      <a href="{{ tab.address }}"{% if tab.current %} aria-current="page"{% endif %}>{{ tab.label }}</a>
 {% endfor %}
-      </nav>
-      <div data-live="notifications">
+    </nav>
+    <section class="card" aria-label="Notification list" data-live="notifications">
 {% if let Some(unread) = unread %}
-      <div class="actions unread-count">
+      <div class="top-line">
         <span>{{ unread }}</span>
 {% if let Some(through) = mark_all %}
-        <form method="post" action="/notifications/read-all">
+        <form class="end" method="post" action="/notifications/read-all">
           <input type="hidden" name="through" value="{{ through }}">
 {% for field in fields %}
           <input type="hidden" name="{{ field.0 }}" value="{{ field.1 }}">
@@ -35,13 +36,12 @@
       <p>You have no notification yet. You are told here when a position opens or closes, when an agent is paused, is stopped or is in error, when a key is found invalid, when a model is deprecated or removed, when an AI budget or a risk limit is reached, when your records and Binance differ, and when Binance is down.</p>
 {% endif %}
 {% else %}
-      <ul class="notifications">
+      <ol class="feed notes" role="list">
 {% for line in lines %}
         <li{% if line.unread %} class="unread"{% endif %} data-key="{{ line.id }}">
-          <div class="about"><time>{{ line.at }}</time> <span class="kind">{{ line.kind }}</span>{% if let Some(mode) = line.mode %} <span class="mode {{ mode.slug() }}">{{ mode }}</span>{% endif %}{% if line.unread %} <span class="state unread">Unread</span>{% endif %}</div>
-          <p>{{ line.message }}</p>
-{% if line.unread || line.link.is_some() %}
-          <div class="actions inline">
+          <time class="when">{{ line.at }}</time>
+          <p><b>{{ line.kind }}</b>{% if let Some(mode) = line.mode %} <span class="mode {{ mode.slug() }}">{{ mode }}</span>{% endif %}{% if line.unread %} <span class="state unread">Unread</span>{% endif %}<br>{{ line.message }}</p>
+          <div class="end">
 {% if let Some(link) = line.link %}
             <a href="{{ link.0 }}">{{ link.1 }}</a>
 {% endif %}
@@ -54,10 +54,9 @@
             </form>
 {% endif %}
           </div>
-{% endif %}
         </li>
 {% endfor %}
-      </ul>
+      </ol>
 {% endif %}
 {% if !latest || older.is_some() %}
       <p class="pages">
@@ -69,6 +68,5 @@
 {% endif %}
       </p>
 {% endif %}
-      </div>
-    </div>
+    </section>
 {% endblock %}

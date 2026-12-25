@@ -62,6 +62,10 @@ pub trait Adapter: Provider + Sized + 'static {
     const NAME: &'static str;
     /// The company that gives out its keys.
     const ISSUER: &'static str;
+    /// The hue that marks the provider beside its name on a page: one that
+    /// `static/app.css` names, and no other provider has. A provider that
+    /// names none of them is marked in gray.
+    const HUE: &'static str;
 
     /// The adapter that asks at the address of `settings`, with `http`.
     /// `timeout` is the limit for one call, for an adapter that does not
@@ -110,6 +114,15 @@ macro_rules! declare {
             pub fn issuer(self) -> &'static str {
                 match self {
                     $(Self::$id => <$module::$adapter as Adapter>::ISSUER),+
+                }
+            }
+        }
+
+        impl ProviderId {
+            /// The hue that marks the provider, as the styles name it.
+            pub fn hue(self) -> &'static str {
+                match self {
+                    $(Self::$id => <$module::$adapter as Adapter>::HUE),+
                 }
             }
         }
@@ -726,6 +739,8 @@ mod tests {
             let mut files: Vec<_> = std::fs::read_dir(root.join(folder))
                 .unwrap()
                 .map(|entry| entry.unwrap().path())
+                // The typeface has a folder of its own, and names nobody.
+                .filter(|path| path.is_file())
                 .collect();
             files.sort();
             assert!(!files.is_empty(), "{folder}");

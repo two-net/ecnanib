@@ -37,7 +37,11 @@ use crate::{
         export::{self, Scope},
         usd,
     },
-    db::entity::{agent::Mode, credential::Service},
+    db::entity::{
+        agent::{self, Mode},
+        credential::Service,
+    },
+    provider::ProviderId,
 };
 
 pub fn routes() -> Router<AppState> {
@@ -55,6 +59,8 @@ struct CostPage<'a> {
     name: &'a str,
     /// The mode that the agent is in now (UI-004).
     mode: Mode,
+    /// An archived agent has no settings to change.
+    archived: bool,
     /// The periods, as the columns name them.
     periods: [&'static str; 4],
     budgets: Vec<BudgetView>,
@@ -159,6 +165,9 @@ pub(super) struct BudgetView {
     pub(super) used: String,
     /// How far it is used, as a word and as a class of the style sheet.
     pub(super) level: Option<(&'static str, &'static str)>,
+    /// The same as a bar draws it: how much of it, in a hundred, and as a
+    /// class of the style sheet.
+    pub(super) drawn: (Decimal, &'static str),
     /// What follows from that, and when the budget has room again.
     pub(super) then: String,
     /// The calls that it does not count (COST-003).
@@ -188,6 +197,14 @@ impl BudgetView {
                 Level::Warned => Some(("Close to the budget", "paused")),
                 Level::UsedUp => Some(("Used up", "invalid")),
             },
+            drawn: (
+                budget.percent().min(Decimal::ONE_HUNDRED),
+                match level {
+                    Level::Within => "",
+                    Level::Warned => " near",
+                    Level::UsedUp => " over",
+                },
+            ),
             then: match level {
                 Level::UsedUp => format!(
                     "No model is asked for this agent until {again}, unless you raise or remove \
@@ -209,6 +226,96 @@ impl BudgetView {
 /// The budgets of an agent as a page tells them, the daily one first.
 pub(super) fn budgets(standing: &budget::Standing) -> Vec<BudgetView> {
     standing.budgets.iter().map(BudgetView::of).collect()
+}
+
+/// How much of a cost one thing made, as a bar beside its figure.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Bar {
+    pub(super) name: String,
+    /// The provider that it is of, as the styles name its hue.
+    pub(super) provider: Option<&'static str>,
+    pub(super) cost: Cell,
+    /// How long the bar is, in a hundred: the longest is that of the
+    /// largest cost.
+    pub(super) length: Decimal,
+}
+
+/// A bar for each of `parts`. One whose cost is not known has none, and
+/// says so (COST-003).
+pub(super) fn bars(parts: Vec<(String, Option<ProviderId>, Spend)>) -> Vec<Bar> {
+    let known = parts.iter().filter_map(|(.., spend)| spend.amount());
+    let largest = known.max().unwrap_or_default();
+    parts
+        .into_iter()
+        .map(|(name, provider, spend)| Bar {
+            name,
+            provider: provider.map(ProviderId::hue),
+            length: spend
+                .amount()
+                .and_then(|cost| (cost * Decimal::ONE_HUNDRED).checked_div(largest))
+                .unwrap_or_default()
+                .round_dp(1),
+            cost: cost_alone(&spend),
+        })
+        .collect()
+}
+
+/// What the page of an agent tells of its AI cost, in short.
+pub(super) struct InShort {
+    /// What every call cost, under the name of each period.
+    pub(super) periods: Vec<(&'static str, Cell)>,
+    /// Over the whole life of the agent.
+    pub(super) by_provider: Vec<Bar>,
+    pub(super) by_role: Vec<Bar>,
+    /// What it comes to for each cycle and each trade, in the mode that the
+    /// agent is in now (UI-004).
+    pub(super) efficiency: Vec<(String, Cell)>,
+    pub(super) budgets: Vec<BudgetView>,
+}
+
+impl InShort {
+    pub(super) async fn read(
+        state: &AppState,
+        agent: &agent::Model,
+        now: DateTime<Utc>,
+    ) -> Result<Self, DbErr> {
+        let report = costs::report(&state.db, &state.settings.experience, agent.id, now).await?;
+        let standing = budget::Standing::read(&state.db, agent, now).await?;
+        // The last period is the whole life.
+        let whole = |spend: ByPeriod<Spend>| spend[spend.len() - 1];
+        let by_provider = report.by_provider().into_iter();
+        let by_role = report.by_role().into_iter();
+        let mut modes = report.modes.iter();
+        Ok(Self {
+            periods: Period::ALL
+                .into_iter()
+                .zip(report.total())
+                .map(|(period, spend)| (period.label(), cost(&spend)))
+                .collect(),
+            by_provider: bars(
+                by_provider
+                    .map(|(provider, spend)| {
+                        let name = Service::from(provider).to_string();
+                        (name, Some(provider), whole(spend))
+                    })
+                    .collect(),
+            ),
+            by_role: bars(
+                by_role
+                    .map(|(role, spend)| (role.to_string(), None, whole(spend)))
+                    .collect(),
+            ),
+            efficiency: modes
+                .find(|(mode, _)| *mode == agent.mode)
+                .map(|(_, figures)| {
+                    let rows = efficiency(figures).into_iter();
+                    rows.filter_map(|mut row| Some((row.name, row.cells.pop()?)))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            budgets: budgets(&standing),
+        })
+    }
 }
 
 /// How many of something, or a dash for none.
@@ -332,6 +439,7 @@ async fn cost_page(
             id: agent.id,
             name: &agent.name,
             mode: agent.mode,
+            archived: agent.archived_at.is_some(),
             periods: Period::ALL.map(Period::label),
             budgets: budgets(&standing),
             total: costs_of(&report.total()),
@@ -783,7 +891,7 @@ mod tests {
     /// The part of a page under the heading with `id`.
     fn section<'a>(page: &'a str, id: &str) -> &'a str {
         // A section that is kept current names that after its heading.
-        let labelled = format!(r#"<section aria-labelledby="{id}""#);
+        let labelled = format!(r#" aria-labelledby="{id}""#);
         let from = page
             .find(&labelled)
             .unwrap_or_else(|| panic!("{id}: {page}"));
@@ -885,6 +993,8 @@ mod tests {
             status: Set(decision::Status::Completed),
             action: Set(None),
             final_decision: Set(None),
+            computed: Set(None),
+            made: Set(None),
             risk_guard: Set(None),
             ai_cost: Set(None),
             started_at: Set(now),
@@ -998,11 +1108,14 @@ mod tests {
         assert!(budgets.contains("$0.03 of $40 used in this UTC month: 0%"));
 
         // The page of the agent tells the same in short, and leads here.
-        let (_, _, page) = get(&state, &page_of, Some(&ada)).await;
-        let cost = section(&page, "cost");
+        let (_, _, page) = get(&state, &format!("{page_of}?tab=cost"), Some(&ada)).await;
+        let cost = testutil::records(&page);
+        let today = format!("<dt>Today</dt><dd>$0.03 <small>2 calls, {left_out}</small></dd>");
         assert!(cost.contains(&today), "{cost}");
+        let lifetime =
+            format!("<dt>Lifetime</dt><dd>$1.53 <small>3 calls, {left_out}</small></dd>");
         assert!(cost.contains(&lifetime), "{cost}");
-        assert!(cost.contains("<dt>Daily budget</dt>"), "{cost}");
+        assert!(cost.contains("<b>Daily budget</b>"), "{cost}");
         assert!(cost.contains("$0.03 of $0.05 used in this UTC day: 60%"));
         assert!(cost.contains("Estimates in US dollars"), "{cost}");
         assert!(cost.contains("Your provider's own invoice is authoritative."));
@@ -1012,20 +1125,25 @@ mod tests {
         );
         assert!(!page.contains(r#"<h2 id="blockers">"#), "{page}");
 
-        // The dashboard: today and the 30 days.
+        // The dashboard: the 30 days and today of the agent, the lifetime,
+        // and the lifetime by provider.
         let (_, _, page) = get(&state, "/agents", Some(&ada)).await;
-        for column in ["AI cost, today", "AI cost, 30 days"] {
-            let head =
-                format!(r#"<th scope="col" role="columnheader" class="number">{column}</th>"#);
-            assert_eq!(count(&page, &head), 1, "{page}");
-            let shown = format!(
-                r#"<td role="cell" class="number" data-label="{column}"><a href="{cost_page}">$0.03</a><span class="measured">1 call of unknown cost left out</span></td>"#
-            );
-            assert_eq!(count(&page, &shown), 1, "{page}");
-        }
-        assert!(page.contains("An AI cost is an estimate in US dollars"));
+        let head = r#"<th scope="col" role="columnheader" class="number">AI cost, 30 days</th>"#;
+        assert_eq!(count(&page, head), 1, "{page}");
+        let shown = format!(
+            r#"<td role="cell" class="number" data-label="AI cost, 30 days"><a href="{cost_page}">$0.03</a><span class="measured">1 call of unknown cost left out</span><span class="measured">$0.03 today</span></td>"#
+        );
+        assert_eq!(count(&page, &shown), 1, "{page}");
+        let whole = r#"<dt>AI cost so far</dt><dd><span class="veiled">$1.53</span>"#;
+        assert_eq!(count(&page, whole), 1, "{page}");
+        let by_provider = section(&page, "cost");
+        assert_eq!(count(by_provider, "<li"), 2, "{by_provider}");
+        assert!(by_provider.contains("GPT"), "{by_provider}");
+        assert!(by_provider.contains("Claude"), "{by_provider}");
+        assert!(by_provider.contains("Unknown"), "{by_provider}");
+        assert!(by_provider.contains("An estimate in US dollars"));
         assert!(
-            page.contains(r#"<a href="/cost/export" download>"#),
+            page.contains(r#"<a class="end" href="/cost/export" download>"#),
             "{page}"
         );
 
@@ -1153,7 +1271,9 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(file, export::header());
         let (_, _, page) = get(&state, "/agents", Some(&grace)).await;
-        assert!(!page.contains("AI cost"), "{page}");
+        let whole = r#"<dt>AI cost so far</dt><dd><span class="veiled">$0</span>"#;
+        assert_eq!(count(&page, whole), 1, "{page}");
+        assert!(page.contains("No AI call has been made yet."), "{page}");
         // An address that names no agent names nothing.
         for named in ["abc", "0x1", "-1"] {
             for rest in ["cost", "cost/export"] {

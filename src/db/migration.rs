@@ -27,6 +27,7 @@ mod m20261223_000014_interface;
 mod m20261224_000015_security;
 mod m20261224_000016_performance;
 mod m20261224_000017_reliability;
+mod m20261225_000018_live_interface;
 
 pub struct Migrator;
 
@@ -51,6 +52,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261224_000015_security::Migration),
             Box::new(m20261224_000016_performance::Migration),
             Box::new(m20261224_000017_reliability::Migration),
+            Box::new(m20261225_000018_live_interface::Migration),
         ]
     }
 }

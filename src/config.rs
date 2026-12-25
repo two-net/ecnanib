@@ -345,6 +345,15 @@ pub struct BinanceSettings {
     pub spot_url: String,
     #[serde(deserialize_with = "base_url")]
     pub futures_url: String,
+    /// Where the market data that the pages show is streamed from (UI-002).
+    #[serde(deserialize_with = "stream_url")]
+    pub spot_stream_url: String,
+    /// The Futures order book.
+    #[serde(deserialize_with = "stream_url")]
+    pub futures_public_stream_url: String,
+    /// Everything else of the Futures market.
+    #[serde(deserialize_with = "stream_url")]
+    pub futures_market_stream_url: String,
     /// How often the state of the open Live orders is read from the exchange
     /// (EXC-007).
     #[serde(rename = "follow_interval_seconds", deserialize_with = "seconds")]
@@ -1201,11 +1210,29 @@ fn base_url<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Err
     }
 }
 
+/// The address of a websocket, without a trailing slash. Encrypted, as every
+/// connection of the service is (SEC-001).
+fn stream_url<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    match is_url_of("wss", &value) {
+        true => Ok(value.trim_end_matches('/').to_owned()),
+        false => Err(D::Error::custom(
+            "expected a wss URL without a user name or password",
+        )),
+    }
+}
+
 /// Whether `text` is an `https` address that carries no user name and no
 /// password.
 fn is_https_url(text: &str) -> bool {
+    is_url_of("https", text)
+}
+
+/// Whether `text` is an address of `scheme` that carries no user name and no
+/// password.
+fn is_url_of(scheme: &str, text: &str) -> bool {
     reqwest::Url::parse(text).is_ok_and(|url| {
-        url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+        url.scheme() == scheme && url.username().is_empty() && url.password().is_none()
     })
 }
 
@@ -1270,6 +1297,10 @@ mod tests {
         assert_eq!(
             settings.exchange.binance.spot_url,
             "https://api.binance.com"
+        );
+        assert_eq!(
+            settings.exchange.binance.spot_stream_url,
+            "wss://stream.binance.com:9443"
         );
         assert!(
             settings
@@ -2299,6 +2330,31 @@ mod tests {
             assert!(error.contains("expected an https URL"), "{error}");
 
             for other in ["ws://example.com", "example.com", ""] {
+                let error = error_after(address, other);
+                assert!(error.contains(&format!("`{setting}`")), "{error}");
+            }
+        }
+        // So is what the market data of the pages is streamed over.
+        for (address, setting) in [
+            (
+                "wss://stream.binance.com:9443",
+                "exchange.binance.spot_stream_url",
+            ),
+            (
+                "wss://fstream.binance.com/public",
+                "exchange.binance.futures_public_stream_url",
+            ),
+            (
+                "wss://fstream.binance.com/market",
+                "exchange.binance.futures_market_stream_url",
+            ),
+        ] {
+            let plain = address.replacen("wss://", "ws://", 1);
+            let error = error_after(address, &plain);
+            assert_names(&error, setting, &plain);
+            assert!(error.contains("expected a wss URL"), "{error}");
+
+            for other in ["https://example.com", "wss://me:pw@example.com", ""] {
                 let error = error_after(address, other);
                 assert!(error.contains(&format!("`{setting}`")), "{error}");
             }

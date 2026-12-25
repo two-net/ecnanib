@@ -35,6 +35,7 @@ pub struct Claude {
 impl Adapter for Claude {
     const NAME: &'static str = "Claude";
     const ISSUER: &'static str = "Anthropic";
+    const HUE: &'static str = "blue";
 
     /// `timeout` is the limit for one call. The SDK keeps its own, so the
     /// shared client's limit is repeated to it.

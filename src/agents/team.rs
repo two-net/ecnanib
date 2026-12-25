@@ -423,6 +423,30 @@ impl Measured {
     }
 }
 
+/// The team that the measurements of the user `user_id` in `mode` recommend
+/// to an agent that has none yet, in the order of the roles (TEAM-006), each
+/// with what it is measured on. None where nothing is measured well enough.
+pub async fn strongest(
+    db: &impl ConnectionTrait,
+    configuration: &config::Settings,
+    user_id: i64,
+    mode: Mode,
+) -> Result<Vec<(Role, Option<(Recommended, Strength)>)>, DbErr> {
+    let measured = Measured::of(db, configuration, user_id, mode).await?;
+    let moves: HashMap<Role, i64> = recommend(&[None; 4], &measured.strongest)
+        .into_iter()
+        .collect();
+    let of_role = |role: Role| {
+        let id = *moves.get(&role)?;
+        let recommended = Recommended {
+            model: measured.models.get(&id)?.clone(),
+            score: measured.score(role, id)?,
+        };
+        Some((recommended, measured.strength(role, id)))
+    };
+    Ok(Role::ALL.map(|role| (role, of_role(role))).to_vec())
+}
+
 /// The team of `agent` with its strengths, and what the measurements
 /// recommend in its place (TEAM-006).
 pub async fn review(
@@ -950,6 +974,8 @@ pub mod tests {
                 status: Set(decision::Status::Completed),
                 action: Set(Some(decision::Action::Hold)),
                 final_decision: Set(None),
+                computed: Set(None),
+                made: Set(None),
                 risk_guard: Set(None),
                 ai_cost: Set(None),
                 started_at: Set(candle),
@@ -1230,6 +1256,37 @@ pub mod tests {
         let to = review.members[3].recommended.as_ref().unwrap();
         assert_eq!((&to.model, to.score), (gpt, decimal("0.75")));
         assert_eq!(review.members[0].recommended, None);
+
+        // For an agent that has no team yet, each role with what its best
+        // model is measured on. A role that nothing is measured well enough
+        // in has none.
+        let best = super::strongest(db, &state.settings, user.id, Mode::Paper).await;
+        let best: Vec<_> = best
+            .unwrap()
+            .into_iter()
+            .map(|(role, found)| {
+                (
+                    role,
+                    found.map(|(to, strength)| (to.model.id, to.score, strength.scored)),
+                )
+            })
+            .collect();
+        assert_eq!(
+            best,
+            [
+                (MarketAnalyst, None),
+                (SentimentNewsAnalyst, None),
+                (Strategist, Some((claude.id, Decimal::ONE, 4))),
+                (RiskReviewer, Some((gpt.id, decimal("0.75"), 4))),
+            ]
+        );
+        // What is measured is the user's own, and of one mode (DXP-008).
+        for (user, mode) in [(user.id, Mode::Live), (user.id + 1_000, Mode::Paper)] {
+            let none = super::strongest(db, &state.settings, user, mode)
+                .await
+                .unwrap();
+            assert!(none.iter().all(|(_, found)| found.is_none()), "{none:?}");
+        }
 
         // TEAM-005: without a valid key for GPT, none of its models is
         // recommended for a role.

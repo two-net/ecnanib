@@ -158,11 +158,6 @@ mod tests {
         page
     }
 
-    /// What `page` holds between its `<main>` and the end of it.
-    fn main_of(page: &str) -> &str {
-        &page[page.find("<main>").unwrap()..page.find("</main>").unwrap()]
-    }
-
     /// LEG-004: the terms of service and the privacy notice are there
     /// before registration. Nobody needs an account to read them, the
     /// sign-up form links to both, and each names who offers the service
@@ -181,10 +176,10 @@ mod tests {
             let title = format!("<title>{heading} · Ecnanib</title>");
             assert!(page.contains(&title), "{page}");
             // A visitor is led to an account from it, and not to a screen.
-            assert!(page.contains(r#"<a href="/sign-up">Sign up</a>"#), "{page}");
+            assert!(page.contains(r#"href="/sign-up">Sign up</a>"#), "{page}");
             assert!(!page.contains(r#"<a href="/agents">"#), "{page}");
 
-            let document = main_of(&page);
+            let document = crate::web::tests::main_of(&page);
             assert!(document.contains(testutil::OPERATOR), "{path}: {document}");
             assert!(document.contains(&contact), "{path}: {document}");
             // Nothing of it waits to be filled in.
@@ -196,7 +191,7 @@ mod tests {
         // The form of an account leads to both, and so does each to the
         // other.
         let sign_up = read(&state, "/sign-up").await;
-        let form = main_of(&sign_up);
+        let form = crate::web::tests::main_of(&sign_up);
         assert!(
             form.contains(r#"<a href="/terms">Terms of service</a>"#),
             "{form}"
@@ -207,7 +202,7 @@ mod tests {
         );
         let terms = read(&state, "/terms").await;
         assert!(
-            main_of(&terms).contains(r#"<a href="/privacy">Privacy notice</a>"#),
+            crate::web::tests::main_of(&terms).contains(r#"<a href="/privacy">Privacy notice</a>"#),
             "{terms}"
         );
 
@@ -223,7 +218,7 @@ mod tests {
         ]);
         for path in ["/terms", "/privacy"] {
             let page = read(&other, path).await;
-            let document = main_of(&page);
+            let document = crate::web::tests::main_of(&page);
             // SEC-005: what the file says is shown as text.
             assert!(
                 document.contains("Ada &#38; Sons &#60;Trading&#62;"),
@@ -249,7 +244,7 @@ mod tests {
     #[tokio::test]
     async fn the_terms_state_what_the_service_is_not() {
         let page = read(&testutil::state(), "/terms").await;
-        let terms = main_of(&page);
+        let terms = crate::web::tests::main_of(&page);
         for statement in [
             "Ecnanib gives no financial advice.",
             "is a recommendation to buy, to sell or to hold anything.",
@@ -289,7 +284,7 @@ mod tests {
     #[tokio::test]
     async fn the_privacy_notice_tells_the_periods_of_the_configuration_file() {
         let page = read(&testutil::state(), "/privacy").await;
-        let notice = main_of(&page);
+        let notice = crate::web::tests::main_of(&page);
         for statement in [
             "Of your password and of your recovery code only a hash is kept",
             "until it expires after 30 days or you sign out.",
@@ -325,7 +320,7 @@ mod tests {
             ("keep_files = 30", "keep_files = 48"),
         ]);
         let page = read(&other, "/privacy").await;
-        let notice = main_of(&page);
+        let notice = crate::web::tests::main_of(&page);
         for statement in [
             "until it expires after 7 days or you sign out.",
             "for 5 minutes, in memory.",
@@ -385,7 +380,7 @@ mod tests {
             page.contains("<title>Risk disclosure · Ecnanib</title>"),
             "{page}"
         );
-        let disclosure = main_of(&page);
+        let disclosure = crate::web::tests::main_of(&page);
         let places: Vec<usize> = POINTS
             .iter()
             .map(|point| {

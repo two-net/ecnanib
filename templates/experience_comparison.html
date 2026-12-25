@@ -3,19 +3,19 @@
 {% block title %}{% if let Some(agent) = head.agent %}Provider comparison of {{ agent.1 }}{% else %}Provider comparison{% endif %} · Ecnanib{% endblock %}
 
 {% block content %}
-    <div class="sheet wide">
 {% include "experience_head.html" %}
 {% if let Some(agent) = head.agent %}
-      <p>The four providers side by side in each role that they held for this agent: on their decisions, and on the trades that followed. Each column counts every model of the provider that held the role. <a href="/experience/comparison">The comparison across all your agents</a></p>
+      <p class="hint">The four providers side by side in each role that they held for this agent: on their decisions, and on the trades that followed. Each column counts every model of the provider that held the role. <a href="/experience/comparison">The comparison across all your agents</a></p>
 {% else %}
-      <p>The four providers side by side in each role that they held for your agents: on their decisions, and on the trades that followed. Each column counts every model of the provider that held the role. The Decisions and the Trading reports tell the models apart.</p>
+      <p class="hint">The four providers side by side in each role that they held for your agents: on their decisions, and on the trades that followed. Each column counts every model of the provider that held the role. The Decisions and the Trading reports tell the models apart.</p>
 {% endif %}
 {% include "experience_filters.html" %}
+    <div class="sheet">
 {% if tables.is_empty() %}
 {% if head.narrowed %}
-      <p>Nothing is recorded in {{ head.mode }} mode for this choice. <a href="{{ head.address }}?mode={{ head.mode.slug() }}">Show everything</a></p>
+      <section><p>Nothing is recorded in {{ head.mode }} mode for this choice. <a href="{{ head.address }}?mode={{ head.mode.slug() }}">Show everything</a></p></section>
 {% else %}
-      <p>Nothing is recorded in {{ head.mode }} mode yet. A decision cycle records the stance of each role that it asks, and a trade is counted once its position is closed.</p>
+      <section><p>Nothing is recorded in {{ head.mode }} mode yet. A decision cycle records the stance of each role that it asks, and a trade is counted once its position is closed.</p></section>
 {% endif %}
 {% endif %}
 {% for table in tables %}
@@ -24,12 +24,12 @@
         <h2 id="{{ table.role.slug() }}">{{ table.role }}</h2>
         <p class="hint">{{ table.role.responsibility() }}</p>
         <div class="scroll" role="region" aria-label="{{ table.role }}" tabindex="0">
-          <table class="experience compared">
+          <table class="experience compared cards">
             <thead>
               <tr>
                 <th scope="col">Measured</th>
 {% for provider in table.providers %}
-                <th scope="col" class="number">{{ provider }}</th>
+                <th scope="col" class="number"><span class="holder"><span class="key {{ provider.hue() }}"></span>{{ provider }}</span></th>
 {% endfor %}
               </tr>
             </thead>
@@ -41,7 +41,7 @@
 {% for measure in group.measures %}
               <tr>
                 <th scope="row">{{ measure.name }}</th>
-{% for cell in measure.cells %}
+{% for cell in measure.cells %}{% let named = table.providers[loop.index0] %}
                 {% include "experience_cell.html" %}
 {% endfor %}
               </tr>

@@ -1,30 +1,66 @@
 {% extends "base.html" %}
 
+{% block stream %} data-stream="{% if account.is_some() %}/stream?shown=home{% else %}/prices/stream{% endif %}"{% endblock %}
+
 {% block content %}
-    <h1>Ecnanib</h1>
-    <p class="lede">AI cryptocurrency trading agents.</p>
-    <div class="actions">
+    <section class="hero" aria-labelledby="desk-at-work">
+      <div>
+        <h1 id="desk-at-work">{% if let Some(decided) = decided %}<span class="large-number">{{ decided.0 }}</span>{{ decided.1 }} made so far by {{ crate::provider::in_words("and") }}, working as one trading desk{% else %}{{ crate::provider::in_words("and") }}, working as one trading desk{% endif %}</h1>
+        <p class="lede">Ecnanib runs AI cryptocurrency trading agents on your own Binance account. At every candle close, two models analyze, one proposes and one reviews. Fixed limits then check the order before anything is sent.</p>
+        <div class="actions">
 {% if account.is_some() %}
-      <a class="button" href="/agents">Open the Dashboard</a>
+          <a class="button large" href="/agents">Open the Dashboard</a>
+          <a class="button large quiet" href="/agents/new">Create an agent</a>
 {% else %}
-      <a class="button" href="/sign-up">Create an account</a>
-      <a class="button quiet" href="/sign-in">Sign in</a>
+          <a class="button large" href="/sign-up">Create an account</a>
+          <a class="button large quiet" href="/sign-in">Sign in</a>
 {% endif %}
+        </div>
+      </div>
+      <div class="card">
+        <div class="top-line">
+          <h2>Prices on Binance Spot</h2>
+          <span class="standing scripted end" role="status" data-standing data-is="opening">Connecting to the market</span>
+        </div>
+        <ul class="quotes" role="list">
+{% for pair in pairs %}
+          <li data-of="spot:{{ pair }}"><b translate="no">{{ pair }}</b> <span class="price" data-show="last">—</span> <span class="amount" data-show="percent">—</span></li>
+{% endfor %}
+        </ul>
+        <noscript><p class="hint">A browser that runs no script shows no prices here.</p></noscript>
+        <div class="top-line">
+          <h2>The desk</h2>
+          <span class="sub end">Suggested roles, yours to change</span>
+        </div>
+        <ul class="quotes desk" role="list">
+{% for seat in desk %}
+          <li><span>{{ seat.0 }}</span> <span class="holder"><span class="key {{ seat.1.hue() }}"></span>{{ seat.1 }}</span></li>
+{% endfor %}
+        </ul>
+      </div>
+    </section>
+    <div class="sheet">
+      <section aria-labelledby="start">
+        <h2 id="start">How to start</h2>
+        <ol class="steps">
+          <li><strong>Create an account.</strong> An email address and a password are all that it takes.</li>
+          <li><strong>Store a key of an AI provider.</strong> Your agents decide with your own key for {{ crate::provider::in_words("or") }}. One is enough to begin.</li>
+          <li><strong>Create an agent and start it.</strong> It trades one pair on paper: it decides at the close of every candle and sends no order to Binance. It trades with real funds only after you switch it to Live.</li>
+        </ol>
+      </section>
+      <section aria-labelledby="service">
+        <h2 id="service">What Ecnanib is, and what it is not</h2>
+        <ul class="service" role="list">
+          <li><strong>In your browser.</strong> Ecnanib is a hosted service. There is nothing to install.</li>
+          <li><strong>Free.</strong> Ecnanib charges nothing. You pay your AI providers and Binance yourself, through your own keys.</li>
+          <li><strong>Personal.</strong> An account belongs to one person. There are no teams or organizations, and nothing is shared between accounts.</li>
+          <li><strong>No advice, no promise.</strong> Ecnanib gives no financial advice and guarantees no profit. You can lose all the capital that you allocate to an agent. <a href="/risk-disclosure">Read the risk disclosure</a></li>
+          <li><strong>Independent.</strong> Ecnanib is not affiliated with, and not endorsed by, Binance or any AI provider: {{ crate::provider::with_issuers("and") }}.</li>
+    {% if !live_open %}
+          <li><strong>On paper for now.</strong> Live mode is not open yet. Until it is, agents trade on paper only.</li>
+    {% endif %}
+          <li><strong>Fair use.</strong> Agents per account: {{ limits.agents_per_user }}. Running at the same time: {{ limits.running_agents_per_user }}. These limits are the same for everyone. They keep the service available, and no payment raises them. The service carries {{ limits.running_agents }} running agents over all accounts: once as many run, one more starts when another pauses or stops.</li>
+        </ul>
+      </section>
     </div>
-    <ol class="steps">
-      <li><strong>Create an account.</strong> An email address and a password are all that it takes.</li>
-      <li><strong>Store a key of an AI provider.</strong> Your agents decide with your own key for {{ crate::provider::in_words("or") }}. One is enough to begin.</li>
-      <li><strong>Create an agent and start it.</strong> It trades one pair on paper: it decides at the close of every candle and sends no order to Binance. It trades with real funds only after you switch it to Live.</li>
-    </ol>
-    <ul class="service" role="list">
-      <li><strong>In your browser.</strong> Ecnanib is a hosted service. There is nothing to install.</li>
-      <li><strong>Free.</strong> Ecnanib charges nothing. You pay your AI providers and Binance yourself, through your own keys.</li>
-      <li><strong>Personal.</strong> An account belongs to one person. There are no teams or organizations, and nothing is shared between accounts.</li>
-      <li><strong>No advice, no promise.</strong> Ecnanib gives no financial advice and guarantees no profit. You can lose all the capital that you allocate to an agent. <a href="/risk-disclosure">Read the risk disclosure</a></li>
-      <li><strong>Independent.</strong> Ecnanib is not affiliated with, and not endorsed by, Binance or any AI provider: {{ crate::provider::with_issuers("and") }}.</li>
-{% if !live_open %}
-      <li><strong>On paper for now.</strong> Live mode is not open yet. Until it is, agents trade on paper only.</li>
-{% endif %}
-      <li><strong>Fair use.</strong> Agents per account: {{ limits.agents_per_user }}. Running at the same time: {{ limits.running_agents_per_user }}. These limits are the same for everyone. They keep the service available, and no payment raises them. The service carries {{ limits.running_agents }} running agents over all accounts: once as many run, one more starts when another pauses or stops.</li>
-    </ul>
 {% endblock %}

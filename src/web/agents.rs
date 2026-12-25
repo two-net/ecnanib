@@ -50,13 +50,15 @@ use sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, prelude:
 use serde::Deserialize;
 
 use super::{
-    costs::{BudgetView, Cell, budgets, cost, cost_alone},
-    decisions::{AtWork, Chart, Line},
-    experience::{amount, counted},
+    cycle::{self, Assets, Cycle, SCALE, Station, Ticket},
+    dashboard::dashboard,
+    decisions::{Chart, Line, Working},
     minute,
-    orders::{OrderRow, PositionView, TradeRow},
-    page,
+    orders::is_closing,
+    page, places_of,
+    records::{self, Held, Measured, Records, Tab},
     session::{Account, CurrentUser},
+    signed_to,
 };
 use crate::{
     AppState,
@@ -66,39 +68,30 @@ use crate::{
         team::{self, Strength},
     },
     catalog::{self, Prices, in_words},
-    costs::{
-        self, Period, Spend,
-        budget::{self, WARN_AT_PERCENT},
-    },
+    costs::budget::{self, WARN_AT_PERCENT},
     db::entity::{
         agent::{self, Mode, State as AgentState},
         audit_event,
         credential::Service,
-        decision, provider_model,
+        provider_model, trade,
     },
-    decisions,
-    exchange::MarketType,
-    experience::trading::{self, Figures},
+    exchange::{Interval, MarketType},
+    experience::trading,
     orders::{self, Closing},
     provider::{ProviderId, Role},
     risk,
     scheduler::Timeframe,
 };
 
-/// How many events of its history the page of an agent shows.
-const HISTORY: u64 = 50;
-
-/// How many of its latest decisions the page of an agent shows.
-const LATEST_DECISIONS: u64 = 10;
-
-/// How many of its last closed trades the page of an agent shows.
-const LAST_TRADES: u64 = 10;
+/// How many of its last closed trades the chart of an agent marks. Those
+/// that are older than its candles are not drawn.
+const MARKED_TRADES: u64 = 50;
 
 pub fn routes() -> Router<AppState> {
     let mut routes = Router::new()
         .route("/agents", get(dashboard_page).post(create))
         .route("/agents/new", get(new_page))
-        .route("/agents/stop-all", post(stop_all))
+        .route("/agents/stop-all", get(stop_page).post(stop_all))
         .route("/agents/{id}", get(agent_page).post(save))
         .route("/agents/{id}/edit", get(edit_page))
         .route("/agents/{id}/duplicate", post(duplicate))
@@ -136,150 +129,8 @@ impl<S: Send + Sync> FromRequestParts<S> for Named {
     }
 }
 
-#[derive(Template)]
-#[template(path = "agents.html")]
-struct DashboardPage<'a> {
-    account: Option<Account<'a>>,
-    notice: Option<String>,
-    error: Option<String>,
-    agents: Vec<Row>,
-    archived: Vec<Row>,
-    /// How many agents the user has and may have, and how many of them run
-    /// and may run (AGT-011).
-    in_use: (usize, u32),
-    running: (usize, u32),
-    /// Whether an agent runs, is paused or is in error: one that "Stop all
-    /// agents" stops (AGT-008).
-    any_to_stop: bool,
-    /// Whether new positions are halted for the whole service (RSK-008).
-    halted: bool,
-    /// The periods that the AI cost of an agent is shown for.
-    periods: [&'static str; 2],
-    /// The way to a first agent, while no agent of the account has ever
-    /// been started (USE-001).
-    guide: Option<Guide>,
-}
-
-/// The three steps that lead a new user to an agent that runs on paper
-/// (USE-001): a key of an AI provider, an agent, and its start. The
-/// dashboard shows them until an agent of the account has been started.
-struct Guide {
-    /// The providers that the user holds a valid key for, in words. None
-    /// while they hold none: an agent decides with the user's own keys
-    /// (KEY-001), so a key comes first.
-    keys: Option<String>,
-    /// The agent to start: the first draft of the account, by its
-    /// identifier and its name. None while there is none.
-    draft: Option<(i64, String)>,
-}
-
-impl Guide {
-    /// The step to take now, from 1 to 3: the first that is not done.
-    fn next(&self) -> u8 {
-        match (&self.keys, &self.draft) {
-            (None, _) => 1,
-            (Some(_), None) => 2,
-            (Some(_), Some(_)) => 3,
-        }
-    }
-
-    /// Whether `step` is done. The third never is: once an agent has been
-    /// started, there is no guide.
-    fn done(&self, step: u8) -> bool {
-        match step {
-            1 => self.keys.is_some(),
-            2 => self.draft.is_some(),
-            _ => false,
-        }
-    }
-
-    /// Where `step` stands, as the page marks it and as it says it: in a
-    /// word, never by a color alone.
-    fn stands(&self, step: u8) -> (&'static str, &'static str) {
-        if self.done(step) {
-            ("done", "Done")
-        } else if step == self.next() {
-            ("next", "Next")
-        } else {
-            ("later", "Then")
-        }
-    }
-}
-
-/// An agent on the dashboard.
-struct Row {
-    id: i64,
-    name: String,
-    market: MarketType,
-    pair: String,
-    timeframe: Timeframe,
-    mode: Mode,
-    state: AgentState,
-    /// What its closed trades came to, in each mode that it closed one in.
-    results: Vec<Came>,
-    /// What its AI calls cost in each of [`SHOWN`]: an estimate (COST-004,
-    /// COST-007).
-    cost: Vec<Cell>,
-    /// What its state allows.
-    actions: Vec<Action>,
-}
-
-/// What the closed trades of an agent came to in one mode, after their fees
-/// and their funding (UI-005). Paper and Live are never added up (UI-004).
-struct Came {
-    mode: Mode,
-    /// An amount of each asset that the trades are in.
-    amounts: Vec<String>,
-    /// How many trades they are.
-    trades: String,
-}
-
-impl Came {
-    fn of(mode: Mode, figures: &Figures) -> Self {
-        Self {
-            mode,
-            amounts: figures
-                .money
-                .iter()
-                .map(|money| amount(money.net, &money.unit))
-                .collect(),
-            trades: counted(figures.trades, "trade"),
-        }
-    }
-}
-
-/// The periods that the dashboard shows the AI cost of an agent for.
-const SHOWN: [Period; 2] = [Period::Today, Period::ThirtyDays];
-
-impl Row {
-    /// `agent`, whose AI calls cost `spent` in each of [`SHOWN`] and whose
-    /// closed trades `came_to` this in each mode.
-    fn of(agent: agent::Model, spent: &[Spend; 2], came_to: &[(Mode, Figures)]) -> Self {
-        let actions = if agent.archived_at.is_some() {
-            Vec::new()
-        } else {
-            allowed(agent.state)
-        };
-        Self {
-            id: agent.id,
-            name: agent.name,
-            market: agent.market_type,
-            pair: agent.pair,
-            timeframe: agent.timeframe,
-            mode: agent.mode,
-            state: agent.state,
-            results: came_to
-                .iter()
-                .map(|(mode, figures)| Came::of(*mode, figures))
-                .collect(),
-            cost: spent.iter().map(cost_alone).collect(),
-            actions,
-        }
-    }
-}
-
 /// The actions that are taken from `state`.
-fn allowed(state: AgentState) -> Vec<Action> {
+pub(super) fn allowed(state: AgentState) -> Vec<Action> {
     Action::ALL
         .into_iter()
         .filter(|action| action.from(state).is_some())
@@ -294,6 +145,10 @@ struct AgentPage<'a> {
     error: Option<String>,
     id: i64,
     name: &'a str,
+    market: MarketType,
+    pair: &'a str,
+    timeframe: Timeframe,
+    leverage: i32,
     mode: Mode,
     state: AgentState,
     /// When it was archived, in UTC.
@@ -301,79 +156,101 @@ struct AgentPage<'a> {
     actions: Vec<Action>,
     /// What stands in the way of it running (AGT-005).
     blockers: Vec<String>,
-    settings: Vec<(&'static str, String)>,
-    team: Vec<Member>,
-    /// The roles that the measurements would give to another model, as a
-    /// form names them, each with that model (TEAM-006). The form that
-    /// applies the recommendation sends them back (TEAM-007).
-    moves: Vec<(&'static str, i64)>,
-    /// The provider that holds more than one role (TEAM-008).
-    shared: Option<Service>,
-    /// Whether a recommendation is applied without the user (TEAM-007).
-    automatic: bool,
-    /// How many scored decisions a model needs in a role to be measured.
-    min_scored: u32,
-    holds_position: bool,
-    /// The position that it holds, with its levels and what it has cost.
-    position: Option<PositionView>,
-    /// Its orders that rest or are on their way.
-    resting: Vec<OrderRow>,
-    /// Its last closed trades, the newest first.
-    trades: Vec<TradeRow>,
-    /// Whether its mode can change as it is now.
-    mode_changeable: bool,
+    /// Whether new positions are halted for the whole service (RSK-008).
+    halted: bool,
     /// Live mode is open to the user (LEG-006). While it is not, the page
     /// says so in place of the way to the switch.
     live_open: bool,
-    can_archive: bool,
-    /// The latest decisions (DEC-014).
-    decisions: Vec<Line>,
-    /// The team at work on the latest cycle that asked anybody (UI-005).
-    /// None while the agent has run none.
-    at_work: Option<AtWork>,
-    /// The candles that the team last decided on, as a drawing (ANI-001).
-    /// None while the agent has run no cycle, and once the snapshot of the
-    /// cycle is no longer kept.
+    /// The candle close that the agent decides at next, while it runs: as
+    /// the script counts down to it, and in UTC.
+    next_close: Option<(i64, String)>,
+    assets: Assets,
+    /// The candles that the chart can show, by the names of their lengths.
+    intervals: [Interval; 4],
+    /// The latest cycle that asked anybody. None while there is none.
+    cycle: Option<Line>,
+    /// The seven steps of that cycle, those that are taken together side by
+    /// side (UI-005, ANI-002).
+    steps: Vec<Vec<Station>>,
+    ticket: Ticket,
+    /// The candles that the team last decided on, for a browser that runs
+    /// no script.
     chart: Option<Chart>,
-    /// The candle close that the agent decides at next, in UTC, while it
-    /// runs.
-    next_close: Option<String>,
-    /// What its AI calls cost in each period, under the name of the period:
-    /// an estimate (COST-004, COST-007).
-    cost: Vec<(&'static str, Cell)>,
-    /// Where it stands against its AI budgets (COST-006).
-    budgets: Vec<BudgetView>,
-    history: Vec<Told>,
-    /// Whether new positions are halted for the whole service (RSK-008).
-    halted: bool,
+    /// What the chart marks of the agent's trading.
+    traded: Vec<Traded>,
+    tab: Tab,
+    /// How many positions it holds and how many of its orders rest.
+    positions: usize,
+    resting: usize,
+    /// Whether an order that closes its position is on its way.
+    closing: bool,
+    records: Records,
+}
+
+/// A trade as the chart marks it: where the position was opened, and where
+/// it was closed. An open one has the levels that protect it.
+struct Traded {
+    id: i64,
+    long: bool,
+    opened: i64,
+    entry: String,
+    /// When it closed, at what price, and what it made, as it is read.
+    closed: Option<(i64, String, String)>,
+    stop_loss: Option<String>,
+    take_profit: Option<String>,
+}
+
+impl Traded {
+    fn of(trade: &trade::Model) -> Self {
+        let net = trade
+            .result
+            .map(|result| trading::net(result, trade.fees, trade.funding));
+        let closed = trade.closed_at.zip(trade.exit_price).zip(net);
+        let open = trade.closed_at.is_none();
+        let level = |level: Option<Decimal>| level.filter(|_| open).map(written);
+        Self {
+            id: trade.id,
+            long: trade.direction == trade::Direction::Long,
+            opened: trade.opened_at.timestamp_millis(),
+            entry: written(trade.entry_price),
+            closed: closed.map(|((at, exit), net)| {
+                let net = signed_to(net, places_of(trade.quantity * trade.entry_price));
+                (at.timestamp_millis(), written(exit), net)
+            }),
+            stop_loss: level(trade.stop_loss),
+            take_profit: level(trade.take_profit),
+        }
+    }
 }
 
 /// A role of an agent's team, and the model that holds it.
-struct Member {
-    role: Role,
-    model: Option<MemberModel>,
+pub(super) struct Member {
+    pub(super) role: Role,
+    pub(super) model: Option<MemberModel>,
     /// What is measured of the model in the role (TEAM-006).
-    measured: String,
+    pub(super) measured: String,
     /// The model that the measurements recommend in its place.
-    recommended: Option<String>,
+    pub(super) recommended: Option<String>,
+    /// What it did in the role for this agent.
+    pub(super) cells: Measured,
 }
 
-struct MemberModel {
-    name: String,
-    provider: Service,
-    deprecated: bool,
-    removed: bool,
-    unpriced: bool,
+pub(super) struct MemberModel {
+    pub(super) name: String,
+    pub(super) provider: Service,
+    pub(super) deprecated: bool,
+    pub(super) removed: bool,
+    pub(super) unpriced: bool,
 }
 
 /// A line of the history of an agent.
-struct Told {
+pub(super) struct Told {
     /// What tells it from the other lines, so that the page knows a line
     /// that is new (ANI-001).
-    id: i64,
+    pub(super) id: i64,
     /// When, in UTC.
-    at: String,
-    what: String,
+    pub(super) at: String,
+    pub(super) what: String,
 }
 
 #[derive(Template)]
@@ -391,7 +268,7 @@ struct EditorPage<'a> {
     markets: Vec<Choice>,
     timeframes: Vec<Choice>,
     risk: Vec<Field>,
-    budgets: Vec<Field>,
+    budgets: [Field; 2],
     roles: Vec<RoleField>,
     /// The providers that the user holds no valid key for, in words
     /// (TEAM-005). None if there is a key for each.
@@ -418,9 +295,15 @@ struct Field {
     name: &'static str,
     label: &'static str,
     value: String,
+    /// The unit that it is told in, after the field.
+    unit: &'static str,
     /// What the number may be.
     hint: String,
     required: bool,
+    /// The bounds and the step of the slider beside the field, for a number
+    /// that has both bounds. The slider is a help of the page: what is
+    /// written in the field is what is sent.
+    slider: Option<[String; 3]>,
 }
 
 /// The model of a role, to choose from the catalog (AGT-003, TEAM-003).
@@ -438,6 +321,15 @@ struct ProviderChoices {
     /// Whether the user holds a valid key for the provider (TEAM-005).
     has_key: bool,
     models: Vec<Choice>,
+}
+
+#[derive(Template)]
+#[template(path = "agents_stop.html")]
+struct StopPage<'a> {
+    account: Option<Account<'a>>,
+    /// The agents that would be stopped: the name, the mode and the state
+    /// of each.
+    stops: Vec<(String, Mode, AgentState)>,
 }
 
 #[derive(Template)]
@@ -467,6 +359,12 @@ struct LiveForm {
     confirm: String,
     #[serde(default)]
     acknowledge: String,
+}
+
+/// Which of its records the address of the page of an agent opens.
+#[derive(Deserialize)]
+struct Open {
+    tab: Option<String>,
 }
 
 /// What an action that was carried out leaves in the address of the page it
@@ -540,6 +438,17 @@ fn done(id: i64, word: &str) -> Response {
     Redirect::to(&format!("/agents/{id}?done={word}")).into_response()
 }
 
+/// [`done`], with `tab` of the records of the agent open.
+fn done_in(id: i64, tab: Tab, word: &str) -> Response {
+    match tab {
+        Tab::Positions => done(id, word),
+        tab => {
+            let address = format!("/agents/{id}?tab={}&done={word}", tab.slug());
+            Redirect::to(&address).into_response()
+        }
+    }
+}
+
 /// What to tell the user about an action that was not carried out. An error
 /// that is not the user's to mend is logged and answered as it is.
 fn refused(error: agents::Error) -> Result<(StatusCode, Refusal), Response> {
@@ -592,228 +501,148 @@ pub(super) async fn owned(
         .await
 }
 
-/// The dashboard of `current`, after an action that was carried out
-/// (`notice`), one that was not (`error`), or neither.
-async fn dashboard(
-    state: &AppState,
-    current: &CurrentUser,
-    status: StatusCode,
-    notice: Option<String>,
-    error: Option<String>,
-) -> Result<Response, DbErr> {
-    let all = current
-        .find::<agent::Entity>()
-        .order_by_asc(agent::Column::Id)
-        .all(&state.db)
-        .await?;
-    // USE-001: a draft has never been started, so an account that has only
-    // drafts, or no agent, is shown the way to its first agent.
-    let never_started = all.iter().all(|agent| agent.state == AgentState::Draft);
-    let (archived, agents): (Vec<_>, Vec<_>) = all
-        .into_iter()
-        .partition(|agent| agent.archived_at.is_some());
-    let guide = if never_started {
-        let held = team::valid_keys(&state.db, current.user.id).await?;
-        let keys: Vec<String> = ProviderId::ALL
-            .into_iter()
-            .filter(|provider| held.contains(provider))
-            .map(|provider| Service::from(provider).to_string())
-            .collect();
-        Some(Guide {
-            keys: (!keys.is_empty()).then(|| in_words(&keys)),
-            draft: agents.first().map(|agent| (agent.id, agent.name.clone())),
-        })
-    } else {
-        None
-    };
-    let running = agents
-        .iter()
-        .filter(|agent| agent.state == AgentState::Running)
-        .count();
-    let any_to_stop = agents
-        .iter()
-        .any(|agent| Action::Stop.from(agent.state).is_some());
-    let limits = &state.settings.limits;
-    // COST-004: what the calls for each agent cost.
-    let listed: Vec<i64> = agents.iter().map(|agent| agent.id).collect();
-    let spent = costs::of_agents(&state.db, &listed, SHOWN, Utc::now()).await?;
-    let nothing = [Spend::default(); 2];
-    // UI-005: what the trades of each agent came to.
-    let came_to = trading::of_agents(&state.db, &listed).await?;
-    let row = |agent: agent::Model| {
-        let spent = spent.get(&agent.id).unwrap_or(&nothing);
-        let came_to = came_to.get(&agent.id).map_or(&[][..], Vec::as_slice);
-        Row::of(agent, spent, came_to)
-    };
-    let view = DashboardPage {
-        account: Some(current.account()),
-        notice,
-        error,
-        in_use: (agents.len(), limits.agents_per_user.get()),
-        running: (running, limits.running_agents_per_user.get()),
-        any_to_stop,
-        halted: risk::halt::current(&state.db).await?.is_some(),
-        periods: SHOWN.map(Period::label),
-        guide,
-        agents: agents.into_iter().map(&row).collect(),
-        // Its page tells what an archived agent cost.
-        archived: archived.into_iter().map(&row).collect(),
-    };
-    Ok(page(status, &view))
-}
-
-/// The page of `agent`, after an action that was carried out (`notice`),
-/// one that was not (`error`), or neither.
+/// The page of `agent` with `tab` of its records open, after an action that
+/// was carried out (`notice`), one that was not (`error`), or neither.
 async fn agent_view(
     state: &AppState,
     current: &CurrentUser,
     agent: &agent::Model,
+    tab: Tab,
     status: StatusCode,
     notice: Option<String>,
     error: Option<String>,
 ) -> Result<Response, DbErr> {
-    let db = &state.db;
+    let (db, now) = (&state.db, Utc::now());
     let archived = agent.archived_at.is_some();
-    let holds_position = agents::holds_position(db, agent.id).await?;
-    let changeable = Changeable::of(agent.state, holds_position);
-    let blockers = if archived {
-        Vec::new()
-    } else {
-        agents::blockers(db, &state.settings, agent, Utc::now()).await?
-    };
-    let prices = catalog::prices_in_force(db, Utc::now()).await?;
-    let min_scored = state.settings.team.min_scored_decisions.get();
-    let review = team::review(db, &state.settings, agent).await?;
-    // An archived agent takes no further action: nothing is recommended.
-    let moves = match archived {
+    let blockers = match archived {
         true => Vec::new(),
-        false => review.moves(),
+        false => agents::blockers(db, &state.settings, agent, now).await?,
     };
-    let providers = review
-        .members
-        .iter()
-        .filter_map(|member| Some(member.model.as_ref()?.provider));
-    let shared = team::shared_provider(providers).map(Service::from);
-    // The model that holds each role now.
-    let holders: HashMap<Role, (String, Service)> = review
-        .members
-        .iter()
-        .filter_map(|member| {
-            let model = member.model.as_ref()?;
-            let holder = (model.display_name.clone(), Service::from(model.provider));
-            Some((member.role, holder))
-        })
-        .collect();
-    let team = review
-        .members
-        .into_iter()
-        .map(|member| Member {
-            role: member.role,
-            measured: measured(&member.strength, member.score, min_scored),
-            recommended: member.recommended.filter(|_| !archived).map(|to| {
-                let provider = Service::from(to.model.provider);
-                let strength = percent(to.score);
-                format!(
-                    "{} of {provider}, strength {strength}",
-                    to.model.display_name
-                )
-            }),
-            model: member.model.map(|model| MemberModel {
-                unpriced: !is_priced(&prices, model.id),
-                deprecated: model.status == provider_model::Status::Deprecated,
-                removed: !model.status.is_usable(),
-                provider: Service::from(model.provider),
-                name: model.display_name,
-            }),
-        })
-        .collect();
-    let history = agents::history(db, agent.id, HISTORY)
-        .await?
-        .iter()
-        .filter_map(told)
-        .collect();
-    let decided = decisions::timeline(db, agent.id, None, LATEST_DECISIONS).await?;
-    // UI-005: the team at work. A cycle that was skipped asked nobody.
-    let worked = decided
-        .iter()
-        .find(|decision| decision.status != decision::Status::Skipped);
-    let (at_work, chart) = match worked {
-        Some(latest) => {
-            let seated = decisions::consulted(db, latest).await?;
-            let snapshot = decisions::snapshot_of(db, latest).await?;
-            (
-                Some(AtWork::of(latest, &seated, &holders)),
-                snapshot.as_ref().and_then(Chart::of),
-            )
-        }
-        None => (None, None),
-    };
+    let assets = Assets::read(state, agent).await;
     let open = orders::open_orders(db, agent.id).await?;
     let position = match orders::position(db, agent.id).await? {
         Some(position) => {
-            let held = orders::left(db, &position).await?;
-            Some(PositionView::of(&position, held, &open))
+            let left = orders::left(db, &position).await?;
+            Some((position, left))
         }
         None => None,
     };
-    let trades = orders::closed_trades(db, agent.id, LAST_TRADES).await?;
-    // TXP-004: what was learned from each.
-    let reviewed = trades.iter().map(|trade| trade.id);
-    let mut lessons = crate::experience::lessons::of_trades(db, reviewed).await?;
-    // COST-004, COST-006.
-    let now = Utc::now();
-    let spent = costs::totals(db, agent.id, now).await?;
-    let standing = budget::Standing::read(db, agent, now).await?;
+    let at_work = Working::read(db, agent).await?;
+    let (cycle, steps, ticket, chart) = match &at_work.cycle {
+        Some(latest) => {
+            let cycle = Cycle {
+                agent,
+                decision: &latest.decision,
+                seated: &latest.seated,
+                work: &latest.work,
+                snapshot: latest.snapshot.as_ref(),
+                orders: &latest.orders,
+                held: position
+                    .as_ref()
+                    .map(|(position, left)| (position.direction, *left)),
+                assets: &assets,
+            };
+            let chart = latest.snapshot.as_ref().and_then(Chart::of);
+            let line = Line::of(&latest.decision);
+            (Some(line), cycle.stations(), cycle.ticket(), chart)
+        }
+        None => {
+            let running = agent.state == AgentState::Running && !archived;
+            let steps = cycle::idle(agent.mode, &at_work.holders);
+            (None, steps, cycle::no_ticket(running), None)
+        }
+    };
+    // UI-004: the trades of the other mode are none of what the chart
+    // shows.
+    let trades = orders::closed_trades(db, agent.id, MARKED_TRADES).await?;
+    let traded = position
+        .iter()
+        .map(|(position, _)| position)
+        .chain(trades.iter().filter(|trade| trade.mode == agent.mode))
+        .map(Traded::of)
+        .collect();
+    let held = Held {
+        position: position.as_ref(),
+        open: &open,
+        assets: &assets,
+    };
+    let records = records::read(state, agent, tab, held, now).await?;
     let view = AgentPage {
         account: Some(current.account()),
         notice,
         error,
         id: agent.id,
         name: &agent.name,
+        market: agent.market_type,
+        pair: &agent.pair,
+        timeframe: agent.timeframe,
+        leverage: agent.leverage,
         mode: agent.mode,
         state: agent.state,
         archived: agent.archived_at.map(minute),
-        actions: if archived {
-            Vec::new()
-        } else {
-            allowed(agent.state)
+        actions: match archived {
+            true => Vec::new(),
+            false => allowed(agent.state),
         },
         blockers: blockers.iter().map(Blocker::to_string).collect(),
-        settings: shown_settings(agent),
-        team,
-        moves: moves
-            .into_iter()
-            .map(|(role, model)| (role.slug(), model))
-            .collect(),
-        shared,
-        automatic: agent.automatic_roles,
-        min_scored,
-        holds_position,
-        position,
-        resting: open.iter().map(OrderRow::of).collect(),
-        trades: trades
-            .iter()
-            .map(|trade| TradeRow::of(trade, lessons.remove(&trade.id)))
-            .collect(),
-        mode_changeable: !archived && changeable.market,
-        live_open: agents::live_is_open_to(&state.settings, Some(&current.user)),
-        can_archive: !archived && agent.state.is_at_rest() && !holds_position,
-        decisions: decided.iter().map(Line::of).collect(),
-        at_work,
-        chart,
-        next_close: (agent.state == AgentState::Running && !archived)
-            .then(|| minute(agent.timeframe.next_close(now))),
-        cost: Period::ALL
-            .into_iter()
-            .zip(&spent)
-            .map(|(period, spent)| (period.label(), cost(spent)))
-            .collect(),
-        budgets: budgets(&standing),
-        history,
         // An archived agent opens nothing anyway.
         halted: !archived && risk::halt::current(db).await?.is_some(),
+        live_open: agents::live_is_open_to(&state.settings, Some(&current.user)),
+        next_close: (agent.state == AgentState::Running && !archived).then(|| {
+            let next = agent.timeframe.next_close(now);
+            (next.timestamp_millis(), minute(next))
+        }),
+        assets,
+        intervals: Interval::CHARTED,
+        cycle,
+        steps: cycle::together(steps),
+        ticket,
+        chart,
+        traded,
+        tab,
+        positions: usize::from(position.is_some()),
+        resting: open.len(),
+        closing: position
+            .as_ref()
+            .is_some_and(|(position, _)| is_closing(position, &open)),
+        records,
     };
     Ok(page(status, &view))
+}
+
+/// The team that `review` is of, as the page of its agent lists it, with
+/// what each model did in its role (`figures`). An `archived` agent takes no
+/// further action: nothing is recommended to it.
+pub(super) async fn members(
+    state: &AppState,
+    review: team::Review,
+    mut figures: HashMap<Role, Measured>,
+    archived: bool,
+    now: DateTime<Utc>,
+) -> Result<Vec<Member>, DbErr> {
+    let prices = catalog::prices_in_force(&state.db, now).await?;
+    let min_scored = state.settings.team.min_scored_decisions.get();
+    let member = |member: team::Member| Member {
+        role: member.role,
+        measured: measured(&member.strength, member.score, min_scored),
+        recommended: member.recommended.filter(|_| !archived).map(|to| {
+            let provider = Service::from(to.model.provider);
+            let strength = percent(to.score);
+            format!(
+                "{} of {provider}, strength {strength}",
+                to.model.display_name
+            )
+        }),
+        cells: figures.remove(&member.role).unwrap_or_default(),
+        model: member.model.map(|model| MemberModel {
+            unpriced: !is_priced(&prices, model.id),
+            deprecated: model.status == provider_model::Status::Deprecated,
+            removed: !model.status.is_usable(),
+            provider: Service::from(model.provider),
+            name: model.display_name,
+        }),
+    };
+    Ok(review.members.into_iter().map(member).collect())
 }
 
 /// What is measured of a model in its role, in words (TEAM-006). A strength
@@ -848,54 +677,10 @@ fn is_priced(prices: &HashMap<i64, Prices>, model: i64) -> bool {
     prices.get(&model).is_some_and(Prices::is_priced)
 }
 
-/// The settings of `agent` as its page lists them (AGT-002).
-fn shown_settings(agent: &agent::Model) -> Vec<(&'static str, String)> {
-    let percent = |value| format!("{}%", written(value));
-    // An amount of money, to the cent.
-    let budget = |budget: Option<Decimal>| match budget {
-        Some(budget) => format!("${budget:.2}"),
-        None => "None".to_owned(),
-    };
-    vec![
-        ("Market", agent.market_type.to_string()),
-        ("Pair", agent.pair.clone()),
-        ("Timeframe", agent.timeframe.to_string()),
-        ("Allocated capital", written(agent.allocated_capital)),
-        ("Risk per trade", percent(agent.risk_per_trade_percent)),
-        ("Leverage", format!("{}×", agent.leverage)),
-        ("Daily loss limit", percent(agent.daily_loss_percent)),
-        ("Maximum drawdown", percent(agent.max_drawdown_percent)),
-        ("Minimum reward-to-risk", written(agent.min_reward_to_risk)),
-        ("Minimum confidence", written(agent.min_confidence)),
-        ("Daily AI budget", budget(agent.daily_ai_budget)),
-        ("Monthly AI budget", budget(agent.monthly_ai_budget)),
-        // DXP-007.
-        (
-            "Record in prompts",
-            if agent.experience_in_prompts {
-                "On"
-            } else {
-                "Off"
-            }
-            .to_owned(),
-        ),
-        // TXP-005.
-        (
-            "Trades and lessons in prompts",
-            if agent.lessons_in_prompts {
-                "On"
-            } else {
-                "Off"
-            }
-            .to_owned(),
-        ),
-    ]
-}
-
 /// What an event of the audit trail tells about an agent (AGT-004): what
 /// happened, and its cause. An event that the page has no words for is left
 /// out. Nothing of the event reaches the page but through these words.
-fn told(event: &audit_event::Model) -> Option<Told> {
+pub(super) fn told(event: &audit_event::Model) -> Option<Told> {
     let details = event.details.as_ref();
     let detail = |name: &str| details.and_then(|details| details.get(name));
     let cause = detail("cause").and_then(|cause| cause.as_str());
@@ -1145,65 +930,84 @@ async fn editor(
         .collect();
 
     let limits = &state.settings.risk;
-    let field = |name, label, value: &str, hint: String, required| Field {
+    let field = |name, label, unit, value: &str, hint: String, slider| Field {
         name,
         label,
+        unit,
         value: value.to_owned(),
         hint,
-        required,
+        required: true,
+        slider,
     };
+    // A share is above 0, in steps of a tenth of a percent.
+    let tenth = Decimal::new(1, 1);
+    let up_to = |max: Decimal| Some([tenth, max, tenth].map(written));
     let risk = vec![
         field(
             "risk_per_trade_percent",
-            "Risk per trade, %",
+            "Risk per trade",
+            "% of capital",
             &form.risk_per_trade_percent,
             format!(
                 "The share of the allocated capital that is lost if the stop-loss is hit. Above \
                  0, at most {}.",
                 limits.risk_per_trade_percent.max
             ),
-            true,
+            up_to(limits.risk_per_trade_percent.max),
         ),
         field(
             "leverage",
             "Leverage",
+            "x, isolated",
             &form.leverage,
             format!(
                 "On Futures. A whole number from 1 to {}.",
                 limits.leverage.max
             ),
-            true,
+            Some([
+                "1".to_owned(),
+                limits.leverage.max.to_string(),
+                "1".to_owned(),
+            ]),
         ),
         field(
             "daily_loss_percent",
-            "Daily loss limit, %",
+            "Daily loss limit",
+            "% of capital",
             &form.daily_loss_percent,
             format!("Above 0, at most {}.", limits.daily_loss_percent.max),
-            true,
+            up_to(limits.daily_loss_percent.max),
         ),
         field(
             "max_drawdown_percent",
-            "Maximum drawdown, %",
+            "Maximum drawdown",
+            "% of capital",
             &form.max_drawdown_percent,
             format!("Above 0, at most {}.", limits.max_drawdown_percent.max),
-            true,
+            up_to(limits.max_drawdown_percent.max),
         ),
         field(
             "min_reward_to_risk",
             "Minimum reward-to-risk ratio",
+            "to 1",
             &form.min_reward_to_risk,
             format!("At least {}.", limits.min_reward_to_risk.min),
-            true,
+            None,
         ),
         field(
             "min_confidence",
             "Minimum confidence",
+            "of 1",
             &form.min_confidence,
             format!(
                 "How sure the Strategist must be to act. From {} to 1.",
                 limits.min_confidence.min
             ),
-            true,
+            Some([
+                written(limits.min_confidence.min),
+                "1".to_owned(),
+                "0.01".to_owned(),
+            ]),
         ),
     ];
     // COST-006.
@@ -1214,22 +1018,24 @@ async fn editor(
              empty for no budget."
         )
     };
-    let budgets = vec![
-        field(
+    let budgets = [
+        (
             "daily_ai_budget",
-            "Daily AI budget, $",
+            "Daily AI budget",
             &form.daily_ai_budget,
             budget("day"),
-            false,
         ),
-        field(
+        (
             "monthly_ai_budget",
-            "Monthly AI budget, $",
+            "Monthly AI budget",
             &form.monthly_ai_budget,
             budget("calendar month"),
-            false,
         ),
     ];
+    let budgets = budgets.map(|(name, label, value, hint)| Field {
+        required: false,
+        ..field(name, label, "USD", value, hint, None)
+    });
 
     let view = EditorPage {
         account: Some(current.account()),
@@ -1376,20 +1182,22 @@ fn said_on_its_page(refusal: &Refusal) -> String {
 }
 
 /// Where an action on the agent `id` leads: to its page, with what was done
-/// (`Ok` holds the word for it) or with why it was not.
+/// (`Ok` holds the word for it) or with why it was not. `tab` is the one
+/// that the action is taken in.
 async fn outcome(
     state: &AppState,
     current: &CurrentUser,
     id: i64,
+    tab: Tab,
     acted: Result<(i64, &'static str), agents::Error>,
 ) -> Response {
     match acted.map_err(refused) {
-        Ok((id, word)) => done(id, word),
+        Ok((id, word)) => done_in(id, tab, word),
         Err(Ok((status, refusal))) => {
             let error = Some(said_on_its_page(&refusal));
             match owned(state, current, id).await {
                 Ok(Some(agent)) => {
-                    or_failed(agent_view(state, current, &agent, status, None, error).await)
+                    or_failed(agent_view(state, current, &agent, tab, status, None, error).await)
                 }
                 Ok(None) => StatusCode::NOT_FOUND.into_response(),
                 Err(error) => or_failed(Err(error)),
@@ -1433,13 +1241,15 @@ async fn agent_page(
     current: CurrentUser,
     Named(id): Named,
     Query(done): Query<Done>,
+    Query(open): Query<Open>,
 ) -> Response {
     let found = async {
         let Some(agent) = owned(&state, &current, id).await? else {
             return Ok(StatusCode::NOT_FOUND.into_response());
         };
         let notice = done.with_agent(&agent.name);
-        agent_view(&state, &current, &agent, StatusCode::OK, notice, None).await
+        let tab = Tab::named(open.tab.as_deref());
+        agent_view(&state, &current, &agent, tab, StatusCode::OK, notice, None).await
     };
     or_failed(found.await)
 }
@@ -1487,7 +1297,10 @@ async fn save(
             match owned(&state, &current, id).await {
                 Ok(Some(agent)) if agent.archived_at.is_some() => {
                     let error = Some(said_on_its_page(&refusal));
-                    or_failed(agent_view(&state, &current, &agent, status, None, error).await)
+                    or_failed(
+                        agent_view(&state, &current, &agent, Tab::Settings, status, None, error)
+                            .await,
+                    )
                 }
                 Ok(Some(agent)) => {
                     let form = Some(&form);
@@ -1504,7 +1317,7 @@ async fn save(
 async fn act(state: AppState, current: CurrentUser, id: i64, action: Action) -> Response {
     let acted = agents::act(&state, &current.user, id, action, Utc::now()).await;
     let acted = acted.map(|agent| (agent.id, done_word(action)));
-    outcome(&state, &current, id, acted).await
+    outcome(&state, &current, id, Tab::Positions, acted).await
 }
 
 /// Closes the position of the agent at once, at the market (AGT-008). The
@@ -1539,7 +1352,7 @@ async fn close_position(
         Err(orders::Error::NoKey) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             "The position is not closed: no valid Binance key is stored. Check your key on the \
-             Credentials page, or close the position on Binance yourself."
+             API keys page, or close the position on Binance yourself."
                 .to_owned(),
         ),
         Err(error) => {
@@ -1549,9 +1362,18 @@ async fn close_position(
         }
     };
     match owned(&state, &current, id).await {
-        Ok(Some(agent)) => {
-            or_failed(agent_view(&state, &current, &agent, status, None, Some(error)).await)
-        }
+        Ok(Some(agent)) => or_failed(
+            agent_view(
+                &state,
+                &current,
+                &agent,
+                Tab::Positions,
+                status,
+                None,
+                Some(error),
+            )
+            .await,
+        ),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(error) => or_failed(Err(error)),
     }
@@ -1590,7 +1412,7 @@ async fn apply_team(
         None => Err(Refusal::RecommendationChanged.into()),
     };
     let applied = applied.map(|agent| (agent.id, "reassigned"));
-    outcome(&state, &current, id, applied).await
+    outcome(&state, &current, id, Tab::Experience, applied).await
 }
 
 async fn duplicate(
@@ -1601,7 +1423,7 @@ async fn duplicate(
     let copied = agents::duplicate(&state, &current.user, id, Utc::now()).await;
     // To the page of the copy.
     let copied = copied.map(|copy| (copy.id, "copied"));
-    outcome(&state, &current, id, copied).await
+    outcome(&state, &current, id, Tab::Positions, copied).await
 }
 
 async fn archive(
@@ -1613,8 +1435,31 @@ async fn archive(
     match archived {
         // It has left the dashboard, which says so.
         Ok(_) => Redirect::to("/agents?done=archived").into_response(),
-        Err(error) => outcome(&state, &current, id, Err(error)).await,
+        Err(error) => outcome(&state, &current, id, Tab::Settings, Err(error)).await,
     }
+}
+
+/// What "Stop all agents" does, before it is done: a page of its own, which
+/// the dashboard opens in place.
+async fn stop_page(State(state): State<AppState>, current: CurrentUser) -> Response {
+    let read = current
+        .find::<agent::Entity>()
+        .filter(agent::Column::ArchivedAt.is_null())
+        .order_by_asc(agent::Column::Id)
+        .all(&state.db);
+    let built = read.await.map(|agents| {
+        let mut stops = agents;
+        stops.retain(|agent| Action::Stop.from(agent.state).is_some());
+        let view = StopPage {
+            account: Some(current.account()),
+            stops: stops
+                .into_iter()
+                .map(|agent| (agent.name, agent.mode, agent.state))
+                .collect(),
+        };
+        page(StatusCode::OK, &view)
+    });
+    or_failed(built)
 }
 
 async fn stop_all(State(state): State<AppState>, current: CurrentUser) -> Response {
@@ -1684,7 +1529,7 @@ async fn go_paper(
 ) -> Response {
     let paper = agents::go_paper(&state, &current.user, id, Utc::now()).await;
     let paper = paper.map(|agent| (agent.id, "paper"));
-    outcome(&state, &current, id, paper).await
+    outcome(&state, &current, id, Tab::Settings, paper).await
 }
 
 #[cfg(test)]
@@ -1706,7 +1551,7 @@ mod tests {
             entity::{credential, model_price, user},
             testing,
         },
-        testutil,
+        testutil::{self, leads},
     };
 
     const PASSWORD: &str = "correct horse battery";
@@ -2025,6 +1870,24 @@ mod tests {
         page.matches(part).count()
     }
 
+    /// The section of `page` under the heading with `id`.
+    fn under<'a>(page: &'a str, id: &str) -> &'a str {
+        let labelled = format!(r#" aria-labelledby="{id}""#);
+        let (_, rest) = page
+            .split_once(&labelled)
+            .unwrap_or_else(|| panic!("{id}: {page}"));
+        rest.split_once("</section>").unwrap().0
+    }
+
+    /// What the page of the agent at `path` shows with `tab` of its records
+    /// open.
+    async fn opened(state: &AppState, path: &str, tab: Tab, token: &str) -> String {
+        let address = format!("{path}?tab={}", tab.slug());
+        let (status, _, page) = get(state, &address, Some(token)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        testutil::records(&page).to_owned()
+    }
+
     /// A form as a browser sends it: a box that is not ticked sends nothing.
     fn fields(form: &Submitted) -> Vec<(&'static str, &str)> {
         let boxes = [
@@ -2122,11 +1985,11 @@ mod tests {
         let (status, headers, page) = get(&state, "/agents", Some(&ada)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
-        assert!(page.contains("<p>You have no agent yet.</p>"), "{page}");
+        assert!(page.contains("<b>You have no agent yet</b>"), "{page}");
         assert!(page.contains("<dd>0 of 10</dd>"), "{page}");
         assert!(page.contains("<dd>0 of 5</dd>"), "{page}");
         assert!(
-            page.contains(r#"href="/agents/new">New agent</a>"#),
+            page.contains(r#"href="/agents/new">Create agent</a>"#),
             "{page}"
         );
         assert!(!page.contains("Stop all agents"), "{page}");
@@ -2144,7 +2007,10 @@ mod tests {
             page.contains(r#"<a href="/agents">Dashboard</a>"#),
             "{page}"
         );
-        assert!(page.contains("<h1>Dashboard</h1>"), "{page}");
+        assert!(
+            page.contains(r#"<h1 class="unseen">Dashboard</h1>"#),
+            "{page}"
+        );
         assert!(
             page.contains("<title>Dashboard · Ecnanib</title>"),
             "{page}"
@@ -2166,14 +2032,19 @@ mod tests {
         assert!(page.contains("<dd>1 of 5</dd>"), "{page}");
         // USE-001: an agent has been started, and nobody is shown the way.
         assert!(!page.contains(GUIDE), "{page}");
-        let link = format!(r#"<a href="/agents/{first}">Scalper</a>"#);
+        let link = format!(r#"<a class="name" href="/agents/{first}">Scalper</a>"#);
         assert_eq!(count(&page, &link), 1, "{page}");
         // A name is text, whatever it holds.
-        let link = format!(r#"<a href="/agents/{second}">Swing &#60;trader&#62;</a>"#);
+        let link = format!(r#"<a class="name" href="/agents/{second}">Swing &#60;trader&#62;</a>"#);
         assert_eq!(count(&page, &link), 1, "{page}");
         assert!(!page.contains("<trader>"), "{page}");
-        // UI-004: the mode is told by its word, and by its look.
-        assert_eq!(count(&page, PAPER), 2, "{page}");
+        // UI-004: the mode is told by its word, and by its look: of each
+        // agent, and of what those that were started are worth.
+        assert_eq!(count(under(&page, "agents"), PAPER), 2, "{page}");
+        let worth = under(&page, "balances");
+        assert!(worth.contains(&format!("{PAPER} equity across agents")));
+        assert_eq!(count(worth, "allocated to 1 agent, in paper money"), 1);
+        assert!(!worth.contains(LIVE), "{worth}");
         assert_eq!(count(&page, r#"<span class="state draft">Draft</span>"#), 1);
         assert_eq!(
             count(&page, r#"<span class="state running">Running</span>"#),
@@ -2181,15 +2052,27 @@ mod tests {
         );
         // A cell names its column: on a narrow screen a row is a card,
         // and the heads of the columns are not shown (UI-001).
-        for told in [
-            r#"<td role="cell" data-label="Market">Spot</td>"#,
-            r#"<td role="cell" data-label="Market">Futures</td>"#,
-            ">BTCUSDT</td>",
-            ">ETHUSDT</td>",
-            r#"<td role="cell" data-label="Timeframe">1H</td>"#,
-            r#"<td role="cell" data-label="Timeframe">4H</td>"#,
+        for column in [
+            "Last price",
+            "24h change",
+            "Position",
+            "Result",
+            "Equity",
+            "AI cost, 30 days",
+            "Team at work",
+            "State",
         ] {
-            assert_eq!(count(&page, told), 1, "{told}");
+            let head = format!(">{column}</th>");
+            assert_eq!(count(under(&page, "agents"), &head), 1, "{column}");
+            let named = format!(r#" data-label="{column}""#);
+            assert_eq!(count(&page, &named), 2, "{column}");
+        }
+        for told in [
+            r#"<b translate="no">BTCUSDT</b> <span class="tag">Spot</span> <span class="tag">1H</span>"#,
+            r#"<b translate="no">ETHUSDT</b> <span class="tag">Futures 5x</span> <span class="tag">4H</span>"#,
+            "Not started yet",
+        ] {
+            assert_eq!(count(under(&page, "agents"), told), 1, "{told}: {page}");
         }
         // What the state of each allows, and nothing else.
         let action = |id: i64, action: &str| format!(r#"action="/agents/{id}/{action}""#);
@@ -2199,12 +2082,27 @@ mod tests {
                 assert_eq!(count(&page, &action(id, name)), times, "{id} {name}");
             }
         }
-        // AGT-008: one action stops them all.
+        // AGT-008: one action stops them all. It is confirmed on a page that
+        // names the agents that stop.
+        let link = r#"href="/agents/stop-all" data-dialog>Stop all agents</a>"#;
+        assert_eq!(count(&page, link), 1, "{page}");
+        let (status, _, page) = get(&state, "/agents/stop-all", Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK);
         assert_eq!(count(&page, r#"action="/agents/stop-all""#), 1, "{page}");
+        assert!(
+            page.contains("<strong>Swing &#60;trader&#62;</strong>"),
+            "{page}"
+        );
+        assert!(!page.contains("<strong>Scalper</strong>"), "{page}");
+        let (status, _, page) = get(&state, "/agents/stop-all", Some(&grace)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("there is nothing to stop."), "{page}");
+        assert_eq!(count(&page, r#"action="/agents/stop-all""#), 0, "{page}");
+        assert!(!page.contains("Swing"), "{page}");
 
         // Another user has none of them.
         let (_, _, page) = get(&state, "/agents", Some(&grace)).await;
-        assert!(page.contains("<p>You have no agent yet.</p>"), "{page}");
+        assert!(page.contains("<b>You have no agent yet</b>"), "{page}");
         assert!(!page.contains("Scalper"), "{page}");
         // USE-001: she is shown the way, and holds no key yet. The keys of
         // another user are not hers.
@@ -2233,7 +2131,14 @@ mod tests {
             "{page}"
         );
         assert_eq!(count(&page, &action(first, "start")), 0, "{page}");
-        assert_eq!(count(&page, &format!(r#"href="/agents/{first}""#)), 1);
+        assert_eq!(
+            count(
+                under(&page, "archived"),
+                &format!(r#"href="/agents/{first}""#)
+            ),
+            1
+        );
+        assert!(!under(&page, "agents").contains("Scalper"), "{page}");
         assert_eq!(agent::Entity::find().count(db).await.unwrap(), 2);
     }
 
@@ -2284,9 +2189,13 @@ mod tests {
         // The template names no default model, so no model is chosen for
         // the user: only the market and the timeframe have a value to start
         // from.
-        assert_eq!(count(&page, " selected>"), 2, "{page}");
-        assert!(page.contains(r#"<option value="spot" selected>Spot</option>"#));
-        assert!(page.contains(r#"<option value="1H" selected>1H</option>"#));
+        assert_eq!(count(&page, " selected>"), 0, "{page}");
+        let chosen = |name: &str, value: &str| {
+            format!(r#"<input type="radio" name="{name}" value="{value}" checked required>"#)
+        };
+        assert_eq!(count(&page, " checked required>"), 2, "{page}");
+        assert!(page.contains(&chosen("market_type", "spot")), "{page}");
+        assert!(page.contains(&chosen("timeframe", "1H")), "{page}");
         assert_eq!(
             count(&page, r#"<option value="">Choose a model</option>"#),
             4
@@ -2335,10 +2244,7 @@ mod tests {
             page.contains(r#"name="name" type="text" value="Trend rider""#),
             "{page}"
         );
-        assert!(
-            page.contains(r#"<option value="1D" selected>1D</option>"#),
-            "{page}"
-        );
+        assert!(page.contains(&chosen("timeframe", "1D")), "{page}");
         assert!(
             page.contains(r#"name="monthly_ai_budget" type="text" inputmode="decimal" value="40""#)
         );
@@ -2370,12 +2276,21 @@ mod tests {
         let (status, _, page) = get(&state, &path, Some(&ada)).await;
         assert_eq!(status, StatusCode::OK);
         assert!(page.contains("Trend rider is created: a draft that trades on paper."));
-        assert!(page.contains("<dd>2500.5</dd>"), "{page}");
-        assert!(page.contains("<dd>$40.00</dd>"), "{page}");
+        let path = format!("/agents/{id}");
+        let settings = opened(&state, &path, Tab::Settings, &ada).await;
+        for told in [
+            "<dt>Allocated capital</dt><dd>2500.5</dd>",
+            "<dt>Monthly AI budget</dt><dd>$40.00</dd>",
+            "<dt>Daily AI budget</dt><dd>None</dd>",
+        ] {
+            assert!(settings.contains(told), "{told}: {settings}");
+        }
         // CAT-005: a model without a price is flagged where it is shown.
+        let of_team = opened(&state, &path, Tab::Experience, &ada).await;
         assert_eq!(
-            count(&page, r#"<span class="state unpriced">Unpriced</span>"#),
-            3
+            count(&of_team, r#"<span class="state unpriced">Unpriced</span>"#),
+            3,
+            "{of_team}"
         );
 
         // The editor of the agent holds what is stored.
@@ -2444,12 +2359,12 @@ mod tests {
         );
         for provider in ["Gemini", "Grok", "GPT", "Claude"] {
             let missing =
-                format!("<li>No {provider} key is stored. Add one on the Credentials page.</li>");
+                format!("<li>No {provider} key is stored. Add one on the API keys page.</li>");
             assert_eq!(count(&page, &missing), 1, "{page}");
         }
         // USE-001: under them, the way to where each is mended. Nothing
         // says what a start does while one cannot be made.
-        assert_eq!(leads(&page, "Credentials page"), "/credentials");
+        assert_eq!(leads(&page, "API keys page"), "/credentials");
         assert_eq!(leads(&page, "editor"), format!("{path}/edit"));
         assert!(!page.contains("Start lets the agent decide"), "{page}");
         assert!(page.contains(PAPER), "{page}");
@@ -2479,8 +2394,10 @@ mod tests {
             let form = format!(r#"action="{path}/{action}""#);
             assert_eq!(count(&page, &form), offered, "{action}");
         }
-        assert!(page.contains("UTC</time> Started by you</li>"), "{page}");
-        assert!(page.contains("UTC</time> Created</li>"), "{page}");
+        let settings = async || opened(&state, &path, Tab::Settings, &ada).await;
+        let told = settings().await;
+        assert!(told.contains("UTC</time> Started by you</li>"), "{told}");
+        assert!(told.contains("UTC</time> Created</li>"), "{told}");
 
         // What its state does not allow is refused, and says so.
         let (status, _, page) = act("start").await;
@@ -2497,7 +2414,8 @@ mod tests {
         let (_, _, page) = get(&state, &format!("{path}/edit"), Some(&ada)).await;
         assert!(page.contains(r#"<input type="hidden" name="market_type" value="spot">"#));
         assert!(page.contains(r#"<input type="hidden" name="timeframe" value="1H">"#));
-        assert_eq!(count(&page, " disabled>"), 2, "{page}");
+        let choices = MarketType::ALL.len() + Timeframe::ALL.len();
+        assert_eq!(count(&page, " disabled required>"), choices, "{page}");
         assert_eq!(count(&page, " readonly>"), 1, "{page}");
         let moved = Submitted {
             name: "Renamed".to_owned(),
@@ -2526,8 +2444,9 @@ mod tests {
             page.contains("The settings of Renamed are saved."),
             "{page}"
         );
-        assert!(page.contains("<dd>3×</dd>"), "{page}");
-        assert!(page.contains("UTC</time> Settings saved</li>"), "{page}");
+        let told = settings().await;
+        assert!(told.contains("<dt>Leverage</dt><dd>3×</dd>"), "{told}");
+        assert!(told.contains("UTC</time> Settings saved</li>"), "{told}");
 
         // Paused, resumed and stopped, each from the page.
         for (action, word, now_in) in [
@@ -2540,7 +2459,7 @@ mod tests {
             assert_eq!(location(&headers), format!("{path}?done={word}"));
             assert_eq!(stored(db, id).await.state, now_in);
         }
-        let (_, _, page) = get(&state, &path, Some(&ada)).await;
+        let page = settings().await;
         for told in ["Stopped by you", "Resumed by you", "Paused by you"] {
             assert_eq!(
                 count(&page, &format!("UTC</time> {told}</li>")),
@@ -2556,7 +2475,9 @@ mod tests {
         assert_eq!(copy, format!("/agents/{}?done=copied", id + 1));
         let (_, _, page) = get(&state, &copy, Some(&ada)).await;
         assert!(page.contains("Copy of Renamed is a copy: a draft that trades on paper."));
-        assert!(page.contains("UTC</time> Created as a copy</li>"), "{page}");
+        let of_copy = format!("/agents/{}", id + 1);
+        let told = opened(&state, &of_copy, Tab::Settings, &ada).await;
+        assert!(told.contains("UTC</time> Created as a copy</li>"), "{told}");
 
         // Archived: its page says so, offers nothing but a copy, and takes
         // no action.
@@ -2568,11 +2489,23 @@ mod tests {
             page.contains(r#"<span class="state archived">Archived "#),
             "{page}"
         );
-        assert!(page.contains("UTC</time> Archived</li>"), "{page}");
-        for gone in ["start", "edit", "archive", "live", "paper"] {
-            assert_eq!(count(&page, &format!(r#""{path}/{gone}""#)), 0, "{gone}");
+        for tab in Tab::ALL {
+            let address = format!("{path}?tab={}", tab.slug());
+            let (_, _, page) = get(&state, &address, Some(&ada)).await;
+            for gone in ["start", "edit", "archive", "live", "paper", "team"] {
+                let link = format!(r#""{path}/{gone}""#);
+                assert_eq!(count(&page, &link), 0, "{gone} in {tab:?}");
+            }
         }
-        assert_eq!(count(&page, &format!(r#"action="{path}/duplicate""#)), 1);
+        for page in ["cost", "prompts", "decisions", "experience"] {
+            let (status, _, shown) = get(&state, &format!("{path}/{page}"), Some(&ada)).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            let editor = format!(r#""{path}/edit""#);
+            assert_eq!(count(&shown, &editor), 0, "{page}: {shown}");
+        }
+        let told = settings().await;
+        assert!(told.contains("UTC</time> Archived</li>"), "{told}");
+        assert_eq!(count(&told, &format!(r#"action="{path}/duplicate""#)), 1);
         let (status, headers, _) = get(&state, &format!("{path}/edit"), Some(&ada)).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(location(&headers), path);
@@ -2611,7 +2544,10 @@ mod tests {
         // The page of the agent leads to the switch.
         let (_, _, page) = get(&state, &path, Some(&ada)).await;
         assert_eq!(
-            count(&page, &format!(r#"href="{live}">Switch to Live</a>"#)),
+            count(
+                &page,
+                &format!(r#"href="{live}" data-dialog>Switch to Live</a>"#)
+            ),
             1
         );
 
@@ -2669,10 +2605,16 @@ mod tests {
         assert!(at.is_some());
         let (_, _, page) = get(&state, location(&headers), Some(&ada)).await;
         assert!(page.contains("Scalper is in Live mode. When it runs, it trades with real funds."));
-        // UI-004: Live does not look like Paper.
+        // UI-004: Live does not look like Paper, beside the name of the agent
+        // and beside its order.
         assert_eq!(count(&page, LIVE), 2, "{page}");
         assert_eq!(count(&page, PAPER), 0, "{page}");
-        assert!(page.contains("UTC</time> Switched to Live</li>"), "{page}");
+        let told = opened(&state, &path, Tab::Settings, &ada).await;
+        assert!(told.contains("UTC</time> Switched to Live</li>"), "{told}");
+        assert!(
+            told.contains("When it runs, the agent trades with real funds"),
+            "{told}"
+        );
         // It does not run without a Binance key (AGT-005).
         assert!(page.contains("<li>No Binance key is stored."), "{page}");
         let (_, _, page) = get(&state, "/agents", Some(&ada)).await;
@@ -2715,7 +2657,11 @@ mod tests {
         // Back to paper from its page, with neither.
         let (status, headers, _) = post(&state, &format!("{path}/paper"), Some(&ada), &[]).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
-        assert_eq!(location(&headers), format!("{path}?done=paper"));
+        // To the tab that the mode is changed in.
+        assert_eq!(
+            location(&headers),
+            format!("{path}?tab=settings&done=paper")
+        );
         assert_eq!(stored(db, id).await.mode, Mode::Paper);
         let (_, _, page) = get(&state, location(&headers), Some(&ada)).await;
         assert!(page.contains("Scalper is in Paper mode. It sends no order to the exchange."));
@@ -2772,8 +2718,10 @@ mod tests {
         let (status, _, page) = get(&state, &path, Some(&ada)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(count(&page, "Switch to Live"), 0, "{page}");
+        let settings = opened(&state, &path, Tab::Settings, &ada).await;
+        assert_eq!(count(&settings, "Switch to Live"), 0, "{settings}");
         let hint = format!(r#"<p class="hint">{NOT_OPEN}</p>"#);
-        assert_eq!(count(&page, &hint), 1, "{page}");
+        assert_eq!(count(&settings, &hint), 1, "{settings}");
         // It runs on paper as ever: the page offers its start.
         assert_eq!(count(&page, PAPER), 2, "{page}");
         assert!(
@@ -2819,7 +2767,10 @@ mod tests {
         let live = format!("{path}/live");
         let (_, _, page) = get(&state, &path, Some(&grace)).await;
         assert_eq!(
-            count(&page, &format!(r#"href="{live}">Switch to Live</a>"#)),
+            count(
+                &page,
+                &format!(r#"href="{live}" data-dialog>Switch to Live</a>"#)
+            ),
             1,
             "{page}"
         );
@@ -2845,7 +2796,10 @@ mod tests {
         let live = format!("{path}/live");
         let (_, _, page) = get(&open, &path, Some(&ada)).await;
         assert_eq!(
-            count(&page, &format!(r#"href="{live}">Switch to Live</a>"#)),
+            count(
+                &page,
+                &format!(r#"href="{live}" data-dialog>Switch to Live</a>"#)
+            ),
             1,
             "{page}"
         );
@@ -2969,8 +2923,9 @@ mod tests {
     async fn a_user_closes_the_position_at_the_page_of_the_agent() {
         use crate::decisions::tests::{close, desk_for};
 
-        const BUTTON: &str = r#"<button type="submit" class="destructive">Close position</button>"#;
-        const NO_POSITION: &str = "<p>The agent holds no position.</p>";
+        const BUTTON: &str =
+            r#"<button type="submit" class="destructive small">Close at market</button>"#;
+        const NO_POSITION: &str = "<b>No open position</b>";
 
         let _turn = testing::TURN.lock().await;
         let (state, fakes) = service().await;
@@ -2997,10 +2952,15 @@ mod tests {
         desk.run(close(), chrono::TimeDelta::seconds(2)).await;
         let (_, _, page) = get(state, &path, Some(&ada)).await;
         assert_eq!(count(&page, BUTTON), 1, "{page}");
+        // From its line, and from beside the name of the agent.
         let form = format!(r#"<form method="post" action="{closes}">"#);
-        assert_eq!(count(&page, &form), 1, "{page}");
-        assert!(page.contains("<h3>Orders that rest</h3>"), "{page}");
-        assert!(!page.contains("<h3>Last trades</h3>"), "{page}");
+        assert_eq!(count(testutil::records(&page), &form), 1, "{page}");
+        assert_eq!(count(&page, &form), 2, "{page}");
+        assert!(page.contains(">Close position now</button>"), "{page}");
+        assert!(page.contains(">Positions (1)</a>"), "{page}");
+        assert!(page.contains(">Open orders (2)</a>"), "{page}");
+        let trades = opened(state, &path, Tab::Trades, &ada).await;
+        assert!(trades.contains("<b>No closed trades yet</b>"), "{trades}");
         assert!(!page.contains("No stop-loss order rests"), "{page}");
 
         // It is closed where it stands, and the agent runs on.
@@ -3013,28 +2973,37 @@ mod tests {
             "{page}"
         );
         assert!(page.contains(NO_POSITION), "{page}");
-        assert_eq!(count(&page, BUTTON), 0, "{page}");
-        assert!(!page.contains("<h3>Orders that rest</h3>"), "{page}");
+        assert_eq!(count(&page, &form), 0, "{page}");
+        assert!(page.contains(">Positions (0)</a>"), "{page}");
+        assert!(page.contains(">Open orders (0)</a>"), "{page}");
         assert_eq!(stored(&state.db, id).await.state, AgentState::Running);
         // The trade, with what closed it, leads to the decision that opened
         // it. The price fell by the slippage on the way in and on the way
         // out: 0.019 at 50026.50075, and out at 49976.49925.
         let decided = desk.decisions().await.remove(0);
-        let opened_by = format!(r#"<a href="{path}/decisions/{}"><time>"#, decided.id);
+        let opened_by = format!(
+            r#"<a href="{path}/decisions/{}" data-dialog><time>"#,
+            decided.id
+        );
+        let page = opened(state, &path, Tab::Trades, &ada).await;
+        let page = testutil::unlabelled(&page);
         for told in [
-            "<h3>Last trades</h3>",
             opened_by.as_str(),
-            "<td>Long</td>",
+            r#"<td><span class="rise">Long</span></td>"#,
             r#"<td class="number">0.019</td>"#,
-            r#"<td class="number">50026.50075</td>"#,
-            r#"<td class="number">49976.49925</td>"#,
-            r#"<td class="number">-0.9500285</td>"#,
+            r#"<td class="number">50,026.50075</td>"#,
+            r#"<td class="number">49,976.49925</td>"#,
+            r#"<td class="number">−0.9500285</td>"#,
             "<td>None</td>",
             "<td>Closed by you</td>",
-            "UTC</time> Position closed by you</li>",
         ] {
             assert!(page.contains(told), "{told}: {page}");
         }
+        let history = opened(state, &path, Tab::Settings, &ada).await;
+        assert!(
+            history.contains("UTC</time> Position closed by you</li>"),
+            "{history}"
+        );
         // On paper: no call took a key.
         assert!(desk.fakes.exchange.asked_with().is_empty());
         assert!(desk.fakes.exchange.calls().is_empty());
@@ -3048,10 +3017,10 @@ mod tests {
         let stop = tokio_util::sync::CancellationToken::new();
         let swept = crate::experience::lessons::sweep(state, Utc::now(), &stop).await;
         assert_eq!(swept.unwrap().learned, 1);
-        let (_, _, page) = get(state, &path, Some(&ada)).await;
+        let page = opened(state, &path, Tab::Trades, &ada).await;
         assert!(
             page.contains(
-                r#"<td colspan="11"><strong>Lesson</strong> The &#60;stop&#62; was too tight.</td>"#
+                r#"<td colspan="13" class="whole"><strong>Lesson</strong> The &#60;stop&#62; was too tight.</td>"#
             ),
             "{page}"
         );
@@ -3082,15 +3051,11 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
     async fn the_screens_of_an_agent_are_kept_current_and_tell_paper_from_live() {
-        use sea_orm::{ActiveModelTrait, Set};
-
         use crate::{
-            db::entity::{decision, trade},
+            db::entity::{decision, snapshot},
             decisions::tests::{close, desk_for, running},
             experience::trading::{Unit, net},
         };
-
-        const ANSWERED: &str = r#"<span class="state completed">Answered</span>"#;
 
         let _turn = testing::TURN.lock().await;
         let (state, fakes) = service().await;
@@ -3101,120 +3066,159 @@ mod tests {
         let id = desk.ready.agent.id;
         let path = format!("/agents/{id}");
 
-        // UI-002: the page says where it is asked for again, and names
-        // each part that is kept current once.
-        let (_, _, page) = get(state, &path, Some(&ada)).await;
-        let source = format!(r#"<div class="sheet wide" data-live-src="{path}">"#);
-        assert_eq!(count(&page, &source), 1, "{page}");
-        for region in [
-            "unread",
-            "status",
-            "at-work",
-            "chart",
-            "position",
-            "settings",
-            "team",
-            "mode",
-            "decisions",
-            "cost",
-            "history",
-            "archive",
-        ] {
-            let named = format!(r#" data-live="{region}""#);
-            assert_eq!(count(&page, &named), 1, "{region}: {page}");
+        // UI-002: the page says where it is asked for again, with the tab
+        // that is open, and names each part that is kept current once.
+        for tab in Tab::ALL {
+            let address = format!("{path}?tab={}", tab.slug());
+            let (_, _, page) = get(state, &address, Some(&ada)).await;
+            let source = format!(r#"<div class="desk" data-live-src="{address}">"#);
+            assert_eq!(count(&page, &source), 1, "{tab:?}: {page}");
+            for region in [
+                "unread", "markets", "status", "warnings", "traded", "at-work", "cycle", "ticket",
+                "records",
+            ] {
+                let named = format!(r#" data-live="{region}""#);
+                assert_eq!(count(&page, &named), 1, "{region} in {tab:?}: {page}");
+            }
+            let link = format!(r#"<a href="{address}" data-swap aria-current="page">"#);
+            assert_eq!(count(&page, &link), 1, "{tab:?}: {page}");
+            assert_eq!(count(&page, " data-swap"), Tab::ALL.len(), "{page}");
         }
-        // UI-005: the team has not worked yet. The agent runs, so the page
-        // tells when it decides next.
-        let at_work = &page[page.find(r#"<h2 id="at-work">Team at work</h2>"#).unwrap()..];
-        let at_work = &at_work[..at_work.find("</section>").unwrap()];
-        assert!(
-            at_work.contains("The team has not worked yet."),
-            "{at_work}"
-        );
-        assert!(
-            at_work.contains("The next candle closes at 20"),
-            "{at_work}"
-        );
-        assert!(!at_work.contains(r#"<ol class="team""#), "{at_work}");
-        // ANI-001: nor are there candles to draw yet.
-        assert!(page.contains("There are no candles yet."), "{page}");
-        assert!(!page.contains("<svg"), "{page}");
-
-        // A cycle is under way: the two analysts are at work, and the other
-        // two wait for them. Each role names the model that holds it.
-        let begun = running(&desk, close()).await;
+        // UI-005: the team has not worked yet, and each of the seven steps
+        // waits. The agent runs, so the page tells when it decides next.
         let (_, _, page) = get(state, &path, Some(&ada)).await;
+        assert!(page.contains("Next cycle <span data-until=\"1"), "{page}");
+        let at_work = under(&page, "at-work");
+        assert_eq!(count(at_work, r#" data-state="waiting""#), 7, "{at_work}");
+        assert_eq!(count(at_work, r#"<div class="seat""#), 7, "{at_work}");
+        assert!(
+            at_work.contains("A cycle runs at every candle close"),
+            "{at_work}"
+        );
+        let ticket = under(&page, "ticket");
+        assert!(
+            ticket.contains("Waiting for the first cycle at the next candle close."),
+            "{ticket}"
+        );
+        // ANI-001: nor are there candles of the team to draw yet.
+        assert!(!page.contains(r#"<svg class="candles""#), "{page}");
+
+        // A cycle is under way, and reads the market first: nobody is asked
+        // before the snapshot is taken (DEC-002).
+        let begun = running(&desk, close()).await;
         let record = format!("{path}/decisions/{}", begun.id);
-        let deciding = format!(
-            r#"{PAPER} <span class="state running">Deciding</span> The team is deciding at the candle close of <a href="{record}">"#
-        );
-        assert_eq!(count(&page, &deciding), 1, "{page}");
-        assert_eq!(
-            count(&page, r#"<span class="state running">Working</span>"#),
-            2,
-            "{page}"
-        );
-        assert_eq!(
-            count(&page, r#"<span class="state waiting">Waiting</span>"#),
-            2,
-            "{page}"
-        );
-        // ANI-002: each role is a card of the team, in the steps of a
-        // cycle (DEC-006): the two analysts together, then the Strategist,
-        // then the Risk Reviewer. A card says how far its role is, which is
-        // what highlights the one at work.
-        let at_work = &page[page.find(r#"<h2 id="at-work">Team at work</h2>"#).unwrap()..];
-        let at_work = &at_work[..at_work.find("</section>").unwrap()];
-        assert_eq!(count(at_work, r#"<ol class="team""#), 1, "{at_work}");
-        let steps: Vec<&str> = at_work.split("<li>").skip(1).collect();
-        let cards = |step: &str| -> Vec<String> {
-            let seats = step.split(r#"<div class="seat" "#).skip(1);
-            seats
-                .map(|seat| seat[..seat.find('>').unwrap()].to_owned())
+        let steps = |page: &str| -> Vec<Vec<(String, String)>> {
+            let seat = regex::Regex::new(r#"data-key="([^"]+)" data-state="([^"]+)""#).unwrap();
+            under(page, "at-work")
+                .split("<li>")
+                .skip(1)
+                .map(|step| {
+                    seat.captures_iter(step)
+                        .map(|seat| (seat[1].to_owned(), seat[2].to_owned()))
+                        .collect()
+                })
                 .collect()
         };
-        assert_eq!(steps.len(), 3, "{at_work}");
-        assert_eq!(
-            cards(steps[0]),
-            [
-                r#"data-key="market_analyst" data-state="running""#,
-                r#"data-key="sentiment_news_analyst" data-state="running""#,
+        let stand = |states: [&str; 7]| -> Vec<Vec<(String, String)>> {
+            let [
+                snapshot,
+                analyst,
+                sentiment,
+                strategist,
+                reviewer,
+                guard,
+                order,
+            ] = states;
+            let seat = |name: &str, state: &str| (name.to_owned(), state.to_owned());
+            vec![
+                vec![seat("snapshot", snapshot)],
+                vec![
+                    seat("market_analyst", analyst),
+                    seat("sentiment_news_analyst", sentiment),
+                ],
+                vec![seat("strategist", strategist)],
+                vec![seat("risk_reviewer", reviewer)],
+                vec![seat("guard", guard)],
+                vec![seat("order", order)],
             ]
-        );
+        };
+        const WAITS: &str = "waiting";
+        let (_, _, page) = get(state, &path, Some(&ada)).await;
         assert_eq!(
-            cards(steps[1]),
-            [r#"data-key="strategist" data-state="waiting""#]
+            steps(&page),
+            stand(["running", WAITS, WAITS, WAITS, WAITS, WAITS, WAITS])
         );
+        let deciding = format!(
+            r#"{PAPER} <span class="state running">Running</span> The cycle at the candle close of 2026-12-22 12:00 UTC."#
+        );
+        assert_eq!(count(&page, &deciding), 1, "{page}");
+        assert!(
+            under(&page, "ticket").contains(r#"<span class="state busy">Preparing</span>"#),
+            "{page}"
+        );
+
+        // ANI-002: with it, the two analysts are at work together, and the
+        // Strategist and then the Risk Reviewer wait for them (DEC-006). A
+        // card says how far its step is, which is what highlights the one
+        // at work, and leads to what the record holds of it.
+        snapshot::ActiveModel {
+            decision_id: Set(begun.id),
+            user_id: Set(begun.user_id),
+            content: Set(json!({ "price": "50001.5" })),
+            created_at: Set(close()),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let (_, _, page) = get(state, &path, Some(&ada)).await;
         assert_eq!(
-            cards(steps[2]),
-            [r#"data-key="risk_reviewer" data-state="waiting""#]
+            steps(&page),
+            stand([
+                "completed",
+                "running",
+                "running",
+                WAITS,
+                WAITS,
+                WAITS,
+                WAITS
+            ])
         );
-        for role in [
+        let at_work = under(&page, "at-work");
+        for name in [
+            "Snapshot",
             "Market Analyst",
             "Sentiment &#38; News Analyst",
             "Strategist",
             "Risk Reviewer",
+            "Risk Guard",
+            "Order",
         ] {
-            let named = format!("<h3>{role}</h3>");
+            let named = format!("<h3>{name}</h3>");
             assert_eq!(count(at_work, &named), 1, "{named}: {at_work}");
         }
-        // Each names its provider and the model that holds it.
-        for model in &desk.ready.team {
-            let provider = Service::from(model.provider);
-            let held = format!(
-                r#"<p class="holder"><span class="provider">{provider}</span> {}</p>"#,
-                model.display_name
+        for role in Role::ALL {
+            let link = format!(
+                r#"<a class="seat" href="{record}#{}" data-dialog"#,
+                role.slug()
             );
-            assert_eq!(count(at_work, &held), 1, "{held}: {at_work}");
+            assert_eq!(count(at_work, &link), 1, "{link}: {at_work}");
         }
-        // ANI-003: what a role has still to come to has its place, and its
-        // state says in a word that nothing is there yet (ANI-005).
-        let awaited = r#"<p class="came"><span class="pending" aria-hidden="true"></span><span class="unseen">Nothing yet</span></p>"#;
-        assert_eq!(count(at_work, awaited), 4, "{at_work}");
-        // A cycle that has no snapshot has no candles to draw, and the page
-        // says so.
-        assert!(page.contains("are not kept"), "{page}");
-        assert!(!page.contains("<svg"), "{page}");
+        // Each role names the model that holds it, under the hue of its
+        // provider.
+        for model in &desk.ready.team {
+            let held = format!(r#"<span class="sub">{}</span>"#, model.display_name);
+            assert_eq!(count(at_work, &held), 1, "{held}: {at_work}");
+            let lamp = format!(
+                r#"<span class="lamp {} "#,
+                Service::from(model.provider).hue()
+            );
+            assert_eq!(count(at_work, &lamp), 1, "{lamp}: {at_work}");
+        }
+        // ANI-005: how far a step is stands there as a word.
+        assert_eq!(count(at_work, "Working…</span>"), 2, "{at_work}");
+        assert_eq!(count(at_work, "Waiting</span>"), 4, "{at_work}");
+        // This snapshot holds no candles: there are none to draw.
+        assert!(!page.contains(r#"<svg class="candles""#), "{page}");
         decision::Entity::delete_by_id(begun.id)
             .exec(db)
             .await
@@ -3229,60 +3233,76 @@ mod tests {
         // A browser that loads the page is given no tag.
         assert!(!headers.contains_key(header::ETAG), "{headers:?}");
         let worked = format!(
-            r#"{PAPER} <span class="state completed">Decided</span> The team last worked at the candle close of <a href="{record}">"#
+            r#"{PAPER} <span class="state completed">Decided</span> The cycle at the candle close of 2026-12-22 12:00 UTC."#
         );
         assert_eq!(count(&page, &worked), 1, "{page}");
-        assert!(page.contains("<strong>Open long.</strong>"), "{page}");
-        assert_eq!(count(&page, ANSWERED), 4, "{page}");
-        for said in [
-            r#"<p class="came"><span class="fact"><small>Stance</small> Bullish&nbsp;·</span> <span class="fact"><small>Confidence</small> 0.7</span></p>"#,
-            r#"<p class="came"><span class="fact"><small>Stance</small> Neutral&nbsp;·</span> <span class="fact"><small>Confidence</small> 0.4</span></p>"#,
-            r#"<span class="fact"><small>Proposal</small> Open a long position"#,
-            r#"<span class="fact"><small>Verdict</small> Approve"#,
+        // ANI-002: the cards say that every step is done, and in short what
+        // it came to.
+        assert_eq!(steps(&page), stand(["completed"; 7]));
+        let at_work = under(&page, "at-work");
+        for came in [
+            "Bullish 0.70</span>",
+            "Neutral 0.40</span>",
+            "Open long</span>",
+            "Approve</span>",
+            "Passed</span>",
+            "Paper buy 0.019 BTC</span>",
         ] {
-            assert_eq!(count(&page, said), 1, "{said}: {page}");
+            assert_eq!(count(at_work, came), 1, "{came}: {at_work}");
         }
-        // ANI-002: the cards say that every role has finished, and nothing
-        // holds a place any more.
-        assert_eq!(count(&page, r#" data-state="completed">"#), 4, "{page}");
-        assert!(!page.contains(r#"class="pending""#), "{page}");
-        // ANI-001: the candles that the cycle was given are drawn, the
-        // newest of them, each told from the others by when it opened. The
-        // drawing is told in figures too, and leads to the candles as a
-        // table (ANI-005).
-        let chart = &page[page.find(r#"<h2 id="chart">Candles</h2>"#).unwrap()..];
-        let chart = &chart[..chart.find("</section>").unwrap()];
-        assert_eq!(count(chart, "<svg "), 1, "{chart}");
-        assert_eq!(
-            count(chart, "role=\"img\" aria-label=\"60 candles of 1H. "),
-            1
-        );
-        assert_eq!(count(chart, r#"<g class="candle "#), Chart::DRAWN);
-        let keys: HashSet<&str> = chart
-            .split(r#"" data-key=""#)
-            .skip(1)
-            .map(|rest| &rest[..rest.find('"').unwrap()])
-            .collect();
-        assert_eq!(keys.len(), Chart::DRAWN, "{chart}");
-        assert!(chart.contains("<dt>Last close</dt>"), "{chart}");
+        // The order that came of it, as an exchange shows one: nobody can
+        // send it, or anything like it, from here.
+        let ticket = under(&page, "ticket");
+        for told in [
+            r#"<span class="state filled">Filled</span>"#,
+            PAPER,
+            r#"<span class="on">Market</span>"#,
+            r#"<span class="buy">Buy</span>"#,
+            r#"<b class="figure">0.019 BTC</b>"#,
+            "<b>52,000.0 USDT</b>",
+            "<b>49,000.0 USDT</b>",
+            r#"<p class="sent buy ">Buy BTC</p>"#,
+            "<dt>Verdict</dt><dd>Approve</dd>",
+            "<dt>Risk Guard</dt><dd>Passed</dd>",
+            "Filled on paper at 50,026.50075 USDT.",
+        ] {
+            assert!(ticket.contains(told), "{told}: {ticket}");
+        }
+        for control in ["<button", "<input", "<form", "<a "] {
+            assert!(!ticket.contains(control), "{control}: {ticket}");
+        }
+        // ANI-001: for a browser without the script, the candles that the
+        // cycle was given are drawn, the newest of them, each with its
+        // prices in words (ANI-005).
+        let (_, drawn) = page.split_once("<noscript>").unwrap();
+        let (_, drawn) = drawn.split_once(r#"<svg class="candles""#).unwrap();
+        let (drawn, _) = drawn.split_once("</svg>").unwrap();
         assert!(
-            chart.contains(&format!(r#"<a href="{record}#snapshot">"#)),
-            "{chart}"
+            drawn.contains(r#"role="img" aria-label="60 candles of 1H. "#),
+            "{drawn}"
         );
+        assert_eq!(count(drawn, "<g class="), Chart::DRAWN, "{drawn}");
+        assert_eq!(count(drawn, "<title>"), Chart::DRAWN, "{drawn}");
         // No style and no color of its own: the styles hold both (THM-004).
-        assert!(!chart.contains("style="), "{chart}");
-        assert!(!chart.contains("fill="), "{chart}");
-        // UI-004: the position and the decision tell their mode.
-        let held = format!(r#"<h2 id="position">Position {PAPER}</h2>"#);
-        assert!(page.contains(&held), "{page}");
-        let line = format!(
-            r#"<tr data-mode="paper" data-key="{}">
-                <th scope="row"><a href="{record}"><time>"#,
-            decided.id
+        assert!(!drawn.contains("style="), "{drawn}");
+        assert!(!drawn.contains("fill="), "{drawn}");
+        // The script draws the trade on its chart, with its levels.
+        let trade = r#"data-side="long" data-opened=""#;
+        assert_eq!(count(&page, trade), 1, "{page}");
+        assert!(
+            page.contains(r#" data-stop="49000" data-target="52000"></i>"#),
+            "{page}"
         );
-        assert_eq!(count(&page, &line), 1, "{page}");
-        let badge = format!("<td>{PAPER}</td>");
-        assert_eq!(count(&page, &badge), 1, "{page}");
+        // UI-004: the position and the decision tell their mode.
+        let held = format!(r#"<b translate="no">BTCUSDT</b> {PAPER}</th>"#);
+        let records = testutil::records(&page);
+        assert_eq!(count(records, &held), 1, "{records}");
+        assert_eq!(count(records, r#"<tr data-mode="paper""#), 1, "{records}");
+        let decisions = opened(state, &path, Tab::Decisions, &ada).await;
+        let line = format!(
+            r#"<a href="{record}" data-dialog>Open long</a> {PAPER} <span class="state completed">Decided</span>"#
+        );
+        assert_eq!(count(&decisions, &line), 1, "{decisions}");
 
         // UI-002: nothing has changed, so the script is answered with
         // nothing. Then the position is closed, and it is given the page.
@@ -3298,18 +3318,19 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_ne!(headers[header::ETAG], tag.as_str());
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
-        assert!(
-            page.contains(r#"<h2 id="position">Position</h2>"#),
-            "{page}"
-        );
-        // The trade tells its mode too: the line of the decision, and now
-        // that of the trade.
+        assert!(page.contains("<b>No open position</b>"), "{page}");
+        // The chart marks where it was closed, and its levels are gone.
+        assert_eq!(count(&page, " data-closed="), 1, "{page}");
+        assert!(!page.contains(" data-stop="), "{page}");
+        // The trade tells its mode too.
+        let badge = format!(r#"<td data-label="Mode">{PAPER}</td>"#);
+        let trades = opened(state, &path, Tab::Trades, &ada).await;
         assert_eq!(
-            count(&page, r#"<tr data-mode="paper" data-key=""#),
-            2,
-            "{page}"
+            count(&trades, r#"<tr data-mode="paper" data-key=""#),
+            1,
+            "{trades}"
         );
-        assert_eq!(count(&page, &badge), 2, "{page}");
+        assert_eq!(count(&trades, &badge), 1, "{trades}");
 
         // UI-005: the dashboard tells what the trades came to, after fees
         // and funding, with the mode that they were made in.
@@ -3318,26 +3339,38 @@ mod tests {
         let unit = Unit::of(closed.quote_asset.clone(), &closed.pair);
         let result = |mode: &str| {
             format!(
-                r#"<li>{mode} <span class="figure">{}</span><span class="measured">1 trade</span></li>"#,
-                amount(came_to, &unit)
+                r#"<li>{mode} <span class="veiled"><span class="figure">{}</span></span><span class="veil" aria-label="Hidden">••••</span> <span class="measured">1 trade</span></li>"#,
+                crate::web::experience::amount(came_to, &unit)
             )
         };
         let (_, _, page) = get(state, "/agents", Some(&ada)).await;
         assert_eq!(
-            count(&page, r#"<div class="sheet wide" data-live-src="/agents">"#),
+            count(&page, r#"<div class="sheet" data-live-src="/agents">"#),
             1,
             "{page}"
         );
-        assert_eq!(count(&page, r#"<div data-live="agents">"#), 1, "{page}");
-        assert_eq!(
-            count(&page, r#"<tr role="row" data-mode="paper" data-key=""#),
-            1,
-            "{page}"
-        );
+        for region in [
+            "unread",
+            "markets",
+            "warnings",
+            "guide",
+            "balances",
+            "agents",
+            "cost",
+            "decisions",
+        ] {
+            let named = format!(r#" data-live="{region}""#);
+            assert_eq!(count(&page, &named), 1, "{region}: {page}");
+        }
+        let line = r#"<tr role="row" data-mode="paper" data-key=""#;
+        assert_eq!(count(&page, line), 1, "{page}");
         assert!(page.contains("USDT</span>"), "{page}");
         assert_eq!(count(&page, &result(PAPER)), 1, "{page}");
         assert!(!page.contains("No closed trade"), "{page}");
         assert!(!page.contains(LIVE), "{page}");
+        // What the script counts on from.
+        let realized = format!(r#" data-realized="{}""#, came_to.normalize());
+        assert_eq!(count(&page, &realized), 1, "{realized}: {page}");
 
         // A result is of the mode that its trades were made in, whatever
         // mode the agent is in now. Paper and Live are never added up.
@@ -3352,18 +3385,22 @@ mod tests {
             page.find(&result(PAPER)) < page.find(&result(LIVE)),
             "{page}"
         );
+        assert_eq!(count(&page, line), 1, "{page}");
+        // The agent is on paper, and so is what it is worth.
+        assert_eq!(count(&page, &realized), 1, "{realized}: {page}");
+        assert!(!under(&page, "balances").contains(LIVE), "{page}");
+        let trades = opened(state, &path, Tab::Trades, &ada).await;
         assert_eq!(
-            count(&page, r#"<tr role="row" data-mode="paper" data-key=""#),
+            count(&trades, r#"<tr data-mode="live" data-key=""#),
             1,
-            "{page}"
+            "{trades}"
         );
+        let badge = format!(r#"<td data-label="Mode">{LIVE}</td>"#);
+        assert_eq!(count(&trades, &badge), 1, "{trades}");
+        // Nor does the chart of an agent on paper mark a trade that was
+        // made with real funds.
         let (_, _, page) = get(state, &path, Some(&ada)).await;
-        assert_eq!(
-            count(&page, r#"<tr data-mode="live" data-key=""#),
-            1,
-            "{page}"
-        );
-        assert_eq!(count(&page, &format!("<td>{LIVE}</td>")), 1, "{page}");
+        assert_eq!(count(&page, "<i data-trade="), 1, "{page}");
 
         // An agent without a closed trade says so.
         let (grace, _) = signed_up(state, "grace@example.com").await;
@@ -3452,14 +3489,14 @@ mod tests {
         for model in &team {
             assert_eq!(count(&page, &selected(model)), 1, "{page}");
         }
-        assert_eq!(count(&page, " selected>"), 6, "{page}");
+        assert_eq!(count(&page, " selected>"), 4, "{page}");
         // TEAM-005: the user holds no key, and the page says so.
         assert!(
             page.contains("You hold no valid key for Claude, Gemini, GPT and Grok."),
             "{page}"
         );
         assert!(
-            page.contains(r#"<a href="/credentials">Credentials page</a>"#),
+            page.contains(r#"<a href="/credentials">API keys page</a>"#),
             "{page}"
         );
         for provider in ["Claude", "Gemini", "GPT", "Grok"] {
@@ -3489,7 +3526,7 @@ mod tests {
         assert!(
             page.contains(
                 "You hold no valid Gemini key, so the Market Analyst cannot take a Gemini model. \
-                 Store your key on the Credentials page, or choose a model of another provider."
+                 Store your key on the API keys page, or choose a model of another provider."
             ),
             "{page}"
         );
@@ -3516,7 +3553,7 @@ mod tests {
         );
         assert_eq!(count(&page, &selected(claude)), 0, "{page}");
         assert_eq!(count(&page, &selected(gemini)), 2, "{page}");
-        assert_eq!(count(&page, " selected>"), 6, "{page}");
+        assert_eq!(count(&page, " selected>"), 4, "{page}");
         // TEAM-008: that Gemini then holds two roles stays theirs to choose.
         assert_eq!(ticked(&page, SAME_PROVIDER), Some(false), "{page}");
         let (status, _, page) = post(&state, "/agents", Some(&ada), &sent).await;
@@ -3554,15 +3591,16 @@ mod tests {
 
         // The page of the agent warns of it, and says what is switched on.
         let path = format!("/agents/{id}");
-        let (_, _, page) = get(&state, &path, Some(&ada)).await;
+        let page = opened(&state, &path, Tab::Settings, &ada).await;
         assert!(
-            page.contains("<dt>Record in prompts</dt>\n          <dd>On</dd>"),
+            page.contains("<dt>Record in prompts</dt><dd>On</dd>"),
             "{page}"
         );
         assert!(
-            page.contains("<dt>Trades and lessons in prompts</dt>\n          <dd>On</dd>"),
+            page.contains("<dt>Trades and lessons in prompts</dt><dd>On</dd>"),
             "{page}"
         );
+        let page = opened(&state, &path, Tab::Experience, &ada).await;
         let report =
             format!(r#"<a href="/agents/{id}/experience">Provider experience of this agent</a>"#);
         assert!(page.contains(&report), "{page}");
@@ -3591,7 +3629,7 @@ mod tests {
         let (status, _, _) = post(&state, &path, Some(&ada), &sent).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert!(!stored(db, id).await.automatic_roles);
-        let (_, _, page) = get(&state, &path, Some(&ada)).await;
+        let page = opened(&state, &path, Tab::Experience, &ada).await;
         assert!(!page.contains("holds more than one role"), "{page}");
         assert!(
             page.contains("Automatic role assignment is off: a recommended team is applied only when you confirm it."),
@@ -3616,9 +3654,9 @@ mod tests {
         let (status, _, _) = post(&state, &path, Some(&ada), &fields(&untold)).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert!(!stored(db, id).await.experience_in_prompts);
-        let (_, _, page) = get(&state, &path, Some(&ada)).await;
+        let page = opened(&state, &path, Tab::Settings, &ada).await;
         assert!(
-            page.contains("<dt>Record in prompts</dt>\n          <dd>Off</dd>"),
+            page.contains("<dt>Record in prompts</dt><dd>Off</dd>"),
             "{page}"
         );
         let (_, _, page) = get(&state, &format!("{path}/edit"), Some(&ada)).await;
@@ -3645,9 +3683,9 @@ mod tests {
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert!(!stored(db, id).await.lessons_in_prompts);
         assert!(stored(db, id).await.experience_in_prompts);
-        let (_, _, page) = get(&state, &path, Some(&ada)).await;
+        let page = opened(&state, &path, Tab::Settings, &ada).await;
         assert!(
-            page.contains("<dt>Trades and lessons in prompts</dt>\n          <dd>Off</dd>"),
+            page.contains("<dt>Trades and lessons in prompts</dt><dd>Off</dd>"),
             "{page}"
         );
         let (_, _, page) = get(&state, &format!("{path}/edit"), Some(&ada)).await;
@@ -3675,6 +3713,8 @@ mod tests {
         keys(&state, &account, &PROVIDERS).await;
         let id = created(&state, &ada, &filled(&state, &team)).await;
         let path = format!("/agents/{id}");
+        // What is measured of its team is under a tab of its page.
+        let measured = format!("{path}?tab=experience");
         let apply = format!(r#"<form method="post" action="{path}/team">"#);
         let hidden = |role: &str, model: &provider_model::Model| {
             format!(
@@ -3687,7 +3727,7 @@ mod tests {
 
         // Nothing is measured: the page says how far each role is, and
         // recommends nothing.
-        let (status, _, page) = get(&state, &path, Some(&ada)).await;
+        let (status, _, page) = get(&state, &measured, Some(&ada)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(count(&page, UNMEASURED), 4, "{page}");
         assert_eq!(count(&page, &apply), 0, "{page}");
@@ -3711,7 +3751,7 @@ mod tests {
         // GPT and Claude are measured as Strategist and as Risk Reviewer,
         // and each is stronger in the other's role.
         measured_exchange(db, &stored(db, id).await, &team).await;
-        let (_, _, page) = get(&state, &path, Some(&ada)).await;
+        let (_, _, page) = get(&state, &measured, Some(&ada)).await;
         assert_eq!(count(&page, UNMEASURED), 2, "{page}");
         assert_eq!(
             count(
@@ -3739,7 +3779,8 @@ mod tests {
         );
         // TEAM-007: it waits for the user, with what it would move.
         assert_eq!(count(&page, &apply), 1, "{page}");
-        assert_eq!(count(&page, r#"<input type="hidden""#), 2, "{page}");
+        let moves = count(testutil::records(&page), r#"<input type="hidden""#);
+        assert_eq!(moves, 2, "{page}");
         assert_eq!(count(&page, &hidden("strategist", claude)), 1, "{page}");
         assert_eq!(count(&page, &hidden("risk_reviewer", gpt)), 1, "{page}");
         assert!(
@@ -3793,7 +3834,7 @@ mod tests {
         let sent = [shown[0], shown[1], ("csrf", "x")];
         let (status, headers, _) = post(&state, &format!("{path}/team"), Some(&ada), &sent).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
-        assert_eq!(location(&headers), format!("{path}?done=reassigned"));
+        assert_eq!(location(&headers), format!("{measured}&done=reassigned"));
         assert_eq!(
             models().await,
             [
@@ -3810,11 +3851,12 @@ mod tests {
             ),
             "{page}"
         );
+        let history = opened(&state, &path, Tab::Settings, &ada).await;
         assert!(
-            page.contains(
+            history.contains(
                 "UTC</time> Team reassigned by you, as recommended: Strategist and Risk Reviewer</li>"
             ),
-            "{page}"
+            "{history}"
         );
         // Each role shows the strength of the model that holds it now, and
         // nothing more is recommended.
@@ -3834,12 +3876,12 @@ mod tests {
         };
         let second = created(&state, &ada, &second).await;
         let second_path = format!("/agents/{second}");
-        let (_, _, page) = get(&state, &second_path, Some(&ada)).await;
+        let (_, _, page) = get(&state, &format!("{second_path}?tab=experience"), Some(&ada)).await;
         assert_eq!(count(&page, "Recommended:"), 2, "{page}");
         let archive = format!("{second_path}/archive");
         let (status, _, _) = post(&state, &archive, Some(&ada), &[]).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
-        let (_, _, page) = get(&state, &second_path, Some(&ada)).await;
+        let (_, _, page) = get(&state, &format!("{second_path}?tab=experience"), Some(&ada)).await;
         assert!(!page.contains("Recommended:"), "{page}");
         assert!(!page.contains(r#"/team""#), "{page}");
         assert_eq!(count(&page, "Strength 50%, from 4"), 2, "{page}");
@@ -3850,26 +3892,11 @@ mod tests {
     }
     const GUIDE: &str = r#"<h2 id="start">Getting started</h2>"#;
 
-    /// Where the link of `page` that says `text` leads. A page holds one.
-    fn leads(page: &str, text: &str) -> String {
-        let link = format!(
-            r#"<a (?:class="[^"]*" )?href="([^"]+)">{}</a>"#,
-            regex::escape(text)
-        );
-        let link = regex::Regex::new(&link).unwrap();
-        let found: Vec<&str> = link
-            .captures_iter(page)
-            .map(|found| found.get(1).unwrap().as_str())
-            .collect();
-        assert_eq!(found.len(), 1, "`{text}` in:\n{page}");
-        found[0].to_owned()
-    }
-
     /// What the form of `page` that is sent to `action` holds as the page
     /// shows it, and so what a browser sends of it: every field with its
     /// value, a choice with what is selected, and a box only if it is ticked.
     fn shown_form(page: &str, action: &str) -> Vec<(String, String)> {
-        let opening = format!(r#"<form method="post" action="{action}">"#);
+        let opening = format!(r#"<form method="post" action="{action}""#);
         assert_eq!(count(page, &opening), 1, "{action} in:\n{page}");
         let (_, rest) = page.split_once(&opening).unwrap();
         let (form, _) = rest.split_once("</form>").unwrap();
@@ -3884,10 +3911,14 @@ mod tests {
         for found in field.captures_iter(form) {
             if let Some(input) = found.get(1) {
                 let tag = format!(" {}", input.as_str());
-                let name = attribute(&tag, "name").expect("a field has a name");
+                // A field without a name is a help of the page, such as a
+                // slider: a browser sends nothing of it.
+                let Some(name) = attribute(&tag, "name") else {
+                    continue;
+                };
                 let kind = attribute(&tag, "type").unwrap_or_default();
                 let is_box = matches!(kind.as_str(), "checkbox" | "radio");
-                if !is_box || tag.ends_with(" checked") {
+                if !is_box || tag.contains(" checked") {
                     fields.push((name, attribute(&tag, "value").unwrap_or_default()));
                 }
             } else {
@@ -3934,113 +3965,6 @@ mod tests {
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .collect();
         post(state, path, token, &fields).await
-    }
-
-    /// USE-001: the dashboard shows a user who has never started an agent
-    /// the three steps to one that runs on paper, and where each stands: in
-    /// a word, and the next one is marked for what reads the page aloud.
-    #[test]
-    fn the_dashboard_shows_the_way_to_a_first_agent() {
-        let shown = |guide: Option<Guide>| {
-            let page = DashboardPage {
-                account: Some(testutil::account("ada@example.com")),
-                notice: None,
-                error: None,
-                agents: Vec::new(),
-                archived: Vec::new(),
-                in_use: (0, 10),
-                running: (0, 5),
-                any_to_stop: false,
-                halted: false,
-                periods: SHOWN.map(Period::label),
-                guide,
-            };
-            page.render().unwrap()
-        };
-        let step = |next: bool, title: &str, class: &str, word: &str| {
-            let current = if next { r#" aria-current="step""# } else { "" };
-            format!(
-                "<li{current}>\n            <strong>{title}</strong> <span class=\"state \
-                 {class}\">{word}</span>"
-            )
-        };
-        const KEY: &str = "Store a key of an AI provider.";
-        const AGENT: &str = "Create an agent.";
-        const START: &str = "Start it.";
-        const TO_EDITOR: &str = r#"<a href="/agents/new">Create an agent</a>"#;
-        let scout = || Some((7, "Scout".to_owned()));
-
-        // A new account: a key comes first, and nothing leads past it.
-        let page = shown(Some(Guide {
-            keys: None,
-            draft: None,
-        }));
-        assert!(page.contains(GUIDE), "{page}");
-        assert!(page.contains(&step(true, KEY, "next", "Next")), "{page}");
-        assert!(
-            page.contains(&step(false, AGENT, "later", "Then")),
-            "{page}"
-        );
-        assert!(
-            page.contains(&step(false, START, "later", "Then")),
-            "{page}"
-        );
-        assert_eq!(leads(&page, "Store a key"), "/credentials");
-        assert!(!page.contains(TO_EDITOR), "{page}");
-        // The providers, as their list names them.
-        let keys = "<p>An agent decides with your own keys for Claude, Gemini, GPT and Grok. One \
-                    key is enough to begin.";
-        assert!(page.contains(keys), "{page}");
-        assert!(page.contains("needs no Binance key"), "{page}");
-        assert_eq!(count(&page, r#" aria-current="step""#), 1, "{page}");
-
-        // With a key: the agent is next.
-        let page = shown(Some(Guide {
-            keys: Some("Claude and GPT".to_owned()),
-            draft: None,
-        }));
-        assert!(page.contains(&step(false, KEY, "done", "Done")), "{page}");
-        assert!(page.contains(&step(true, AGENT, "next", "Next")), "{page}");
-        assert!(
-            page.contains(&step(false, START, "later", "Then")),
-            "{page}"
-        );
-        assert!(
-            page.contains("You hold a valid key for Claude and GPT."),
-            "{page}"
-        );
-        assert_eq!(leads(&page, "Store another key"), "/credentials");
-        assert!(page.contains(TO_EDITOR), "{page}");
-        assert_eq!(count(&page, r#" aria-current="step""#), 1, "{page}");
-
-        // With a draft: its start is next, on its page.
-        let page = shown(Some(Guide {
-            keys: Some("Claude".to_owned()),
-            draft: scout(),
-        }));
-        assert!(page.contains(&step(false, KEY, "done", "Done")), "{page}");
-        assert!(page.contains(&step(false, AGENT, "done", "Done")), "{page}");
-        assert!(page.contains(&step(true, START, "next", "Next")), "{page}");
-        assert_eq!(leads(&page, "Open Scout"), "/agents/7");
-        assert!(!page.contains(TO_EDITOR), "{page}");
-
-        // A draft whose key was deleted since: the key is next again.
-        let page = shown(Some(Guide {
-            keys: None,
-            draft: scout(),
-        }));
-        assert!(page.contains(&step(true, KEY, "next", "Next")), "{page}");
-        assert!(page.contains(&step(false, AGENT, "done", "Done")), "{page}");
-        assert!(
-            page.contains(&step(false, START, "later", "Then")),
-            "{page}"
-        );
-
-        // Once an agent has been started there is no guide.
-        let page = shown(None);
-        assert!(!page.contains(GUIDE), "{page}");
-        assert!(!page.contains(r#"class="steps""#), "{page}");
-        assert!(page.contains("<p>You have no agent yet.</p>"), "{page}");
     }
 
     /// USE-001: a new user creates and starts a Paper agent without
@@ -4179,7 +4103,7 @@ mod tests {
         let form = shown_form(&page, &start);
         assert!(form.is_empty(), "{form:?}");
         assert!(
-            page.contains(r#"<button type="submit">Start</button>"#),
+            page.contains(r#"<button type="submit" class="quiet small">Start</button>"#),
             "{page}"
         );
         let (status, headers, page) = send(&state, &start, ada, &form).await;
@@ -4190,7 +4114,11 @@ mod tests {
             page.contains(r#"<span class="state running">Running</span>"#),
             "{page}"
         );
-        assert!(page.contains("The next candle closes at"), "{page}");
+        assert!(page.contains("Next cycle <span data-until="), "{page}");
+        assert!(
+            page.contains("Waiting for the first cycle at the next candle close."),
+            "{page}"
+        );
 
         // It runs on paper: no order was sent to the exchange.
         let agent = stored(db, id).await;
@@ -4200,7 +4128,7 @@ mod tests {
         );
         assert!(fakes.exchange.orders().is_empty());
         // The way is gone: the Dashboard shows the agent, and the
-        // Credentials page leads to no first agent any more.
+        // API keys page leads to no first agent any more.
         let (_, _, page) = get(&state, &dashboard, ada).await;
         assert!(!page.contains(GUIDE), "{page}");
         assert!(page.contains("<dd>1 of 5</dd>"), "{page}");

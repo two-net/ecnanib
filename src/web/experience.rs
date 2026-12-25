@@ -28,7 +28,7 @@
 //!
 //! The rules are in [`experience`].
 
-use std::{fmt::Write as _, num::NonZeroU32};
+use std::{collections::HashMap, fmt::Write as _, num::NonZeroU32};
 
 use askama::Template;
 use axum::{
@@ -45,15 +45,18 @@ use serde::Deserialize;
 use super::{
     agents::owned,
     decisions::{identifier, seconds},
-    page,
+    grouped, page,
     session::{Account, CurrentUser},
 };
 use crate::{
     AppState,
-    agents::settings::written,
+    agents::{settings::written, team},
     config::Settings,
     costs::usd,
-    db::entity::{agent::Mode, credential::Service},
+    db::entity::{
+        agent::{self, Mode},
+        credential::Service,
+    },
     exchange::MarketType,
     experience::{
         self,
@@ -284,6 +287,41 @@ struct ExperiencePage<'a> {
     min_sample: u32,
     /// How long a call is kept, in days.
     calls_days: u32,
+    /// The team that is recommended by what is measured, on the page of all
+    /// agents (TEAM-006). Empty on that of one: its own page tells its team.
+    recommended: Vec<Recommended>,
+    /// How many scored decisions make a model one to recommend.
+    min_scored: u32,
+}
+
+/// The model that is recommended for a role.
+struct Recommended {
+    role: Role,
+    /// None while no model is measured well enough.
+    model: Option<Strongest>,
+}
+
+struct Strongest {
+    name: String,
+    provider: Service,
+    /// What it is measured on, in words.
+    measured: String,
+}
+
+impl Recommended {
+    fn of((role, found): (Role, Option<(team::Recommended, team::Strength)>)) -> Self {
+        let model = found.map(|(to, strength)| Strongest {
+            measured: format!(
+                "Strength {}%, from {} and {}",
+                points(to.score),
+                counted(strength.scored, "scored decision"),
+                counted(strength.trades, "closed trade")
+            ),
+            provider: to.model.provider.into(),
+            name: to.model.display_name,
+        });
+        Self { role, model }
+    }
 }
 
 #[derive(Template)]
@@ -355,17 +393,20 @@ struct Measure {
 
 /// One figure of a model, with what it is taken from.
 #[derive(Debug, PartialEq, Eq)]
-struct Cell {
-    figure: String,
+pub(super) struct Cell {
+    pub(super) figure: String,
     /// More of the same figure, each on a line of its own: that of each
     /// further asset, where the trades are in more than one.
-    others: Vec<String>,
+    pub(super) others: Vec<String>,
     /// The sample: how many of how many.
-    sample: Option<String>,
+    pub(super) sample: Option<String>,
     /// What else there is to say of it.
-    note: Option<String>,
+    pub(super) note: Option<String>,
     /// Whether the sample is below the minimum (DXP-006).
-    unreliable: bool,
+    pub(super) unreliable: bool,
+    /// How long the bar beside the figure is, in a hundred, where the figure
+    /// is drawn too.
+    pub(super) bar: Option<Decimal>,
 }
 
 impl Cell {
@@ -382,6 +423,7 @@ impl Cell {
             sample: None,
             note: None,
             unreliable: false,
+            bar: None,
         }
     }
 }
@@ -506,7 +548,7 @@ const REJECTED: [&str; 2] = ["Rejected, would have lost", "Rejected, would have 
 /// Reviewer, [`REJECTED`].
 fn cells(line: &Line, min_sample: NonZeroU32) -> Vec<Cell> {
     let mut cells = vec![
-        rate(line.correct, min_sample),
+        drawn(line.correct, min_sample),
         confidence(line.calibration, min_sample),
         rate(line.agreement, min_sample),
         rate(line.failures, min_sample),
@@ -519,6 +561,14 @@ fn cells(line: &Line, min_sample: NonZeroU32) -> Vec<Cell> {
         cells.push(rate(line.rejected_won, min_sample));
     }
     cells
+}
+
+/// [`rate`], drawn as a bar too.
+fn drawn(share: Rate, min_sample: NonZeroU32) -> Cell {
+    Cell {
+        bar: share.share().map(points),
+        ..rate(share, min_sample)
+    }
 }
 
 /// The model of a line and its provider, as a row names them.
@@ -576,7 +626,7 @@ const TRADED: [&str; 8] = [
 
 /// An amount of `unit`, to the eighth decimal place.
 pub(super) fn amount(amount: Decimal, unit: &Unit) -> String {
-    let amount = written(amount.round_dp(8));
+    let amount = grouped(amount.round_dp(8));
     match unit {
         Unit::Asset(asset) => format!("{amount} {asset}"),
         Unit::QuoteOf(pair) => format!("{amount} in the quote asset of {pair}"),
@@ -742,6 +792,68 @@ fn traded(line: &trading::Line, min_sample: NonZeroU32) -> Vec<Cell> {
         holding,
         after_ai_cost(line),
     ]
+}
+
+/// What the page of an agent tells of each model of its team.
+pub(super) const OF_TEAM: [&str; 6] = [
+    "Correct",
+    "Confidence",
+    "Failures",
+    "Median response",
+    "Trades",
+    "Net result",
+];
+
+/// What is measured of the models `held`, each in the role that it holds in
+/// `agent`, in the mode that the agent is in: a cell for each of
+/// [`OF_TEAM`].
+pub(super) async fn of_team(
+    state: &AppState,
+    agent: &agent::Model,
+    held: &[(Role, i64)],
+) -> Result<HashMap<Role, Vec<Cell>>, DbErr> {
+    let settings = &state.settings.experience;
+    let min_sample = settings.min_sample;
+    let filter = Filter {
+        agent: Some(agent.id),
+        ..Filter::of(agent.mode)
+    };
+    let decided = report::report(&state.db, agent.user_id, &filter, By::Model).await?;
+    let traded = trading::report(&state.db, agent.user_id, &filter, By::Model, settings).await?;
+    let is = |subject: &report::Subject, id: i64| subject.model().is_some_and(|it| it.id == id);
+    let mut told = HashMap::new();
+    for &(role, id) in held {
+        let mut lines = decided.iter();
+        let line = lines.find(|line| line.role == role && is(&line.subject, id));
+        let mut cells = match line {
+            Some(line) => vec![
+                rate(line.correct, min_sample),
+                confidence(line.calibration, min_sample),
+                rate(line.failures, min_sample),
+                median(line.median_response_ms, line.failures.of),
+            ],
+            None => (0..4).map(|_| Cell::none()).collect(),
+        };
+        let mut lines = traded.iter();
+        let line = lines.find(|line| line.role == role && is(&line.subject, id));
+        cells.extend(match line {
+            Some(line) => {
+                let net = |money: &Money| {
+                    Some(Figure {
+                        figure: amount(money.net, &money.unit),
+                        of: None,
+                    })
+                };
+                vec![
+                    Cell::of(line.figures.trades.to_string()),
+                    figures(&line.figures.money, net, None),
+                ]
+            }
+            None => vec![Cell::none(), Cell::none()],
+        });
+        told.insert(role, cells);
+    }
+    Ok(told)
 }
 
 /// The tables of the trading report: one for each role that a line is of.
@@ -982,6 +1094,7 @@ fn decisions_page<'a>(
     account: Account<'a>,
     head: Head<'a>,
     lines: &[Line],
+    recommended: Vec<Recommended>,
 ) -> ExperiencePage<'a> {
     let min_sample = settings.experience.min_sample;
     ExperiencePage {
@@ -992,6 +1105,8 @@ fn decisions_page<'a>(
         rule_version: experience::scoring::RULE_VERSION,
         min_sample: min_sample.get(),
         calls_days: settings.retention.ai_calls_days.get(),
+        recommended,
+        min_scored: settings.team.min_scored_decisions.get(),
     }
 }
 
@@ -1123,10 +1238,17 @@ async fn show(
                 trading::report(db, user, &filter, By::Provider, settings).await?,
             ),
         };
-        Ok::<_, DbErr>(Some((agent, pairs, mode, report)))
+        // What the filters narrow is a report. A recommendation is by all
+        // that is measured in the mode.
+        let recommended = match (view_asked, &agent) {
+            (View::Decisions, None) => team::strongest(db, &state.settings, user, mode).await?,
+            _ => Vec::new(),
+        };
+        let recommended = recommended.into_iter().map(Recommended::of).collect();
+        Ok::<_, DbErr>(Some((agent, pairs, mode, report, recommended)))
     };
     match read.await {
-        Ok(Some((agent, pairs, mode, report))) => {
+        Ok(Some((agent, pairs, mode, report, recommended))) => {
             // A pair that there is no experience of names nothing.
             if chosen
                 .pair
@@ -1140,9 +1262,10 @@ async fn show(
             let (settings, account) = (&state.settings, current.account());
             let ok = StatusCode::OK;
             match &report {
-                Report::Decisions(lines) => {
-                    page(ok, &decisions_page(settings, account, head, lines))
-                }
+                Report::Decisions(lines) => page(
+                    ok,
+                    &decisions_page(settings, account, head, lines, recommended),
+                ),
                 Report::Trading(lines) => page(ok, &trading_page(settings, account, head, lines)),
                 Report::Comparison(decisions, trades) => {
                     let view = comparison_page(settings, account, head, decisions, trades);
@@ -1188,6 +1311,7 @@ mod tests {
         theme: None,
         still: false,
         utc: false,
+        markets: &[],
     };
 
     fn decimal(text: &str) -> Decimal {
@@ -1226,6 +1350,7 @@ mod tests {
             sample: sample.map(str::to_owned),
             note: note.map(str::to_owned),
             unreliable,
+            bar: None,
         }
     }
 
@@ -1425,7 +1550,7 @@ mod tests {
         let open = Chosen::default();
         let decisions = View::Decisions;
         let nothing = head(None, decisions, Mode::Paper, &open, &[]);
-        let empty = decisions_page(&settings, ADA, nothing, &[]);
+        let empty = decisions_page(&settings, ADA, nothing, &[], Vec::new());
         let page = empty.render().unwrap();
         assert!(page.contains("<h1>Provider experience</h1>"), "{page}");
         assert!(
@@ -1477,7 +1602,7 @@ mod tests {
         let agent = Some((12, "Scalper <1>"));
         let pairs = ["BTCUSDT".to_owned()];
         let of_agent = head(agent, decisions, Mode::Live, &chosen, &pairs);
-        let narrowed = decisions_page(&settings, ADA, of_agent, &[]);
+        let narrowed = decisions_page(&settings, ADA, of_agent, &[], Vec::new());
         let page = narrowed.render().unwrap();
         assert!(page.contains("<h1>Provider experience of Scalper &#60;1&#62;</h1>"));
         assert!(
@@ -1629,7 +1754,7 @@ mod tests {
                 cell("50%", Some("1 of 2"), None, true),
                 cell("17.5 USDT", None, None, false),
                 cell("28.5 USDT", Some("1 winning trade"), None, true),
-                cell("-11 USDT", Some("1 losing trade"), None, true),
+                cell("−11 USDT", Some("1 losing trade"), None, true),
                 cell("2.59", Some("2 trades"), None, true),
                 cell("11 USDT", None, None, false),
                 cell("1 h 30 min", Some("2 trades"), None, true),
@@ -1654,7 +1779,7 @@ mod tests {
                 cell("75%", Some("30 of 40"), None, false),
                 cell("30 USDT", None, None, false),
                 cell("2 USDT", Some("30 winning trades"), None, false),
-                cell("-3 USDT", Some("10 losing trades"), None, true),
+                cell("−3 USDT", Some("10 losing trades"), None, true),
                 cell("2", Some("40 trades"), None, false),
                 cell("30 USDT", None, None, false),
                 cell("45 min", Some("40 trades"), None, false),
@@ -1713,7 +1838,7 @@ mod tests {
                     true
                 ),
                 // Only the trades in USDT lost.
-                cell("-4 USDT", Some("1 losing trade"), None, true),
+                cell("−4 USDT", Some("1 losing trade"), None, true),
                 cell("2.5 in USDT", Some("2 trades"), None, true),
                 also("0 BTC", &["4 USDT"], false),
                 cell("1 h", Some("3 trades"), None, true),
@@ -1803,7 +1928,11 @@ mod tests {
         let lines = [traded_line(&trades, Some(("10", 1)), Some("1"), 0)];
         let told = trading_page(&settings, ADA, of(Mode::Paper, &open), &lines);
         let page = told.render().unwrap();
-        assert_eq!(count(&page, r#"<table class="experience">"#), 1, "{page}");
+        assert_eq!(
+            count(&page, r#"<table class="experience cards">"#),
+            1,
+            "{page}"
+        );
         assert!(page.contains(r#"<h2 id="strategist">Strategist</h2>"#));
         assert!(page.contains(r#"<th scope="col" class="number">Trades</th>"#));
         for column in TRADED {
@@ -1811,9 +1940,10 @@ mod tests {
             assert_eq!(count(&page, &heading), 1, "{column}: {page}");
         }
         assert!(
-            page.contains(r#"<th scope="row">GPT <small>GPT</small></th>"#),
+            page.contains("</span>GPT</span> <small>GPT</small></th>"),
             "{page}"
         );
+        let page = testutil::unlabelled(&page);
         // Each asset on a line of its own.
         assert!(
             page.contains(
@@ -1912,7 +2042,10 @@ mod tests {
         assert_eq!(decisions.measures[0].cells[2], Cell::of("45".to_owned()));
         assert_eq!(
             decisions.measures[1].cells[2],
-            cell("62%", Some("28 of 45"), None, false)
+            Cell {
+                bar: Some(decimal("62")),
+                ..cell("62%", Some("28 of 45"), None, false)
+            }
         );
         assert_eq!(trading.measures[0].cells[2], Cell::of("2".to_owned()));
         assert_eq!(
@@ -1961,14 +2094,22 @@ mod tests {
             "{page}"
         );
         assert_eq!(
-            count(&page, r#"<table class="experience compared">"#),
+            count(&page, r#"<table class="experience compared cards">"#),
             2,
             "{page}"
         );
-        for provider in ["Claude", "Gemini", "GPT", "Grok"] {
-            let column = format!(r#"<th scope="col" class="number">{provider}</th>"#);
+        for provider in ProviderId::ALL {
+            let column = format!(
+                r#"<th scope="col" class="number"><span class="holder"><span class="key {}"></span>{}</span></th>"#,
+                provider.hue(),
+                provider.name()
+            );
             assert_eq!(count(&page, &column), 2, "{provider}: {page}");
+            // In a narrow window each cell tells whose it is.
+            let cells = format!(r#"<td class="number" data-label="{}">"#, provider.name());
+            assert_eq!(count(&page, &cells), 8 + 9 + 10 + 9, "{provider}: {page}");
         }
+        let page = testutil::unlabelled(&page);
         for (id, title) in [
             ("strategist-decisions", "Decision experience"),
             ("strategist-trading", "Trading experience"),
@@ -1980,7 +2121,9 @@ mod tests {
         }
         assert!(page.contains(r#"<th scope="row">Profit factor</th>"#));
         assert!(
-            page.contains(r#"<td class="number">62%<span class="measured">28 of 45</span></td>"#),
+            page.contains(
+                r#"<td class="number"><svg class="share" aria-hidden="true"><rect width="62%" height="8" rx="2"/></svg>62%<span class="measured">28 of 45</span></td>"#
+            ),
             "{page}"
         );
         assert!(
@@ -2009,7 +2152,17 @@ mod tests {
         path: &str,
         token: Option<&str>,
     ) -> (StatusCode, HeaderMap, String) {
-        testutil::send(state.clone(), testutil::page(path, token)).await
+        let request = testutil::page(path, token);
+        let (status, headers, page) = testutil::send(state.clone(), request).await;
+        (status, headers, plain(&page))
+    }
+
+    /// `page` without what its cells show beside their figures: the names of
+    /// their columns, and the bars that are drawn of the shares.
+    fn plain(page: &str) -> String {
+        let bar = regex::Regex::new(r#"<svg class="share".*?</svg>"#).unwrap();
+        bar.replace_all(&testutil::unlabelled(page), "")
+            .into_owned()
     }
 
     /// Signs up at the page. Returns the session token and the account.
@@ -2041,7 +2194,7 @@ mod tests {
 
     /// The row of the model named `model` in `section`.
     fn row<'a>(section: &'a str, model: &str) -> &'a str {
-        let head = format!(r#"<th scope="row">{model} "#);
+        let head = format!("</span>{model}</span> <small>");
         let from = section
             .find(&head)
             .unwrap_or_else(|| panic!("{model}: {section}"));
@@ -2091,7 +2244,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{page}");
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         assert!(
-            page.contains(r#"<a href="/experience">Experience</a>"#),
+            page.contains(r#"<a href="/experience">Providers</a>"#),
             "{page}"
         );
         assert!(
@@ -2103,7 +2256,11 @@ mod tests {
         assert!(at("market_analyst") < at("strategist"));
         assert!(at("strategist") < at("risk_reviewer"));
         assert_eq!(at("sentiment_news_analyst"), None);
-        assert_eq!(count(&page, r#"<table class="experience">"#), 3, "{page}");
+        assert_eq!(
+            count(&page, r#"<table class="experience cards">"#),
+            3,
+            "{page}"
+        );
         // The Strategist was held by two models. DXP-004: only the Risk
         // Reviewer is measured by what it rejected.
         let strategist = section(&page, "strategist");
@@ -2197,7 +2354,11 @@ mod tests {
         );
         let tab = format!(r#"<a href="{live}" aria-current="page">Live</a>"#);
         assert!(page.contains(&tab), "{page}");
-        assert_eq!(count(&page, r#"<table class="experience">"#), 1, "{page}");
+        assert_eq!(
+            count(&page, r#"<table class="experience cards">"#),
+            1,
+            "{page}"
+        );
         let measured = row(section(&page, "strategist"), &gpt.display_name);
         assert!(
             measured.contains(r#"<td class="number">1</td>"#),
@@ -2215,7 +2376,11 @@ mod tests {
                         &pair=BTCUSDT&period=";
         let (status, _, page) = get(&state, narrowed, Some(&ada)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
-        assert_eq!(count(&page, r#"<table class="experience">"#), 1, "{page}");
+        assert_eq!(
+            count(&page, r#"<table class="experience cards">"#),
+            1,
+            "{page}"
+        );
         assert!(page.contains(r#"<h2 id="risk_reviewer">Risk Reviewer</h2>"#));
         for option in [
             r#"<option value="risk_reviewer" selected>Risk Reviewer</option>"#,
@@ -2232,7 +2397,11 @@ mod tests {
         assert!(page.contains(other_tab), "{page}");
         let elsewhere = "/experience?market=futures&timeframe=4H&pair=ETHUSDT";
         let (_, _, page) = get(&state, elsewhere, Some(&ada)).await;
-        assert_eq!(count(&page, r#"<table class="experience">"#), 1, "{page}");
+        assert_eq!(
+            count(&page, r#"<table class="experience cards">"#),
+            1,
+            "{page}"
+        );
         let moved = row(section(&page, "strategist"), &gpt.display_name);
         assert!(moved.contains(r#"<td class="number">1</td>"#), "{moved}");
         let (status, _, page) = get(&state, "/experience?period=90", Some(&ada)).await;
@@ -2267,9 +2436,15 @@ mod tests {
             page.contains("<h1>Provider experience of Hers</h1>"),
             "{page}"
         );
-        assert_eq!(count(&page, r#"<table class="experience">"#), 1, "{page}");
+        assert_eq!(
+            count(&page, r#"<table class="experience cards">"#),
+            1,
+            "{page}"
+        );
         assert!(page.contains(r#"<option value="SOLUSDT">SOLUSDT</option>"#));
-        assert!(!page.contains("BTCUSDT"), "{page}");
+        // The strip above it names the pair of her own agent.
+        let report = crate::web::tests::main_of(&page);
+        assert!(!report.contains("BTCUSDT"), "{report}");
         let (status, _, _) = get(&state, &of_agent, Some(&grace)).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
@@ -2345,7 +2520,11 @@ mod tests {
         assert!(at("market_analyst") < at("strategist"));
         assert!(at("strategist") < at("risk_reviewer"));
         assert_eq!(at("sentiment_news_analyst"), None);
-        assert_eq!(count(&page, r#"<table class="experience">"#), 3, "{page}");
+        assert_eq!(
+            count(&page, r#"<table class="experience cards">"#),
+            3,
+            "{page}"
+        );
         // TXP-002: the two trades that the Strategist proposed and that
         // closed. The one that is still open is not counted.
         let measured = row(section(&page, "strategist"), &gpt.display_name);
@@ -2354,7 +2533,7 @@ mod tests {
             figure("50%", &["1 of 2"], true),
             figure("17.5 USDT", &[], false),
             figure("28.5 USDT", &["1 winning trade"], true),
-            figure("-11 USDT", &["1 losing trade"], true),
+            figure("−11 USDT", &["1 losing trade"], true),
             figure("2.59", &["2 trades"], true),
             figure("11 USDT", &[], false),
             figure("1 h 30 min", &["2 trades"], true),
@@ -2422,7 +2601,7 @@ mod tests {
             "{measured}"
         );
         // Nothing of Grace's agent is in it.
-        assert!(!page.contains("-100 USDT"), "{page}");
+        assert!(!page.contains("−100 USDT"), "{page}");
         assert!(!page.contains("SOLUSDT"), "{page}");
 
         // TXP-003: Live is another report.
@@ -2433,7 +2612,11 @@ mod tests {
             page.contains(r#"<span class="mode live">Live</span>"#),
             "{page}"
         );
-        assert_eq!(count(&page, r#"<table class="experience">"#), 1, "{page}");
+        assert_eq!(
+            count(&page, r#"<table class="experience cards">"#),
+            1,
+            "{page}"
+        );
         let measured = row(section(&page, "strategist"), &gpt.display_name);
         assert!(
             measured.contains(&figure("4 USDT", &[], false)),
@@ -2449,7 +2632,11 @@ mod tests {
         let narrowed = format!("{trading}?mode=paper&role=risk_reviewer&pair=BTCUSDT");
         let (status, _, page) = get(&state, &narrowed, Some(&ada)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
-        assert_eq!(count(&page, r#"<table class="experience">"#), 1, "{page}");
+        assert_eq!(
+            count(&page, r#"<table class="experience cards">"#),
+            1,
+            "{page}"
+        );
         assert!(page.contains(r#"<h2 id="risk_reviewer">Risk Reviewer</h2>"#));
         assert!(page.contains(r#"<option value="risk_reviewer" selected>Risk Reviewer</option>"#));
         let elsewhere = "/experience/trading?market=futures";
@@ -2464,7 +2651,7 @@ mod tests {
         let (status, _, page) = get(&state, &comparison, Some(&ada)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         assert_eq!(
-            count(&page, r#"<table class="experience compared">"#),
+            count(&page, r#"<table class="experience compared cards">"#),
             3,
             "{page}"
         );
@@ -2472,7 +2659,7 @@ mod tests {
         let columns: Vec<usize> = ["Claude", "Gemini", "GPT", "Grok"]
             .iter()
             .map(|provider| {
-                let column = format!(r#"<th scope="col" class="number">{provider}</th>"#);
+                let column = format!("</span>{provider}</span></th>");
                 strategist
                     .find(&column)
                     .unwrap_or_else(|| panic!("{provider}: {strategist}"))
@@ -2580,8 +2767,12 @@ mod tests {
         // Grace reads her own, and nothing of Ada's.
         let (status, _, page) = get(&state, &hers, Some(&grace)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
-        assert_eq!(count(&page, r#"<table class="experience">"#), 1, "{page}");
-        assert!(page.contains(&figure("-100 USDT", &[], false)), "{page}");
+        assert_eq!(
+            count(&page, r#"<table class="experience cards">"#),
+            1,
+            "{page}"
+        );
+        assert!(page.contains(&figure("−100 USDT", &[], false)), "{page}");
         assert!(
             page.contains(&figure("-$101", &["$1 of AI cost taken off"], false)),
             "{page}"

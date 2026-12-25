@@ -106,11 +106,14 @@ mod paper;
 mod reconcile;
 
 pub use desk::{Closing, Outcome};
-pub use ledger::signed;
+pub use ledger::{is_exit, remaining};
 
 /// How long what the exchange lists of a pair is used outside a decision
 /// cycle before it is read again. A cycle reads it anew.
 const LISTED_FOR: Duration = Duration::from_secs(300);
+
+/// How long a page waits at most for what the exchange lists of a pair.
+const PAGE_WAITS: Duration = Duration::from_millis(400);
 
 /// How many agents the follow loop attends to at a time.
 const AT_ONCE: usize = 8;
@@ -426,6 +429,34 @@ async fn close_now(
         desk.close(trade::ExitReason::User, None, now).await
     };
     desk::at_desk(state, agent, &listing, now, work).await
+}
+
+/// What the exchange lists of `pair` on `market`, for a page: its assets and
+/// the steps that its prices are told in. What was read last, however long
+/// ago: these do not change while a pair trades. None if it was never read
+/// and the exchange does not answer at once: no page waits for that.
+pub async fn listing_for_a_page(
+    state: &AppState,
+    market: MarketType,
+    pair: &str,
+) -> Option<Listing> {
+    let key = (market, pair.to_owned());
+    let known = held(&state.orders.listings).get(&key).cloned();
+    if let Some((_, listing)) = known {
+        return Some(listing);
+    }
+    if !state.orders.is_open(market) {
+        return None;
+    }
+    let read = state.orders.listing(&*state.exchange, market, pair);
+    match tokio::time::timeout(PAGE_WAITS, read).await {
+        Ok(Ok(listing)) => Some(listing),
+        Ok(Err(error)) => {
+            tracing::debug!(%error, pair, "a page is shown without what the exchange lists");
+            None
+        }
+        Err(_) => None,
+    }
 }
 
 /// The position of the agent `agent_id`, if it holds one.
@@ -846,6 +877,22 @@ mod tests {
         TimeDelta::seconds(count)
     }
 
+    /// PRF-004: a page is told what the exchange lists of a pair from what
+    /// was read last, and reads it once where nothing was. An exchange that
+    /// does not answer costs the page nothing but what it would have told.
+    #[tokio::test]
+    async fn a_page_waits_for_no_exchange() {
+        let (state, fakes) = crate::testutil::state_with_fakes();
+        let of = async |pair| listing_for_a_page(&state, MarketType::Spot, pair).await;
+        fakes.exchange.listing_unreachable();
+        assert_eq!(of("BTCUSDT").await, None);
+        fakes.exchange.listed(Some(fake::listing("BTCUSDT")));
+        assert_eq!(of("BTCUSDT").await, Some(fake::listing("BTCUSDT")));
+        let reads = fakes.exchange.market_reads().len();
+        assert_eq!(of("BTCUSDT").await, Some(fake::listing("BTCUSDT")));
+        assert_eq!(fakes.exchange.market_reads().len(), reads);
+    }
+
     /// A service with one user, whose one agent runs on BTCUSDT at a price
     /// of 50001.5.
     struct Floor {
@@ -966,6 +1013,8 @@ mod tests {
                 status: Set(decision::Status::Running),
                 action: Set(None),
                 final_decision: Set(None),
+                computed: Set(None),
+                made: Set(None),
                 risk_guard: Set(None),
                 ai_cost: Set(None),
                 started_at: Set(now),

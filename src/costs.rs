@@ -271,20 +271,6 @@ pub async fn spent(
     Ok(spent.remove(&agent_id).unwrap_or_default())
 }
 
-/// What the calls for the agent `agent_id` cost in each period at `now`
-/// (COST-004).
-pub async fn totals(
-    db: &impl ConnectionTrait,
-    agent_id: i64,
-    now: DateTime<Utc>,
-) -> Result<ByPeriod<Spend>, DbErr> {
-    let mut totals = ByPeriod::<Spend>::default();
-    for period in Period::ALL {
-        totals[period.place()] = spent(db, agent_id, period.from(now)).await?;
-    }
-    Ok(totals)
-}
-
 /// What the calls for each of `agents` cost in each of `periods` at `now`,
 /// in the order of `periods`. An agent that no call was ever made for is in
 /// it too, with nothing.
@@ -306,6 +292,128 @@ pub async fn of_agents<const N: usize>(
         }
     }
     Ok(of_agents)
+}
+
+/// What the calls for each of `agents` ever cost in each mode: that of the
+/// cycle that a call belongs to (COST-005). A call that belongs to none, as
+/// one that is made to learn from a trade that a stopped agent closed,
+/// counts for neither.
+pub async fn of_modes(
+    db: &impl ConnectionTrait,
+    agents: &[i64],
+) -> Result<HashMap<(i64, Mode), Spend>, DbErr> {
+    use ai_call_summary::Column as Summary;
+
+    #[derive(FromQueryResult)]
+    struct Sum {
+        agent_id: Option<i64>,
+        mode: Option<Mode>,
+        calls: i64,
+        priced: i64,
+        cost: Option<Decimal>,
+    }
+
+    if agents.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mode = || Expr::col((decision::Entity, decision::Column::Mode));
+    let kept: Vec<Sum> = ai_call::Entity::find()
+        .inner_join(decision::Entity)
+        .select_only()
+        .column(ai_call::Column::AgentId)
+        .column_as(mode(), "mode")
+        .column_as(ai_call::Column::Id.count(), "calls")
+        .column_as(ai_call::Column::Cost.count(), "priced")
+        .column_as(ai_call::Column::Cost.sum(), "cost")
+        .filter(ai_call::Column::AgentId.is_in(agents.iter().copied()))
+        .group_by(ai_call::Column::AgentId)
+        .group_by(mode())
+        .into_model()
+        .all(db)
+        .await?;
+    let unpriced = Summary::UnpricedCalls.sum();
+    let summarized: Vec<Sum> = ai_call_summary::Entity::find()
+        .select_only()
+        .columns([Summary::AgentId, Summary::Mode])
+        .column_as(Summary::Calls.sum().cast_as("bigint"), "calls")
+        .column_as(
+            Summary::Calls.sum().sub(unpriced).cast_as("bigint"),
+            "priced",
+        )
+        .column_as(Summary::Cost.sum(), "cost")
+        .filter(Summary::AgentId.is_in(agents.iter().copied()))
+        .group_by(Summary::AgentId)
+        .group_by(Summary::Mode)
+        .into_model()
+        .all(db)
+        .await?;
+    let mut spent: HashMap<(i64, Mode), Spend> = HashMap::new();
+    for sum in kept.into_iter().chain(summarized) {
+        if let (Some(agent), Some(mode)) = (sum.agent_id, sum.mode) {
+            let counted = spend(sum.calls, sum.priced, sum.cost);
+            spent.entry((agent, mode)).or_default().add(&counted);
+        }
+    }
+    Ok(spent)
+}
+
+/// What the calls to each provider cost that were made for any of `agents`
+/// in `period` at `now`, in the order of the providers. A provider that none
+/// was made to is not in it.
+pub async fn of_providers(
+    db: &impl ConnectionTrait,
+    agents: &[i64],
+    period: Period,
+    now: DateTime<Utc>,
+) -> Result<Vec<(ProviderId, Spend)>, DbErr> {
+    use ai_call_summary::Column as Summary;
+
+    #[derive(FromQueryResult)]
+    struct Sum {
+        provider: ProviderId,
+        calls: i64,
+        priced: i64,
+        cost: Option<Decimal>,
+    }
+
+    if agents.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut kept = ai_call::Entity::find()
+        .select_only()
+        .column(ai_call::Column::Provider)
+        .column_as(ai_call::Column::Id.count(), "calls")
+        .column_as(ai_call::Column::Cost.count(), "priced")
+        .column_as(ai_call::Column::Cost.sum(), "cost")
+        .filter(ai_call::Column::AgentId.is_in(agents.iter().copied()))
+        .group_by(ai_call::Column::Provider);
+    let unpriced = Summary::UnpricedCalls.sum();
+    let mut summarized = ai_call_summary::Entity::find()
+        .select_only()
+        .column(Summary::Provider)
+        .column_as(Summary::Calls.sum().cast_as("bigint"), "calls")
+        .column_as(
+            Summary::Calls.sum().sub(unpriced).cast_as("bigint"),
+            "priced",
+        )
+        .column_as(Summary::Cost.sum(), "cost")
+        .filter(Summary::AgentId.is_in(agents.iter().copied()))
+        .group_by(Summary::Provider);
+    if let Some(from) = period.from(now) {
+        kept = kept.filter(ai_call::Column::CalledAt.gte(midnight(from)));
+        summarized = summarized.filter(Summary::Day.gte(from));
+    }
+    let mut sums: Vec<Sum> = kept.into_model().all(db).await?;
+    sums.extend(summarized.into_model::<Sum>().all(db).await?);
+    let of_provider = |provider: ProviderId| {
+        let mut spent = Spend::default();
+        for sum in sums.iter().filter(|sum| sum.provider == provider) {
+            spent.add(&spend(sum.calls, sum.priced, sum.cost));
+        }
+        (provider, spent)
+    };
+    let providers = ProviderId::ALL.into_iter().map(of_provider);
+    Ok(providers.filter(|(_, spent)| spent.calls > 0).collect())
 }
 
 /// What the calls to one model in one role cost, in each period.
@@ -932,6 +1040,8 @@ mod tests {
             status: Set(status),
             action: Set(None),
             final_decision: Set(None),
+            computed: Set(None),
+            made: Set(None),
             risk_guard: Set(None),
             ai_cost: Set(None),
             started_at: Set(close),
@@ -1002,6 +1112,102 @@ mod tests {
         trade.mode = Set(mode);
         trade.quote_asset = Set(asset.map(str::to_owned));
         trade.update(db).await.unwrap();
+    }
+
+    /// COST-003, COST-004: what each provider cost over several agents is
+    /// added up from the calls that are kept and from the summaries, in the
+    /// order of the providers. A call of unknown cost is counted as one, and
+    /// a provider that nobody called is not told.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_cost_of_several_agents_is_added_up_by_provider() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let Ready { user, team, agent } = ready(&state).await;
+        let [gemini, _, gpt, claude] = &team;
+        let other = crate::agents::duplicate(&state, &user, agent.id, now())
+            .await
+            .unwrap();
+        let now = now();
+        let today = at(2026, 12, 22, (1, 0, 0));
+        let one = cycle(db, &agent, Mode::Paper, today, Status::Completed).await;
+        call(db, &agent, &one, (Role::Strategist, gpt), Some("0.03")).await;
+        call(db, &agent, &one, (Role::RiskReviewer, claude), None).await;
+        let two = cycle(db, &other, Mode::Paper, today, Status::Completed).await;
+        call(db, &other, &two, (Role::Strategist, gpt), Some("0.02")).await;
+        let old = (Role::MarketAnalyst, gemini, Some(Mode::Paper));
+        summary(db, &agent, day(2025, 11, 17), old, (10, 2, Some("0.8"))).await;
+
+        let both = [agent.id, other.id];
+        let of =
+            async |agents: &[i64], period| of_providers(db, agents, period, now).await.unwrap();
+        let claude = (ProviderId::Claude, spend_of(1, 1, None));
+        let gemini = (ProviderId::Gemini, spend_of(10, 2, Some("0.8")));
+        let gpt = (ProviderId::Gpt, priced(2, "0.05"));
+        let ever = of(&both, Period::Lifetime).await;
+        assert_eq!(ever, [claude, gemini, gpt]);
+        assert_eq!(of(&both, Period::ThirtyDays).await, [claude, gpt]);
+        let alone = of(&[other.id], Period::Lifetime).await;
+        assert_eq!(alone, [(ProviderId::Gpt, priced(1, "0.02"))]);
+        assert_eq!(of(&[], Period::Lifetime).await, []);
+    }
+
+    /// UI-004: what the calls of an agent cost on Paper and on Live is told
+    /// apart, with the calls that are no longer kept. A call that was made
+    /// for no cycle is of neither.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_cost_of_paper_and_of_live_is_told_apart() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let db = &state.db;
+        let Ready { user, team, agent } = ready(&state).await;
+        let [gemini, _, gpt, _] = &team;
+        let other = crate::agents::duplicate(&state, &user, agent.id, now())
+            .await
+            .unwrap();
+        let (paper, live) = (Mode::Paper, Mode::Live);
+        let asked = (Role::Strategist, gpt);
+        let one = cycle(
+            db,
+            &agent,
+            paper,
+            at(2026, 12, 22, (1, 0, 0)),
+            Status::Completed,
+        )
+        .await;
+        call(db, &agent, &one, asked, Some("0.03")).await;
+        call(db, &agent, &one, asked, None).await;
+        let two = cycle(
+            db,
+            &agent,
+            live,
+            at(2026, 12, 22, (2, 0, 0)),
+            Status::Completed,
+        )
+        .await;
+        call(db, &agent, &two, asked, Some("0.02")).await;
+        called(db, &agent, now(), Some("7")).await;
+        let summarized = |mode| (Role::MarketAnalyst, gemini, mode);
+        let long_ago = day(2025, 11, 17);
+        summary(
+            db,
+            &agent,
+            long_ago,
+            summarized(Some(paper)),
+            (10, 2, Some("0.8")),
+        )
+        .await;
+        summary(db, &agent, long_ago, summarized(None), (5, 0, Some("9"))).await;
+
+        let both = of_modes(db, &[agent.id, other.id]).await.unwrap();
+        let expected = HashMap::from([
+            ((agent.id, paper), spend_of(12, 3, Some("0.83"))),
+            ((agent.id, live), priced(1, "0.02")),
+        ]);
+        assert_eq!(both, expected);
+        assert_eq!(of_modes(db, &[]).await.unwrap(), HashMap::new());
     }
 
     /// COST-004, COST-005: the cost of an agent is added up from the calls
@@ -1123,9 +1329,10 @@ mod tests {
             spend_of(25, 5, Some("4.442")),
         ];
         assert_eq!(report.total(), total);
-        assert_eq!(totals(db, agent.id, now).await.unwrap(), total);
-        let thirty_days = Period::ThirtyDays.from(now);
-        assert_eq!(spent(db, agent.id, thirty_days).await.unwrap(), total[2]);
+        for period in Period::ALL {
+            let spent = spent(db, agent.id, period.from(now)).await.unwrap();
+            assert_eq!(spent, total[period.place()], "{period:?}");
+        }
 
         // By provider, in the order of the providers.
         let by_provider = [

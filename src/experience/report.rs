@@ -713,6 +713,8 @@ pub mod tests {
                 status: Set(status),
                 action: Set(action),
                 final_decision: Set(Some(json!({ "reason": "none" }))),
+                computed: Set(None),
+                made: Set(None),
                 risk_guard: Set(None),
                 ai_cost: Set(None),
                 started_at: Set(close),

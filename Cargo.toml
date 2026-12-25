@@ -14,12 +14,16 @@ async-trait = "0.1.92"
 axum = "0.8.9"
 base64 = "0.23.1"
 chrono = "0.4.46"
-# Without its default features: only the stream that an export is sent as (COST-008).
-futures-util = { version = "0.3.34", default-features = false }
+# Without its default features: the stream that an export (COST-008) or the
+# live data of a page is sent as, and both halves of a websocket.
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 getrandom = "0.4.4"
 hmac = "0.13.0"
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "rustls"] }
+# The encryption of the market streams, set up as `reqwest` sets up its own.
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7.1"
 rust-embed = { version = "8.14.0", features = ["debug-embed", "mime-guess"] }
 sea-orm = { version = "2.0.4", default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls", "macros", "with-chrono", "with-json", "with-rust_decimal"] }
 # Without its default features: they add a command line that reads `.env` (CFG-002).
@@ -30,6 +34,7 @@ serde_path_to_error = "0.1.20"
 sha2 = "0.11.3"
 thiserror = "2.0.21"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "signal", "time", "net", "sync"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 toml = "1.2.3"
 tracing = "0.1.45"

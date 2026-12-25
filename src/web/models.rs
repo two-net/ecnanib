@@ -27,7 +27,7 @@ use super::{
     session::{Account, Administrator, CurrentUser},
 };
 use crate::{
-    AppState,
+    AppState, agents,
     catalog::{self, Outcome, Prices, Refusal, Synchronized},
     db::entity::{catalog_sync, credential::Service, provider_model, provider_model::Status, user},
     provider::{ProviderId, token_type},
@@ -41,7 +41,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// The token types in the order a page shows them, as a person reads them.
-const TOKEN_TYPES: [(&str, &str); 4] = [
+pub(super) const TOKEN_TYPES: [(&str, &str); 4] = [
     (token_type::INPUT, "Input"),
     (token_type::OUTPUT, "Output"),
     (token_type::CACHE_READ, "Cache read"),
@@ -58,6 +58,22 @@ struct ModelsPage<'a> {
     /// synchronization and the forms (CAT-006, ADM-001).
     administrator: bool,
     providers: Vec<ProviderView>,
+}
+
+impl ModelsPage<'_> {
+    fn any_listed(&self) -> bool {
+        self.providers.iter().any(|item| !item.listed.is_empty())
+    }
+
+    fn any_removed(&self) -> bool {
+        self.providers.iter().any(|item| !item.removed.is_empty())
+    }
+
+    /// No provider was ever asked with success, and nothing is listed.
+    fn never_filled(&self) -> bool {
+        let mut providers = self.providers.iter();
+        !self.any_listed() && providers.all(|item| item.synchronized.is_none())
+    }
 }
 
 /// One provider on the page, with its part of the catalog.
@@ -92,15 +108,18 @@ struct ModelView {
     structured_output: &'static str,
     live_search: &'static str,
     context: String,
-    /// The prices in force.
-    prices: Vec<PriceView>,
-    /// CAT-005.
-    unpriced: bool,
+    /// The prices in force for what goes in and for what comes out.
+    input: Option<PriceView>,
+    output: Option<PriceView>,
+    /// Those for what a provider keeps of a prompt, where it has any.
+    cache: Vec<PriceView>,
     /// The prices that an Administrator sets: those its provider does not
     /// tell. Empty on the page of a User.
     settable: Vec<TokenTypeView>,
     first_seen: String,
     last_seen: String,
+    /// How many agents of the user have it in their team.
+    used_by: u64,
 }
 
 struct PriceView {
@@ -115,9 +134,23 @@ struct TokenTypeView {
 }
 
 impl ModelView {
+    /// What goes in and what comes out, each with its price in force.
+    fn rates(&self) -> [(&'static str, Option<&PriceView>); 2] {
+        [
+            ("Input", self.input.as_ref()),
+            ("Output", self.output.as_ref()),
+        ]
+    }
+
     /// `settable` holds the token types that the model's provider prices by,
-    /// or nothing where no price is set on this page.
-    fn of(model: &provider_model::Model, prices: Option<&Prices>, settable: &[&str]) -> Self {
+    /// or nothing where no price is set on this page. `used_by` tells how
+    /// many agents of the user have each model.
+    fn of(
+        model: &provider_model::Model,
+        prices: Option<&Prices>,
+        settable: &[&str],
+        used_by: &HashMap<i64, u64>,
+    ) -> Self {
         let none = Prices::default();
         let prices = prices.unwrap_or(&none);
         let known = |capability: Option<bool>| match capability {
@@ -125,14 +158,15 @@ impl ModelView {
             Some(false) => "No",
             None => "Not reported",
         };
-        let in_force = TOKEN_TYPES.iter().filter_map(|(slug, label)| {
+        let in_force = |(slug, label): (&str, &'static str)| {
             let price = prices.get(slug)?;
             Some(PriceView {
                 label,
                 usd: usd(price.usd_per_million),
                 since: day(price.effective_from),
             })
-        });
+        };
+        let [input, output, cache @ ..] = TOKEN_TYPES;
         let settable = TOKEN_TYPES
             .iter()
             .filter(|(slug, _)| settable.contains(slug) && !prices.told_by_provider(slug))
@@ -151,11 +185,13 @@ impl ModelView {
             context: model
                 .context_tokens
                 .map_or_else(|| "Not reported".to_owned(), grouped),
-            prices: in_force.collect(),
-            unpriced: !prices.is_priced(),
+            input: in_force(input),
+            output: in_force(output),
+            cache: cache.into_iter().filter_map(in_force).collect(),
             settable: settable.collect(),
             first_seen: day(model.first_seen_at),
             last_seen: day(model.last_seen_at),
+            used_by: used_by.get(&model.id).copied().unwrap_or_default(),
         }
     }
 }
@@ -259,9 +295,10 @@ async fn models(
             .await?;
         let prices = catalog::prices_in_force(&state.db, Utc::now()).await?;
         let synchronized = catalog::last_synchronizations(&state.db).await?;
-        Ok::<_, DbErr>((models, prices, synchronized))
+        let used_by = agents::on_models(&state.db, current.user.id).await?;
+        Ok::<_, DbErr>((models, prices, synchronized, used_by))
     };
-    let (models, prices, synchronized) = match read.await {
+    let (models, prices, synchronized, used_by) = match read.await {
         Ok(read) => read,
         Err(error) => {
             tracing::error!(%error, "reading the catalog");
@@ -274,7 +311,14 @@ async fn models(
         notice,
         error,
         administrator,
-        providers: provider_views(state, administrator, &models, &prices, synchronized),
+        providers: provider_views(
+            state,
+            administrator,
+            &models,
+            &prices,
+            synchronized,
+            &used_by,
+        ),
     };
     page(status, &view)
 }
@@ -287,6 +331,7 @@ fn provider_views(
     models: &[provider_model::Model],
     prices: &HashMap<i64, Prices>,
     mut synchronized: HashMap<ProviderId, Synchronized>,
+    used_by: &HashMap<i64, u64>,
 ) -> Vec<ProviderView> {
     let view = |provider: ProviderId| {
         let synchronized = synchronized.remove(&provider).unwrap_or_default();
@@ -306,9 +351,9 @@ fn provider_views(
             synchronized: synchronized.succeeded_at.map(minute),
             configured: !key.is_empty(),
             last: attempt(&synchronized),
-            listed: views(&listed, prices, settable),
+            listed: views(&listed, prices, settable, used_by),
             // No price is set for a model that no agent can use.
-            removed: views(&removed, prices, &[]),
+            removed: views(&removed, prices, &[], used_by),
         }
     };
     ProviderId::ALL.into_iter().map(view).collect()
@@ -318,9 +363,11 @@ fn views(
     models: &[&provider_model::Model],
     prices: &HashMap<i64, Prices>,
     settable: &[&str],
+    used_by: &HashMap<i64, u64>,
 ) -> Vec<ModelView> {
-    let view =
-        |model: &&provider_model::Model| ModelView::of(model, prices.get(&model.id), settable);
+    let view = |model: &&provider_model::Model| {
+        ModelView::of(model, prices.get(&model.id), settable, used_by)
+    };
     models.iter().map(view).collect()
 }
 
@@ -461,7 +508,7 @@ mod tests {
 
     const PASSWORD: &str = "correct horse battery";
 
-    const SYNCHRONIZE: &str = r#"<form method="post" action="/models/synchronize">"#;
+    const SYNCHRONIZE: &str = r#"<form class="end" method="post" action="/models/synchronize">"#;
     const UNPRICED: &str = r#"<span class="state unpriced">Unpriced</span>"#;
 
     /// Only a fixed vocabulary of the address reaches the page.
@@ -646,9 +693,24 @@ mod tests {
             notice: None,
             error: None,
             administrator,
-            providers: provider_views(&state, administrator, &models, &in_force, synchronized),
+            providers: provider_views(
+                &state,
+                administrator,
+                &models,
+                &in_force,
+                synchronized,
+                &HashMap::from([(1, 2), (2, 1)]),
+            ),
         };
-        view.render().unwrap()
+        testutil::unlabelled(&view.render().unwrap())
+    }
+
+    /// What the page says of when a provider was last synchronized.
+    fn synchronized(page: &str, provider: ProviderId) -> &str {
+        let name = format!("</span>{}</span> <span class=\"sub\">", provider.name());
+        let (_, main) = page.split_once("<main").unwrap();
+        let (_, rest) = main.split_once(&name).unwrap_or_else(|| panic!("{page}"));
+        rest.split_once("</span>").unwrap().0
     }
 
     /// CAT-001, CAT-003 to CAT-006: the page tells every user what the
@@ -659,25 +721,25 @@ mod tests {
         let page = rendered(false);
         assert!(page.contains(r#"<a href="/models">Models</a>"#), "{page}");
         // The providers, as their list names them.
-        let offered = "<p>The models that Claude, Gemini, GPT and Grok offer, as each provider \
-                       lists them.";
+        let offered = "The catalog of the models that Claude, Gemini, GPT and Grok offer, as each \
+                       provider lists them.";
         assert!(page.contains(offered), "{page}");
 
         // CAT-006: the time of the last synchronization that succeeded.
-        let claude = section(&page, Claude);
-        assert!(claude.contains("<p>Last synchronized: 2026-12-21 09:30 UTC</p>"));
-        let grok = section(&page, Grok);
-        assert!(grok.contains("<p>Last synchronized: 2026-12-22 09:30 UTC</p>"));
-        for provider in [Gemini, Gpt] {
-            let part = section(&page, provider);
-            assert!(part.contains("<p>Not synchronized yet.</p>"), "{part}");
-            assert!(!part.contains("<table>"), "{part}");
+        for (provider, told) in [
+            (Claude, "Last synchronized: 2026-12-21 09:30 UTC"),
+            (Grok, "Last synchronized: 2026-12-22 09:30 UTC"),
+            (Gemini, "Not synchronized yet"),
+            (Gpt, "Not synchronized yet"),
+        ] {
+            assert_eq!(synchronized(&page, provider), told, "{page}");
         }
 
         // CAT-001: what a provider names is text, never markup.
-        let new = row(claude, "claude-new");
+        let new = row(&page, "claude-new");
         assert!(new.contains("Claude &#60;New&#62;"), "{new}");
         assert!(!new.contains("<New>"), "{new}");
+        assert!(new.contains("</span>Claude</span></td>"), "{new}");
         assert!(new.contains(r#"<span class="state active">Active</span>"#));
         assert!(new.contains("<td>Yes</td>"), "{new}");
         assert!(new.contains("<td>No</td>"), "{new}");
@@ -685,46 +747,42 @@ mod tests {
             new.contains(r#"<td class="number">1,000,000</td>"#),
             "{new}"
         );
-        assert!(new.contains("<td>2026-12-01</td>"), "{new}");
-        assert!(new.contains("<td>2026-12-21</td>"), "{new}");
+        let seen = r#"<td>2026-12-01<span class="measured">2026-12-21</span></td>"#;
+        assert!(new.contains(seen), "{new}");
+        assert!(new.contains(r#"<td class="number">2 agents</td>"#), "{new}");
         // CAT-005: its output has no price.
-        assert!(new.contains("Input <strong>$3.00</strong> <small>from 2026-12-02</small>"));
+        let input = r#"<td class="number">$3.00<span class="measured">from 2026-12-02</span></td>"#;
+        assert!(new.contains(input), "{new}");
         assert_eq!(count(new, UNPRICED), 1, "{new}");
         // What the list does not tell is not reported.
-        let old = row(claude, "claude-old");
+        let old = row(&page, "claude-old");
         assert!(old.contains(r#"<span class="state deprecated">Deprecated</span>"#));
         assert_eq!(count(old, "<td>Not reported</td>"), 2, "{old}");
         assert!(old.contains(r#"<td class="number">Not reported</td>"#));
-        assert_eq!(count(old, UNPRICED), 1, "{old}");
-        assert!(!old.contains("<ul"), "{old}");
+        assert_eq!(count(old, UNPRICED), 2, "{old}");
+        assert!(!old.contains('$'), "{old}");
+        assert!(old.contains(r#"<td class="number">1 agent</td>"#), "{old}");
 
         // CAT-003: a removed model is still there, apart from the others.
-        assert!(claude.contains("<summary>Removed models (1)</summary>"));
-        let gone = row(claude, "claude-gone");
+        let (listed, removed) = page.split_once(r#"<h2 id="removed">"#).unwrap();
+        assert!(!listed.contains("claude-gone"), "{listed}");
+        let gone = row(removed, "claude-gone");
         assert!(gone.contains(r#"<span class="state removed">Removed</span>"#));
         assert!(gone.contains("<td>2026-12-01</td>"), "{gone}");
         assert!(gone.contains("<td>2026-12-05</td>"), "{gone}");
-        let listed = &claude[..claude.find("Removed models").unwrap()];
-        assert!(!listed.contains("claude-gone"), "{listed}");
-        assert!(!grok.contains("Removed models"), "{grok}");
+        assert_eq!(count(removed, "<code translate=\"no\">"), 1, "{removed}");
 
         // CAT-004: the prices in force, in a fixed order.
-        let priced = row(grok, "grok-priced");
-        let shown: Vec<usize> = [
-            "Input <strong>$1.25</strong>",
-            "Output <strong>$2.50</strong>",
-            "Cache read <strong>$0.20</strong>",
-        ]
-        .iter()
-        .map(|price| priced.find(price).unwrap_or_else(|| panic!("{priced}")))
-        .collect();
+        let priced = row(&page, "grok-priced");
+        let shown: Vec<usize> = [">$1.25<", ">$2.50<", ">Cache read $0.20<"]
+            .iter()
+            .map(|price| priced.find(price).unwrap_or_else(|| panic!("{priced}")))
+            .collect();
         assert!(shown.is_sorted(), "{priced}");
         assert!(!priced.contains("Unpriced"), "{priced}");
-        let partly = row(grok, "grok-partly");
-        assert!(
-            partly.contains("Output <strong>$10.00</strong>"),
-            "{partly}"
-        );
+        let partly = row(&page, "grok-partly");
+        let (input, output) = (partly.find(UNPRICED), partly.find(">$10.00<"));
+        assert!(input.unwrap() < output.unwrap(), "{partly}");
         assert_eq!(count(partly, UNPRICED), 1, "{partly}");
 
         // Nothing of what an Administrator sees or does.
@@ -755,29 +813,37 @@ mod tests {
     fn an_administrator_is_shown_the_outcomes_and_the_prices_to_set() {
         let page = rendered(true);
         assert_eq!(count(&page, SYNCHRONIZE), 1, "{page}");
-        assert_eq!(count(&page, "Synchronize now"), 1, "{page}");
+        assert_eq!(count(&page, ">Synchronize now</button>"), 1, "{page}");
 
         // CAT-006: the last attempt, with why it failed. The time of the
         // last one that succeeded stays.
-        let claude = section(&page, Claude);
-        assert!(claude.contains("<p>Last synchronized: 2026-12-21 09:30 UTC</p>"));
-        assert!(claude.contains("<dd>2026-12-22 09:30 UTC</dd>"), "{claude}");
+        assert_eq!(
+            synchronized(&page, Claude),
+            "Last synchronized: 2026-12-21 09:30 UTC"
+        );
+        let claude = attempt(&page, Claude);
+        assert!(claude.contains("<td>2026-12-22 09:30 UTC</td>"), "{claude}");
         assert!(claude.contains(r#"<span class="state invalid">Failed</span>"#));
-        assert!(claude.contains("<dd>Claude did not answer &#60;in&#62; time.</dd>"));
-        let grok = section(&page, Grok);
+        let reason = r#"<td class="whole">Claude did not answer &#60;in&#62; time.</td>"#;
+        assert!(claude.contains(reason), "{claude}");
+        let grok = attempt(&page, Grok);
         assert!(grok.contains(r#"<span class="state valid">Succeeded</span>"#));
-        assert!(!grok.contains("Reason"), "{grok}");
+        assert!(
+            grok.contains(r#"<td class="whole"><span class="sub">"#),
+            "{grok}"
+        );
+        let gemini = attempt(&page, Gemini);
+        assert!(gemini.contains("<td>None yet</td>"), "{gemini}");
+        assert!(!gemini.contains(r#"class="state"#), "{gemini}");
         // CAT-008: a provider without a key is told, and where its key goes.
         for (provider, configured) in [(Claude, true), (Gemini, false), (Gpt, false), (Grok, true)]
         {
-            let part = section(&page, provider);
-            let told = part.contains("No catalog key is configured");
-            assert_eq!(told, !configured, "{part}");
+            let told = format!("No catalog key is configured for {},", provider.name());
+            assert_eq!(page.contains(&told), !configured, "{told}: {page}");
             let setting = format!("<code>providers.{provider}.catalog_api_key</code>");
-            assert_eq!(part.contains(&setting), !configured, "{part}");
-            assert!(!part.contains(&testutil::catalog_key(provider)), "{part}");
+            assert_eq!(page.contains(&setting), !configured, "{setting}: {page}");
+            assert!(!page.contains(&testutil::catalog_key(provider)), "{page}");
         }
-        assert!(!section(&page, Gemini).contains("Outcome"), "{page}");
 
         // CAT-004: a form for each price that the provider does not tell,
         // by what its models are priced by.
@@ -893,11 +959,13 @@ mod tests {
     }
 
     /// The part of a page about one provider.
-    fn section(page: &str, provider: ProviderId) -> &str {
-        let start = format!(r#"<section aria-labelledby="{provider}">"#);
-        let from = page.find(&start).unwrap_or_else(|| panic!("{page}"));
-        let length = page[from..].find("</section>").expect("the section ends");
-        &page[from..from + length]
+    fn attempt(page: &str, provider: ProviderId) -> &str {
+        let (_, part) = page
+            .split_once(r#"<h2 id="synchronization">"#)
+            .unwrap_or_else(|| panic!("{page}"));
+        let name = format!("</span>{}</span></th>", provider.name());
+        let (_, rest) = part.split_once(&name).unwrap_or_else(|| panic!("{part}"));
+        rest.split_once("</tr>").expect("the row ends").0
     }
 
     /// The row of the table about one model.
@@ -999,17 +1067,20 @@ mod tests {
         assert!(page.contains(r#"<a href="/models">Models</a>"#), "{page}");
 
         // CAT-006: the time of the synchronization, by provider.
-        let at = |at: DateTime<Utc>| format!("Last synchronized: {}", minute(at));
-        let claude = section(&page, Claude);
-        assert!(claude.contains(&at(second)), "{claude}");
-        assert!(section(&page, Grok).contains(&at(second)), "{page}");
-        let never = "Not synchronized yet.";
-        assert!(section(&page, Gemini).contains(never), "{page}");
-        assert!(section(&page, Gpt).contains(never), "{page}");
+        let at = format!("Last synchronized: {}", minute(second));
+        for (provider, told) in [
+            (Claude, at.as_str()),
+            (Grok, at.as_str()),
+            (Gemini, "Not synchronized yet"),
+            (Gpt, "Not synchronized yet"),
+        ] {
+            assert_eq!(synchronized(&page, provider), told, "{page}");
+        }
+        let page = testutil::unlabelled(&page);
 
         // CAT-001: each model with what the catalog holds of it. What a
         // provider names is text, never markup.
-        let new = row(claude, "claude-new");
+        let new = row(&page, "claude-new");
         assert!(new.contains("Claude &#60;New&#62;"), "{new}");
         assert!(new.contains(r#"<span class="state active">Active</span>"#));
         assert!(new.contains("<td>Yes</td>"), "{new}");
@@ -1018,29 +1089,34 @@ mod tests {
             new.contains(r#"<td class="number">1,000,000</td>"#),
             "{new}"
         );
-        assert!(new.contains(&format!("<td>{}</td>", day(first))), "{new}");
-        assert!(new.contains(&format!("<td>{}</td>", day(second))), "{new}");
-        // CAT-005: no price is known of it.
-        assert_eq!(count(new, UNPRICED), 1, "{new}");
-        let old = row(claude, "claude-old");
+        let seen = format!(
+            r#"<td>{}<span class="measured">{}</span></td>"#,
+            day(first),
+            day(second)
+        );
+        assert!(new.contains(&seen), "{new}");
+        // CAT-005: no price is known of it, for its input or its output.
+        assert_eq!(count(new, UNPRICED), 2, "{new}");
+        let old = row(&page, "claude-old");
         assert!(old.contains(r#"<span class="state deprecated">Deprecated</span>"#));
         assert_eq!(count(old, "<td>Not reported</td>"), 2, "{old}");
         assert!(old.contains(r#"<td class="number">Not reported</td>"#));
         // CAT-003: what is no longer listed is still there, apart.
-        assert!(claude.contains("<summary>Removed models (1)</summary>"));
-        let gone = row(claude, "claude-gone");
+        let (listed, removed) = page.split_once(r#"<h2 id="removed">"#).unwrap();
+        assert!(!listed.contains("claude-gone"), "{listed}");
+        assert_eq!(count(removed, "<code translate=\"no\">"), 1, "{removed}");
+        let gone = row(removed, "claude-gone");
         assert!(gone.contains(r#"<span class="state removed">Removed</span>"#));
-        assert!(gone.contains(&format!("<td>{}</td>", day(first))), "{gone}");
+        assert_eq!(
+            count(gone, &format!("<td>{}</td>", day(first))),
+            2,
+            "{gone}"
+        );
         assert!(!gone.contains(&day(second)), "{gone}");
-        assert!(!section(&page, Grok).contains("Removed models"), "{page}");
 
         // CAT-004: the prices that Grok tells, and since when.
         let priced = row(&page, "grok-priced");
-        for price in [
-            "Input <strong>$1.25</strong>",
-            "Output <strong>$2.50</strong>",
-            "Cache read <strong>$0.20</strong>",
-        ] {
+        for price in [">$1.25<", ">$2.50<", ">Cache read $0.20<"] {
             assert!(priced.contains(price), "{priced}");
         }
         assert_eq!(
@@ -1049,7 +1125,7 @@ mod tests {
             "{priced}"
         );
         assert!(!priced.contains("Unpriced"), "{priced}");
-        assert_eq!(count(&page, UNPRICED), 2, "{page}");
+        assert_eq!(count(&page, UNPRICED), 2 * 2, "{page}");
 
         // Nothing of what an Administrator sees or does.
         for part in [
@@ -1112,12 +1188,14 @@ mod tests {
         let (status, _, page) = get(&state, "/models", token).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(count(&page, SYNCHRONIZE), 1, "{page}");
-        assert_eq!(count(&page, "Not synchronized yet."), 4, "{page}");
-        assert!(!page.contains("Outcome"), "{page}");
+        for provider in ProviderId::ALL {
+            assert_eq!(synchronized(&page, provider), "Not synchronized yet");
+            let part = attempt(&page, provider);
+            assert!(part.contains(">None yet</td>"), "{part}");
+        }
         // CAT-008: the provider without a key is named, and where it goes.
         assert_eq!(count(&page, "No catalog key is configured"), 1, "{page}");
-        let gpt = section(&page, Gpt);
-        assert!(gpt.contains("<code>providers.gpt.catalog_api_key</code>"));
+        assert!(page.contains("<code>providers.gpt.catalog_api_key</code>"));
         // No key is shown, of any provider.
         for provider in ProviderId::ALL {
             assert!(!page.contains(&testutil::catalog_key(provider)), "{page}");
@@ -1137,16 +1215,19 @@ mod tests {
             "{page}"
         );
         for provider in [Claude, Gemini, Grok] {
-            let part = section(&page, provider);
-            assert!(part.contains("Last synchronized: "), "{part}");
+            assert!(synchronized(&page, provider).starts_with("Last synchronized: "));
+            let part = attempt(&page, provider);
             assert!(
                 part.contains(r#"<span class="state valid">Succeeded</span>"#),
                 "{part}"
             );
-            assert!(!part.contains("Reason"), "{part}");
+            assert!(
+                part.contains(r#"<td class="whole" data-label="Reason"><span class="sub">"#),
+                "{part}"
+            );
             assert_eq!(fakes.providers[&provider].asked_with().len(), 1);
         }
-        assert!(section(&page, Gpt).contains("Not synchronized yet."));
+        assert_eq!(synchronized(&page, Gpt), "Not synchronized yet");
         assert!(fakes.providers[&Gpt].asked_with().is_empty());
 
         // CAT-004: a form for the prices that the provider does not tell,
@@ -1156,7 +1237,7 @@ mod tests {
         let form = format!(r#"<form method="post" action="{path}">"#);
         let unpriced = row(&page, "claude-fake-1");
         assert_eq!(count(unpriced, &form), 1, "{unpriced}");
-        assert_eq!(count(unpriced, UNPRICED), 1, "{unpriced}");
+        assert_eq!(count(unpriced, UNPRICED), 2, "{unpriced}");
         for option in [
             r#"<option value="input">Input</option>"#,
             r#"<option value="output">Output</option>"#,
@@ -1182,7 +1263,7 @@ mod tests {
             "{page}"
         );
         let priced = row(&page, "claude-fake-1");
-        assert!(priced.contains("Input <strong>$3.00</strong>"), "{priced}");
+        assert!(priced.contains(">$3.00<"), "{priced}");
         // CAT-005: unpriced until its output has a price too.
         assert_eq!(count(priced, UNPRICED), 1, "{priced}");
         let output = [("token_type", "output"), ("usd_per_million", "15.5")];
@@ -1190,10 +1271,8 @@ mod tests {
         assert_eq!(status, StatusCode::SEE_OTHER);
         let (_, _, page) = get(&state, "/models", token).await;
         let priced = row(&page, "claude-fake-1");
-        assert!(
-            priced.contains("Output <strong>$15.50</strong>"),
-            "{priced}"
-        );
+        let (of_input, of_output) = (priced.find(">$3.00<"), priced.find(">$15.50<"));
+        assert!(of_input.unwrap() < of_output.unwrap(), "{priced}");
         assert!(!priced.contains("Unpriced"), "{priced}");
         // It can be set again.
         assert_eq!(count(priced, &form), 1, "{priced}");
@@ -1264,20 +1343,21 @@ mod tests {
             ),
             "{page}"
         );
-        let claude = section(&page, Claude);
+        let page = testutil::unlabelled(&page);
+        let claude = attempt(&page, Claude);
         assert!(claude.contains(r#"<span class="state invalid">Failed</span>"#));
-        assert!(claude.contains("<dd>Claude did not answer in time.</dd>"));
+        assert!(claude.contains(">Claude did not answer in time.</td>"));
         // Its models are as they were, and so are their prices.
-        assert!(row(claude, "claude-fake-1").contains("Input <strong>$3.00</strong>"));
-        let gemini = section(&page, Gemini);
+        assert!(row(&page, "claude-fake-1").contains(">$3.00<"));
+        let gemini = attempt(&page, Gemini);
         assert!(
             gemini.contains(
-                "<dd>Gemini did not accept the catalog key. Check \
-                 `providers.gemini.catalog_api_key` in the configuration file.</dd>"
+                ">Gemini did not accept the catalog key. Check \
+                 `providers.gemini.catalog_api_key` in the configuration file.</td>"
             ),
             "{gemini}"
         );
-        let grok = section(&page, Grok);
+        let grok = attempt(&page, Grok);
         assert!(grok.contains(r#"<span class="state valid">Succeeded</span>"#));
         assert_eq!(fakes.providers[&Grok].asked_with().len(), 2);
 

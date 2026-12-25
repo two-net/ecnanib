@@ -26,6 +26,7 @@ use crate::{
     db::entity::user,
     exchange::fake::FakeExchange,
     health,
+    market::Hub,
     provider::{ModelInfo, Provider, ProviderId, fake::FakeProvider, limits::Keys},
     web::session::Account,
 };
@@ -280,6 +281,7 @@ pub fn account(email: &str) -> Account<'_> {
         theme: None,
         still: false,
         utc: false,
+        markets: &[],
     }
 }
 
@@ -314,8 +316,22 @@ pub fn with_settings(state: AppState, settings: Settings) -> AppState {
     }
 }
 
-/// Application state with test doubles for every external system and no
-/// database connection.
+/// A connection to a database that is not there: whoever asks it is told so
+/// at once, as by a service whose database is down.
+fn no_database() -> DatabaseConnection {
+    let pool = sea_orm::sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(20))
+        // Neither of these: a pool that keeps watch needs a runtime, and
+        // not every test has one.
+        .idle_timeout(None)
+        .max_lifetime(None)
+        .connect_lazy("postgres://nobody@127.0.0.1:1/nothing")
+        .unwrap();
+    sea_orm::SqlxPostgresConnector::from_sqlx_postgres_pool(pool)
+}
+
+/// Application state with test doubles for every external system and a
+/// database that is not there.
 pub fn state() -> AppState {
     state_with_fakes().0
 }
@@ -345,17 +361,55 @@ pub fn state_with_fakes() -> (AppState, Fakes) {
         // that are about the spacing set it (`with_settings`).
         keys: Arc::new(Keys::new(Duration::ZERO)),
         settings: Arc::new(settings),
-        db: DatabaseConnection::default(),
+        db: no_database(),
+        market: Arc::new(Hub::new(exchange.clone())),
         exchange: exchange.clone(),
         providers: Arc::new(providers),
         orders: Arc::default(),
         work: Arc::new(health::Work::new(exchange_time())),
         throttle: Arc::default(),
         performance: Arc::default(),
+        changes: Arc::default(),
+        decided: Arc::default(),
     };
     let fakes = Fakes {
         exchange,
         providers: fakes,
     };
     (state, fakes)
+}
+
+/// `page` without the names that the cells of its tables have for a narrow
+/// screen, where each stands beside its cell: they tell nothing that the
+/// heads of the columns do not.
+pub fn unlabelled(page: &str) -> String {
+    let mut parts = page.split(" data-label=\"");
+    let mut plain = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        plain.push_str(part.split_once('"').map_or(part, |(_, rest)| rest));
+    }
+    plain
+}
+
+/// What the open tab of the page of an agent shows, and the tabs.
+pub fn records(page: &str) -> &str {
+    let (_, rest) = page
+        .split_once(r#" data-live="records">"#)
+        .unwrap_or_else(|| panic!("{page}"));
+    rest.split_once("</main>").unwrap().0
+}
+
+/// Where the link of `page` that says `text` leads. A page holds one.
+pub fn leads(page: &str, text: &str) -> String {
+    let link = format!(
+        r#"<a (?:class="[^"]*" )?href="([^"]+)">{}</a>"#,
+        regex::escape(text)
+    );
+    let link = regex::Regex::new(&link).unwrap();
+    let found: Vec<&str> = link
+        .captures_iter(page)
+        .map(|found| found.get(1).unwrap().as_str())
+        .collect();
+    assert_eq!(found.len(), 1, "`{text}` in:\n{page}");
+    found[0].to_owned()
 }

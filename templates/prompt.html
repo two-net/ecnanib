@@ -3,9 +3,11 @@
 {% block title %}{{ role }}, {{ market }} {{ timeframe }} · Prompts · Ecnanib{% endblock %}
 
 {% block content %}
-    <div class="sheet wide">
+    <div class="head">
       <p class="back"><a href="/prompts">Prompts</a></p>
       <h1>{{ role }}, {{ market }} {{ timeframe }}</h1>
+    </div>
+    <div class="sheet">
 {% if let Some(notice) = notice %}
       <p class="notice" role="status">{{ notice }}</p>
 {% endif %}

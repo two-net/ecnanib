@@ -3,42 +3,120 @@
 {% block title %}Administration · Ecnanib{% endblock %}
 
 {% block content %}
-    <div class="sheet wide">
+    <div class="head">
       <h1>Administration</h1>
-      <p>What an Administrator does for the whole service, and how the service is doing. You do not see a user's credentials, you do not trade for a user, and you do not change a user's agents. What you change here and on the pages below is written to the audit trail.</p>
-
-      <section aria-labelledby="functions" data-live="functions">
-        <h2 id="functions">Functions</h2>
-        <div class="scroll" role="region" aria-label="Functions" tabindex="0">
-          <table class="functions">
-            <thead>
-              <tr>
-                <th scope="col">Function</th>
-                <th scope="col">Now</th>
-                <th scope="col">Where</th>
-              </tr>
-            </thead>
-            <tbody>
-{% for function in functions %}
-              <tr>
-                <th scope="row">{{ function.name }}<small>{{ function.does }}</small></th>
-                <td>{{ function.stands }}</td>
-                <td><a href="{{ function.address }}">{{ function.link }}</a></td>
-              </tr>
-{% endfor %}
-            </tbody>
-          </table>
-        </div>
+      <p class="hint">What an Administrator does for the whole service, and how the service is doing. You do not see a user's credentials, you do not trade for a user, and you do not change a user's agents. What you change here is written to the audit trail.</p>
+    </div>
+    <div class="sheet">
+{% if let Some(notice) = notice %}
+      <p class="notice" role="status">{{ notice }}</p>
+{% endif %}
+      <section aria-labelledby="halt">
+        <h2 id="halt">Service-wide halt</h2>
+{% if let Some(halt) = halt %}
+        <p class="warning" role="note"><strong>New positions are halted</strong> for every agent of every user since {{ halt.since }}{% if let Some(by) = halt.by %}, by {{ by }}{% endif %}.{% if let Some(reason) = halt.reason %} Reason: {{ reason }}{% endif %}</p>
+        <form method="post" action="/risk/resume?from=administration">
+          <button type="submit">Resume new positions</button>
+        </form>
+{% else %}
+        <p><span class="state ok">Open</span> Agents open new positions.</p>
+        <form method="post" action="/risk/halt?from=administration">
+          <label for="reason">Reason, for every user</label>
+          <div class="actions inline">
+            <input id="reason" name="reason" type="text" maxlength="{{ longest_reason }}" autocomplete="off" placeholder="Optional">
+            <button type="submit" class="destructive">Stop all agents from opening new positions</button>
+          </div>
+        </form>
+{% endif %}
+        <p class="hint">Open positions keep their stop-loss and take-profit, and agents go on managing them. The Risk Guard blocks every new entry while the halt is on. The <a href="/risk#halt">Risk page</a> tells every user of it.</p>
       </section>
 
-      <section aria-labelledby="health" data-live="health">
-        <h2 id="health">Service health</h2>
-        <p>As it was at {{ health.at }}. It is read from what the service has recorded itself: opening this page asks nothing of Binance or of a provider. It is read anew every few seconds while this page is open.</p>
+      <div class="pair-of-cards">
+        <section class="card" aria-labelledby="users" data-live="users">
+          <div class="top-line">
+            <h2 id="users">Users</h2>
+            <a class="end" href="/administration/accounts">View all accounts</a>
+          </div>
+          <p class="hint">{{ stands.accounts }} The latest are shown here. You suspend and reactivate an account in the list of all.</p>
+          <div class="scroll" role="region" aria-label="Users" tabindex="0">
+            <table class="cards">
+              <thead>
+                <tr><th scope="col">Address</th><th scope="col">Agents</th><th scope="col">State</th></tr>
+              </thead>
+              <tbody>
+{% for line in users %}
+                <tr data-key="{{ line.id }}">
+                  <th scope="row">{{ line.email }}{% if line.own %} <small>You</small>{% endif %}</th>
+                  <td data-label="Agents">{{ line.agents }}</td>
+                  <td data-label="State">{% if line.suspended.is_some() %}<span class="state suspended">Suspended</span>{% else if line.locked.is_some() %}<span class="state locked">Locked</span>{% else %}<span class="state active">Active</span>{% endif %}</td>
+                </tr>
+{% endfor %}
+              </tbody>
+            </table>
+          </div>
+        </section>
+        <section class="card" aria-labelledby="audit" data-live="audit">
+          <h2 id="audit">Audit trail</h2>
+{% if trail.events.is_empty() %}
+          <p>{% if trail.latest %}No administrative action is recorded yet.{% else %}There is no earlier action.{% endif %}</p>
+{% else %}
+          <ol class="feed" role="list">
+{% for event in trail.events %}
+            <li data-key="{{ event.id }}"><time class="when">{{ event.at }}</time><span>{{ event.did }}</span><span class="why">{{ event.by }}</span></li>
+{% endfor %}
+          </ol>
+{% endif %}
+{% if !trail.latest || trail.older.is_some() %}
+          <p class="pages">
+{% if !trail.latest %}
+            <a href="/administration" data-swap>Latest</a>
+{% endif %}
+{% if let Some(older) = trail.older %}
+            <a href="{{ older }}" data-swap>Older</a>
+{% endif %}
+          </p>
+{% endif %}
+          <p class="hint">What Administrators did. What users do with their agents and keys is theirs, and is not shown.</p>
+        </section>
+      </div>
 
-        <h3 id="external">External systems</h3>
-        <p>Database: {{ health.database }}</p>
+      <section aria-labelledby="prompts">
+        <div class="top-line">
+          <h2 id="prompts">Prompt sets</h2>
+          <a class="end" href="/prompts">Manage prompts</a>
+        </div>
+        <p class="hint">{{ stands.prompts }} Open a prompt to read it, and to publish a new version of it.</p>
+{% let rows = prompts %}
+{% include "prompt_sets.html" %}
+      </section>
+
+      <section aria-labelledby="catalog">
+        <div class="top-line">
+          <h2 id="catalog">Model catalog and pricing</h2>
+          <a class="end" href="/models">Manage models</a>
+        </div>
+        <p>{{ stands.models }}</p>
+        <form method="post" action="/models/synchronize">
+          <button type="submit" class="quiet">Synchronize now</button>
+        </form>
+        <p class="hint">Synchronizing asks every provider that has a catalog key for its models. On Models you set the price of a model that its provider tells none for.</p>
+      </section>
+
+      <div class="head" data-live="health">
+        <h2 id="health">Service health</h2>
+        <p class="hint">As it was at {{ health.at }}. It is read from what the service has recorded itself: opening this page asks nothing of Binance or of a provider. It is read anew every few seconds while this page is open.</p>
+      </div>
+
+      <section aria-labelledby="external" data-live="external">
+        <h2 id="external">External systems</h2>
+        <dl>
+          <dt>Database</dt>
+          <dd>{{ health.database }}</dd>
+          <dt>Market data for open pages</dt>
+          <dd>{{ health.streams }}</dd>
+        </dl>
         <div class="scroll" role="region" aria-label="Binance" tabindex="0">
-          <table class="health">
+          <table class="health cards">
             <thead>
               <tr>
                 <th scope="col">Exchange</th>
@@ -51,9 +129,9 @@
 {% for market in health.markets %}
               <tr>
                 <th scope="row">{{ market.name }}</th>
-                <td class="why"><span class="state {{ market.state.class }}">{{ market.state.word }}</span>{% if let Some(detail) = market.detail %} {{ detail }}{% endif %}</td>
-                <td class="number">{{ market.requests }}{% if let Some(held) = market.held %}<br><span class="state {{ held.told.class }}">{{ held.told.word }}</span> until {{ held.until }}{% endif %}</td>
-                <td>{{ market.asked }}</td>
+                <td class="why" data-label="State"><span class="state {{ market.state.class }}">{{ market.state.word }}</span>{% if let Some(detail) = market.detail %} {{ detail }}{% endif %}</td>
+                <td class="number" data-label="Request weight, this minute">{{ market.requests }}{% if let Some(held) = market.held %}<br><span class="state {{ held.told.class }}">{{ held.told.word }}</span> until {{ held.until }}{% endif %}</td>
+                <td data-label="Last asked">{{ market.asked }}</td>
               </tr>
 {% endfor %}
             </tbody>
@@ -61,7 +139,7 @@
         </div>
         <p class="hint">A market is down while Binance says that it is under maintenance, or after it could not be asked three times in a row. No agent opens a position on a market that is down. Requests are slowed down after Binance signals a breach of its limit, and none is sent while it has the address banned.</p>
         <div class="scroll" role="region" aria-label="AI providers" tabindex="0">
-          <table class="health">
+          <table class="health cards">
             <thead>
               <tr>
                 <th scope="col">AI provider</th>
@@ -75,26 +153,28 @@
 {% for provider in health.providers %}
               <tr>
                 <th scope="row">{{ provider.name }}</th>
-                <td>{% if provider.configured %}Configured{% else %}<span class="state waiting">Not configured</span>{% endif %}</td>
+                <td data-label="Catalog key">{% if provider.configured %}Configured{% else %}<span class="state waiting">Not configured</span>{% endif %}</td>
 {% if let Some(last) = provider.last %}
-                <td>{{ last.at }}</td>
-                <td class="why"><span class="state {{ last.ended.class }}">{{ last.ended.word }}</span>{% if let Some(reason) = last.reason %} {{ reason }}{% endif %}</td>
+                <td data-label="Last synchronization">{{ last.at }}</td>
+                <td class="why" data-label="Outcome"><span class="state {{ last.ended.class }}">{{ last.ended.word }}</span>{% if let Some(reason) = last.reason %} {{ reason }}{% endif %}</td>
 {% else %}
-                <td>Not yet</td>
-                <td></td>
+                <td data-label="Last synchronization">Not yet</td>
+                <td data-label="Outcome"></td>
 {% endif %}
-                <td>{% if let Some(at) = provider.succeeded %}{{ at }}{% else %}Never{% endif %}</td>
+                <td data-label="Last success">{% if let Some(at) = provider.succeeded %}{{ at }}{% else %}Never{% endif %}</td>
               </tr>
 {% endfor %}
             </tbody>
           </table>
         </div>
         <p class="hint">The catalog of a provider is read with the key of the configuration file. A provider without one is not synchronized. A user's calls to a provider are made with the user's own key, and are counted below.</p>
+      </section>
 
-        <h3 id="background">Background work</h3>
+      <section aria-labelledby="background" data-live="background">
+        <h2 id="background">Background work</h2>
         <p>What the service does by itself, since it started. A job that has finished no pass for more than twice its interval is <strong>Late</strong>: it may have stopped, and the log tells why. A pass <strong>failed</strong> when it broke off as a whole: the database could not be read or written, the clock came to a candle close too late, or the catalog of a provider could not be read. What goes wrong for one agent or one trade fails no pass, and is in the log.</p>
         <div class="scroll" role="region" aria-label="Background work" tabindex="0">
-          <table class="functions health">
+          <table class="functions health cards">
             <thead>
               <tr>
                 <th scope="col">Job</th>
@@ -108,20 +188,22 @@
 {% for job in health.jobs %}
               <tr>
                 <th scope="row">{{ job.name }}<small>{{ job.does }}</small></th>
-                <td>{{ job.every }}</td>
-                <td>{{ job.last }}</td>
-                <td><span class="state {{ job.state.class }}">{{ job.state.word }}</span></td>
-                <td>{% if let Some(failed) = job.failed %}{{ failed }}{% else %}None{% endif %}</td>
+                <td data-label="Every">{{ job.every }}</td>
+                <td data-label="Last pass">{{ job.last }}</td>
+                <td data-label="State"><span class="state {{ job.state.class }}">{{ job.state.word }}</span></td>
+                <td data-label="Last failure">{% if let Some(failed) = job.failed %}{{ failed }}{% else %}None{% endif %}</td>
               </tr>
 {% endfor %}
             </tbody>
           </table>
         </div>
+      </section>
 
-        <h3 id="performance">Performance</h3>
+      <section aria-labelledby="performance" data-live="performance">
+        <h2 id="performance">Performance</h2>
         <p>What the service has measured of its own pace since it started. A cycle has started when its record is written. The deadline of a cycle is that of its timeframe in the configuration file, and a cycle that misses it ends as hold. The pages are those that a user asks for and the forms that a user sends: the files of the interface are not counted.</p>
         <div class="scroll" role="region" aria-label="Performance" tabindex="0">
-          <table class="functions health">
+          <table class="functions health cards">
             <thead>
               <tr>
                 <th scope="col">Measure</th>
@@ -133,19 +215,21 @@
 {% for pace in health.performance %}
               <tr>
                 <th scope="row">{{ pace.name }}<small>{{ pace.wanted }}</small></th>
-                <td><span class="state {{ pace.state.class }}">{{ pace.state.word }}</span></td>
-                <td class="why">{{ pace.measured }}</td>
+                <td data-label="State"><span class="state {{ pace.state.class }}">{{ pace.state.word }}</span></td>
+                <td class="why" data-label="Measured">{{ pace.measured }}</td>
               </tr>
 {% endfor %}
             </tbody>
           </table>
         </div>
         <p class="hint">Cycles that start late or miss their deadline, and pages that answer slowly, are also in the log as warnings. A slow page is named there.</p>
+      </section>
 
-        <h3 id="availability">Availability</h3>
+      <section aria-labelledby="availability" data-live="availability">
+        <h2 id="availability">Availability</h2>
         <p>How much of a month the service was up, from the runs that it records in its database: this is known across restarts. A month is a calendar month in UTC, and is measured from the first run of the service on.</p>
         <div class="scroll" role="region" aria-label="Availability" tabindex="0">
-          <table class="functions health">
+          <table class="functions health cards">
             <thead>
               <tr>
                 <th scope="col">Month</th>
@@ -157,16 +241,18 @@
 {% for month in health.availability %}
               <tr>
                 <th scope="row">{{ month.name }}<small>{{ month.wanted }}</small></th>
-                <td><span class="state {{ month.state.class }}">{{ month.state.word }}</span></td>
-                <td class="why">{{ month.measured }}</td>
+                <td data-label="State"><span class="state {{ month.state.class }}">{{ month.state.word }}</span></td>
+                <td class="why" data-label="Measured">{{ month.measured }}</td>
               </tr>
 {% endfor %}
             </tbody>
           </table>
         </div>
         <p class="hint">The service is down between two of its runs. The time down while new positions were halted counts as announced maintenance: halt them on the Risk page before a maintenance, with the reason for the users, and resume them after it. The service writes every 30 seconds that it runs, so after a run that broke off the time down is counted up to that much too long. What a proxy or the network keeps from a browser is not measured here.</p>
+      </section>
 
-        <h3 id="activity">Activity</h3>
+      <section aria-labelledby="activity" data-live="activity">
+        <h2 id="activity">Activity</h2>
         <p>Counts over every user. No user and no agent is named here. The service carries as many running agents as the configuration file says: once as many run, one more is not started until another pauses or stops.</p>
         <dl>
 {% for count in health.activity %}
@@ -175,8 +261,10 @@
 {% endfor %}
         </dl>
         <p class="hint">A decision cycle is skipped when its agent cannot decide at a candle close, and fails when it breaks off. The AI calls are those for decisions and for post-trade reviews, with the users' keys.</p>
+      </section>
 
-        <h3 id="service">The service</h3>
+      <section aria-labelledby="service" data-live="service">
+        <h2 id="service">The service</h2>
         <dl>
 {% for fact in health.itself %}
           <dt>{{ fact.0 }}</dt>

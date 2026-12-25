@@ -102,18 +102,18 @@ struct PromptsPage<'a> {
 }
 
 /// One combination of Table 1, with the prompt of each role.
-struct Row {
-    market: MarketType,
-    timeframe: Timeframe,
+pub(super) struct Row {
+    pub(super) market: MarketType,
+    pub(super) timeframe: Timeframe,
     /// The context timeframe, as it is displayed.
-    context: String,
-    cells: Vec<Cell>,
+    pub(super) context: String,
+    pub(super) cells: Vec<Cell>,
 }
 
-struct Cell {
-    address: String,
+pub(super) struct Cell {
+    pub(super) address: String,
     /// The number of the version in force.
-    version: Option<i32>,
+    pub(super) version: Option<i32>,
 }
 
 #[derive(Template)]
@@ -190,6 +190,8 @@ struct AgentPromptsPage<'a> {
     name: &'a str,
     /// The mode that the agent is in (UI-004).
     mode: Mode,
+    /// An archived agent has no settings to change.
+    archived: bool,
     market: MarketType,
     timeframe: Timeframe,
     /// Whether the roles are told their model's own record (DXP-007).
@@ -201,14 +203,14 @@ struct AgentPromptsPage<'a> {
 }
 
 /// The prompt of one role of an agent.
-struct RolePrompt {
-    role: Role,
-    address: String,
-    version: i32,
+pub(super) struct RolePrompt {
+    pub(super) role: Role,
+    pub(super) address: String,
+    pub(super) version: i32,
     /// When the version was published, in UTC.
-    at: String,
+    pub(super) at: String,
     /// The prompt as a provider reads it, with the agent's settings.
-    prompt: String,
+    pub(super) prompt: String,
 }
 
 /// What the address of the page of a prompt asks for.
@@ -265,7 +267,7 @@ struct VersionForm {
 }
 
 /// Table 1, with the version in force of every prompt.
-fn rows(numbers: &HashMap<Definition, i32>) -> Vec<Row> {
+pub(super) fn rows(numbers: &HashMap<Definition, i32>) -> Vec<Row> {
     let row = |(market, timeframe)| {
         let cell = |role| {
             let definition = Definition {
@@ -426,12 +428,31 @@ fn prompt_view<'a>(
 /// force, with the agent's settings (PRM-008) and with what each role is
 /// told of experience (DXP-007, TXP-005), which `told` holds.
 fn agent_view<'a>(
-    risk: &RiskSettings,
     account: Account<'a>,
     agent: &'a agent::Model,
+    prompts: Vec<RolePrompt>,
+) -> AgentPromptsPage<'a> {
+    AgentPromptsPage {
+        account: Some(account),
+        id: agent.id,
+        name: &agent.name,
+        mode: agent.mode,
+        archived: agent.archived_at.is_some(),
+        market: agent.market_type,
+        timeframe: agent.timeframe,
+        records: agent.experience_in_prompts,
+        lessons: agent.lessons_in_prompts,
+        prompts,
+    }
+}
+
+/// The prompts of `agent` as a provider reads them.
+fn rendered(
+    risk: &RiskSettings,
+    agent: &agent::Model,
     in_force: &[prompt_version::Model],
     told: &HashMap<Role, experience::Told>,
-) -> AgentPromptsPage<'a> {
+) -> Vec<RolePrompt> {
     let values = Values::of(agent);
     let prompt = |version: &prompt_version::Model| RolePrompt {
         role: version.role,
@@ -447,17 +468,19 @@ fn agent_view<'a>(
                 .unwrap_or_default(),
         ),
     };
-    AgentPromptsPage {
-        account: Some(account),
-        id: agent.id,
-        name: &agent.name,
-        mode: agent.mode,
-        market: agent.market_type,
-        timeframe: agent.timeframe,
-        records: agent.experience_in_prompts,
-        lessons: agent.lessons_in_prompts,
-        prompts: in_force.iter().map(prompt).collect(),
-    }
+    in_force.iter().map(prompt).collect()
+}
+
+/// PRM-008: what a decision cycle of `agent` would tell each role now.
+pub(super) async fn of_agent(
+    state: &AppState,
+    agent: &agent::Model,
+) -> Result<Vec<RolePrompt>, sea_orm::DbErr> {
+    let in_force = prompts::in_force(&state.db, agent.market_type, agent.timeframe).await?;
+    let team = agents::team(&state.db, agent.id).await?;
+    let settings = &state.settings.experience;
+    let told = experience::told(&state.db, agent, &team, settings).await?;
+    Ok(rendered(&state.settings.risk, agent, &in_force, &told))
 }
 
 async fn prompts_page(State(state): State<AppState>, current: CurrentUser) -> Response {
@@ -582,17 +605,12 @@ async fn agent_prompts_page(
         let Some(agent) = owned(&state, &current, id).await? else {
             return Ok(None);
         };
-        let in_force = prompts::in_force(&state.db, agent.market_type, agent.timeframe).await?;
-        // What a decision cycle of the agent would tell each role now.
-        let team = agents::team(&state.db, agent.id).await?;
-        let settings = &state.settings.experience;
-        let told = experience::told(&state.db, &agent, &team, settings).await?;
-        Ok::<_, sea_orm::DbErr>(Some((agent, in_force, told)))
+        let prompts = of_agent(&state, &agent).await?;
+        Ok::<_, sea_orm::DbErr>(Some((agent, prompts)))
     };
     match read.await {
-        Ok(Some((agent, in_force, told))) => {
-            let risk = &state.settings.risk;
-            let view = agent_view(risk, current.account(), &agent, &in_force, &told);
+        Ok(Some((agent, prompts))) => {
+            let view = agent_view(current.account(), &agent, prompts);
             page(StatusCode::OK, &view)
         }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
@@ -611,7 +629,7 @@ mod tests {
         ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set,
     };
 
-    use super::*;
+    use super::{rendered as rendered_for, *};
     use crate::{
         db::{entity::audit_event, testing},
         testutil,
@@ -627,6 +645,7 @@ mod tests {
         theme: None,
         still: false,
         utc: false,
+        markets: &[],
     };
 
     const STRATEGIST: Definition = Definition {
@@ -839,7 +858,7 @@ mod tests {
                 roles: Role::ALL,
                 rows: rows(&numbers),
             };
-            view.render().unwrap()
+            testutil::unlabelled(&view.render().unwrap())
         };
         let page = rendered(false);
         assert!(page.contains(r#"<a href="/prompts">Prompts</a>"#), "{page}");
@@ -882,10 +901,10 @@ mod tests {
         // Each prompt leads to its page, and tells the version in force.
         assert_eq!(count(&page, r#"<a href="/prompts/"#), 31, "{page}");
         assert_eq!(count(&page, ">Version 1</a>"), 30, "{page}");
-        let link = format!(r#"<td><a href="{PAGE}">Version 3</a></td>"#);
+        let link = format!(r#"<td><a href="{PAGE}" data-dialog>Version 3</a></td>"#);
         assert_eq!(count(&page, &link), 1, "{page}");
         for definition in Definition::all().filter(|definition| *definition != missing) {
-            let link = format!(r#"<a href="{}">"#, address(definition));
+            let link = format!(r#"<a href="{}" data-dialog>"#, address(definition));
             assert_eq!(count(&page, &link), 1, "{link}");
         }
         assert_eq!(
@@ -1233,7 +1252,11 @@ mod tests {
                 }
             })
             .collect();
-        let view = agent_view(&risk, ADA, &agent, &in_force, &HashMap::new());
+        let view = agent_view(
+            ADA,
+            &agent,
+            rendered_for(&risk, &agent, &in_force, &HashMap::new()),
+        );
         let page = view.render().unwrap();
 
         assert!(
@@ -1313,7 +1336,11 @@ mod tests {
                 trades: None,
             },
         )]);
-        let view = agent_view(&risk, ADA, &agent, &in_force, &records);
+        let view = agent_view(
+            ADA,
+            &agent,
+            rendered_for(&risk, &agent, &in_force, &records),
+        );
         let page = view.render().unwrap();
         assert_eq!(count(&page, "## Your record"), 1, "{page}");
         let reviewer = section(&page, "risk_reviewer");
@@ -1348,7 +1375,7 @@ mod tests {
                 )
             })
             .collect();
-        let view = agent_view(&risk, ADA, &agent, &in_force, &told);
+        let view = agent_view(ADA, &agent, rendered_for(&risk, &agent, &in_force, &told));
         let page = view.render().unwrap();
         assert_eq!(count(&page, "## Trades and lessons"), 2, "{page}");
         for role in ["strategist", "risk_reviewer"] {
@@ -1368,7 +1395,11 @@ mod tests {
             ..agent.clone()
         };
         let none = HashMap::new();
-        let view = agent_view(&risk, ADA, &unlearned, &in_force, &none);
+        let view = agent_view(
+            ADA,
+            &unlearned,
+            rendered_for(&risk, &unlearned, &in_force, &none),
+        );
         let page = view.render().unwrap();
         assert!(
             page.contains("are not told the trades of this agent or their lessons"),
@@ -1380,7 +1411,11 @@ mod tests {
             experience_in_prompts: false,
             ..agent.clone()
         };
-        let view = agent_view(&risk, ADA, &untold, &in_force, &HashMap::new());
+        let view = agent_view(
+            ADA,
+            &untold,
+            rendered_for(&risk, &untold, &in_force, &HashMap::new()),
+        );
         let page = view.render().unwrap();
         assert!(
             page.contains("The roles of this agent are not told how the stances of their models"),
@@ -1389,7 +1424,11 @@ mod tests {
         assert!(!page.contains("## Your record"), "{page}");
 
         // A prompt that is missing is told, and no service has one.
-        let view = agent_view(&risk, ADA, &agent, &[], &HashMap::new());
+        let view = agent_view(
+            ADA,
+            &agent,
+            rendered_for(&risk, &agent, &[], &HashMap::new()),
+        );
         let page = view.render().unwrap();
         assert!(
             page.contains("No prompt is stored for Futures 15m."),
@@ -1538,7 +1577,10 @@ mod tests {
         // Each leads to a page: the prompt as a provider reads it.
         for definition in Definition::all() {
             let address = address(definition);
-            assert_eq!(count(&page, &format!(r#"<a href="{address}">"#)), 1);
+            assert_eq!(
+                count(&page, &format!(r#"<a href="{address}" data-dialog>"#)),
+                1
+            );
             let (status, headers, prompt) = get(&state, &address, token).await;
             assert_eq!(status, StatusCode::OK, "{address}");
             assert_eq!(headers[header::CACHE_CONTROL], "no-store");
@@ -1663,7 +1705,7 @@ mod tests {
         assert!(page.contains("Publish version 3</button>"), "{page}");
         assert!(page.contains("Start from the built-in text"), "{page}");
         let (_, _, table) = get(&state, "/prompts", token).await;
-        let link = format!(r#"<a href="{PAGE}">Version 2</a>"#);
+        let link = format!(r#"<a href="{PAGE}" data-dialog>Version 2</a>"#);
         assert_eq!(count(&table, &link), 1, "{table}");
         assert_eq!(count(&table, ">Version 1</a>"), 31, "{table}");
 
@@ -1893,12 +1935,19 @@ mod tests {
             assert!(!part.contains("- Leverage on Futures: 5x."), "{part}");
         }
         assert!(!page.contains("<textarea"), "{page}");
-        // The page of the agent leads here.
-        let (status, _, of_agent) =
-            get(&state, &format!("/agents/{}", agent.id), Some(&ada_token)).await;
+        // The page of the agent holds the same under a tab, and leads here.
+        let of_agent = format!("/agents/{}?tab=prompts", agent.id);
+        let (status, _, of_agent) = get(&state, &of_agent, Some(&ada_token)).await;
         assert_eq!(status, StatusCode::OK);
-        let link = format!(r#"<a href="{address}">Read what each role is told</a>"#);
+        let link = format!(r#"<a href="{address}">Read them on a page of their own</a>"#);
         assert_eq!(count(&of_agent, &link), 1, "{of_agent}");
+        let told = |page: &str| -> Vec<String> {
+            let parts = page.split(r#"<pre class="prompt">"#).skip(1);
+            let told = parts.map(|part| part.split_once("</pre>").unwrap().0.to_owned());
+            told.collect()
+        };
+        assert_eq!(told(&of_agent).len(), 4, "{of_agent}");
+        assert_eq!(told(&of_agent), told(&page));
 
         // PRM-007: a version that is published is the agent's from the next
         // time its prompts are read.

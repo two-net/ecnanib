@@ -266,6 +266,8 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         status: Set(decision::Status::Completed),
         action: Set(Some(decision::Action::OpenLong)),
         final_decision: Set(Some(json!({ "entry": "market", "stop_loss": "66000.5" }))),
+        computed: Set(None),
+        made: Set(None),
         risk_guard: Set(Some(json!({ "passed": true }))),
         ai_cost: Set(Some(decimal("0.0123"))),
         started_at: Set(at),

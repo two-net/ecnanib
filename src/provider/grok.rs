@@ -25,6 +25,7 @@ pub struct Grok {
 impl Adapter for Grok {
     const NAME: &'static str = "Grok";
     const ISSUER: &'static str = "xAI";
+    const HUE: &'static str = "pink";
 
     /// The limit for one call is the one that `http` keeps.
     fn new(settings: &ProviderSettings, http: reqwest::Client, _timeout: Duration) -> Self {

@@ -3,8 +3,10 @@
 {% block title %}Settings · Ecnanib{% endblock %}
 
 {% block content %}
-    <div class="sheet">
+    <div class="head">
       <h1>Settings</h1>
+    </div>
+    <div class="sheet">
 {% if let Some(notice) = notice %}
       <p class="notice" role="status">{{ notice }}</p>
 {% endif %}
@@ -20,32 +22,46 @@
           <dt>Role</dt>
           <dd>{% if administrator %}Administrator{% else %}User{% endif %}</dd>
         </dl>
+        <p class="hint">Ecnanib has no payments, plans or teams: one user, their keys and their agents.</p>
       </section>
 
       <section aria-labelledby="display">
         <h2 id="display">Display</h2>
-        <form method="post" action="/settings/display">
-          <fieldset class="choice">
-            <legend>Theme</legend>
-            <label class="check"><input type="radio" name="theme" value="system"{% if theme == crate::db::entity::user::Theme::System %} checked{% endif %}> <span>System: as my device is set.</span></label>
-            <label class="check"><input type="radio" name="theme" value="dark"{% if theme == crate::db::entity::user::Theme::Dark %} checked{% endif %}> <span>Dark.</span></label>
-            <label class="check"><input type="radio" name="theme" value="light"{% if theme == crate::db::entity::user::Theme::Light %} checked{% endif %}> <span>Light.</span></label>
-          </fieldset>
-          <p class="hint">System changes when your device does, also while a page is open. The theme is kept with your account, wherever you sign in. The pages before sign-in are as the device is set.</p>
-          <fieldset class="choice">
-            <legend>Motion</legend>
-            <label class="check"><input type="radio" name="motion" value="system"{% if motion == crate::db::entity::user::Motion::System %} checked{% endif %}> <span>System: animations play, unless my device asks for less motion.</span></label>
-            <label class="check"><input type="radio" name="motion" value="off"{% if motion == crate::db::entity::user::Motion::Off %} checked{% endif %}> <span>Off: nothing is animated.</span></label>
-          </fieldset>
-          <p class="hint">An animation shows that something changed, and never tells it alone: with animations off, every page says the same in words. The choice is kept with your account, wherever you sign in. The pages before sign-in are as the device is set.</p>
-          <fieldset class="choice">
-            <legend>Times</legend>
-            <label class="check"><input type="radio" name="times" value="local"{% if !utc %} checked{% endif %}> <span>In my local time zone, as my browser tells it.</span></label>
-            <label class="check"><input type="radio" name="times" value="utc"{% if utc %} checked{% endif %}> <span>In UTC.</span></label>
-          </fieldset>
-          <p class="hint">A day of an AI budget, of a loss limit and of a cost is a UTC day, however times are shown. A browser that runs no script shows times in UTC.</p>
-          <button type="submit">Save</button>
+        <form method="post" action="/settings/display" class="set">
+          <div role="radiogroup" aria-labelledby="theme_name" aria-describedby="theme_hint">
+            <b id="theme_name">Theme</b>
+            <div>
+              <div class="choices">
+                <label><input type="radio" name="theme" value="system"{% if theme == crate::db::entity::user::Theme::System %} checked{% endif %}><span>System</span></label>
+                <label><input type="radio" name="theme" value="light"{% if theme == crate::db::entity::user::Theme::Light %} checked{% endif %}><span>Light</span></label>
+                <label><input type="radio" name="theme" value="dark"{% if theme == crate::db::entity::user::Theme::Dark %} checked{% endif %}><span>Dark</span></label>
+              </div>
+              <p class="hint" id="theme_hint">System follows your device and is the default. It changes when your device does, also while a page is open.</p>
+            </div>
+          </div>
+          <div role="radiogroup" aria-labelledby="motion_name" aria-describedby="motion_hint">
+            <b id="motion_name">Motion</b>
+            <div>
+              <div class="choices">
+                <label><input type="radio" name="motion" value="system"{% if motion == crate::db::entity::user::Motion::System %} checked{% endif %}><span>On</span></label>
+                <label><input type="radio" name="motion" value="off"{% if motion == crate::db::entity::user::Motion::Off %} checked{% endif %}><span>Off</span></label>
+              </div>
+              <p class="hint" id="motion_hint">Animation is also switched off when your device asks for less motion. Nothing is shown by animation alone.</p>
+            </div>
+          </div>
+          <div role="radiogroup" aria-labelledby="times_name" aria-describedby="times_hint">
+            <b id="times_name">Times</b>
+            <div>
+              <div class="choices">
+                <label><input type="radio" name="times" value="local"{% if !utc %} checked{% endif %}><span>Local time</span></label>
+                <label><input type="radio" name="times" value="utc"{% if utc %} checked{% endif %}><span>UTC</span></label>
+              </div>
+              <p class="hint" id="times_hint">Local time is that of your browser. A day of an AI budget, of a loss limit and of a cost is a UTC day, however times are shown. A browser that runs no script shows times in UTC.</p>
+            </div>
+          </div>
+          <noscript><button type="submit">Save</button></noscript>
         </form>
+        <p class="hint">Kept with your account, wherever you sign in. The pages before sign-in are as the device is set. <span id="kept" role="status"></span></p>
       </section>
 
       <section aria-labelledby="change-password">

@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+
+{% block title %}Stop all agents · Ecnanib{% endblock %}
+
+{% block content %}
+    <div class="head">
+      <p class="back"><a href="/agents">Dashboard</a></p>
+      <h1>Stop all agents</h1>
+    </div>
+    <div class="sheet">
+      <section aria-label="What it does">
+{% if stops.is_empty() %}
+        <p>No agent is running, paused or in error: there is nothing to stop.</p>
+{% else %}
+        <p>These agents stop, and decide nothing more until you start them again. A position that is open stays open, under the protective orders it has at the exchange.</p>
+        <ul class="plain">
+{% for agent in stops %}
+          <li><strong>{{ agent.0 }}</strong> <span class="mode {{ agent.1.slug() }}">{{ agent.1 }}</span> <span class="state {{ agent.2.slug() }}">{{ agent.2 }}</span></li>
+{% endfor %}
+        </ul>
+        <form method="post" action="/agents/stop-all">
+          <button type="submit" class="destructive large">Stop all agents</button>
+        </form>
+{% endif %}
+      </section>
+    </div>
+{% endblock %}

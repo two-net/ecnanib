@@ -5,7 +5,9 @@
 //!
 //! - **Public market data**, read with no credential (EXC-002): candles,
 //!   prices, funding, and the [`Listing`] of a pair with its trading rules
-//!   (EXC-003).
+//!   (EXC-003). What a page shows of a market as it moves is streamed
+//!   ([`Exchange::follow`]): no agent decides on it, and no order is formed
+//!   from it.
 //! - **Account data and orders**, each call with the keys of the user who
 //!   owns the agent, and with no other (EXC-002): orders with a client
 //!   identifier of the service's own (EXC-005), what became of them, their
@@ -16,11 +18,12 @@
 //! (KEY-007). It reads the position mode of a Futures account and has no
 //! method that changes it (EXC-006).
 
-use std::fmt;
+use std::{collections::HashSet, fmt};
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use sea_orm::{DeriveActiveEnum, EnumIter, prelude::Decimal};
+use tokio::sync::{mpsc, watch};
 
 use crate::{
     config::Secret,
@@ -140,7 +143,90 @@ pub struct TradingRules {
     pub min_order_value: Decimal,
 }
 
+/// The last 24 hours of a pair, as the exchange counts them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ticker {
+    pub last: Decimal,
+    /// What the price changed by, and that in percent: 2 is 2%.
+    pub change: Decimal,
+    pub change_percent: Decimal,
+    pub high: Decimal,
+    pub low: Decimal,
+    /// In the base asset.
+    pub volume: Decimal,
+    /// In the quote asset.
+    pub quote_volume: Decimal,
+}
+
+/// What rests in the order book at one price.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Level {
+    pub price: Decimal,
+    pub quantity: Decimal,
+}
+
+/// The orders nearest to the price of a pair. The nearest is the first, on
+/// both sides.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OrderBook {
+    pub bids: Vec<Level>,
+    pub asks: Vec<Level>,
+}
+
+/// A trade that somebody made on the exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarketTrade {
+    /// The exchange's number of it. A later trade of the pair has a higher
+    /// one.
+    pub id: i64,
+    pub price: Decimal,
+    pub quantity: Decimal,
+    /// Whether it was a buyer who took what rested in the book.
+    pub bought: bool,
+    pub at: DateTime<Utc>,
+}
+
+/// What a page follows of a pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Topic {
+    Ticker,
+    Book,
+    Trades,
+    /// The mark price and the funding. Futures only.
+    Mark,
+    /// The candle of this length that is forming.
+    Candle(Interval),
+}
+
+/// One stream of market data.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Feed {
+    pub market: MarketType,
+    pub pair: String,
+    pub topic: Topic,
+}
+
+/// What a stream brings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum News {
+    Ticker(Ticker),
+    Book(OrderBook),
+    Trade(MarketTrade),
+    Mark(Funding),
+    /// The candle as it is now, and whether it has closed.
+    Candle(Candle, bool),
+    /// The stream is open: from here on it brings what happens. It says so
+    /// also of a pair that nobody trades at the moment.
+    Open,
+    /// The stream broke off. What it brought last may be out of date, until
+    /// it is open again.
+    Interrupted,
+}
+
 impl Interval {
+    /// Those that a chart is drawn in: the timeframes of the agents.
+    pub const CHARTED: [Self; 4] = [Self::M15, Self::H1, Self::H4, Self::D1];
+
     pub const fn seconds(self) -> i64 {
         match self {
             Self::M1 => 60,
@@ -391,6 +477,41 @@ pub trait Exchange: Send + Sync {
         until: DateTime<Utc>,
     ) -> Result<Vec<FundingEvent>, ExchangeError>;
 
+    /// The last 24 hours of `pair`. Public market data.
+    async fn ticker(&self, market: MarketType, pair: &str) -> Result<Ticker, ExchangeError>;
+
+    /// The `levels` prices nearest to that of `pair` on each side of its
+    /// order book. Public market data.
+    async fn book(
+        &self,
+        market: MarketType,
+        pair: &str,
+        levels: u32,
+    ) -> Result<OrderBook, ExchangeError>;
+
+    /// The last `count` trades of `pair`, oldest first. Public market data.
+    async fn trades(
+        &self,
+        market: MarketType,
+        pair: &str,
+        count: u32,
+    ) -> Result<Vec<MarketTrade>, ExchangeError>;
+
+    /// The name of every pair that `market` trades now, in the order of the
+    /// alphabet. Public market data.
+    async fn pairs(&self, market: MarketType) -> Result<Vec<String>, ExchangeError>;
+
+    /// Follows the feeds that `wanted` names, for as long as it is polled,
+    /// and sends what they bring to `news`. `wanted` changes as pages are
+    /// opened and closed. A stream that breaks off is opened again. It ends
+    /// when nobody holds the other end of either channel. Public market
+    /// data.
+    async fn follow(
+        &self,
+        wanted: watch::Receiver<HashSet<Feed>>,
+        news: mpsc::Sender<(Feed, News)>,
+    );
+
     /// Whether `market` is open. False while the exchange says that it is
     /// under maintenance, and an error while it cannot be asked (EXC-012).
     /// Public.
@@ -511,6 +632,38 @@ pub mod fake {
         pub funding: Funding,
     }
 
+    impl Market {
+        /// The last 24 hours: the price rose by 2%, to what it is now.
+        pub fn ticker(&self) -> Ticker {
+            Ticker {
+                last: self.price,
+                change: self.price * Decimal::new(2, 2),
+                change_percent: Decimal::TWO,
+                high: self.price * Decimal::new(103, 2),
+                low: self.price * Decimal::new(97, 2),
+                volume: Decimal::from(1_000),
+                quote_volume: self.price * Decimal::from(1_000),
+            }
+        }
+
+        /// `levels` prices on each side, a step apart, with 1 at each.
+        pub fn book(&self, levels: u32) -> OrderBook {
+            let step = rules().price_step;
+            let level = |away: Decimal| Level {
+                price: self.price + away,
+                quantity: Decimal::ONE,
+            };
+            let away = |index: u32| step * Decimal::from(index);
+            OrderBook {
+                bids: (1..=levels).map(|index| level(-away(index))).collect(),
+                asks: (1..=levels).map(|index| level(away(index))).collect(),
+            }
+        }
+    }
+
+    /// The pairs that every market of the fake exchange trades.
+    pub const PAIRS: [&str; 3] = ["BTCUSDT", "ETHUSDT", "SOLUSDT"];
+
     /// The rules of every pair, unless a test lists it otherwise: prices in
     /// steps of 0.1, quantities in steps of 0.001, orders of 5 or more.
     pub fn rules() -> TradingRules {
@@ -604,8 +757,13 @@ pub mod fake {
         probes: AtomicUsize,
         /// The calls that take their time, and how long.
         slow: Mutex<Vec<(&'static str, std::time::Duration)>>,
+        /// What is streamed: the feeds that are wanted, and where news of
+        /// them goes. None while nobody follows.
+        streamed: Mutex<Option<Streamed>>,
         book: Mutex<Book>,
     }
+
+    type Streamed = (watch::Receiver<HashSet<Feed>>, mpsc::Sender<(Feed, News)>);
 
     impl FakeExchange {
         pub fn new(time: DateTime<Utc>) -> Self {
@@ -618,6 +776,7 @@ pub mod fake {
                 held_back: AtomicUsize::new(0),
                 probes: AtomicUsize::new(0),
                 slow: Mutex::new(Vec::new()),
+                streamed: Mutex::new(None),
                 book: Mutex::new(Book {
                     listed: Listed::Every,
                     closed: Vec::new(),
@@ -655,6 +814,20 @@ pub mod fake {
         pub fn price_is(&self, price: Decimal) {
             let mut market = self.market.lock().unwrap();
             market.as_mut().expect("the market data is set").price = price;
+        }
+
+        /// The feeds that are followed now.
+        pub fn followed(&self) -> HashSet<Feed> {
+            let streamed = self.streamed.lock().unwrap();
+            let wanted = streamed.as_ref().map(|(wanted, _)| wanted.borrow().clone());
+            wanted.unwrap_or_default()
+        }
+
+        /// The stream `feed` brings `news`.
+        pub async fn brings(&self, feed: Feed, news: News) {
+            let streamed = self.streamed.lock().unwrap().clone();
+            let (_, sender) = streamed.expect("the streams are followed");
+            sender.send((feed, news)).await.unwrap();
         }
 
         /// How often the exchange was asked anything at all so far, with a
@@ -1110,6 +1283,50 @@ pub mod fake {
             Ok(fundings
                 .filter(|funding| from <= funding.at && funding.at < until)
                 .collect())
+        }
+
+        async fn ticker(&self, market: MarketType, pair: &str) -> Result<Ticker, ExchangeError> {
+            Ok(self.read("ticker", market, pair)?.ticker())
+        }
+
+        async fn book(
+            &self,
+            market: MarketType,
+            pair: &str,
+            levels: u32,
+        ) -> Result<OrderBook, ExchangeError> {
+            Ok(self.read("book", market, pair)?.book(levels))
+        }
+
+        async fn trades(
+            &self,
+            market: MarketType,
+            pair: &str,
+            count: u32,
+        ) -> Result<Vec<MarketTrade>, ExchangeError> {
+            let price = self.read("trades", market, pair)?.price;
+            let trade = |id: u32| MarketTrade {
+                id: i64::from(id),
+                price,
+                quantity: Decimal::ONE,
+                bought: id.is_multiple_of(2),
+                at: self.time + TimeDelta::seconds(i64::from(id)),
+            };
+            Ok((1..=count).map(trade).collect())
+        }
+
+        async fn pairs(&self, market: MarketType) -> Result<Vec<String>, ExchangeError> {
+            self.read("pairs", market, "every pair")?;
+            Ok(PAIRS.map(str::to_owned).to_vec())
+        }
+
+        async fn follow(
+            &self,
+            wanted: watch::Receiver<HashSet<Feed>>,
+            news: mpsc::Sender<(Feed, News)>,
+        ) {
+            *self.streamed.lock().unwrap() = Some((wanted, news.clone()));
+            news.closed().await;
         }
 
         async fn open(&self, market: MarketType) -> Result<bool, ExchangeError> {

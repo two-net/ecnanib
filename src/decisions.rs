@@ -97,7 +97,7 @@ use sea_orm::{
     ActiveEnum, ActiveModelTrait,
     ActiveValue::Unchanged,
     ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
     prelude::{Decimal, Expr},
 };
 use serde_json::{Map, Value, json};
@@ -117,6 +117,7 @@ use crate::{
         snapshot as snapshot_row,
         trade::{self, Direction},
     },
+    equity,
     exchange::{ExchangeError, MarketType, TradingRules},
     experience, logging,
     orders::{self, forming},
@@ -941,6 +942,8 @@ async fn begin(
         status: Set(ending.map_or(Status::Running, |ending| ending.status)),
         action: Set(ending.and_then(|ending| ending.action)),
         final_decision: Set(ending.map(Ending::to_json)),
+        computed: Set(None),
+        made: Set(None),
         risk_guard: Set(None),
         ai_cost: Set(ending.map(|_| Decimal::ZERO)),
         started_at: Set(now),
@@ -982,6 +985,7 @@ async fn begin(
         }
     };
     transaction.commit().await?;
+    state.changes.of(agent.user_id);
     Ok(begun)
 }
 
@@ -1103,6 +1107,12 @@ struct Cycle {
 }
 
 impl Cycle {
+    /// Tells the pages that the agent's user has open that the cycle took a
+    /// step (UI-002).
+    fn tell(&self) {
+        self.state.changes.of(self.agent.user_id);
+    }
+
     async fn run(self: Arc<Self>, market: Arc<Result<MarketData, Ending>>) {
         let ending = match self.decide(&market).await {
             Ok(ending) => ending,
@@ -1124,6 +1134,7 @@ impl Cycle {
             Ok(false) => tracing::warn!(reason, "the decision was ended before its cycle was"),
             Err(error) => tracing::error!(%error, reason, "the decision could not be recorded"),
         }
+        self.tell();
         // PRF-002: how the cycle stood with its deadline, now that its
         // record is written.
         let after_deadline = self.limits.clock.now() - self.limits.deadline;
@@ -1174,6 +1185,9 @@ impl Cycle {
         }
         .insert(db)
         .await?;
+        // UI-005: a point of the curve that the pages draw of the agent.
+        equity::note(db, &self.agent, self.decision.id, market.price).await?;
+        self.tell();
 
         let [market_analyst, sentiment_analyst, strategist, reviewer] = match self.seats().await? {
             Ok(seats) => seats,
@@ -1204,7 +1218,18 @@ impl Cycle {
         let rules = &market.listing.rules;
         let planned = plan_of(&self.agent, &proposal, position, market.price, rules);
         data[Role::Strategist.slug()] = proposal.to_json();
-        data["computed"] = computed(&planned);
+        let computed = computed(&planned);
+        // Stored now, so that the user sees what is under review.
+        decision::Entity::update_many()
+            .col_expr(
+                decision::Column::Computed,
+                Expr::value(Some(computed.clone())),
+            )
+            .filter(decision::Column::Id.eq(self.decision.id))
+            .exec(db)
+            .await?;
+        self.tell();
+        data["computed"] = computed;
 
         // Then the Risk Reviewer, given everything before it.
         let review = match self.consult(&reviewer, &data.to_string()).await? {
@@ -1374,6 +1399,7 @@ impl Cycle {
         .insert(&transaction)
         .await?;
         transaction.commit().await?;
+        self.tell();
         Ok(consulted)
     }
 
@@ -1960,6 +1986,66 @@ pub async fn timeline(
         decisions = decisions.filter(decision::Column::Id.lt(before));
     }
     decisions.all(db).await
+}
+
+/// The latest decisions of all of `agents` together, the newest first and at
+/// most `limit`.
+pub async fn latest(
+    db: &impl ConnectionTrait,
+    agents: &[i64],
+    limit: u64,
+) -> Result<Vec<decision::Model>, DbErr> {
+    let mut latest = Vec::new();
+    for agent in agents {
+        latest.extend(timeline(db, *agent, None, limit).await?);
+    }
+    latest.sort_by_key(|decision| std::cmp::Reverse((decision.candle_close_at, decision.id)));
+    latest.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    Ok(latest)
+}
+
+/// How many decisions the agents of the service have made, for the home
+/// page. Every visitor is shown the number, so it is counted once in a
+/// while and not for each of them (SEC-004).
+#[derive(Default)]
+pub struct Decided {
+    known: std::sync::Mutex<Option<(Instant, u64)>>,
+    counting: tokio::sync::Mutex<()>,
+}
+
+impl Decided {
+    /// How long a count holds, and how long a page waits for a new one.
+    const HOLDS: Duration = Duration::from_secs(20);
+    const WAITS: Duration = Duration::from_millis(400);
+
+    fn known(&self) -> std::sync::MutexGuard<'_, Option<(Instant, u64)>> {
+        self.known
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The number of cycles that came to a decision. The last one that is
+    /// known where the database does not answer at once, and None where none
+    /// is: the home page is served without a database too.
+    pub async fn count(&self, db: &impl ConnectionTrait) -> Option<u64> {
+        let known = *self.known();
+        if let Some((at, count)) = known
+            && at.elapsed() < Self::HOLDS
+        {
+            return Some(count);
+        }
+        if let Ok(_turn) = self.counting.try_lock() {
+            let counted = decision::Entity::find()
+                .filter(decision::Column::Status.eq(Status::Completed))
+                .count(db);
+            match tokio::time::timeout(Self::WAITS, counted).await {
+                Ok(Ok(count)) => *self.known() = Some((Instant::now(), count)),
+                Ok(Err(error)) => tracing::warn!(%error, "counting the decisions"),
+                Err(_) => tracing::warn!("counting the decisions takes too long"),
+            }
+        }
+        self.known().map(|(_, count)| count)
+    }
 }
 
 /// One call of a decision record, with the tokens it used (COST-001).
@@ -4393,6 +4479,8 @@ pub mod tests {
             status: Set(Status::Running),
             action: Set(None),
             final_decision: Set(None),
+            computed: Set(None),
+            made: Set(None),
             risk_guard: Set(None),
             ai_cost: Set(None),
             started_at: Set(close),
@@ -4577,6 +4665,18 @@ pub mod tests {
         for rests in [&at_rest, &four_hours, &paused] {
             assert!(of(rests).await.is_empty(), "{}", rests.name);
         }
+        // UI-005: those of several agents together, the newest first.
+        let together = [agent.id, at_rest.id, other_pair.id];
+        let found = latest(db, &together, 10).await.unwrap();
+        let mut expected = vec![of(agent).await[0].id, of(&other_pair).await[0].id];
+        expected.sort_by_key(|id| std::cmp::Reverse(*id));
+        assert_eq!(found.iter().map(|d| d.id).collect::<Vec<_>>(), expected);
+        assert_eq!(latest(db, &together, 1).await.unwrap().len(), 1);
+        // What the home page counts, once for whoever asks meanwhile.
+        let decided = Decided::default();
+        assert_eq!(decided.count(db).await, Some(3));
+        decision::Entity::delete_many().exec(db).await.ok();
+        assert_eq!(decided.count(db).await, Some(3));
         // One read for the two agents on BTCUSDT, and one for the third.
         // The price is read again for each order that is sent.
         let mut reads = desk.fakes.exchange.market_reads().split_off(stored);

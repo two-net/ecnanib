@@ -103,6 +103,14 @@ impl Service {
     }
 }
 
+impl Service {
+    /// The hue that marks a provider beside its name, as the styles name
+    /// it. The exchange has none.
+    pub fn hue(self) -> &'static str {
+        self.provider().map_or("", ProviderId::hue)
+    }
+}
+
 /// The service as a person reads it.
 impl fmt::Display for Service {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

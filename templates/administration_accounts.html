@@ -3,9 +3,11 @@
 {% block title %}Accounts · Administration · Ecnanib{% endblock %}
 
 {% block content %}
-    <div class="sheet wide">
+    <div class="head">
       <p class="back"><a href="/administration">Administration</a></p>
       <h1>Accounts</h1>
+    </div>
+    <div class="sheet">
 {% if let Some(notice) = notice %}
       <p class="notice" role="status">{{ notice }}</p>
 {% endif %}
@@ -19,6 +21,7 @@
         <a href="{{ tab.address }}"{% if tab.current %} aria-current="page"{% endif %}>{{ tab.label }}</a>
 {% endfor %}
       </nav>
+      <section aria-label="List of accounts">
       <form method="get" action="/administration/accounts" class="search" role="search">
 {% if only_suspended %}
         <input type="hidden" name="show" value="suspended">
@@ -26,7 +29,7 @@
         <label for="q">Address holds</label>
         <div class="actions inline">
           <input id="q" name="q" type="search" value="{{ searched }}" maxlength="{{ longest_address }}" autocomplete="off">
-          <button type="submit" class="small">Search</button>
+          <button type="submit" class="quiet">Search</button>
 {% if !searched.is_empty() %}
           <a href="{{ unsearched }}">Clear</a>
 {% endif %}
@@ -44,7 +47,7 @@
 {% endif %}
 {% else %}
       <div class="scroll" role="region" aria-label="Accounts" tabindex="0">
-        <table class="accounts">
+        <table class="accounts cards">
           <thead>
             <tr>
               <th scope="col">Address</th>
@@ -59,17 +62,17 @@
 {% for line in lines %}
             <tr>
               <th scope="row">{{ line.email }}{% if line.own %} <small>You</small>{% endif %}</th>
-              <td>{{ line.role }}</td>
-              <td>{{ line.registered }}</td>
+              <td data-label="Role">{{ line.role }}</td>
+              <td data-label="Registered">{{ line.registered }}</td>
 {% if let Some(suspended) = line.suspended %}
-              <td class="why"><span class="state suspended">Suspended</span> since {{ suspended.0 }}{% if let Some(reason) = suspended.1 %}<small>Reason: {{ reason }}</small>{% endif %}</td>
+              <td class="why" data-label="State"><span class="state suspended">Suspended</span> since {{ suspended.0 }}{% if let Some(reason) = suspended.1 %}<small>Reason: {{ reason }}</small>{% endif %}</td>
 {% else if let Some(until) = line.locked %}
-              <td class="why"><span class="state locked">Locked</span> until {{ until }}<small>Too many failed attempts.</small></td>
+              <td class="why" data-label="State"><span class="state locked">Locked</span> until {{ until }}<small>Too many failed attempts.</small></td>
 {% else %}
-              <td class="why"><span class="state active">Active</span></td>
+              <td class="why" data-label="State"><span class="state active">Active</span></td>
 {% endif %}
-              <td>{{ line.agents }}</td>
-              <td class="act">
+              <td data-label="Agents">{{ line.agents }}</td>
+              <td class="act" data-label="Action">
 {% if line.suspended.is_some() %}
                 <form method="post" action="/administration/accounts/{{ line.id }}/reactivate">
 {% for field in fields %}
@@ -109,5 +112,6 @@
       </p>
 {% endif %}
       <p class="hint">The account of an Administrator is not suspended here: whoever operates the service takes its address off the list of Administrators in the configuration file first. A deleted account is not listed.</p>
+      </section>
     </div>
 {% endblock %}

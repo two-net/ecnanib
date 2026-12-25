@@ -3,57 +3,54 @@
 {% block title %}Decision of {{ line.close }} · {{ agent_name }} · Ecnanib{% endblock %}
 
 {% block content %}
-    <div class="sheet wide">
+    <div class="head">
       <p class="back"><a href="/agents/{{ agent_id }}/decisions">Decisions of {{ agent_name }}</a></p>
       <h1>Decision of <time>{{ line.close }}</time></h1>
-      <div data-live="record">
-      <p class="badges"><span class="mode {{ mode.slug() }}">{{ mode }}</span> <span class="state {{ line.status.0 }}">{{ line.status.1 }}</span></p>
-      <p class="decided"><strong>{{ line.action }}.</strong> {{ line.why }}</p>
-      <dl>
-        <dt>Candle close</dt>
-        <dd><time>{{ line.close }}</time></dd>
-        <dt>Started</dt>
-        <dd>{{ started }}</dd>
-        <dt>Took</dt>
-        <dd>{% if let Some(took) = took %}{{ took }}{% else %}Still running{% endif %}</dd>
-        <dt>AI cost, estimated</dt>
-        <dd>{% if line.cost.is_empty() %}Not known yet{% else %}{{ line.cost }}{% endif %}</dd>
-      </dl>
+    </div>
+    <div class="sheet" data-live="record">
+      <section aria-label="In short">
+        <p class="tags"><span class="mode {{ mode.slug() }}">{{ mode }}</span> <span class="state {{ line.status.0 }}">{{ line.status.1 }}</span></p>
+        <p><strong>{{ line.action }}.</strong> {{ line.why }}</p>
+        <dl class="figures-line">
+          <div><dt>Started</dt><dd>{{ started }}</dd></div>
+          <div><dt>Took</dt><dd>{% if let Some(took) = took %}{{ took }}{% else %}Still running{% endif %}</dd></div>
+          <div><dt>AI cost, estimated</dt><dd>{% if line.cost.is_empty() %}Not known yet{% else %}{{ line.cost }}{% endif %}</dd></div>
+        </dl>
+      </section>
 
       <section aria-labelledby="roles">
         <h2 id="roles">What each role said</h2>
-        <p>The roles are asked in this order. The Strategist is given both analyses, and the Risk Reviewer everything before it.</p>
+        <p class="hint">The roles are asked in this order. The Strategist is given both analyses, and the Risk Reviewer everything before it.</p>
 {% for item in roles %}
         <article class="role" aria-labelledby="{{ item.role.slug() }}">
-          <h3 id="{{ item.role.slug() }}">{{ item.role }}</h3>
+          <div class="top-line">
+            <h3 id="{{ item.role.slug() }}">{{ item.role }}</h3>
+{% if item.asked %}
+            <p class="by holder">{% if let Some(model) = item.model %}<span class="key {{ model.1.hue() }}"></span>{{ model.0 }} <small>{{ model.1 }}</small>{% else %}A model that is no longer in the catalog{% endif %}{% if let Some(version) = item.version %} · <a href="{{ version.0 }}">Prompt version {{ version.1 }}</a>{% endif %}</p>
+{% endif %}
+          </div>
 {% if !item.asked %}
           <p class="hint">Not asked: the cycle ended before its turn.</p>
 {% else %}
-          <p class="by">{% if let Some(model) = item.model %}{{ model.0 }} <small>{{ model.1 }}</small>{% else %}A model that is no longer in the catalog{% endif %}{% if let Some(version) = item.version %} · <a href="{{ version.0 }}">Prompt version {{ version.1 }}</a>{% endif %}</p>
 {% if let Some(failed) = item.failed %}
           <p class="warning" role="note">No valid answer. Its calls ended: {{ failed }}.</p>
 {% endif %}
 {% if item.stance.is_some() || !item.said.is_empty() %}
-          <dl>
+          <dl class="figures-line">
 {% if let Some(stance) = item.stance %}
-            <dt>Stance</dt>
-            <dd>{{ stance }}</dd>
+            <div><dt>Stance</dt><dd>{{ stance }}</dd></div>
 {% endif %}
 {% if let Some(confidence) = item.confidence %}
-            <dt>Confidence</dt>
-            <dd>{{ confidence }} <small>from 0 to 1</small></dd>
-{% endif %}
-{% if let Some(scored) = item.scored %}
-            <dt>Scored</dt>
-            <dd>{{ scored.outcome }} <small>{{ scored.how }}</small>{% if let Some(rejected) = scored.rejected %} <small>{{ rejected }}</small>{% endif %}</dd>
-{% else if item.stance.is_some() %}
-            <dt>Scored</dt>
-            <dd>Not yet <small>A stance is scored against the price move that follows, once its evaluation horizon has passed.</small></dd>
+            <div><dt>Confidence, from 0 to 1</dt><dd>{{ confidence }}</dd></div>
 {% endif %}
 {% for fact in item.said %}
-            <dt>{{ fact.0 }}</dt>
-            <dd>{{ fact.1 }}</dd>
+            <div><dt>{{ fact.0 }}</dt><dd>{{ fact.1 }}</dd></div>
 {% endfor %}
+{% if let Some(scored) = item.scored %}
+            <div><dt>Scored</dt><dd>{{ scored.outcome }}</dd></div>
+{% else if item.stance.is_some() %}
+            <div><dt>Scored</dt><dd>Not yet</dd></div>
+{% endif %}
           </dl>
 {% endif %}
 {% if let Some(rationale) = item.rationale %}
@@ -65,6 +62,11 @@
             <li>{{ reason }}</li>
 {% endfor %}
           </ul>
+{% endif %}
+{% if let Some(scored) = item.scored %}
+          <p class="hint">{{ scored.how }}{% if let Some(rejected) = scored.rejected %} {{ rejected }}{% endif %}</p>
+{% else if item.stance.is_some() %}
+          <p class="hint">A stance is scored against the price move that follows, once its evaluation horizon has passed.</p>
 {% endif %}
 {% if item.removed %}
           <p class="hint">What it was asked and what it answered is no longer kept: a record keeps them for {{ outputs_days }} days.</p>
@@ -85,15 +87,14 @@
         <p><strong>{{ line.action }}.</strong> {{ line.why }}</p>
 {% if !plan.is_empty() %}
         <h3>What the system computed of the proposal</h3>
-        <dl>
+        <dl class="figures-line">
 {% for row in plan %}
-          <dt>{{ row.0 }}</dt>
-          <dd>{{ row.1 }}</dd>
+          <div><dt>{{ row.0 }}</dt><dd>{{ row.1 }}</dd></div>
 {% endfor %}
         </dl>
         <p class="hint">The system computes the size, and no provider does: a position is sized so that its stop-loss loses the agent's risk per trade.</p>
 {% endif %}
-        <h3>Risk Guard</h3>
+        <h3 id="guard">Risk Guard</h3>
 {% if let Some(guard) = guard %}
 {% if guard.passed %}
         <p><span class="state valid">Passed</span></p>
@@ -108,12 +109,12 @@
 {% else %}
         <p>Not asked: no plan reached it.</p>
 {% endif %}
-        <h3>Orders</h3>
+        <h3 id="order">Orders</h3>
 {% if orders.is_empty() %}
         <p>No order came of this decision.</p>
 {% else %}
         <div class="scroll" role="region" aria-label="Orders of this decision" tabindex="0">
-          <table class="orders">
+          <table class="orders cards">
             <thead>
               <tr>
                 <th scope="col">Placed</th>
@@ -129,12 +130,12 @@
 {% for order in orders %}
               <tr>
                 <th scope="row"><time>{{ order.placed }}</time></th>
-                <td>{{ order.kind }}</td>
-                <td>{{ order.side }}</td>
-                <td class="number">{{ order.quantity }}</td>
-                <td>{{ order.price }}</td>
-                <td>{{ order.filled }}</td>
-                <td>{{ order.state }}</td>
+                <td data-label="Order">{{ order.kind }}</td>
+                <td data-label="Side">{{ order.side }}</td>
+                <td class="number" data-label="Quantity">{{ order.quantity }}</td>
+                <td data-label="Price">{{ order.price }}</td>
+                <td data-label="Filled">{{ order.filled }}</td>
+                <td data-label="State">{{ order.state }}</td>
               </tr>
 {% endfor %}
             </tbody>
@@ -152,7 +153,7 @@
         <p>No provider was called.</p>
 {% else %}
         <div class="scroll" role="region" aria-label="AI calls" tabindex="0">
-          <table class="matrix">
+          <table class="matrix cards">
             <thead>
               <tr>
                 <th scope="col">Role</th>
@@ -168,12 +169,12 @@
 {% for call in calls %}
               <tr>
                 <th scope="row">{{ call.role }}</th>
-                <td>{{ call.model }}</td>
-                <td>{{ call.at }}</td>
-                <td class="number">{{ call.took }}</td>
-                <td><span class="state {{ call.outcome.0 }}">{{ call.outcome.1 }}</span></td>
-                <td>{{ call.tokens }}</td>
-                <td class="number">{{ call.cost }}</td>
+                <td data-label="Model">{{ call.model }}</td>
+                <td data-label="Called">{{ call.at }}</td>
+                <td class="number" data-label="Took">{{ call.took }}</td>
+                <td data-label="Outcome"><span class="state {{ call.outcome.0 }}">{{ call.outcome.1 }}</span></td>
+                <td data-label="Tokens">{{ call.tokens }}</td>
+                <td class="number" data-label="Cost">{{ call.cost }}</td>
               </tr>
 {% endfor %}
             </tbody>
@@ -247,6 +248,5 @@
         <p>This record holds no snapshot. The cycle ended before it made one, or the snapshot was removed: a record keeps it for {{ snapshot_days }} days.</p>
 {% endif %}
       </section>
-      </div>
     </div>
 {% endblock %}

@@ -3,10 +3,12 @@
 {% block title %}AI cost of {{ name }} · Ecnanib{% endblock %}
 
 {% block content %}
-    <div class="sheet wide">
+    <div class="head">
       <p class="back"><a href="/agents/{{ id }}">{{ name }}</a></p>
       <h1>AI cost</h1>
       <p class="badges"><span class="mode {{ mode.slug() }}">{{ mode }}</span></p>
+    </div>
+    <div class="sheet">
       <p>What the AI calls for this agent cost, in US dollars: those of its decision cycles and of its post-trade reviews, whatever came of a call.</p>
       <p class="warning" role="note"><strong>Every cost here is an estimate.</strong> It is computed from the tokens that the provider reported and the prices in the model catalog when the call was made. Your provider's own invoice is authoritative. What a provider bills for a search is not in it.</p>
 
@@ -25,7 +27,7 @@
       <section aria-labelledby="budgets">
         <h2 id="budgets">Budgets</h2>
 {% if budgets.is_empty() %}
-        <p>This agent has no AI budget. Set a daily or a monthly one in its <a href="/agents/{{ id }}/edit">settings</a>.</p>
+        <p>This agent has no AI budget.{% if !archived %} Set a daily or a monthly one in its <a href="/agents/{{ id }}/edit">settings</a>.{% endif %}</p>
 {% else %}
         <dl>
 {% for budget in budgets %}

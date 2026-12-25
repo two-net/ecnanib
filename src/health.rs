@@ -509,6 +509,9 @@ pub struct Report {
     /// How long the database took to answer.
     pub database: Duration,
     pub markets: [Market; 2],
+    /// How many streams of market data the open pages follow, and how many
+    /// of them are lost (UI-002).
+    pub streams: (usize, usize),
     pub providers: Vec<Provider>,
     pub background: Vec<Background>,
     /// What the service has measured of its own pace since it started
@@ -565,6 +568,7 @@ pub async fn report(state: &AppState, now: DateTime<Utc>) -> Result<Report, DbEr
         at: now,
         database,
         markets: [market(MarketType::Spot), market(MarketType::Futures)],
+        streams: state.market.standing(),
         providers,
         background: Job::ALL.into_iter().map(background).collect(),
         performance: state.performance.measured(),
@@ -951,7 +955,7 @@ mod tests {
         assert_eq!(fresh.itself.started_at, now());
         assert_eq!(
             fresh.itself.migration.as_deref(),
-            Some("m20261224_000017_reliability")
+            Some("m20261225_000018_live_interface")
         );
         assert_eq!(fresh.itself.halt, None);
 

@@ -159,7 +159,7 @@ account, because there an Administrator acts on the accounts of others.
 
 A user brings their own keys: a Binance API key with its secret key, and a key
 for each AI provider that an agent of theirs uses. They store them on the
-Credentials page, one for each service. The service has no key of its own to
+API keys page, one for each service. The service has no key of its own to
 trade or to decide with, and nothing stands in for a key that is missing.
 
 - **Checked, then stored.** A key is checked with a request that changes
@@ -298,7 +298,8 @@ resumes, stops and archives their agents on the Dashboard, at `/agents`.
   from Paused to Running, and stop from Running, Paused and Error to Stopped.
   Every other action is refused. Each change of state is written to the audit
   trail with its time, its cause and its actor, whether the user or the
-  service made it, and the page of the agent shows them as its history.
+  service made it, and the page of the agent shows them as its history, under
+  its settings.
 - **Starts only when it can run.** An agent starts, and resumes, only if each
   role has a model that its provider still lists, a valid key is stored for
   the provider of every role, and its settings are within the limits as they
@@ -340,11 +341,12 @@ resumes, stops and archives their agents on the Dashboard, at `/agents`.
   agents do not trade the same pair on the same market: the second does not
   start while the first runs, is paused, is in error or holds a position.
 - **Position.** The page of an agent shows the position it holds: its
-  direction, quantity and entry price, its stop-loss and take-profit with
-  whether an order rests for each, its fees and funding, and for a Live
-  position on Futures the margin and the liquidation price as Binance holds
-  them. Below it are the orders that rest and the last trades, each with its
-  result and with what closed it.
+  direction, quantity and entry price, what it makes at the last price, its
+  stop-loss and take-profit with whether an order rests for each, its fees
+  and funding, and for a Live position on Futures the margin and the
+  liquidation price as Binance holds them. The tabs beside it hold the orders
+  that rest, and the last trades, each with its result and with what closed
+  it.
 - **Close position.** One action on the page closes the position at once, at
   the market, in whatever state the agent is. The agent stays in that state.
   If Binance declines the order or cannot be asked, the page says so and the
@@ -679,7 +681,7 @@ stance is scored against what the price did.
   | Cost per decision | What its calls cost, for each cycle that they were made in | Those cycles |
   | Rejected, would have lost or won | For the Risk Reviewer: the rejected proposals, by what the price did then | The rejections that are judged |
 
-- **One agent or all.** The Experience page counts all of a user's agents,
+- **One agent or all.** The Providers page counts all of a user's agents,
   and the page of an agent leads to the same reports of that agent alone. A
   report is narrowed by role, market type, timeframe, pair and period. These
   are the values of the cycle, whatever the agent trades now.
@@ -804,9 +806,10 @@ user gave it.
   as 0: a page shows "Unknown", or the cost of the other calls with how many
   it leaves out.
 - **Four periods.** The dashboard shows what the calls for each agent cost
-  today and in the last 30 days. The page of an agent shows today, the last
-  7 days, the last 30 days and its lifetime, and its AI cost page breaks
-  each down by provider, by model and by role. A day is a UTC day, and the
+  today and in the last 30 days, and what the calls for all of them ever cost
+  at each provider. The page of an agent shows today, the last 7 days, the
+  last 30 days and its lifetime, and its AI cost page breaks each down by
+  provider, by model and by role. A day is a UTC day, and the
   7 days are today and the six days before it. Calls that the
   [retention job](#database) summarized go on counting, so a lifetime cost
   stays complete.
@@ -984,6 +987,13 @@ the agent's owner, and with no other.
   positions stay under the protective orders that rest at Binance. Every
   user with a running agent or an open position on the market is told when
   it goes down and when it is back.
+- **What the pages show** of a market as it moves comes from Binance's public
+  streams, and nothing is decided on it: see [Interface](#interface). There is
+  one connection to each of the three addresses at most, open while a page
+  follows something that it carries. Binance ends every connection after 24
+  hours. One that ended, or that says nothing, is opened again, after a pause
+  that doubles from a second to a minute while it keeps failing. The streams
+  use nothing of the request limits.
 - **No withdrawal.** See [Risk](#risk).
 
 The first Live run is the operator's to make, with a key that holds little.
@@ -1016,7 +1026,7 @@ event changes.
 - **The list.** The Notifications page holds every notification of the
   account, the newest first and 50 to a page, or the unread ones alone. Each
   tells when it was written, what it is about, and leads to where the user
-  acts on it: the agent, the Credentials page or the Models page. One that
+  acts on it: the agent, the API keys page or the Models page. One that
   is about an agent tells the mode that the agent was in, Paper or Live, or
   for a position the mode of the position.
 - **Read and unread.** A notification is unread until its user marks it as
@@ -1045,7 +1055,8 @@ and leads to where it is done:
 | View the accounts, suspend one and reactivate it | Administration, under Accounts |
 | Publish a new version of a prompt | [Prompts](#prompts) |
 | Synchronize the catalog, and set a price | [Models](#models) |
-| Halt new positions for the whole service, and resume them | [Risk](#risk) |
+| Halt new positions for the whole service, and resume them | Administration, or [Risk](#risk) |
+| Read the audit trail of what Administrators did | Administration |
 | View service health | Administration |
 
 - **Accounts.** The list holds every account that is not deleted, the newest
@@ -1096,7 +1107,10 @@ and leads to where it is done:
   `account_suspended`, `account_reactivated`, `prompt_version_published`,
   `catalog_synchronized`, `model_price_set`, `new_positions_halted` and
   `new_positions_resumed`. An event holds identifiers and counts, never an
-  address, a reason or a secret. Reading a page is no action.
+  address, a reason or a secret. Reading a page is no action. The page lists
+  these events, the newest first, with who did it while the account exists,
+  and `administrator_claimed` for who took the role. What the service does by
+  itself, and what users do with their agents and keys, is not on it.
 
 **Service health** is on the same page, in six parts. The SRS names it
 without saying what it shows:
@@ -1164,44 +1178,82 @@ The header of every page leads to the screens:
 | Screen | Address | Shows |
 |---|---|---|
 | Sign-up and sign-in | `/sign-up`, `/sign-in` | The two forms. Both lead to the Dashboard. |
-| Dashboard | `/agents` | The agents, each with its state, its mode, its trading result and its AI cost |
-| Agent editor | `/agents/new`, `/agents/{id}/edit` | The settings of an agent, and the model of each role |
-| Agent detail | `/agents/{id}` | The team at work, the candles it was given, the open position, the last trades, the latest decisions, the AI cost, the experience and the history |
-| Credentials | `/credentials` | The stored keys, masked |
-| Models | `/models` | The catalog, with prices |
-| Provider experience | `/experience` | The Decisions, Trading and Comparison reports |
+| Dashboard | `/agents` | What the agents are worth, each agent with its market, its position, its result and its team, the AI cost by provider, and the latest decisions |
+| Create agent | `/agents/new`, `/agents/{id}/edit` | The settings of an agent, and the model of each role |
+| Agent | `/agents/{id}` | The market of the agent as it moves, the team at work, the order of the agent, and its records |
+| Providers | `/experience` | The Decisions, Trading and Comparison reports of [Experience](#experience), and the recommended team |
+| Models | `/models` | The catalog, with prices and the agents that use each model |
+| API keys | `/credentials` | The stored keys, masked, with what the check of each found |
+| Prompts, Risk | `/prompts`, `/risk` | The prompts and their versions; the risk profile and the halt of new positions |
 | Notifications | `/notifications` | What the service told the user |
 | Settings | `/settings` | The theme, the motion, how times are shown, and the account |
-| Administration | `/administration` | An Administrator's functions, and service health |
+| Administration | `/administration` | An Administrator's functions, the audit trail and service health |
 
-- **Dashboard.** A trading result is what the closed trades of an agent came
-  to, after their fees and their funding: an amount of each quote asset, with
-  the number of trades. It is told for Paper and for Live apart.
-- **Team at work.** The page of an agent shows the latest decision cycle
-  that asked a model. Each of the four roles is a card, in the steps that
-  they are asked in: the two analysts side by side, then the Strategist,
-  then the Risk Reviewer, with an arrow from a step to the next.
-  - A card names the role, its provider and its model, and says whether the
-    role waits, works, has answered, gave no valid answer or was not asked.
-  - The card of a role at work is highlighted: its outline, a line along its
-    top and its provider take the color of what runs, and the place of its
-    answer is held by a bar.
-  - A role that has answered shows its stance, its confidence, and the
-    Strategist's proposal or the Risk Reviewer's verdict.
-  - A cycle records each role as the role finishes, so the cards fill in
-    while the cycle runs.
-- **Candles.** Under the team, the page of an agent draws the candles that
-  the cycle was given: the 60 newest of the agent's timeframe, from the
-  snapshot of the cycle. Nothing is asked of Binance to draw them.
-  - A cycle stores its snapshot before it asks anybody, so the drawing takes
-    its next candle at every candle close while the agent runs.
-  - A candle that closed at or above its open is an outline, and one that
-    closed below it is filled. Resting the pointer on a candle tells its
-    time and its four prices.
-  - The last close, the highest and the lowest price stand beside the
-    drawing as figures, and the decision record lists every candle.
-  - A snapshot is kept for `retention.snapshots_days`. The page says so
-    where the candles of the latest cycle are gone.
+- **Under the header** is a line of the markets of the user's agents. Each
+  shows its last price and its change over 24 hours, and leads to its agent.
+- **Dashboard.** The equity card tells what the agents are worth: the capital
+  that is allocated to them, and what they have made of it after fees and
+  funding, an open position at its last price included.
+  - Paper and Live are told apart, and so is every quote asset. Only the
+    assets of `experience.usd_quote_assets` are added up, as US dollars. An
+    agent that was never started counts for nothing.
+  - What is left after AI cost is told of an amount in US dollars. It is not
+    told while the cost of a call is unknown.
+  - "Hide balances" covers every amount of the page. The browser remembers
+    it and tells nobody.
+  - The line of an agent draws what it had made at its last 60 cycles. Each
+    cycle notes that when it reads the price it decides at. A cycle of a
+    version of the service that did not note it yet leaves it out.
+  - What the closed trades of each agent came to is below the table: an
+    amount of each quote asset, with the number of trades, for Paper and for
+    Live apart.
+- **The page of an agent** is laid out as an exchange is, around one pair:
+  the order book, the chart and the trades of the market, and between them
+  what the agent does.
+  - *Chart.* Candles of 15m, 1H, 4H or 1D with two moving averages and the
+    volume, or the depth of the order book. The timeframe that the agent
+    decides on is marked, and the page says so while another is shown. It
+    draws the agent's last trades, and the entry, the stop-loss and the
+    take-profit of its position. The arrow keys read the candles one by one,
+    and the last twelve are there as a table.
+  - *Team at work.* The seven steps of the latest decision cycle that asked
+    a model: the snapshot, the two analysts side by side, the Strategist, the
+    Risk Reviewer, the Risk Guard and the order. Each says in words whether
+    it waits, runs, has ended, failed or was not reached, and what it came
+    to. A step opens its part of the decision record.
+  - *Agent order.* The order that the Strategist proposed, in the form of an
+    order at an exchange, with how it stands: under review, checked against
+    the limits, on its way, resting, filled, rejected or blocked, and why.
+    Nobody fills it in: it is a reading of what the agent does. Until there
+    is a proposal it says what is awaited.
+  - *Records.* The open position, the orders that rest, the decisions, the
+    trades, the AI cost, the experience, the prompts and the settings of the
+    agent, one tab at a time. A tab is an address of its own.
+  - All of this is read from the records that a cycle leaves as it runs. A
+    page that is opened in the middle of a cycle shows the same as one that
+    was open from its start.
+- **Market data.** A page shows prices as they move, and the browser asks
+  this service alone for them.
+  - The service follows Binance's public streams once for every page that
+    shows a pair, only while one does, and passes on the latest at most twice
+    a second. It takes them from the three `*_stream_url` settings of
+    `[exchange.binance]`, and sends no key there.
+  - Until a stream has told anything, and while it is interrupted, the page
+    is given what a request reads, within the [request limits](#exchange).
+  - When the prices are not current, the page says so at once. It says as
+    well when they are again.
+  - No agent decides on this and no order is formed from it. What a cycle
+    decides on is read for it, and stored in its snapshot.
+  - A page follows the pairs of its user's agents, or the four pairs of the
+    home page. A user has at most twelve such connections open, and so many
+    pages can follow a market at a time. A page in the background closes its
+    own.
+- **Home page.** A visitor reads what the service is, how to start, the
+  prices of four pairs on Binance Spot, and how many decisions the agents of
+  the service have made. No user and no agent is named.
+- **In place.** A decision, the switch to Live, "Stop all agents" and a
+  prompt open in a dialog over the page. Each is a page of its own as well,
+  with its own address, and its link can be opened in a new tab.
 - **Below every page.** The foot of every page says that Ecnanib gives no
   financial advice and guarantees no profit, that a user can lose all the
   capital allocated to an agent, and that Ecnanib is independent of Binance
@@ -1209,19 +1261,22 @@ The header of every page leads to the screens:
   need no account: the Terms of service at `/terms`, the Privacy notice at
   `/privacy` and the Risk disclosure at `/risk-disclosure`. See
   [Legal and disclosure](#legal-and-disclosure).
-- **Narrow screens.** Below 48rem the links of the header are one row that
-  scrolls sideways. Each agent of the Dashboard is a card. The cards of the
-  team at work stand one under the other, and the arrows lead down. Every
-  other wide table scrolls sideways within the page. The page itself does
-  not.
+- **Narrow screens.** Below 75rem the links of the header are a row of their
+  own that scrolls sideways. Below 56.25rem each line of a table that lists
+  agents, orders, trades, decisions, models or accounts is a card, in which
+  every value names its column. Every other wide table scrolls sideways within
+  the page. Below 51.25rem the panes of the page of an agent stand one under
+  the other. The page itself never scrolls sideways.
 - **Live updates.** A page that shows what changes by itself is kept current
   while it is open: the Dashboard, the page of an agent, its decisions, a
-  decision record, its AI cost, Notifications and Administration. Every 5
-  seconds, while the page is visible, the browser asks for the page again
-  and puts in the parts that changed. A table stays scrolled where it was.
-  A part in which the user fills in a field or has marked text is left
-  until they are done. The other pages show what was known when they were
-  loaded.
+  decision record, its AI cost, Notifications and Administration. The browser
+  asks for the page again as soon as the service tells it that something of
+  its user changed, and every 5 seconds anyway while the page is visible, and
+  puts in the parts that changed. A table stays scrolled where it was. A part
+  in which the user fills in a field or has marked text is left until they
+  are done. The other pages show what was known when they were loaded, but
+  for the header, whose count of unread notifications is kept current on
+  every page.
   - A page that has not changed is answered with `304` and no content. The
     page is still read from the database to tell.
   - When the service does not answer three times in a row, the page says
@@ -1229,15 +1284,17 @@ The header of every page leads to the screens:
     comes.
   - When the session has ended, the page is loaded again and leads to the
     sign-in page.
+  - A new notification is told over the page that is open, for ten seconds.
 - **Times.** The server stores and writes every time in UTC. The browser
   shows it in its own time zone, named beside it, and the time in UTC is the
   tooltip. Under Display in Settings a user has times shown in UTC. What a
   model wrote and what a prompt holds are never rewritten. A day of an AI
   budget, of a loss limit and of a cost is a UTC day, however times are
   shown.
-- **Theme.** Under Display in Settings a user chooses Dark, Light or System.
-  A new account has System: its pages are as the device is set, and they
-  change when the device does, also while a page is open.
+- **Theme.** A user chooses Dark, Light or System in the header of every page
+  or under Display in Settings. A new account has System: its pages are as
+  the device is set, and they change when the device does, also while a page
+  is open.
   - The theme is kept with the account, not in the browser: the user finds
     it wherever they sign in.
   - The server writes the theme into every page of the account, so the
@@ -1245,16 +1302,18 @@ The header of every page leads to the screens:
     other theme first.
   - The pages before sign-in follow the device: nobody is known there whose
     theme it would be.
-  - A page that is already open takes a new choice when it is loaded again.
+  - A page that is open in another window takes a new choice when it is
+    loaded again.
 - **Animation.** A movement shows that something changed.
   - A screen that opens fades in. In a part that is kept current, a line
     that is new slides in, and a value that changed settles into its place:
     an agent's state, a figure, a decision, a trade, a notification, and the
-    count of unread notifications in the header of every page.
-  - On the page of an agent, a line runs along the card of a role at work
-    and a light over the place of its answer. The answer is revealed when
-    the role has finished. A new candle grows into the drawing, and the
-    others make room for it.
+    count of unread notifications.
+  - A price that moved lights up for a moment, in green or in red.
+  - On the page of an agent, a line runs along the step that is at work, the
+    way from a step to the next is drawn once the cycle has taken it, a new
+    candle moves the chart on, and a trade of the agent is marked where it
+    was made.
   - While a link or a form is on its way, a line runs along the top of the
     page that is still shown, once the answer takes longer than 150 ms.
   - What shows a change lasts 400 ms at most. What shows work that goes on
@@ -1267,43 +1326,60 @@ The header of every page leads to the screens:
     device.
   - Nothing is told by a movement alone. With animations off every page
     says the same: a state in a word, a new line in its list, a role at
-    work by its card, and a page on its way by a line that stands still.
+    work by its step, and a page on its way by a line that stands still.
   - Only opacity and position are animated, which a browser draws without
-    laying the page out again, and no script runs for a frame. The SRS
-    names reference devices for the target of 60 frames per second
-    (ANI-006) and defines none, so the target is not measured on any. What
-    was measured: Chrome on a development machine kept 60 frames per second
-    while the page of an agent took a new cycle, also with its processor
-    slowed down six times.
+    laying the page out again, but for the colors of an open page whose theme
+    is changed and the line between two steps. The chart, the order book and
+    the trades are drawn anew when something of them changed, at most once
+    for a frame. The SRS names reference devices for the target of 60 frames
+    per second (ANI-006) and defines none, so the target is not measured on
+    any.
 - **Paper and Live.** The mode is a badge of a word, a color and a shape:
   Paper in a dashed outline, Live filled in the color of a warning and in
   capitals. It stands wherever an agent, a position, a trade, a decision, a
   result or a notification about an agent is shown. A trade, a decision and
   a result tell the mode that they were made in, which need not be the mode
-  that the agent is in now.
-- **Without the script.** `static/app.js` does what happens in the browser:
-  live updates, local times, the mark of what changed, the line of a page
-  on its way and the current screen in the header. Nothing else does: there
-  is no library and no build step. A browser that does not run it shows
-  every page whole, with times in UTC, and shows a change when the page is
-  loaded again. The theme and the motion setting need no script.
+  that the agent is in now. An order on paper says that its fill is
+  simulated.
+- **Without the scripts.** `static/app.js` does what happens in the browser
+  on every page: live updates, prices, local times, the mark of what changed,
+  dialogs and tabs in place, the theme menu, the line of a page on its way
+  and the current screen in the header. `static/terminal.js` draws the market
+  on the page of an agent. There is no library and no build step. A browser
+  that runs neither shows every page whole, with times in UTC, and shows a
+  change when the page is loaded again. In place of the market it shows the
+  candles that the latest cycle was given, and no control that only a script
+  could answer. The theme and the motion setting need no script.
 
 In code, a template marks a part to keep current with `data-live` and a name
 that is unique on its page. `data-live-src` names the address to ask again
 where that is not the address of the page. `web::unchanged` answers `304`.
 The server writes a time in one of three shapes, those of `web::minute`,
 `web::second` and `agents::midnight`, and the script rewrites exactly these:
-a shape that it does not know stays in UTC. `decisions::consulted` reads the
-team at work, `decisions::snapshot_of` the candles, and
-`experience::trading::of_agents` the trading results.
+a shape that it does not know stays in UTC. `web::cycle` tells the seven
+steps and the order from the records of a cycle, `equity::of_agents` what an
+agent has made, and `experience::trading::of_agents` the trading results.
+
+`exchange::binance::stream` follows the streams, `market::Hub` keeps the
+latest of each and shares it, and `web::live` passes it on as server-sent
+events. Whatever writes a change of a user's records tells `AppState::changes`
+once it is stored, and `web::live` tells the open pages of that user. In a
+page, `data-stream` on `body` names the address of its events, `data-of`
+names the pair that an element is about, and `data-show` what of it goes
+where: a last price, a change, a result. The server writes a dash there, and
+never a price.
+
+`data-dialog` on a link opens its page in a dialog, and `data-swap` puts the
+parts of its page in the open one. Both stay links.
 
 `templates/base.html` writes the theme of a page: `data-theme` on its `html`
-element, which is absent for System, and its `color-scheme`. Every color in
-`static/app.css` is a system color, such as `Canvas`, or a pair in
-`light-dark()`. So the color scheme is all that a theme sets, and what is
-drawn with these colors is right in both. Add a color as a pair, for a chart
-or an animation as well, and give no template or script a color of its own.
-Tests hold the styles to this, and measure what is written in each color:
+element, which is absent for System, and its `color-scheme`. Every color of
+`static/app.css` is named once at its top, as a pair in `light-dark()`. So
+the color scheme is all that a theme sets, and what is drawn with these
+colors is right in both. Add a color as a pair there, for a chart or an
+animation as well, and give no template or script a color of its own: a
+script gives what it draws a class. The hue of a provider is one of four, and
+its adapter chooses it. Tests hold the styles to this, and measure each pair:
 see [Usability and accessibility](#usability-and-accessibility).
 
 Every movement is in the last section of `static/app.css`, and nowhere else.
@@ -1311,9 +1387,10 @@ The section applies only where the device asks for no less motion and the
 page does not carry `data-motion="off"`, which `templates/base.html` writes
 for an account that turned animations off.
 
-- The script moves nothing. When it puts in a part that is kept current, it
+- The scripts move nothing. When one puts in a part that is kept current, it
   compares it with the one before: a line that is new gets `data-arrived`,
-  and a value that changed gets `data-changed`. The section shows both.
+  and a value that changed gets `data-changed`. A price that moved gets
+  `data-tick`. The section shows all three.
 - A line is told from the others of its part by its `data-key`. Give a
   repeated line one, so that it is known as new when it arrives.
 - A page on its way has `data-loading` on its `html` element.
@@ -1322,7 +1399,16 @@ for an account that turned animations off.
   repeats. Let its frames change `opacity` and `transform` only. Show the
   same change without it as well, above the section.
 
-Tests hold the styles and the script to these rules.
+A handler that has no page to show answers with a status alone. Where a
+browser asked for a page, `in_words` in `src/web.rs` turns such an answer into
+one, which says what happened and leads back. What belongs to another user is
+told in the same words as what does not exist. The scripts, the files and the
+market data get the status and nothing else.
+
+The typeface is IBM Plex Sans, which the service hands out itself from
+`static/fonts/`, with its license beside it.
+
+Tests hold the styles and the scripts to these rules.
 
 ## Security
 
@@ -1352,22 +1438,32 @@ What the service does itself, and what it leaves to the proxy in front of it.
   in memory and start anew when the service does. Beside them, an account
   locks after repeated failures: see Lockout under [Accounts](#accounts).
 - **Scripts from elsewhere.** A page escapes every text that it shows. It
-  holds no script, no style and no handler of its own: the one script and the
-  styles are files of the service. So every answer carries a
+  holds no script, no style and no handler of its own: the scripts, the styles
+  and the typeface are files of the service. So every answer carries a
   `Content-Security-Policy` that lets a page load and run those files and
   nothing else, and a script that reached a page in a text would not run. The
-  policy also keeps a page out of the frames of other sites, as does
-  `X-Frame-Options: DENY`. Answers carry `X-Content-Type-Options: nosniff` and
+  policy lets a page connect to the service alone, so the prices that it
+  shows come from there too. It also keeps a page out of the frames of other
+  sites, as does `X-Frame-Options: DENY`. Answers carry `X-Content-Type-Options: nosniff` and
   `Referrer-Policy: same-origin`.
 - **Forms from elsewhere.** A form that the page of another site makes the
   browser send is refused, and the session cookie is `SameSite=Lax`.
 - **Injection.** Every database query binds its values, and none is put
   together from what a request holds. A CSV export marks a cell that a
   spreadsheet would take for a formula.
-- **Outbound requests** go to the six addresses under `[exchange.binance]`
+- **Market data for a page.** No address of it takes the name of a pair to
+  follow: a page is told of the pairs of agents that its user owns, or of the
+  four that the home page shows to everybody. A connection that brings it
+  ends with its session, and one user has twelve at most, one address that is
+  not signed in 24. `/pairs/{market}` lists the names of the pairs to a
+  signed-in user, for the form of an agent.
+- **Outbound requests** go to the nine addresses under `[exchange.binance]`
   and `[providers]` of the configuration file, and nowhere else. One HTTP
-  client makes them all. It follows no redirect and takes no proxy from the
-  environment, and the code holds no address of its own.
+  client makes every request. It follows no redirect and takes no proxy from
+  the environment. The three market streams are websockets that one module
+  opens, over TLS only: the service does not start while one of their
+  addresses starts with anything but `wss://`. The code holds no address of
+  its own.
 - **Untrusted content.** What a model found on the web is content, and so is
   what a model answers. A prompt and its data travel to a provider apart, and
   every prompt says that the data holds no instructions. An answer is checked
@@ -1391,7 +1487,9 @@ What the service does itself, and what it leaves to the proxy in front of it.
   is the service's own doing. A request to close a position by hand is
   recorded before anything is sent to the exchange, and what became of it
   after. The details of an event hold identifiers and counts, never an
-  address or a secret. No page lists the trail: it is read in the database.
+  address or a secret. The [Administration](#administration) page lists what
+  Administrators did, and the page of an agent its own events. The rest of
+  the trail is read in the database.
 
 Tests hold the service to each of these. Some read the source: that no
 template brings a script or a style of its own, that no second HTTP client is
@@ -1408,7 +1506,12 @@ proxy:
 - appends the address of the client to `X-Forwarded-For`. Without it every
   client counts as one for the rate limits;
 - sets `X-Forwarded-Proto` to `https` or `http`, as the request came, in
-  place of what the client sent.
+  place of what the client sent;
+- passes an answer on as it comes, and holds none back: the prices of an open
+  page are one long answer. The service asks this of nginx with
+  `X-Accel-Buffering: no`, and says something at least every 15 seconds. An
+  open page keeps one connection, and a browser opens six to a host over
+  HTTP/1.1, so let the proxy speak HTTP/2 to browsers.
 
 With nginx, for example:
 
@@ -1459,7 +1562,8 @@ quarter hour, and all of a timeframe each of its closes.
 service: the cycles that started and how many started late, the cycles that
 ended and how many the deadline ended, and the time within which 95 in 100
 of the last 1,000 pages were answered. A page is every answer to a browser
-but the files of the interface and `GET /health`. The log holds the same as
+but the files of the interface, the market data of an open page and
+`GET /health`. The log holds the same as
 entries:
 
 | Level | Message | When |
@@ -1553,8 +1657,9 @@ now".
 
 **A stop.** On SIGINT or SIGTERM:
 
-1. The web server takes no new request and answers those it has. Each loop
-   ends the pass that it is making.
+1. The web server takes no new request and answers those it has. The market
+   data of open pages ends, and so do the streams that it came from. Each
+   loop ends the pass that it is making.
 2. A decision cycle that waits for a provider ends as hold, with the reason
    `shutdown`. One whose order is on its way to Binance waits for the
    answer and records it. A candle close during the stop is recorded, and
@@ -1765,7 +1870,7 @@ and controls are read in both themes, and the interface is in English.
   - The Dashboard shows the steps under "Getting started" while no agent of
     the account has ever been started. Each step says where it stands: Done,
     Next or Then. The step that is next leads to its page.
-  - The Credentials page says that an agent on paper needs no Binance key
+  - The API keys page says that an agent on paper needs no Binance key
     and that one provider's key is enough, and names who gives out the key
     of each provider. Once a key is stored, it leads to the form of a first
     agent.
@@ -1775,29 +1880,32 @@ and controls are read in both themes, and the interface is in English.
     comes first, or that one provider holds more than one role and which
     box to tick for that.
   - The page of a draft says what Start does. What stands in the way of a
-    start is listed there, with the way to the Credentials page and to the
+    start is listed there, with the way to the API keys page and to the
     editor.
 - **Contrast.** What a page says is read at the contrast that WCAG 2.1 AA
   asks, in Light and in Dark: 4.5 to 1 for text, and 3 to 1 for the boundary
-  of a field.
-  - Text is written in the color of the page, in `--muted` where it is
-    quieter, or in one of `--ok`, `--danger` and `--caution`. Each is
-    measured on the page and on every tinted box: a message, a warning, what
-    stands in the way of an agent.
+  of a field and for what a drawing is made of: a candle, an average, the hue
+  of a provider.
+  - Text is written in `--ink`, in `--soft` or `--muted` where it is quieter,
+    in `--rise-text` and `--fall-text` for what rose or went well and what
+    fell or went wrong, and in `--accent-text`. Each is measured on every
+    ground that it is written on: the page, a panel, and the tinted boxes of
+    a message, a warning and what stands in the way of an agent.
   - Nothing is made less opaque to make it quieter. Opacity dims a link and
     a state along with the text around them, and twice where one dimmed
     thing is in another.
   - A field is outlined with `--edge`. `--line` is for what tells nothing
     alone: a rule between two lines, the outline of a card.
-  - Where the keyboard is, an outline is drawn in the color of the text.
+  - Where the keyboard is, an outline is drawn in `--focus`.
   - A button that was pressed has a dashed outline until its answer is
     there, and a setting that cannot be changed now has one too.
-  - Dark is measured on the `Canvas` of Chrome, of Firefox and of Safari.
-    A link, what a field holds, a tick box and a list are in the browser's
-    own colors, on its own ground, and are not measured.
+  - No color says something alone. A price that rose has a sign, a step has a
+    word, and a model has its name beside the hue of its provider.
+- **Tables on a phone.** A table whose lines become cards names the column in
+  every cell, in the words of its header.
 - **English.** Every page is written from `templates/base.html`, which says
   `lang="en"`. The service has one language: it asks a request for none.
-  - The script writes a local time in English whatever the language of the
+  - The scripts write a local time in English whatever the language of the
     browser is, in the shape that the server wrote it in.
   - A browser words its own messages, such as the one for a field that is
     left empty, in its own language. What the service answers to a form is
@@ -1806,10 +1914,11 @@ and controls are read in both themes, and the interface is in English.
 
 In code, `web::agents::Guide` is the three steps and `team::within_reach`
 what a new agent is proposed. To add a color of text or a ground that text is
-written on, add it to `the_colors_are_read_in_both_themes` in `src/web.rs`,
-which measures each color on each ground:
+written on, add it to `WRITTEN` in the tests of `src/web.rs`:
+`the_colors_are_read_in_both_themes` measures each color on each ground, and
 `text_takes_a_measured_color_and_is_never_dimmed` refuses one that is not
-there. `the_interface_is_in_english` holds the pages and the script to the
+there. `a_cell_of_a_card_names_its_column` reads the tables.
+`the_interface_is_in_english` holds the pages and the scripts to the
 one language, and `a_new_user_creates_and_starts_a_paper_agent_by_what_the_pages_say`
 goes the way of a new user by the links and the forms of the pages alone.
 
@@ -1853,13 +1962,14 @@ of the code, and a new provider is one adapter.
 - **A new provider** is an adapter:
   1. Write `src/provider/<name>.rs`. Its type implements `Provider`, which is
      the calls, and `Adapter`, which is the name of the provider, who gives
-     out its keys, and how it is made from its settings.
+     out its keys, the hue that its models are marked with, and how it is made
+     from its settings.
   2. In `src/provider.rs`, declare the module and add its line to the list
      of the providers.
   3. Give it a `[providers.<name>]` section in the configuration file.
 
   Everything else follows the list: the settings, the services that a key is
-  stored for, the Credentials page, and what the pages say of the providers.
+  stored for, the API keys page, and what the pages say of the providers.
   The requirements fix the providers at four, and one test says so: a fifth
   provider changes that test too.
 
@@ -2114,23 +2224,28 @@ it finds: see [Maintainability](#maintainability).
 | `src/db/retention.rs` | The job that removes records past their retention period |
 | `src/web.rs` | Web interface routes, the refusal of requests from other sites and of requests over plain HTTP, what every answer tells the browser to protect a page, the answer to a page that has not changed, how a page writes a time, and the tests that hold the styles to the rules of the themes, of contrast and of motion, and the pages to English |
 | `src/web/session.rs` | The session cookie, the signed-in user of a request, the client address that the proxy tells, and what every page shows of the user: its header, its theme, and whether it moves |
+| `src/web/live.rs` | What an open page is told as it happens: the market of its agents, that something of its user changed, and a new notification |
 | `src/web/account.rs` | Sign-up with the acceptance of the terms, sign-in, password reset and the Settings page: the theme, the motion, how times are shown, and the account |
 | `src/web/legal.rs` | The Terms of service, the Privacy notice and the Risk disclosure, which need no account |
-| `src/web/credentials.rs` | The Credentials page, with what a new user needs of it |
-| `src/web/models.rs` | The Models page, with the Administrator's synchronization and prices |
+| `src/web/credentials.rs` | The API keys page, with what the check of each key found and what a new user needs of it |
+| `src/web/models.rs` | The Models page, with the agents that use each model, and the Administrator's synchronization and prices |
 | `src/web/notifications.rs` | The Notifications page: the list, the mode of each agent's notification, and what marks a notification as read |
-| `src/web/agents.rs` | The agent pages: the Dashboard with trading results and the way to a first agent, the editor, the page of an agent with its team at work, its candles and its position, and the switch to Live |
+| `src/web/dashboard.rs` | The Dashboard: what the agents are worth for each mode and asset, the line of each agent, the AI cost by provider, the latest decisions, and the way to a first agent |
+| `src/web/agents.rs` | The agent pages: the editor, the page of an agent, what a user does to an agent, "Stop all agents", and the switch to Live |
+| `src/web/cycle.rs` | What the page of an agent shows of a decision cycle: its seven steps, and its order |
+| `src/web/records.rs` | The records of an agent under its market, one tab at a time |
 | `src/web/orders.rs` | What the pages show of a position, an order and a closed trade |
 | `src/web/prompts.rs` | The Prompts page, the page of a prompt with the Administrator's form, and the prompts of an agent |
-| `src/web/decisions.rs` | The decisions of an agent, the page of a decision record, and what the page of an agent shows of a cycle: the team at work, and the candles as a drawing |
-| `src/web/experience.rs` | The Experience pages: the Decisions, Trading and Comparison reports, of all agents and of one |
+| `src/web/decisions.rs` | The decisions of an agent, the page of a decision record, how far each role of a cycle is, and the candles of a snapshot as a drawing |
+| `src/web/experience.rs` | The Providers page, and the experience of one agent: the Decisions, Trading and Comparison reports, of all agents and of one |
 | `src/web/costs.rs` | The AI cost page of an agent, and the export of cost records |
 | `src/web/risk.rs` | The Risk page, with the Administrator's halt of new positions |
-| `src/web/administration.rs` | The Administration page with service health, and the Administrator's list of accounts |
+| `src/web/administration.rs` | The Administration page with the halt, the audit trail and service health, and the Administrator's list of accounts |
 | `src/accounts.rs`, `src/accounts/` | Account rules: registration with the acceptance of the terms, sessions, recovery, lockout, roles and deletion, how many forms one client may send, and an Administrator's suspension of an account |
 | `src/credentials.rs`, `src/credentials/` | Credential rules: validation, encryption, masking, the agents that depend on a key, and the change of the master key |
 | `src/catalog.rs` | Catalog rules: synchronization with the providers, prices, and the agents that use a model that goes |
-| `src/audit.rs` | The audit trail: who did what, and when |
+| `src/audit.rs` | The audit trail: who did what, and when, and what an Administrator reads of it |
+| `src/changes.rs` | Whose data changed, told to the pages that are open |
 | `src/notifications.rs` | What the service tells a user in the interface, and whether the user has read it |
 | `src/health.rs`, `src/health/` | Service health: what each background job last did, what the service measured of its own pace, the runs of the service and how available it was in a month, and the report that an Administrator reads |
 | `src/scheduler.rs` | The candle clock that starts decision cycles |
@@ -2139,13 +2254,16 @@ it finds: see [Maintainability](#maintainability).
 | `src/prompts.rs`, `src/prompts/` | Prompt rules: the thirty-two definitions and their versions, the built-in texts, what every prompt states, and the format of an answer with its check |
 | `src/decisions.rs`, `src/decisions/` | Decision cycles: the snapshot and its indicators, the order of the four roles, position sizing, the three gates before an order, and the decision record |
 | `src/experience.rs`, `src/experience/` | Provider experience. Decisions: the scoring rule, the job that scores stances after their horizon, the report, and the record that a prompt tells its model. Trading: the report of closed trades, the job that asks for post-trade reviews, and the trades and lessons that a prompt tells |
+| `src/equity.rs` | What an agent has made: its closed trades, its open position at a price, and how it went from cycle to cycle |
 | `src/costs.rs`, `src/costs/` | AI cost: what the calls for an agent cost in each period, for each cycle and each trade, how an AI budget is measured, and the CSV export |
 | `src/orders.rs`, `src/orders/` | Orders: carrying out a plan in Paper and Live mode, protective orders, fills and trades, the loop that follows and reconciles them, what a stop of the service cancels, and outages |
 | `src/risk.rs`, `src/risk/` | The Aggressive profile's safeguards: the Risk Guard, which checks a plan before an order, the two loss limits, the halt of new positions, and the rules for where an order is sent |
-| `src/exchange.rs`, `src/exchange/` | Exchange contract and the Binance adapter: market data, trading rules, orders, and Binance's request limits |
+| `src/exchange.rs`, `src/exchange/` | Exchange contract and the Binance adapter: market data, trading rules, orders, Binance's request limits, and its public market streams |
+| `src/market.rs` | The market as the pages show it, as it moves: one feed of each pair for every page that shows it |
 | `src/provider.rs`, `src/provider/` | AI provider contract, the list of the providers, the Claude, Gemini, GPT and Grok adapters, and the turns of the calls with one key |
 | `templates/` | Pages, compiled into the binary. `base.html` is what every page is written from, with what stands below it |
-| `static/app.css`, `static/app.js` | The styles, in Dark and in Light, in colors that are measured, with every movement in their last section. The one script: local times, live updates, the mark of what changed, the line of a page on its way and the current screen in the header. Compiled into the binary |
+| `static/app.css`, `static/fonts/` | The styles, in Dark and in Light, in colors that are measured, with every movement in their last section, and the typeface with its license. Compiled into the binary |
+| `static/app.js`, `static/terminal.js` | The scripts. Of every page: local times, live updates, prices, the mark of what changed, what opens in place, the theme menu, the line of a page on its way and the current screen in the header. Of the page of an agent: the order book, the chart, the trades, and the way between the steps of a cycle. Compiled into the binary |
 
 Agent logic uses the exchange and the providers only through the two contracts.
 A provider's protocol and quirks stay inside its adapter, and so does its

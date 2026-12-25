@@ -39,7 +39,7 @@ use askama::Template;
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, Request, State},
+    extract::{OptionalFromRequestParts, Path, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -47,26 +47,36 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use rust_embed::Embed;
+use sea_orm::prelude::Decimal;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 use tracing::Instrument;
 
-use self::session::{Account, CurrentUser};
-use crate::{AppState, config::LimitSettings, logging};
+use self::{
+    account::MessagePage,
+    session::{Account, CurrentUser},
+};
+use crate::{
+    AppState, config::LimitSettings, db::entity::credential::Service, logging, provider::Role,
+};
 
 mod account;
 mod administration;
 mod agents;
 mod costs;
 mod credentials;
+mod cycle;
+mod dashboard;
 mod decisions;
 mod experience;
 mod legal;
+mod live;
 mod models;
 mod notifications;
 mod orders;
 mod prompts;
+mod records;
 mod risk;
 pub mod session;
 
@@ -99,6 +109,13 @@ struct Home<'a> {
     /// Live mode is open to whoever reads the page (LEG-006). While it is
     /// not, the page says that agents trade on paper only.
     live_open: bool,
+    /// How many decisions the agents of the service have made, and the word
+    /// for them. None where the database does not tell, and before the first.
+    decided: Option<(String, &'static str)>,
+    /// The pairs whose prices the script puts beside them.
+    pairs: [&'static str; 4],
+    /// The provider that a new agent is proposed for each role.
+    desk: [(Role, Service); 4],
 }
 
 pub fn router(state: AppState) -> Router {
@@ -114,6 +131,7 @@ pub fn router(state: AppState) -> Router {
         .merge(decisions::routes())
         .merge(experience::routes())
         .merge(legal::routes())
+        .merge(live::routes())
         .merge(models::routes())
         .merge(notifications::routes())
         .merge(prompts::routes())
@@ -125,6 +143,7 @@ pub fn router(state: AppState) -> Router {
         // is correlated and logged like any other, and its answer tells the
         // browser what every answer does.
         .layer(middleware::from_fn(refuse_cross_site))
+        .layer(middleware::from_fn_with_state(state.clone(), in_words))
         .layer(middleware::from_fn(secure))
         .layer(middleware::from_fn_with_state(state.clone(), correlate))
         .with_state(state)
@@ -151,6 +170,78 @@ fn minute(at: DateTime<Utc>) -> String {
 /// not be told in another time zone.
 fn second(at: DateTime<Utc>) -> String {
     at.format("%Y-%m-%d %H:%M:%S UTC").to_string()
+}
+
+/// A number as a page tells it, exact and with its thousands apart. The
+/// script writes a price that moves in the same way.
+fn grouped(number: Decimal) -> String {
+    grouped_to(number, 0)
+}
+
+/// [`grouped`], with `places` decimal places at least: prices that stand
+/// under one another are told alike.
+fn grouped_to(number: Decimal, places: u32) -> String {
+    let exact = number.normalize();
+    let mut padded = exact;
+    if exact.scale() < places {
+        padded.rescale(places);
+    }
+    let written = padded.to_string();
+    let (sign, digits) = match written.strip_prefix('-') {
+        Some(digits) => ("\u{2212}", digits),
+        None => ("", written.as_str()),
+    };
+    let (whole, part) = digits.split_at(digits.find('.').unwrap_or(digits.len()));
+    let mut told = String::from(sign);
+    for (nth, digit) in whole.char_indices() {
+        if nth > 0 && (whole.len() - nth) % 3 == 0 {
+            told.push(',');
+        }
+        told.push(digit);
+    }
+    told.push_str(part);
+    told
+}
+
+/// An amount of money as a page tells it: exact to the eighth decimal
+/// place, and with two at least.
+fn money(amount: Decimal) -> String {
+    grouped_to(amount.round_dp(8), 2)
+}
+
+/// A result as a page tells it: [`money`], with its sign whichever it is.
+fn with_sign(result: Decimal) -> String {
+    match result.round_dp(8) > Decimal::ZERO {
+        true => format!("+{}", money(result)),
+        false => money(result),
+    }
+}
+
+/// How many decimal places an amount takes that is a part of `whole`, such
+/// as what was made of a capital: as many as tell a hundredth of a percent
+/// of it, and two at least. So 1,000 dollars take two, and half a bitcoin
+/// takes five. The script of a page is told the number, and counts with it.
+fn places_of(whole: Decimal) -> u32 {
+    let least = whole.abs() / Decimal::from(10_000);
+    let tells = |places: &u32| Decimal::new(1, *places) <= least;
+    match whole.is_zero() {
+        true => 2,
+        false => (2..8).find(tells).unwrap_or(8),
+    }
+}
+
+/// `amount` to `places` decimal places, no more and no fewer.
+fn to_places(amount: Decimal, places: u32) -> String {
+    grouped_to(amount.round_dp(places), places)
+}
+
+/// The same with its sign, whichever it is.
+fn signed_to(amount: Decimal, places: u32) -> String {
+    let sign = match amount.round_dp(places) > Decimal::ZERO {
+        true => "+",
+        false => "",
+    };
+    format!("{sign}{}", to_places(amount, places))
 }
 
 /// Answers the script that asks for a page again with nothing, where the
@@ -251,9 +342,82 @@ async fn correlate(State(state): State<AppState>, request: Request, next: Next) 
 
 /// Whether what `path` answers is a page, or a form of one: what a user
 /// waits for (PRF-004). The files that are compiled in are not, and nor is
-/// the check that a monitor asks for.
+/// the check that a monitor asks for. Nor is the market data that an open
+/// page takes in: it is there as fast as the exchange tells it.
 fn is_page(path: &str) -> bool {
-    path != "/health" && !path.starts_with("/static/")
+    path != "/health" && !path.starts_with("/static/") && !live::is_data(path)
+}
+
+/// Answers in words where a page was asked for and there is none to show.
+///
+/// A handler refuses with a status alone, which is enough for the script. A
+/// browser that is given nothing to show puts up a page of its own, from
+/// which no link leads back. Only an answer without a body is given one: a
+/// refusal that has words keeps them.
+async fn in_words(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let wanted = is_page(request.uri().path()) && takes_a_page(request.headers());
+    let (parts, body) = request.into_parts();
+    let asked = wanted.then(|| parts.clone());
+    let response = next.run(Request::from_parts(parts, body)).await;
+    let status = response.status();
+    let is_silent = (status.is_client_error() || status.is_server_error())
+        && !response.headers().contains_key(header::CONTENT_TYPE);
+    let Some(mut asked) = asked.filter(|_| is_silent) else {
+        return response;
+    };
+    // Where the database does not answer, it is not asked who reads this.
+    let current = match status {
+        StatusCode::SERVICE_UNAVAILABLE => None,
+        _ => <CurrentUser as OptionalFromRequestParts<AppState>>::from_request_parts(
+            &mut asked, &state,
+        )
+        .await
+        .unwrap_or(None),
+    };
+    let (title, message) = words_of(status);
+    let told = MessagePage {
+        account: current.as_ref().map(CurrentUser::account),
+        title,
+        message,
+    };
+    page(status, &told)
+}
+
+/// Whether the browser asks for a page to show. The script does not: it
+/// takes whatever comes.
+fn takes_a_page(headers: &HeaderMap) -> bool {
+    let accepted = headers.get(header::ACCEPT);
+    accepted
+        .and_then(|kinds| kinds.to_str().ok())
+        .is_some_and(|kinds| kinds.contains("text/html"))
+}
+
+/// The title and the message of a page that tells `status`. What belongs to
+/// another user is told like what does not exist (ACC-004).
+fn words_of(status: StatusCode) -> (&'static str, &'static str) {
+    match status {
+        StatusCode::NOT_FOUND => (
+            "Nothing is here",
+            "There is no page at this address, or it is not one of yours.",
+        ),
+        StatusCode::FORBIDDEN => (
+            "Not open to your account",
+            "Only an Administrator can do this.",
+        ),
+        StatusCode::SERVICE_UNAVAILABLE => (
+            "Not available just now",
+            "The service cannot reach its data. Try again in a moment.",
+        ),
+        status if status.is_client_error() => (
+            "That cannot be done",
+            "The service does not take this request. Go back and try again.",
+        ),
+        _ => (
+            "Something went wrong",
+            "The service could not finish this, and has logged why. Look at how things \
+             stand before you try again.",
+        ),
+    }
 }
 
 /// What a person reads whose browser sent a form from the page of another
@@ -307,15 +471,17 @@ const FORWARDED_PROTO: &str = "x-forwarded-proto";
 /// whatever the escaping of the templates had let through.
 ///
 /// - `default-src 'none'`: nothing that is not named below is loaded.
-/// - `script-src`, `style-src`, `img-src`: from the service itself.
-/// - `connect-src 'self'`: `static/app.js` asks for the open page again.
+/// - `script-src`, `style-src`, `font-src`, `img-src`: from the service
+///   itself.
+/// - `connect-src 'self'`: `static/app.js` asks for the open page again, and
+///   follows the streams of the service.
 /// - `form-action 'self'`: a form is sent to the service and nowhere else.
 /// - `base-uri 'none'`: nothing moves what the addresses of a page start
 ///   from.
 /// - `frame-ancestors 'none'`: no page of another site shows one of these
 ///   inside it, to have its user click on what they do not see.
 const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
-     img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; \
+     font-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; \
      frame-ancestors 'none'";
 
 /// What every answer tells the browser (SEC-001, SEC-005).
@@ -399,10 +565,17 @@ async fn home(
     current: Option<CurrentUser>,
 ) -> Result<Html<String>, StatusCode> {
     let user = current.as_ref().map(|current| &current.user);
+    let decided = state.decided.count(&state.db).await;
     let page = Home {
         account: current.as_ref().map(CurrentUser::account),
         limits: &state.settings.limits,
         live_open: crate::agents::live_is_open_to(&state.settings, user),
+        decided: decided.filter(|count| *count > 0).map(|count| {
+            let word = if count == 1 { "decision" } else { "decisions" };
+            (grouped(count.into()), word)
+        }),
+        pairs: live::SHOWN_PAIRS,
+        desk: Role::ALL.map(|role| (role, state.settings.initial_roles.get(role).into())),
     };
     page.render().map(Html).map_err(|error| {
         tracing::error!(%error, "rendering the home page");
@@ -438,7 +611,7 @@ async fn asset(Path(path): Path<String>) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::sync::Arc;
 
     use axum::{body::Body, http::Request};
@@ -472,12 +645,58 @@ mod tests {
         )
     }
 
+    /// The home page as `account` reads it, after 1,234 decisions.
+    fn home<'a>(settings: &'a Settings, account: Option<Account<'a>>) -> Home<'a> {
+        Home {
+            account,
+            limits: &settings.limits,
+            live_open: true,
+            decided: Some(("1,234".to_owned(), "decisions")),
+            pairs: live::SHOWN_PAIRS,
+            desk: Role::ALL.map(|role| (role, settings.initial_roles.get(role).into())),
+        }
+    }
+
+    /// Whether the header of `page` holds the product name, which leads to
+    /// `address` (UI-001).
+    fn under_the_product_name(page: &str, address: &str) -> bool {
+        let brand = format!(r#"<a class="brand" href="{address}">"#);
+        page.split_once(&brand)
+            .and_then(|(_, rest)| rest.split_once("</a>"))
+            .is_some_and(|(brand, _)| brand.ends_with("</svg>Ecnanib"))
+    }
+
     #[tokio::test]
     async fn home_page_carries_the_product_name() {
         let (status, content_type, body) = get("/").await;
         assert_eq!(status, StatusCode::OK);
         assert!(content_type.starts_with("text/html"), "{content_type}");
-        assert!(body.contains("<h1>Ecnanib</h1>"), "{body}");
+        assert!(body.contains("<title>Ecnanib</title>"), "{body}");
+        assert!(under_the_product_name(&body, "/"), "{body}");
+    }
+
+    /// The home page tells how many decisions the service has made, and
+    /// makes none up: while it knows of none, or its database does not
+    /// answer, it is served without a number.
+    #[tokio::test]
+    async fn the_home_page_counts_the_decisions_that_were_made() {
+        let settings = testutil::settings();
+        let page = home(&settings, None).render().unwrap();
+        let counted = r#"<span class="large-number">1,234</span>decisions made so far by "#;
+        assert!(page.contains(counted), "{page}");
+
+        // The database of this test is not there.
+        let (status, _, page) = get("/").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!page.contains("large-number"), "{page}");
+        assert!(!page.contains("made so far"), "{page}");
+        assert!(page.contains("working as one trading desk</h1>"), "{page}");
+        // A price is shown once the market has told it, and never before.
+        let prices: Vec<&str> = page.split(r#"data-show="last">"#).skip(1).collect();
+        assert_eq!(prices.len(), live::SHOWN_PAIRS.len(), "{page}");
+        for price in prices {
+            assert!(price.starts_with("—<"), "{price}");
+        }
     }
 
     /// SVC-001 to SVC-004: a visitor is told what kind of service this is,
@@ -526,8 +745,8 @@ mod tests {
     async fn a_visitor_is_served_the_account_forms() {
         let (_, _, body) = get("/").await;
         for link in [
-            "<a href=\"/sign-in\">Sign in</a>",
-            "<a href=\"/sign-up\">Sign up</a>",
+            "<a class=\"button quiet small\" href=\"/sign-in\">Sign in</a>",
+            "<a class=\"button small\" href=\"/sign-up\">Sign up</a>",
         ] {
             assert!(body.contains(link), "`{link}` is not in:\n{body}");
         }
@@ -629,19 +848,16 @@ mod tests {
         // anything that depends on who reads the page.
         let base = include_str!("../templates/base.html");
         let foot = &base[base.find(r#"<footer class="foot">"#).unwrap()..];
+        let foot = &foot[..foot.find("</footer>").unwrap()];
         let for_everybody = &foot[foot.find("{% endif %}").unwrap()..];
         assert!(for_everybody.contains(&stated), "{base}");
-        // That `endif` is the last thing of the template that decides.
+        // That `endif` is the last thing of the footer that decides.
         assert_eq!(for_everybody.matches("{%").count(), 1, "{for_everybody}");
         assert_eq!(base.matches("gives no financial advice").count(), 1);
 
         // A signed-in user reads them below the lines of the times.
         let settings = testutil::settings();
-        let home = Home {
-            account: Some(testutil::account("ada@example.com")),
-            limits: &settings.limits,
-            live_open: true,
-        };
+        let home = home(&settings, Some(testutil::account("ada@example.com")));
         let page = home.render().unwrap();
         let foot = &page[page.find(r#"<footer class="foot">"#).unwrap()..];
         let (zone, said) = (
@@ -663,7 +879,7 @@ mod tests {
     #[tokio::test]
     async fn the_home_page_states_what_the_service_is_not() {
         let (_, _, page) = get("/").await;
-        let main = &page[page.find("<main>").unwrap()..page.find("</main>").unwrap()];
+        let main = main_of(&page);
         for statement in [
             "<li><strong>No advice, no promise.</strong> Ecnanib gives no financial advice and \
              guarantees no profit. You can lose all the capital that you allocate to an agent. \
@@ -688,6 +904,12 @@ mod tests {
         let (status, _, page) = get_from(state, "/").await;
         assert_eq!(status, StatusCode::OK);
         assert!(page.contains(ON_PAPER), "{page}");
+    }
+
+    /// What `page` holds between its `<main>` and the end of it.
+    pub fn main_of(page: &str) -> &str {
+        let (_, rest) = page.split_once("<main ").unwrap();
+        rest.split_once("</main>").unwrap().0
     }
 
     /// ACC-004: what belongs to an account is served to nobody without its
@@ -1017,6 +1239,7 @@ mod tests {
         for directive in [
             "script-src",
             "style-src",
+            "font-src",
             "img-src",
             "connect-src",
             "form-action",
@@ -1027,7 +1250,7 @@ mod tests {
         assert_eq!(sources("frame-ancestors"), ["'none'"]);
         // Nothing is named twice, and nothing lets in what a page holds
         // itself or what another host serves.
-        assert_eq!(policy.len(), 8, "{policy:?}");
+        assert_eq!(policy.len(), 9, "{policy:?}");
         for word in [
             "unsafe-inline",
             "unsafe-eval",
@@ -1073,6 +1296,52 @@ mod tests {
         assert_eq!(scripts, 1);
         let base = include_str!("../templates/base.html");
         assert!(base.contains(r#"<script src="/static/app.js" defer></script>"#));
+    }
+
+    /// A browser that finds nothing is told so in a page of the service,
+    /// with the way back. The script and a file are answered as before.
+    #[tokio::test]
+    async fn a_browser_is_told_in_words_what_it_cannot_have() {
+        let asked = |path: &str, accepted: &'static str| {
+            Request::get(path)
+                .header(header::ACCEPT, accepted)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let browser = "text/html,application/xhtml+xml,*/*;q=0.8";
+        let (status, headers, body) =
+            testutil::send(testutil::state(), asked("/nowhere", browser)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert!(body.contains("<h1>Nothing is here</h1>"), "{body}");
+        assert!(body.contains(r#"<a href="/">Home</a>"#));
+        for (path, accepted) in [
+            ("/nowhere", "*/*"),
+            ("/static/missing.css", browser),
+            ("/agents/1/stream/nowhere", "text/event-stream"),
+        ] {
+            let (status, _, body) = testutil::send(testutil::state(), asked(path, accepted)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(body, "", "{path}");
+        }
+    }
+
+    /// Every failure has words of its own kind, and none tells whether what
+    /// belongs to another user exists (ACC-004).
+    #[test]
+    fn every_failure_has_a_title_and_a_message() {
+        let of = |status| words_of(status).0;
+        assert_eq!(of(StatusCode::NOT_FOUND), "Nothing is here");
+        assert_eq!(of(StatusCode::FORBIDDEN), "Not open to your account");
+        assert_eq!(of(StatusCode::METHOD_NOT_ALLOWED), "That cannot be done");
+        assert_eq!(
+            of(StatusCode::SERVICE_UNAVAILABLE),
+            "Not available just now"
+        );
+        assert_eq!(
+            of(StatusCode::INTERNAL_SERVER_ERROR),
+            "Something went wrong"
+        );
     }
 
     /// SEC-001: what reached the proxy over plain HTTP is not served. A
@@ -1153,19 +1422,36 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
-    /// UI-001, UI-002, UI-003: what a page does in the browser is one file
-    /// of the service's own. Every page loads it, and holds no script
-    /// itself.
+    /// UI-001, UI-002, UI-003: what a page does in the browser is in files
+    /// of the service's own. Every page loads one, and holds no script
+    /// itself. The page of an agent has it load the other, which draws the
+    /// market.
     #[tokio::test]
     async fn every_page_loads_the_one_script() {
         let (status, content_type, script) = get("/static/app.js").await;
         assert_eq!(status, StatusCode::OK);
         assert!(content_type.contains("javascript"), "{content_type}");
-        // It writes text and elements that the server rendered, never
-        // markup from text.
-        for part in ["innerHTML", "outerHTML =", "insertAdjacentHTML", "eval("] {
+        let (status, content_type, terminal) = get("/static/terminal.js").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(content_type.contains("javascript"), "{content_type}");
+        assert_eq!(script.matches("import(").count(), 1, "{script}");
+        assert!(script.contains("import('/static/terminal.js')"), "{script}");
+        // They write text and elements that the server rendered, never
+        // markup from text, and ask no other host for anything.
+        for part in [
+            "innerHTML",
+            "outerHTML =",
+            "insertAdjacentHTML",
+            "eval(",
+            "import ",
+        ] {
             assert!(!script.contains(part), "{part}");
+            assert!(!terminal.contains(part), "{part}");
         }
+        // The one address in them is the name of what a drawing is made of.
+        assert!(!script.contains("://"), "{script}");
+        assert_eq!(terminal.matches("://").count(), 1, "{terminal}");
+        assert!(terminal.contains("const SVG = 'http://www.w3.org/2000/svg';"));
 
         for path in VISITOR_PAGES {
             let (status, _, page) = get(path).await;
@@ -1178,10 +1464,7 @@ mod tests {
             );
             assert_eq!(page.matches("<script").count(), 1, "{path}: {page}");
             // UI-001: the product name, and a page that fits a phone.
-            assert!(
-                page.contains(r#"<a class="brand" href="/">Ecnanib</a>"#),
-                "{path}: {page}"
-            );
+            assert!(under_the_product_name(&page, "/"), "{path}: {page}");
             assert!(page.contains("Ecnanib</title>"), "{path}: {page}");
             assert!(
                 page.contains(
@@ -1213,11 +1496,7 @@ mod tests {
                 utc,
                 ..testutil::account("ada@example.com")
             };
-            let page = Home {
-                account: Some(account),
-                limits: &settings.limits,
-                live_open: true,
-            };
+            let page = home(&settings, Some(account));
             page.render().unwrap()
         };
 
@@ -1261,11 +1540,7 @@ mod tests {
     fn a_page_is_written_with_the_motion_of_its_user() {
         let settings = testutil::settings();
         let written = |account: Account<'_>| {
-            let page = Home {
-                account: Some(account),
-                limits: &settings.limits,
-                live_open: true,
-            };
+            let page = home(&settings, Some(account));
             page.render().unwrap()
         };
         let ada = testutil::account("ada@example.com");
@@ -1414,21 +1689,32 @@ mod tests {
     #[test]
     fn the_script_names_what_changed_and_the_styles_show_it() {
         let script = include_str!("../static/app.js");
-        for part in [
-            ".style",
-            ".animate(",
-            "requestAnimationFrame",
-            "setInterval",
-            "startViewTransition",
-            "preventDefault",
-        ] {
+        let terminal = include_str!("../static/terminal.js");
+        for part in [".style", ".animate(", "setInterval", "startViewTransition"] {
             assert!(!script.contains(part), "{part}");
+            assert!(!terminal.contains(part), "{part}");
         }
+        // A chart is drawn once for all that came since the browser last
+        // drew, and not again until something else comes.
+        assert!(!script.contains("requestAnimationFrame"), "{script}");
+        assert_eq!(terminal.matches("requestAnimationFrame").count(), 1);
+        // What the browser would do is kept back twice: a link that is
+        // opened on the page that it is on, and an arrow key that reads the
+        // chart. ANI-004: nothing else is kept from anybody.
+        assert_eq!(script.matches("preventDefault").count(), 1, "{script}");
+        assert!(
+            script.contains("open(link).then(arrived, () => location.assign(link.href));"),
+            "{script}"
+        );
+        assert_eq!(terminal.matches("preventDefault").count(), 1, "{terminal}");
+        assert!(terminal.contains("{ ArrowLeft: 1, ArrowRight: -1 }"));
         let styles = include_str!("../static/app.css");
         let (still, moving) = still_and_moving(styles);
         for (named, shown) in [
             ("dataset.arrived", "[data-arrived]"),
             ("dataset.changed", "[data-changed]"),
+            ("dataset.tick", "[data-tick]"),
+            ("dataset.turning", "[data-turning]"),
         ] {
             assert!(script.contains(named), "{named}");
             assert!(moving.contains(shown), "{shown}");
@@ -1446,6 +1732,132 @@ mod tests {
             moving.contains(".seat[data-state=\"running\"]::before {"),
             "{moving}"
         );
+    }
+
+    /// USE-002: on a narrow screen each line of a table becomes a card, and
+    /// its header is not shown. So every cell of such a table names the
+    /// column that it is of, in the words of the header.
+    #[test]
+    fn a_cell_of_a_card_names_its_column() {
+        let table = regex::Regex::new(r#"(?s)<table class="([^"]*)"[^>]*>(.*?)</table>"#).unwrap();
+        let cell = regex::Regex::new(r"<td([^>]*)>").unwrap();
+        let named = regex::Regex::new(r#" data-label="([^"]*)""#).unwrap();
+        let column = regex::Regex::new(r#"<th scope="col"[^>]*>([^<]*)</th>"#).unwrap();
+        let templates = concat!(env!("CARGO_MANIFEST_DIR"), "/templates");
+        let mut labels = 0;
+        for file in std::fs::read_dir(templates).unwrap() {
+            let path = file.unwrap().path();
+            let template = std::fs::read_to_string(&path).unwrap();
+            for table in table.captures_iter(&template) {
+                if !table[1].split(' ').any(|class| class == "cards") {
+                    continue;
+                }
+                let columns: Vec<_> = column
+                    .captures_iter(&table[2])
+                    .map(|column| column.get(1).unwrap().as_str())
+                    .collect();
+                for cell in cell.captures_iter(&table[2]) {
+                    // One that takes a whole line says itself what it is.
+                    if cell[1].contains(r#"class="whole""#) {
+                        continue;
+                    }
+                    let label = named.captures(&cell[1]);
+                    let label = label.unwrap_or_else(|| panic!("{}: {}", path.display(), &cell[0]));
+                    let label = label.get(1).unwrap().as_str();
+                    // A label that the template takes from a list, as it
+                    // takes the header, or one before or between what the
+                    // template decides about the header.
+                    let decided = format!("{label}{{%");
+                    let names = |column: &&str| *column == label || column.contains(&decided);
+                    let written = label.contains("{{") || columns.iter().any(names);
+                    assert!(written, "{}: {label} of {columns:?}", path.display());
+                    labels += 1;
+                }
+            }
+        }
+        assert!(labels > 50, "{labels}");
+    }
+
+    /// UI-002: under the header of every page is a line of the markets of
+    /// the user's agents. It names each and leads to its agent. Its prices
+    /// are the script's to fill in: without one they are not made up.
+    #[test]
+    fn the_line_of_markets_names_those_of_the_agents() {
+        use crate::{exchange::MarketType, scheduler::Timeframe, web::session::Market};
+
+        let markets = [
+            Market {
+                agent: 4,
+                market: MarketType::Futures,
+                pair: "BTCUSDT".to_owned(),
+                timeframe: Timeframe::H4,
+            },
+            Market {
+                agent: 9,
+                market: MarketType::Spot,
+                pair: "ETHUSDC".to_owned(),
+                timeframe: Timeframe::M15,
+            },
+        ];
+        let settings = testutil::settings();
+        let page = |markets| {
+            let account = Account {
+                markets,
+                ..testutil::account("ada@example.com")
+            };
+            home(&settings, Some(account)).render().unwrap()
+        };
+        let strip = r#"<nav class="strip""#;
+        let own = |(before, line): (&str, &str)| (before.to_owned(), line.to_owned());
+        let whole = page(&markets);
+        let (_, line) = whole.split_once(strip).unwrap();
+        let (line, _) = line.split_once("</nav>").unwrap();
+        assert!(line.contains(r#"data-live="markets""#), "{line}");
+        for (place, of, pair, timeframe) in [
+            ("/agents/4", "futures:BTCUSDT", "BTCUSDT", "4H"),
+            ("/agents/9", "spot:ETHUSDC", "ETHUSDC", "15m"),
+        ] {
+            let link = format!(
+                r#"<a href="{place}" data-of="{of}"><b translate="no">{pair}</b> <span class="sub">{timeframe}</span>"#
+            );
+            assert!(line.contains(&link), "{link}: {line}");
+        }
+        let unfilled = r#"<span class="price" data-show="last"></span>"#;
+        assert_eq!(line.matches(unfilled).count(), 2, "{line}");
+        // That of a user without an agent is empty, and a visitor has none.
+        let (_, line) = page(&[]).split_once(strip).map(own).unwrap();
+        assert!(
+            !line.split("</nav>").next().unwrap().contains("<a "),
+            "{line}"
+        );
+        let visitor = home(&settings, None).render().unwrap();
+        assert!(!visitor.contains(strip), "{visitor}");
+    }
+
+    /// UI-005: what an agent made is told to a hundredth of a percent of
+    /// what it was given, whatever asset that is: a result in bitcoin is
+    /// not rounded to nothing.
+    #[test]
+    fn an_amount_takes_the_places_that_its_whole_asks_for() {
+        let decimal = |text: &str| text.parse::<Decimal>().unwrap();
+        for (whole, places) in [
+            ("0", 2),
+            ("250000", 2),
+            ("1000", 2),
+            ("100", 2),
+            ("99", 3),
+            ("0.5", 5),
+            ("-0.5", 5),
+            ("0.0000001", 8),
+        ] {
+            assert_eq!(places_of(decimal(whole)), places, "{whole}");
+        }
+        assert_eq!(signed_to(decimal("0.0123456"), 5), "+0.01235");
+        assert_eq!(signed_to(decimal("-1234.5"), 2), "\u{2212}1,234.50");
+        // Nothing has no sign, and neither has what is rounded to nothing.
+        assert_eq!(signed_to(decimal("0.004"), 2), "0.00");
+        assert_eq!(signed_to(decimal("-0.004"), 2), "0.00");
+        assert_eq!(to_places(decimal("4111.4856"), 2), "4,111.49");
     }
 
     /// The Light and the Dark color of the pair that `styles` names `name`.
@@ -1509,6 +1921,8 @@ mod tests {
             r"\b(?:white|black|gr[ae]y|silver|red|green|blue|yellow|orange|purple)\b",
         ];
         let written_out = regex::Regex::new(&written_out.join("|")).unwrap();
+        // One that the styles have named: `var(--blue)`.
+        let named = regex::Regex::new(r"var\(--[a-z-]+\)").unwrap();
         let mut pairs = 0;
         for line in styles.lines() {
             // What a property is set to. A selector may hold a `#` too.
@@ -1518,21 +1932,23 @@ mod tests {
             if !line.starts_with(' ') || !value.ends_with(';') {
                 continue;
             }
-            if written_out.is_match(value) {
+            if written_out.is_match(&named.replace_all(value, "")) {
+                // Where it is named, and nowhere else.
+                assert!(line.starts_with("  --"), "{line}");
                 assert!(value.starts_with("light-dark("), "{line}");
                 pairs += 1;
             }
         }
-        assert_eq!(pairs, 6, "the pairs that `pair` reads");
+        assert_eq!(pairs, colors(styles).len(), "the pairs that are measured");
 
-        // Nothing else colors a page: no template brings a style of its
-        // own, and the script sets none.
+        // Nothing else colors a page: no template brings a style or a color
+        // of its own, and the scripts set none.
         let templates = concat!(env!("CARGO_MANIFEST_DIR"), "/templates");
         let mut read = Vec::new();
         for file in std::fs::read_dir(templates).unwrap() {
             let path = file.unwrap().path();
             let template = std::fs::read_to_string(&path).unwrap();
-            for part in ["style=", "<style", "color=\""] {
+            for part in ["style=", "<style", "color=\"", "fill=\"", "stroke=\""] {
                 assert!(!template.contains(part), "{}: {part}", path.display());
             }
             read.push(path);
@@ -1542,19 +1958,23 @@ mod tests {
             read.iter().any(|path| path.ends_with("base.html")),
             "{read:?}"
         );
-        let script = include_str!("../static/app.js");
-        assert!(!script.contains(".style"), "{script}");
+        for script in [
+            include_str!("../static/app.js"),
+            include_str!("../static/terminal.js"),
+        ] {
+            for part in [".style", "'fill'", "'stroke'", "fill:", "stroke:"] {
+                assert!(!script.contains(part), "{part}");
+            }
+        }
     }
 
-    /// `share` in a hundred of `color` in `page`, as the styles mix a tint:
-    /// `color-mix(in srgb, color share%, page)`.
-    fn mixed(color: u32, share: u32, page: u32) -> u32 {
-        let channel = |shift: u32| {
-            let of = |color: u32| (color >> shift) & 0xff;
-            let mixed = of(color) * share + of(page) * (100 - share);
-            ((mixed + 50) / 100) << shift
-        };
-        channel(16) | channel(8) | channel(0)
+    /// The names of the pairs of colors that `styles` holds, each once.
+    fn colors(styles: &str) -> Vec<&str> {
+        let named = styles.lines().filter_map(|line| {
+            let (name, value) = line.strip_prefix("  --")?.split_once(": ")?;
+            value.starts_with("light-dark(").then_some(name)
+        });
+        named.collect()
     }
 
     /// What the rule of `selector` declares, which the styles hold once.
@@ -1565,119 +1985,114 @@ mod tests {
         rest.split_once("\n}").unwrap().0
     }
 
-    /// The colors that text is written in, as the styles name them. Each is
-    /// measured by `the_colors_are_read_in_both_themes` on what it is written
-    /// on, and `text_takes_a_measured_color_and_is_never_dimmed` holds the
-    /// styles to them.
-    const WRITTEN_IN: [&str; 10] = [
-        // The color that it would have anyway: one of the others.
-        "inherit",
-        "CanvasText",
-        "var(--muted)",
-        "var(--ok)",
-        "var(--danger)",
-        "var(--caution)",
-        // On `CanvasText`, a button, and on `--ok`, the provider of a role
-        // at work.
-        "Canvas",
-        // On `--danger`: Live, and a button that destroys.
-        "var(--on-danger)",
-        // The browser's own, which it draws on its own `Canvas` and `Field`.
-        "LinkText",
-        "FieldText",
+    /// What text is written on by itself: the page, a panel on it, what is
+    /// raised from a panel, what lies over the page, and the three tinted
+    /// boxes.
+    const GROUNDS: [&str; 7] = [
+        "page",
+        "panel",
+        "raised",
+        "over",
+        "accent-tint",
+        "rise-tint",
+        "fall-tint",
     ];
 
-    /// How much of a color a tinted box takes, in a hundred: a message, a
-    /// warning, what stands in the way of an agent.
-    const TINT: u32 = 12;
+    /// The colors that text is written in, as the styles name them, each
+    /// with all that it is written on. `the_colors_are_read_in_both_themes`
+    /// measures them, and `text_takes_a_measured_color_and_is_never_dimmed`
+    /// holds the styles to them.
+    const WRITTEN: [(&str, &[&str]); 11] = [
+        ("ink", &GROUNDS),
+        // A button and a line of a menu that the pointer rests on.
+        ("ink", &["pressed"]),
+        ("soft", &GROUNDS),
+        ("muted", &GROUNDS),
+        ("accent-text", &["page", "panel", "raised", "accent-tint"]),
+        ("rise-text", &["page", "panel", "raised", "rise-tint"]),
+        ("fall-text", &["page", "panel", "raised", "fall-tint"]),
+        // A button.
+        ("on-accent", &["accent", "accent-deep"]),
+        // Live, a side of an order, the last price at the edge of a chart.
+        ("on-fill", &["rise-fill", "fall-fill", "accent-deep"]),
+        ("on-tip", &["tip"]),
+        // The number of the home page, which is written large.
+        ("large", &[]),
+    ];
+
+    /// What is drawn and has to be told from what it is on: a candle, an
+    /// average, the direction of a price, the hue of a provider.
+    const DRAWN: [&str; 8] = [
+        "rise", "fall", "near", "far", "blue", "orange", "violet", "pink",
+    ];
+
+    /// What tells nothing: a line that parts two things, the rim of a
+    /// panel, the track of a slider, a shadow, and what darkens the page
+    /// under a dialog.
+    const QUIET: [&str; 5] = ["line", "rim", "faint", "shadow", "shade"];
 
     /// THM-004, USE-002: what a page says is read in both themes, on whatever
-    /// it is written on. WCAG 2.1 AA asks a contrast of 4.5 to 1 of text, and
-    /// of 3 to 1 of the boundary of a control.
-    ///
-    /// Text is written on the page, or in a box that is tinted with one of
-    /// the three colors. So each color of text is measured on all four, in
-    /// Light and in Dark. The colors of the browser are not measured: a link
-    /// and what a field holds are drawn in them on the browser's own ground.
+    /// it is written on. WCAG 2.1 AA asks a contrast of 4.5 to 1 of text, of
+    /// 3 to 1 of text that is large, and of 3 to 1 of the boundary of a
+    /// control and of a drawing that tells something.
     #[test]
     fn the_colors_are_read_in_both_themes() {
         const TEXT: f64 = 4.5;
-        const BOUNDARY: f64 = 3.0;
-        // `Canvas`, which a page is drawn on: white in Light, and in Dark
-        // what Chrome, Firefox and Safari each take. `CanvasText` is black
-        // on the one and white on the others.
-        const LIGHT: u32 = 0xff_ff_ff;
-        const DARK: [u32; 3] = [0x12_12_12, 0x1c_1b_22, 0x1e_1e_1e];
+        const DRAWING: f64 = 3.0;
         const BLACK: u32 = 0x00_00_00;
         const WHITE: u32 = 0xff_ff_ff;
 
         // The measure itself, by what WCAG 2.1 says of black and white.
-        assert!((contrast(BLACK, LIGHT) - 21.0).abs() < 1e-9);
-        assert!((contrast(LIGHT, LIGHT) - 1.0).abs() < 1e-9);
-        assert!(contrast(0x77_77_77, LIGHT) < TEXT);
-        assert!(contrast(0x76_76_76, LIGHT) >= TEXT);
-        // And the mixing, by a half and by the two ends.
-        assert_eq!(mixed(BLACK, 50, WHITE), 0x80_80_80);
-        assert_eq!(mixed(0xb3_26_1e, 100, WHITE), 0xb3_26_1e);
-        assert_eq!(mixed(0xb3_26_1e, 0, WHITE), WHITE);
+        assert!((contrast(BLACK, WHITE) - 21.0).abs() < 1e-9);
+        assert!((contrast(WHITE, WHITE) - 1.0).abs() < 1e-9);
+        assert!(contrast(0x77_77_77, WHITE) < TEXT);
+        assert!(contrast(0x76_76_76, WHITE) >= TEXT);
 
         let styles = include_str!("../static/app.css");
-        let mut themes = vec![("Light".to_owned(), LIGHT, BLACK, false)];
-        for page in DARK {
-            themes.push((format!("Dark on #{page:06x}"), page, WHITE, true));
-        }
-
-        let mut measured = 0;
-        for (theme, page, text, in_dark) in themes {
-            // The color of a pair in this theme.
-            let of = |name: &str| {
-                let (light, dark) = pair(styles, name);
-                if in_dark { dark } else { light }
-            };
-            let mut check = |what: &str, one: u32, other: u32, enough: f64| {
+        let mut measured = std::collections::HashSet::new();
+        let mut check = |what: &'static str, on: &'static str, enough: f64| {
+            let (what_light, what_dark) = pair(styles, what);
+            let (on_light, on_dark) = pair(styles, on);
+            for (theme, one, other) in [
+                ("Light", what_light, on_light),
+                ("Dark", what_dark, on_dark),
+            ] {
                 let found = contrast(one, other);
                 assert!(
                     found >= enough,
-                    "{theme}: {what}, #{one:06x} on #{other:06x}: {found:.2}"
+                    "{theme}: --{what} on --{on}, #{one:06x} on #{other:06x}: {found:.2}"
                 );
-                measured += 1;
-            };
-            // What text is written on.
-            let mut grounds = vec![("the page".to_owned(), page)];
-            for tint in ["ok", "danger", "caution"] {
-                let ground = mixed(of(tint), TINT, page);
-                grounds.push((format!("a box tinted with --{tint}"), ground));
             }
-            for (on, ground) in grounds {
-                check(&format!("the text of the page on {on}"), text, ground, TEXT);
-                for name in ["muted", "ok", "danger", "caution"] {
-                    check(&format!("--{name} on {on}"), of(name), ground, TEXT);
-                }
+            measured.extend([what, on]);
+        };
+        for (text, grounds) in WRITTEN {
+            for ground in grounds {
+                check(text, ground, TEXT);
             }
-            // What is written on a color itself: a button, the provider of a
-            // role at work, Live and a button that destroys.
-            check("Canvas on CanvasText", page, text, TEXT);
-            check("Canvas on --ok", page, of("ok"), TEXT);
-            check(
-                "--on-danger on --danger",
-                of("on-danger"),
-                of("danger"),
-                TEXT,
-            );
-            // The boundary of a field, and the outline of where the keyboard
-            // is, which is in the color of the text.
-            check("--edge on the page", of("edge"), page, BOUNDARY);
-            check("the outline of the focus", text, page, BOUNDARY);
         }
-        // Four pages, each with twenty colors of text on a ground and five
-        // more.
-        assert_eq!(measured, 4 * (4 * 5 + 5));
+        check("large", "page", DRAWING);
+        // The boundary of a field, and of a choice.
+        check("edge", "page", DRAWING);
+        check("edge", "panel", DRAWING);
+        // Where the keyboard is.
+        for ground in ["page", "panel", "raised", "over"] {
+            check("focus", ground, DRAWING);
+        }
+        // In a panel, and in the line of a table that the pointer rests on.
+        for drawn in DRAWN {
+            check(drawn, "panel", DRAWING);
+            check(drawn, "raised", DRAWING);
+        }
 
-        // The colors above are the ones that the styles write text in: the
-        // other test holds them to that. Here: none of them is forgotten.
-        for name in ["muted", "ok", "danger", "caution", "on-danger"] {
-            assert!(WRITTEN_IN.contains(&format!("var(--{name})").as_str()));
+        // No color is left out: whoever names another measures it above, or
+        // says that it tells nothing.
+        for name in colors(styles) {
+            assert!(
+                measured.contains(name) != QUIET.contains(&name),
+                "--{name} is measured, or it is quiet"
+            );
         }
+        assert_eq!(measured.len() + QUIET.len(), colors(styles).len());
     }
 
     /// USE-002: text is written in a color that is measured, on a ground that
@@ -1686,10 +2101,10 @@ mod tests {
     /// - Nothing is made less opaque. That would dim a link and a state with
     ///   the text around them, and twice where one such thing is in another.
     ///   What is to be quieter takes `--muted`.
-    /// - A color of text is one of [`WRITTEN_IN`], and a tinted box takes
-    ///   [`TINT`] in a hundred of a color: what the test above measures.
+    /// - A color of text is one of [`WRITTEN`], and what is behind it one of
+    ///   the grounds there: what the test above measures.
     /// - A field is outlined with `--edge`, and the place of the keyboard
-    ///   with the color of the text. Nothing takes that outline away.
+    ///   with `--focus`. Nothing takes that outline away.
     ///
     /// Whoever adds a color of text, or a ground, adds it to that test.
     #[test]
@@ -1706,43 +2121,40 @@ mod tests {
             assert!(!value.contains("opacity("), "{property}: {value}");
         }
 
-        let mut written = 0;
+        let named = |value: &str| -> Option<String> {
+            let name = value.strip_prefix("var(--")?.strip_suffix(')')?;
+            Some(name.to_owned())
+        };
+        let on = |name: &str| WRITTEN.iter().any(|(_, grounds)| grounds.contains(&name));
+        let (mut written, mut behind) = (0, 0);
         for (property, value) in declarations(styles) {
-            if property == "color" {
-                assert!(WRITTEN_IN.contains(&value), "{property}: {value}");
-                written += 1;
+            match (property, named(value)) {
+                // The color that it would have anyway: one of the others.
+                ("color", None) => assert_eq!(value, "inherit"),
+                ("color", Some(name)) => {
+                    let known = WRITTEN.iter().any(|(text, _)| *text == name);
+                    assert!(known, "{property}: {value}");
+                    written += 1;
+                }
+                ("background", None) => assert_eq!(value, "none"),
+                // A ground, or a mark that nothing is written on.
+                ("background", Some(name)) => {
+                    let mark = ["soft", "muted", "shade", "on-fill"].contains(&name.as_str());
+                    assert!(
+                        on(&name) || mark || DRAWN.contains(&name.as_str()),
+                        "{property}: {value}"
+                    );
+                    behind += 1;
+                }
+                _ => {
+                    assert_ne!(property, "background-color", "{value}");
+                }
             }
         }
-        assert!(written >= 40, "the styles are read: {written}");
-        // A link keeps the color of the browser wherever it is not given
-        // that of the text around it.
-        assert!(!styles.contains("VisitedText"), "{styles}");
-
-        // What is mixed: the three tints, the line that parts two things,
-        // and two shades that nothing is written on.
-        let tints = ["ok", "danger", "caution"]
-            .map(|name| format!("color-mix(in srgb, var(--{name}) {TINT}%, Canvas)"));
-        let plain = [
-            // `--line`.
-            "color-mix(in srgb, CanvasText 30%, Canvas)",
-            // The shadow of what is said over a page.
-            "color-mix(in srgb, CanvasText 18%, transparent)",
-            // The room of the candle that the pointer rests on.
-            "color-mix(in srgb, CanvasText 8%, transparent)",
-        ];
-        let mix = regex::Regex::new(r"color-mix\((?:[^()]|\([^()]*\))*\)").unwrap();
-        let mut tinted = 0;
-        for found in mix.find_iter(styles) {
-            let found = found.as_str();
-            let known = tints.iter().any(|tint| tint == found);
-            assert!(known || plain.contains(&found), "{found}");
-            tinted += usize::from(known);
-        }
-        assert!(tinted >= 5, "{tinted}");
-        assert_eq!(
-            styles.matches("color-mix(").count(),
-            mix.find_iter(styles).count()
-        );
+        assert!(written >= 60, "the styles are read: {written}");
+        assert!(behind >= 50, "the styles are read: {behind}");
+        // No color is mixed: one that is would be measured nowhere.
+        assert!(!styles.contains("color-mix("), "{styles}");
 
         // A field: its boundary is the one that is measured, and what a
         // field holds that cannot be changed is read like any other text.
@@ -1754,17 +2166,16 @@ mod tests {
         let fixed = rule(styles, "input[readonly],\nselect:disabled");
         assert!(fixed.contains("  color: var(--muted);"), "{fixed}");
         // Where the keyboard is.
+        const OUTLINE: &str = "0.125rem solid var(--focus)";
         let focus = rule(styles, ":focus-visible");
-        assert!(
-            focus.contains("  outline: 0.15rem solid CanvasText;"),
-            "{focus}"
-        );
+        assert!(focus.contains(&format!("  outline: {OUTLINE};")), "{focus}");
         for (property, value) in declarations(styles) {
-            if property == "outline" || property == "outline-color" {
-                assert_eq!(value, "0.15rem solid CanvasText", "{property}: {value}");
+            if property == "outline" {
+                assert_eq!(value, OUTLINE, "{property}: {value}");
             }
-            assert_ne!(property, "outline-style", "{property}: {value}");
-            assert_ne!(property, "outline-width", "{property}: {value}");
+            for part in ["outline-color", "outline-style", "outline-width"] {
+                assert_ne!(property, part, "{property}: {value}");
+            }
         }
     }
 
@@ -1807,25 +2218,30 @@ mod tests {
                     parts += 1;
                 }
             }
-            // The letters of English, the dot between two things, and the
-            // dash where there is nothing to say.
-            let other = |letter: &char| !letter.is_ascii() && !['·', '—'].contains(letter);
+            // The letters of English, the dot between two things, the dash
+            // where there is nothing to say, and the dots of a hidden
+            // amount.
+            let other = |letter: &char| !letter.is_ascii() && !['·', '—', '•'].contains(letter);
             let found: String = template.chars().filter(other).collect();
             assert_eq!(found, "", "{name}");
         }
         assert!(pages >= 29, "{pages}");
-        // The three of the Experience pages, and the risk disclosure.
-        assert_eq!(parts, 4, "the parts of a page");
+        // The three of the Experience pages, the risk disclosure, the
+        // records of an agent, a bar, the prompt sets and the signs.
+        assert_eq!(parts, 8, "the parts of a page");
 
         let script = include_str!("../static/app.js");
-        assert!(script.is_ascii(), "the script");
+        let terminal = include_str!("../static/terminal.js");
+        assert!(script.is_ascii() && terminal.is_ascii(), "the scripts");
         assert_eq!(script.matches("Intl.").count(), 1, "{script}");
         assert!(
             script.contains("new Intl.DateTimeFormat('en', {"),
             "{script}"
         );
+        assert!(!terminal.contains("Intl."), "{terminal}");
         for part in ["toLocale", "navigator.language", ".lang"] {
             assert!(!script.contains(part), "{part}");
+            assert!(!terminal.contains(part), "{part}");
         }
 
         // A request is asked for no language, and an answer names none
@@ -1845,15 +2261,11 @@ mod tests {
     fn the_home_page_leads_to_the_first_step() {
         let settings = testutil::settings();
         let written = |account: Option<Account<'_>>| {
-            let page = Home {
-                account,
-                limits: &settings.limits,
-                live_open: true,
-            };
+            let page = home(&settings, account);
             page.render().unwrap()
         };
-        const SIGN_UP: &str = r#"<a class="button" href="/sign-up">Create an account</a>"#;
-        const DASHBOARD: &str = r#"<a class="button" href="/agents">Open the Dashboard</a>"#;
+        const SIGN_UP: &str = r#"<a class="button large" href="/sign-up">Create an account</a>"#;
+        const DASHBOARD: &str = r#"<a class="button large" href="/agents">Open the Dashboard</a>"#;
 
         let page = written(None);
         assert!(page.contains(SIGN_UP), "{page}");
@@ -2020,7 +2432,7 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{path}");
             assert!(page.contains(&format!("<h1>{heading}</h1>")), "{page}");
             assert!(page.contains(&format!("<title>{heading} · Ecnanib</title>")));
-            assert!(page.contains(r#"<a class="brand" href="/">Ecnanib</a>"#));
+            assert!(under_the_product_name(&page, "/"), "{page}");
             // A visitor is told nothing that changes, and no time.
             assert!(!page.contains("data-live"), "{page}");
             assert!(!page.contains(r#"id="zone""#), "{page}");
@@ -2056,10 +2468,10 @@ mod tests {
         // The other screens, with whether each is kept current.
         let screens = [
             ("/agents".to_owned(), "Dashboard", true),
-            ("/agents/new".to_owned(), "New agent", false),
+            ("/agents/new".to_owned(), "Create agent", false),
             (format!("/agents/{id}/edit"), "Edit Scalper", false),
             (format!("/agents/{id}"), "Scalper", true),
-            ("/credentials".to_owned(), "Credentials", false),
+            ("/credentials".to_owned(), "API keys", false),
             ("/models".to_owned(), "Models", false),
             ("/experience".to_owned(), "Provider experience", false),
             ("/notifications".to_owned(), "Notifications", true),
@@ -2067,16 +2479,17 @@ mod tests {
             ("/administration".to_owned(), "Administration", true),
         ];
         let header_of_every_page = [
-            r#"<a class="brand" href="/">Ecnanib</a>"#,
             r#"<nav aria-label="Screens">"#,
             r#"<a href="/agents">Dashboard</a>"#,
-            r#"<a href="/notifications">Notifications<span data-live="unread"></span></a>"#,
-            r#"<a href="/experience">Experience</a>"#,
+            r#"<a href="/agents/new">Create agent</a>"#,
+            r#"<a class="icon" href="/notifications" title="Notifications">"#,
+            r#"<span class="unseen">Notifications</span><span data-live="unread"></span></a>"#,
+            r#"<a href="/experience">Providers</a>"#,
             r#"<a href="/models">Models</a>"#,
             r#"<a href="/administration">Administration</a>"#,
-            r#"<a href="/credentials">Credentials</a>"#,
+            r#"<a href="/credentials">API keys</a>"#,
             r#"<a href="/settings">Settings</a>"#,
-            r#"<span class="who">admin@example.com</span>"#,
+            r#"<p class="who">admin@example.com</p>"#,
             r#"<script src="/static/app.js" defer></script>"#,
             r#"<meta name="viewport" content="width=device-width, initial-scale=1">"#,
             // What the script says below the page, and where it says it.
@@ -2084,13 +2497,17 @@ mod tests {
             r#"<p id="live" hidden>This page updates by itself.</p>"#,
             r#"<p id="stalled" role="status"></p>"#,
         ];
+        let named = regex::Regex::new(r"<h1(?: [^>]*)?>([^<]*)</h1>").unwrap();
         for (path, heading, current) in screens {
             let (status, _, page) = get(path.clone(), token.clone()).await;
             assert_eq!(status, StatusCode::OK, "{path}");
-            assert!(
-                page.contains(&format!("<h1>{heading}</h1>")),
-                "{path}: {page}"
-            );
+            // One heading, which some screens say to a screen reader alone.
+            let headings: Vec<_> = named
+                .captures_iter(&page)
+                .map(|found| found[1].to_owned())
+                .collect();
+            assert_eq!(headings, [heading], "{path}: {page}");
+            assert!(under_the_product_name(&page, "/agents"), "{path}: {page}");
             let title = format!("<title>{heading} · Ecnanib</title>");
             assert!(page.contains(&title), "{path}: {page}");
             for part in header_of_every_page {
@@ -2099,7 +2516,7 @@ mod tests {
             assert_eq!(page.matches("<script").count(), 1, "{path}: {page}");
             // The script asks again only for a page that holds a part to
             // keep current beside the number in the header.
-            let main = &page[page.find("<main>").unwrap()..page.find("</main>").unwrap()];
+            let main = main_of(&page);
             assert_eq!(main.contains(" data-live=\""), current, "{path}: {main}");
         }
 
@@ -2164,12 +2581,12 @@ mod tests {
         // is reached only while a subscriber at that level exists. So make
         // the places known now, then have them all asked again.
         correlation_id("/health").await;
-        correlation_id("/").await;
+        correlation_id("/terms").await;
         tracing::callsite::rebuild_interest_cache();
         let before = lines.all().len();
 
         let id = correlation_id("/health?reset_token=hunter2").await;
-        let other = correlation_id("/").await;
+        let other = correlation_id("/terms").await;
 
         let entries = lines.json().split_off(before);
         let messages: Vec<&str> = entries
@@ -2267,7 +2684,17 @@ mod tests {
         for path in ["/", "/dashboard", "/agents/7", "/healthy", "/statics"] {
             assert!(is_page(path), "{path}");
         }
-        for path in ["/health", "/static/app.js", "/static/app.css"] {
+        for path in [
+            "/health",
+            "/static/app.js",
+            "/static/app.css",
+            "/stream",
+            "/prices/stream",
+            "/agents/7/stream",
+            "/agents/7/candles",
+            "/agents/7/depth",
+            "/pairs/spot",
+        ] {
             assert!(!is_page(path), "{path}");
         }
     }

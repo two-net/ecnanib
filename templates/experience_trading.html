@@ -3,19 +3,19 @@
 {% block title %}{% if let Some(agent) = head.agent %}Trading experience of {{ agent.1 }}{% else %}Trading experience{% endif %} · Ecnanib{% endblock %}
 
 {% block content %}
-    <div class="sheet wide">
 {% include "experience_head.html" %}
 {% if let Some(agent) = head.agent %}
-      <p>What the trades of this agent came to, for each model that held a role when they were opened. A trade is counted once it has closed, for the Strategist that proposed it, the Risk Reviewer that approved it and the two analysts whose stances it was entered on. <a href="/experience/trading">The trades of all your agents</a></p>
+      <p class="hint">What the trades of this agent came to, for each model that held a role when they were opened. A trade is counted once it has closed, for the Strategist that proposed it, the Risk Reviewer that approved it and the two analysts whose stances it was entered on. <a href="/experience/trading">The trades of all your agents</a></p>
 {% else %}
-      <p>What the trades of your agents came to, for each model that held a role when they were opened. A trade is counted once it has closed, for the Strategist that proposed it, the Risk Reviewer that approved it and the two analysts whose stances it was entered on. The page of an agent leads to a report of that agent alone.</p>
+      <p class="hint">What the trades of your agents came to, for each model that held a role when they were opened. A trade is counted once it has closed, for the Strategist that proposed it, the Risk Reviewer that approved it and the two analysts whose stances it was entered on. The page of an agent leads to a report of that agent alone.</p>
 {% endif %}
 {% include "experience_filters.html" %}
+    <div class="sheet">
 {% if tables.is_empty() %}
 {% if head.narrowed %}
-      <p>No trade has closed in {{ head.mode }} mode for this choice. <a href="{{ head.address }}?mode={{ head.mode.slug() }}">Show everything</a></p>
+      <section><p>No trade has closed in {{ head.mode }} mode for this choice. <a href="{{ head.address }}?mode={{ head.mode.slug() }}">Show everything</a></p></section>
 {% else %}
-      <p>No trade has closed in {{ head.mode }} mode yet. A trade is counted here once its position is closed.</p>
+      <section><p>No trade has closed in {{ head.mode }} mode yet. A trade is counted here once its position is closed.</p></section>
 {% endif %}
 {% endif %}
 {% for table in tables %}
@@ -24,7 +24,7 @@
         <h2 id="{{ table.role.slug() }}">{{ table.role }}</h2>
         <p class="hint">{{ table.role.responsibility() }}</p>
         <div class="scroll" role="region" aria-label="{{ table.role }}" tabindex="0">
-          <table class="experience">
+          <table class="experience cards">
             <thead>
               <tr>
                 <th scope="col">Model</th>
@@ -37,9 +37,9 @@
             <tbody>
 {% for row in table.rows %}
               <tr>
-                <th scope="row">{{ row.model }} <small>{{ row.provider }}</small></th>
-                <td class="number">{{ row.counted }}</td>
-{% for cell in row.cells %}
+                <th scope="row"><span class="holder"><span class="key {{ row.provider.hue() }}"></span>{{ row.model }}</span> <small>{{ row.provider }}</small></th>
+                <td class="number" data-label="Trades">{{ row.counted }}</td>
+{% for cell in row.cells %}{% let named = table.columns[loop.index0] %}
                 {% include "experience_cell.html" %}
 {% endfor %}
               </tr>

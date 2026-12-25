@@ -27,6 +27,15 @@ pub struct Model {
     /// The final decision in full.
     #[sea_orm(column_type = "JsonBinary", nullable)]
     pub final_decision: Option<Json>,
+    /// What the system computed of the Strategist's proposal: its plan with
+    /// the size, or why it cannot be carried out (DEC-003). Null until the
+    /// Strategist has answered.
+    #[sea_orm(column_type = "JsonBinary", nullable)]
+    pub computed: Option<Json>,
+    /// What the agent had made in its mode when the cycle took its snapshot,
+    /// at the price of that moment, after fees and funding: see
+    /// [`equity`](crate::equity). In the quote asset of its pair.
+    pub made: Option<Decimal>,
     /// The Risk Guard's result (RSK-002).
     #[sea_orm(column_type = "JsonBinary", nullable)]
     pub risk_guard: Option<Json>,

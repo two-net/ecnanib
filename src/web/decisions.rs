@@ -33,12 +33,16 @@ use axum::{
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use sea_orm::{ActiveEnum, ColumnTrait, DbErr, QueryFilter, prelude::Decimal};
+use sea_orm::{
+    ActiveEnum, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder,
+    prelude::Decimal,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::{
     agents::owned,
+    cycle::Assets,
     minute,
     orders::OrderRow,
     page, second,
@@ -46,14 +50,14 @@ use super::{
 };
 use crate::{
     AppState,
-    agents::settings::written,
+    agents::{self, settings::written},
     db::entity::{
-        agent::Mode,
+        agent::{self, Mode},
         ai_call,
         credential::Service,
         decision::{self, Action, Status},
         experience_score::{self, Outcome, WouldHave},
-        provider_model,
+        order, provider_model,
     },
     decisions::{self, Call, Consultation, PAGE, Seated},
     prompts::output,
@@ -153,8 +157,6 @@ impl Line {
 pub(super) struct AtWork {
     /// The cycle, as a list tells it.
     pub(super) line: Line,
-    /// Whether the cycle is still under way.
-    pub(super) running: bool,
     /// The four roles, in the order they are asked.
     pub(super) seats: Vec<Seat>,
 }
@@ -166,16 +168,6 @@ pub(super) struct Seat {
     pub(super) model: Option<(String, Service)>,
     /// As a style names the state, and as a person reads it.
     pub(super) state: (&'static str, &'static str),
-    /// What the role came to: its stance, and what else it answered.
-    pub(super) said: Vec<(&'static str, String)>,
-}
-
-impl Seat {
-    /// Whether what the role comes to is still awaited: it works, or it
-    /// waits for its turn. The page then holds a place for it (ANI-003).
-    pub(super) fn awaited(&self) -> bool {
-        matches!(self.state.0, "running" | "waiting")
-    }
 }
 
 impl AtWork {
@@ -214,15 +206,6 @@ impl AtWork {
                     }
                 }
             };
-            let mut said = Vec::new();
-            if let Some(stance) = stance {
-                said.push(("Stance", capitalized(&ActiveEnum::to_value(&stance))));
-            }
-            let confidence = seated.score.as_ref().and_then(|score| score.confidence);
-            if let Some(confidence) = confidence {
-                said.push(("Confidence", written(confidence)));
-            }
-            said.extend(seated.output.as_ref().map(self::said).unwrap_or_default());
             let model = seated.model.as_ref();
             Seat {
                 role: seated.role,
@@ -232,24 +215,69 @@ impl AtWork {
                     .map(|model| (model.display_name.clone(), model.provider.into()))
                     .or_else(|| holders.get(&seated.role).cloned()),
                 state,
-                said,
             }
         };
         Self {
             line: Line::of(decision),
-            running,
             seats: seated.iter().map(seat).collect(),
         }
     }
+}
 
-    /// The roles in the steps of a cycle (DEC-006): the two analysts, who
-    /// are asked together, then the Strategist, then the Risk Reviewer.
-    pub(super) fn steps(&self) -> Vec<&[Seat]> {
-        let analyst =
-            |seat: &Seat| matches!(seat.role, Role::MarketAnalyst | Role::SentimentNewsAnalyst);
-        self.seats
-            .chunk_by(|one, next| analyst(one) && analyst(next))
-            .collect()
+/// The latest cycle of an agent that asked anybody, with everything that is
+/// on record of it, and the models that hold the roles of the agent now.
+pub(super) struct Working {
+    pub(super) holders: HashMap<Role, (String, Service)>,
+    pub(super) cycle: Option<OnRecord>,
+}
+
+pub(super) struct OnRecord {
+    pub(super) decision: decision::Model,
+    pub(super) seated: Vec<Seated>,
+    pub(super) work: AtWork,
+    pub(super) snapshot: Option<Value>,
+    pub(super) orders: Vec<order::Model>,
+}
+
+impl Working {
+    pub(super) async fn read(
+        db: &impl ConnectionTrait,
+        agent: &agent::Model,
+    ) -> Result<Self, DbErr> {
+        let team = agents::team(db, agent.id).await?;
+        let holders: HashMap<_, _> = team
+            .into_iter()
+            .filter_map(|(role, model)| {
+                let model = model?;
+                Some((role, (model.display_name, model.provider.into())))
+            })
+            .collect();
+        // A cycle that was skipped asked nobody.
+        let latest = decision::Entity::find()
+            .filter(decision::Column::AgentId.eq(agent.id))
+            .filter(decision::Column::Status.ne(Status::Skipped))
+            .order_by_desc(decision::Column::CandleCloseAt)
+            .order_by_desc(decision::Column::Id)
+            .one(db)
+            .await?;
+        let cycle = match latest {
+            Some(decision) => {
+                let seated = decisions::consulted(db, &decision).await?;
+                Some(OnRecord {
+                    snapshot: decisions::snapshot_of(db, &decision).await?,
+                    orders: order::Entity::find()
+                        .filter(order::Column::DecisionId.eq(decision.id))
+                        .order_by_asc(order::Column::Id)
+                        .all(db)
+                        .await?,
+                    work: AtWork::of(&decision, &seated, &holders),
+                    seated,
+                    decision,
+                })
+            }
+            None => None,
+        };
+        Ok(Self { holders, cycle })
     }
 }
 
@@ -278,9 +306,6 @@ pub(super) struct Chart {
 
 /// One candle of a [`Chart`].
 pub(super) struct Stick {
-    /// When it opened, as the snapshot writes it: what tells it from the
-    /// others, so that the page knows a candle that is new.
-    pub(super) key: String,
     /// What it holds, in words.
     pub(super) told: String,
     /// It closed no lower than it opened. Told by its shape, and by its
@@ -350,7 +375,6 @@ impl Chart {
                 // A candle that closed where it opened is still drawn.
                 let tall = (bottom - top).max(Decimal::new(6, 1));
                 Stick {
-                    key: (*opened).to_owned(),
                     told: format!(
                         "{when}: open {}, high {}, low {}, close {}",
                         written(*open),
@@ -570,7 +594,7 @@ fn or_dash(text: Option<String>) -> String {
 }
 
 /// A word that the service wrote, with a capital.
-fn capitalized(word: &str) -> String {
+pub(super) fn capitalized(word: &str) -> String {
     let mut letters = word.chars();
     match letters.next() {
         Some(first) => first.to_uppercase().chain(letters).collect(),
@@ -958,10 +982,11 @@ async fn decision_page(
             return Ok(None);
         };
         let record = decisions::record(&state.db, &decided).await?;
-        Ok::<_, DbErr>(Some((agent, decided, record)))
+        let assets = Assets::read(&state, &agent).await;
+        Ok::<_, DbErr>(Some((agent, decided, record, assets)))
     };
     match read.await {
-        Ok(Some((agent, decided, record))) => {
+        Ok(Some((agent, decided, record, assets))) => {
             let models: Vec<&provider_model::Model> = record
                 .roles
                 .iter()
@@ -993,7 +1018,11 @@ async fn decision_page(
                     .map(plan)
                     .unwrap_or_default(),
                 guard: decided.risk_guard.as_ref().map(guard),
-                orders: record.orders.iter().map(OrderRow::of).collect(),
+                orders: record
+                    .orders
+                    .iter()
+                    .map(|order| OrderRow::of(order, &assets))
+                    .collect(),
                 calls: calls.collect(),
                 snapshot: record.snapshot.as_ref().map(|kept| snapshot(&kept.content)),
                 snapshot_days: retention.snapshots_days.get(),
@@ -1010,7 +1039,7 @@ async fn decision_page(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use axum::http::{HeaderMap, header};
     use chrono::TimeDelta;
     use sea_orm::{ActiveModelTrait, EntityTrait, Set};
@@ -1049,7 +1078,8 @@ mod tests {
         &page[from..from + length]
     }
 
-    fn decided(status: Status, action: Option<Action>, said: Option<Value>) -> decision::Model {
+    /// The record of a cycle that ended in `status`, or is under way.
+    pub fn decided(status: Status, action: Option<Action>, said: Option<Value>) -> decision::Model {
         decision::Model {
             id: 41,
             user_id: 7,
@@ -1059,6 +1089,8 @@ mod tests {
             status,
             action,
             final_decision: said,
+            computed: None,
+            made: None,
             risk_guard: None,
             ai_cost: Some("0.0160000000".parse().unwrap()),
             started_at: close(),
@@ -1312,7 +1344,7 @@ mod tests {
 
     /// What `role` of the cycle 41 came to: the `stance` of the model 4,
     /// or no valid answer.
-    fn score(role: Role, stance: Option<experience_score::Stance>) -> experience_score::Model {
+    pub fn score(role: Role, stance: Option<experience_score::Stance>) -> experience_score::Model {
         experience_score::Model {
             id: 1,
             user_id: 7,
@@ -1392,7 +1424,6 @@ mod tests {
         // The cycle has begun: the two analysts are asked together.
         let nothing: Vec<Seated> = Role::ALL.into_iter().map(|role| seat(role, None)).collect();
         let work = AtWork::of(&running, &nothing, &holders);
-        assert!(work.running);
         assert_eq!(work.line.id, 41);
         assert_eq!(work.line.mode, Mode::Paper);
         assert_eq!(states(&work), ["Working", "Working", "Waiting", "Waiting"]);
@@ -1414,21 +1445,6 @@ mod tests {
                 None
             ]
         );
-        assert!(work.seats.iter().all(|seat| seat.said.is_empty()));
-        // ANI-002: the steps of a cycle (DEC-006), as the page shows the
-        // team. The two analysts share the first.
-        let steps: Vec<Vec<Role>> = work
-            .steps()
-            .iter()
-            .map(|step| step.iter().map(|seat| seat.role).collect())
-            .collect();
-        assert_eq!(
-            steps,
-            [vec![market, news], vec![strategist], vec![reviewer]]
-        );
-        // ANI-003: the page holds a place for what each is still to come
-        // to.
-        assert!(work.seats.iter().all(Seat::awaited));
 
         // One analyst has answered: the Strategist waits for the other.
         let one = [
@@ -1446,13 +1462,6 @@ mod tests {
         // The model that was asked, whatever holds the role now.
         let by = work.seats[0].model.as_ref().unwrap();
         assert_eq!((by.0.as_str(), by.1), ("Claude <Asked>", Service::Claude));
-        assert_eq!(
-            work.seats[0].said,
-            [
-                ("Stance", "Bullish".to_owned()),
-                ("Confidence", "0.7".to_owned())
-            ]
-        );
 
         // Both have finished, one of them with no valid answer: the
         // Strategist is asked, and the Risk Reviewer waits for it.
@@ -1471,7 +1480,6 @@ mod tests {
             ["Answered", "No valid answer", "Working", "Waiting"]
         );
         assert_eq!(work.seats[1].state.0, "failed");
-        assert!(work.seats[1].said.is_empty());
 
         // The Strategist has proposed: the Risk Reviewer is asked.
         let proposal = json!({
@@ -1492,17 +1500,6 @@ mod tests {
             states(&work),
             ["Answered", "Answered", "Answered", "Working"]
         );
-        assert_eq!(
-            work.seats[2].said,
-            [
-                ("Stance", "Bullish".to_owned()),
-                ("Confidence", "0.7".to_owned()),
-                ("Proposal", "Open a long position".to_owned()),
-                ("Entry", "Market".to_owned()),
-                ("Stop-loss", "49500".to_owned()),
-                ("Take-profit", "51200".to_owned()),
-            ]
-        );
 
         // The cycle has ended with every role.
         let verdict = json!({ "stance": "bullish", "verdict": "approve" });
@@ -1521,14 +1518,8 @@ mod tests {
             Some(json!({ "action": "open_long" })),
         );
         let work = AtWork::of(&ended, &whole, &holders);
-        assert!(!work.running);
         assert_eq!(work.line.status, ("completed", "Decided"));
         assert_eq!(states(&work), ["Answered"; 4]);
-        assert!(
-            work.seats[3]
-                .said
-                .contains(&("Verdict", "Approve".to_owned()))
-        );
 
         // A cycle that broke off: who was not asked is told so, and is
         // not said to wait.
@@ -1547,15 +1538,11 @@ mod tests {
             seat(reviewer, None),
         ];
         let work = AtWork::of(&failed, &broke_off, &holders);
-        assert!(!work.running);
         assert_eq!(
             states(&work),
             ["Answered", "Answered", "No valid answer", "Not asked"]
         );
         assert_eq!(work.seats[3].state.0, "skipped");
-        // Nothing more is to come of this cycle: no place is held.
-        assert!(!work.seats.iter().any(Seat::awaited));
-        assert_eq!(work.steps().len(), 3);
     }
 
     /// A snapshot that holds `rows` as the candles of the agent's own
@@ -1597,7 +1584,6 @@ mod tests {
         let [first, second, third] = &chart.sticks[..] else {
             panic!("three candles");
         };
-        assert_eq!(first.key, "2026-12-22T09:00:00Z");
         assert_eq!(
             first.told,
             "2026-12-22 09:00 UTC: open 100, high 110, low 95, close 105"
@@ -1633,9 +1619,13 @@ mod tests {
             .collect();
         let chart = Chart::of(&candles(&rows)).unwrap();
         assert_eq!(chart.sticks.len(), Chart::DRAWN);
-        assert_eq!(chart.sticks[0].key, times[5]);
+        assert!(chart.sticks[0].told.starts_with("2026-12-01 05:00 UTC: "));
         assert_eq!(chart.sticks[0].x, 0);
-        assert_eq!(chart.sticks[Chart::DRAWN - 1].key, times[Chart::DRAWN + 4]);
+        assert!(
+            chart.sticks[Chart::DRAWN - 1]
+                .told
+                .starts_with("2026-12-03 16:00 UTC: ")
+        );
         assert_eq!(chart.sticks[Chart::DRAWN - 1].x, Chart::WIDTH - Chart::SLOT);
         // A candle that closed where it opened rose no less, and is still
         // drawn.
@@ -1748,17 +1738,20 @@ mod tests {
         // Before the horizon has passed.
         let (status, _, page) = get(state, &address, Some(&ada)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
-        let waiting = "<dt>Scored</dt>\n            <dd>Not yet <small>A stance is scored against the \
-                       price move that follows, once its evaluation horizon has passed.</small></dd>";
+        let waiting = "<div><dt>Scored</dt><dd>Not yet</dd></div>";
         assert_eq!(count(&page, waiting), 4, "{page}");
+        let when = "A stance is scored against the price move that follows, once its evaluation \
+                    horizon has passed.";
+        assert_eq!(count(&page, when), 4, "{page}");
 
         // The price went down by 600: the Risk Reviewer was right to reject.
         hold_candles(&desk, close(), &["50010", "49990", "50020", "49400"]);
         swept(&desk, due(close())).await;
         let (_, _, page) = get(state, &address, Some(&ada)).await;
         assert!(!page.contains("Not yet"), "{page}");
-        let how = "<small>The price went from 50000 to 49400 over the evaluation horizon, and a \
-                   move counted from 50. Rule version 1.</small>";
+        assert!(!page.contains(when), "{page}");
+        let how = "The price went from 50000 to 49400 over the evaluation horizon, and a move \
+                   counted from 50. Rule version 1.";
         for (role, outcome) in [
             (Role::MarketAnalyst, "Incorrect"),
             (Role::SentimentNewsAnalyst, "Incorrect"),
@@ -1766,9 +1759,10 @@ mod tests {
             (Role::RiskReviewer, "Correct"),
         ] {
             let said = section(&page, role.slug());
-            let scored = format!("<dt>Scored</dt>\n            <dd>{outcome} {how}");
+            let scored = format!("<div><dt>Scored</dt><dd>{outcome}</dd></div>");
             assert_eq!(count(said, &scored), 1, "{role}: {said}");
-            let rejected = "<small>The proposal that it rejected would have lost.</small>";
+            assert_eq!(count(said, how), 1, "{role}: {said}");
+            let rejected = "The proposal that it rejected would have lost.";
             let judged = usize::from(role == Role::RiskReviewer);
             assert_eq!(count(said, rejected), judged, "{role}: {said}");
         }
@@ -1821,9 +1815,12 @@ mod tests {
         let why = "<strong>Open long.</strong> The Strategist proposed to open a long position, \
                    the Risk Reviewer approved it and the Risk Guard passed it.";
         assert_eq!(count(&page, why), 2, "{page}");
-        assert!(page.contains("<dd>2026-12-22 12:00:02 UTC</dd>"), "{page}");
         assert!(
-            page.contains("<dt>AI cost, estimated</dt>\n        <dd>$0.016</dd>"),
+            page.contains("<dt>Started</dt><dd>2026-12-22 12:00:02 UTC</dd>"),
+            "{page}"
+        );
+        assert!(
+            page.contains("<dt>AI cost, estimated</dt><dd>$0.016</dd>"),
             "{page}"
         );
 
@@ -1845,11 +1842,11 @@ mod tests {
             "{analyst}"
         );
         assert!(
-            analyst.contains("<dt>Stance</dt>\n            <dd>Bullish</dd>"),
+            analyst.contains("<dt>Stance</dt><dd>Bullish</dd>"),
             "{analyst}"
         );
         assert!(
-            analyst.contains("<dd>0.7 <small>from 0 to 1</small></dd>"),
+            analyst.contains("<dt>Confidence, from 0 to 1</dt><dd>0.7</dd>"),
             "{analyst}"
         );
         assert!(
@@ -1883,17 +1880,17 @@ mod tests {
             "{strategist}"
         );
         for told in [
-            "<dt>Proposal</dt>\n            <dd>Open a long position</dd>",
-            "<dt>Entry</dt>\n            <dd>Market</dd>",
-            "<dt>Stop-loss</dt>\n            <dd>49000</dd>",
-            "<dt>Take-profit</dt>\n            <dd>52000</dd>",
+            "<dt>Proposal</dt><dd>Open a long position</dd>",
+            "<dt>Entry</dt><dd>Market</dd>",
+            "<dt>Stop-loss</dt><dd>49000</dd>",
+            "<dt>Take-profit</dt><dd>52000</dd>",
             r#"<p class="said">A pullback to support.</p>"#,
         ] {
             assert!(strategist.contains(told), "{told}: {strategist}");
         }
         let reviewer = section(&page, "risk_reviewer");
         assert!(
-            reviewer.contains("<dt>Verdict</dt>\n            <dd>Approve</dd>"),
+            reviewer.contains("<dt>Verdict</dt><dd>Approve</dd>"),
             "{reviewer}"
         );
         assert!(
@@ -1904,25 +1901,26 @@ mod tests {
         assert!(!page.contains("Not asked: the cycle ended"), "{page}");
 
         // DEC-003: what the system computed, and the Risk Guard's result.
+        let page = testutil::unlabelled(&page);
         let decided = section(&page, "final");
         for told in [
-            "<dt>Direction</dt>\n          <dd>Long</dd>",
-            "<dt>Entry price</dt>\n          <dd>50001.5</dd>",
+            "<dt>Direction</dt><dd>Long</dd>",
+            "<dt>Entry price</dt><dd>50001.5</dd>",
             // EXC-003: in whole steps of the quantity that Binance trades.
-            "<dt>Quantity</dt>\n          <dd>0.019</dd>",
-            "<dt>Risk per trade</dt>\n          <dd>2%</dd>",
-            "<dt>Loss at the stop-loss</dt>\n          <dd>19.0285</dd>",
-            "<dt>Leverage</dt>\n          <dd>1x</dd>",
+            "<dt>Quantity</dt><dd>0.019</dd>",
+            "<dt>Risk per trade</dt><dd>2%</dd>",
+            "<dt>Loss at the stop-loss</dt><dd>19.0285</dd>",
+            "<dt>Leverage</dt><dd>1x</dd>",
             r#"<span class="state valid">Passed</span>"#,
             // The orders that came of it: the entry, filled on paper, and
             // the two that protect the position (RSK-004).
             "<td>Market</td>\n                <td>Buy</td>",
-            "<td>0.019 at 50026.50075</td>\n                <td>Filled</td>",
+            "<td>0.019 at 50,026.50075</td>\n                <td>Filled</td>",
             "<td>Stop-loss</td>\n                <td>Sell</td>",
-            "<td>Triggers at 49000</td>\n                <td>Nothing</td>\n                \
+            "<td>Triggers at 49,000.0</td>\n                <td>Nothing</td>\n                \
              <td>Resting</td>",
             "<td>Take-profit</td>\n                <td>Sell</td>",
-            "<td>Triggers at 52000</td>",
+            "<td>Triggers at 52,000.0</td>",
             "In Paper mode an order is simulated, and none reaches the exchange.",
         ] {
             assert!(decided.contains(told), "{told}: {decided}");
@@ -1978,43 +1976,61 @@ mod tests {
             "<th scope=\"row\">EMA 20</th>\n                <td class=\"number\">49990.5</td>";
         assert!(snapshot.contains(ema));
 
-        // The page of the agent tells the decision, and leads to it.
-        let (status, _, of_agent) = get(state, &format!("/agents/{}", agent.id), Some(&ada)).await;
-        assert_eq!(status, StatusCode::OK);
-        let listed = section(&of_agent, "decisions");
-        let link = format!(r#"<a href="{address}"><time>2026-12-22 12:00 UTC</time></a>"#);
-        assert_eq!(count(listed, &link), 1, "{listed}");
-        assert!(listed.contains("<td>Open long</td>"), "{listed}");
+        // The page of the agent tells the decision, and leads to it. The
+        // order that came of it stands beside the team.
+        let page_of = format!("/agents/{}", agent.id);
+        let tab = async |tab: &str| {
+            let (status, _, page) = get(state, &format!("{page_of}?tab={tab}"), Some(&ada)).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            testutil::unlabelled(testutil::records(&page))
+        };
+        let listed = tab("decisions").await;
+        let link = format!(r#"<a href="{address}" data-dialog>Open long</a>"#);
+        assert_eq!(count(&listed, &link), 1, "{listed}");
         assert!(
-            listed.contains("and the Risk Guard passed it.</td>"),
+            listed.contains("<time>2026-12-22 12:00 UTC</time>"),
+            "{listed}"
+        );
+        assert!(
+            listed.contains("and the Risk Guard passed it.</span>"),
+            "{listed}"
+        );
+        assert!(
+            listed.contains(r#"<span class="end">$0.016</span>"#),
             "{listed}"
         );
         // And the position that came of it, with its levels and the orders
         // that rest for them (RSK-004, EXC-010).
-        let held = section(&of_agent, "position");
+        let held = tab("positions").await;
         for told in [
-            "<dt>Direction</dt>\n          <dd>Long</dd>",
-            "<dt>Quantity</dt>\n          <dd>0.019</dd>",
-            "<dt>Entry price</dt>\n          <dd>50026.50075</dd>",
-            "<dt>Stop-loss</dt>\n          <dd>49000, and its order rests</dd>",
-            "<dt>Take-profit</dt>\n          <dd>52000, and its order rests</dd>",
-            "<dt>Fees</dt>\n          <dd>0.95050351425</dd>",
-            "<h3>Orders that rest</h3>",
-            "<td>Triggers at 49000</td>",
-            "<td>Triggers at 52000</td>",
-            r#"<button type="submit" class="destructive">Close position</button>"#,
-            "Closes it at once, at the market price. The agent stays in the state it is in.",
+            r#"<span class="rise">Long</span>"#,
+            r#"<td class="number">0.019 BTC</td>"#,
+            r#"<td class="number">50,026.50075</td>"#,
+            r#"<td class="number">49,000.0<span class="measured">Its order rests</span></td>"#,
+            r#"<td class="number">52,000.0<span class="measured">Its order rests</span></td>"#,
+            "gpt-test-1 (test)</span>",
+            "claude-test-1 (test)</span>",
+            "Fees 0.95050351.",
+            r#"<button type="submit" class="destructive small">Close at market</button>"#,
+            "Closing at market sells or buys it back at once. The agent stays in the state it is in.",
         ] {
             assert!(held.contains(told), "{told}: {held}");
         }
-        // The line of the heads, and a line for each of the two orders, told
-        // from the other by its key (ANI-001).
-        assert_eq!(count(held, "<tr>"), 1, "{held}");
-        assert_eq!(count(held, r#"<tr data-key=""#), 2, "{held}");
         // Spot has no funding, and Paper has no margin at the exchange.
-        for untold in ["Funding", "Liquidation price", "Last trades", "real funds"] {
+        for untold in ["Funding", "Liquidation price", "Margin", "real funds"] {
             assert!(!held.contains(untold), "{untold}: {held}");
         }
+        // A line for each of the two orders, told from the other by its key
+        // (ANI-001).
+        let resting = tab("orders").await;
+        for told in [
+            "<td>Triggers at 49,000.0</td>",
+            "<td>Triggers at 52,000.0</td>",
+            r#"<td><span class="fall">Sell</span></td>"#,
+        ] {
+            assert!(resting.contains(told), "{told}: {resting}");
+        }
+        assert_eq!(count(&resting, r#"<tr data-key=""#), 2, "{resting}");
         let all = format!(
             r#"<a href="/agents/{}/decisions">All decisions</a>"#,
             agent.id
@@ -2030,7 +2046,11 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         assert!(list.contains("<h1>Decisions of Scalper</h1>"), "{list}");
+        let list = testutil::unlabelled(&list);
+        let link =
+            format!(r#"<a href="{address}" data-dialog><time>2026-12-22 12:00 UTC</time></a>"#);
         assert_eq!(count(&list, &link), 1, "{list}");
+        assert!(list.contains("<td>Open long</td>"), "{list}");
         assert!(list.contains(r#"<td class="number">$0.016</td>"#), "{list}");
         assert!(!list.contains(r#"<p class="pages">"#), "{list}");
 
@@ -2121,6 +2141,7 @@ mod tests {
             !decided_part.contains("What the system computed"),
             "{decided_part}"
         );
+        let page = testutil::unlabelled(&page);
         let calls = section(&page, "calls");
         assert_eq!(
             count(
@@ -2142,7 +2163,7 @@ mod tests {
             "{calls}"
         );
         assert!(
-            page.contains("<dt>AI cost, estimated</dt>\n        <dd>Unknown</dd>"),
+            page.contains("<dt>AI cost, estimated</dt><dd>Unknown</dd>"),
             "{page}"
         );
         assert!(section(&page, "snapshot").contains("<summary>120 candles of 1H</summary>"));
@@ -2158,8 +2179,14 @@ mod tests {
             page.contains("<strong>Deciding.</strong> The cycle is running."),
             "{page}"
         );
-        assert!(page.contains("<dd>Still running</dd>"), "{page}");
-        assert!(page.contains("<dd>Not known yet</dd>"), "{page}");
+        assert!(
+            page.contains("<dt>Took</dt><dd>Still running</dd>"),
+            "{page}"
+        );
+        assert!(
+            page.contains("<dt>AI cost, estimated</dt><dd>Not known yet</dd>"),
+            "{page}"
+        );
 
         // A cycle that was skipped.
         let (status, _, page) = get(state, &address(&decided[2]), Some(&ada)).await;
@@ -2194,7 +2221,7 @@ mod tests {
         )
         .await;
         let at = |decision: &decision::Model| {
-            let link = format!(r#"<a href="{}">"#, address(decision));
+            let link = format!(r#"<a href="{}" data-dialog>"#, address(decision));
             list.find(&link).unwrap_or_else(|| panic!("{list}"))
         };
         assert!(at(&decided[2]) < at(&decided[1]) && at(&decided[1]) < at(&decided[0]));
@@ -2265,8 +2292,9 @@ mod tests {
             empty.contains("<p>The agent has decided nothing yet.</p>"),
             "{empty}"
         );
-        let (_, _, of_other) = get(state, &format!("/agents/{}", other.id), Some(&ada)).await;
-        assert!(section(&of_other, "decisions").contains("The agent has decided nothing yet."));
+        let of_other = format!("/agents/{}?tab=decisions", other.id);
+        let (_, _, of_other) = get(state, &of_other, Some(&ada)).await;
+        assert!(testutil::records(&of_other).contains("<b>No decisions yet</b>"));
 
         for missing in [
             format!("/agents/{}/decisions/999999", agent.id),
@@ -2290,7 +2318,7 @@ mod tests {
     }
 
     /// DEC-014: the list holds every decision, a page at a time, and the
-    /// page of the agent the latest ten.
+    /// page of the agent the latest twelve.
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
     async fn the_list_holds_every_decision_a_page_at_a_time() {
@@ -2314,7 +2342,9 @@ mod tests {
         }
         let list = format!("/agents/{}/decisions", agent.id);
         let row = r#"<th scope="row"><a href="/agents/"#;
-        let link = |decision: &decision::Model| format!(r#"<a href="{list}/{}">"#, decision.id);
+        let link = |decision: &decision::Model| {
+            format!(r#"<a href="{list}/{}" data-dialog>"#, decision.id)
+        };
 
         let (status, _, first) = get(state, &list, Some(&ada)).await;
         assert_eq!(status, StatusCode::OK);
@@ -2359,12 +2389,13 @@ mod tests {
         );
         assert!(none.contains(">Latest</a>"), "{none}");
 
-        // The page of the agent holds the latest ten.
-        let (_, _, of_agent) = get(state, &format!("/agents/{}", agent.id), Some(&ada)).await;
-        let latest = section(&of_agent, "decisions");
-        assert_eq!(count(latest, row), 10, "{latest}");
+        // The page of the agent holds the latest twelve.
+        let of_agent = format!("/agents/{}?tab=decisions", agent.id);
+        let (_, _, of_agent) = get(state, &of_agent, Some(&ada)).await;
+        let latest = testutil::records(&of_agent);
+        assert_eq!(count(latest, "<li data-key="), 12, "{latest}");
         assert!(latest.contains(&link(&stored[50])), "{latest}");
-        assert!(latest.contains(&link(&stored[41])), "{latest}");
-        assert!(!latest.contains(&link(&stored[40])), "{latest}");
+        assert!(latest.contains(&link(&stored[39])), "{latest}");
+        assert!(!latest.contains(&link(&stored[38])), "{latest}");
     }
 }

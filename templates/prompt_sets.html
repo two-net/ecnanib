@@ -1,0 +1,28 @@
+      <div class="scroll" role="region" aria-label="Prompts" tabindex="0">
+        <table class="matrix cards">
+          <thead>
+            <tr>
+              <th scope="col">Market type and timeframe</th>
+              <th scope="col">Context timeframe</th>
+{% for role in roles %}
+              <th scope="col">{{ role }}</th>
+{% endfor %}
+            </tr>
+          </thead>
+          <tbody>
+{% for row in rows %}
+            <tr>
+              <th scope="row">{{ row.market }} {{ row.timeframe }}</th>
+              <td data-label="Context timeframe">{{ row.context }}</td>
+{% for cell in row.cells %}
+{% if let Some(version) = cell.version %}
+              <td data-label="{{ roles[loop.index0] }}"><a href="{{ cell.address }}" data-dialog>Version {{ version }}</a></td>
+{% else %}
+              <td data-label="{{ roles[loop.index0] }}"><span class="state invalid">No prompt</span></td>
+{% endif %}
+{% endfor %}
+            </tr>
+{% endfor %}
+          </tbody>
+        </table>
+      </div>

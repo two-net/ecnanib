@@ -1,4 +1,4 @@
-//! The Credentials page (KEY-001 to KEY-009): the user's Binance key and
+//! The API keys page (KEY-001 to KEY-009): the user's Binance key and
 //! their key for each AI provider, masked, with their validation state.
 //!
 //! The rules are in [`credentials`]. A key travels one way: from the form to
@@ -405,7 +405,7 @@ mod tests {
     /// Every key and secret that these tests submit.
     const SUBMITTED: [&str; 5] = [KEY, SECRET, OTHER_KEY, OTHER_SECRET, PROVIDER_KEY];
 
-    const NOTHING_STORED: &str = "<p>No key is stored.</p>";
+    const NOTHING_STORED: &str = r#"<span class="sub">No key is stored.</span>"#;
     const UNRESTRICTED: &str = "This key works from any address.";
 
     /// Only a fixed vocabulary of the address reaches the page.
@@ -546,8 +546,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
     async fn what_a_user_does_with_keys_reaches_their_own_only() {
-        const HERS: &str = "<code>vmPU…Eh8A</code>";
-        const HIS: &str = "<code>Zq4f…6Du9</code>";
+        const HERS: &str = r#"<code translate="no">vmPU…Eh8A</code>"#;
+        const HIS: &str = r#"<code translate="no">Zq4f…6Du9</code>"#;
 
         let _turn = testing::TURN.lock().await;
         let (state, fakes) = service().await;
@@ -660,7 +660,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         assert!(
-            page.contains(r#"<a href="/credentials">Credentials</a>"#),
+            page.contains(r#"<a href="/credentials">API keys</a>"#),
             "{page}"
         );
         assert!(page.contains("<code>203.0.113.10</code>"), "{page}");
@@ -703,21 +703,32 @@ mod tests {
             "{page}"
         );
         // Masked, and nothing more of it (KEY-003).
-        assert!(page.contains("<code>vmPU…Eh8A</code>"), "{page}");
+        assert!(
+            page.contains(r#"<code translate="no">vmPU…Eh8A</code>"#),
+            "{page}"
+        );
         shows_no_key(&page);
         assert!(
             page.contains(r#"<span class="state valid">Valid</span>"#),
             "{page}"
         );
         assert!(
-            page.contains("<dt>Spot trading</dt>\n          <dd>Allowed</dd>"),
+            page.contains("<span>Spot trading: Allowed</span>"),
             "{page}"
         );
         assert!(
-            page.contains("<dt>Futures trading</dt>\n          <dd>Not allowed</dd>"),
+            page.contains("<span>Futures trading: Not allowed</span>"),
             "{page}"
         );
-        assert!(page.contains("<dd>Not restricted</dd>"), "{page}");
+        assert!(
+            page.contains("<span>IP addresses: Not restricted</span>"),
+            "{page}"
+        );
+        // KEY-007: a key that could withdraw is not stored, so none can.
+        assert!(
+            page.contains("<span>Withdrawals: Not allowed</span>"),
+            "{page}"
+        );
         // KEY-008: a key that is not restricted to addresses is warned of.
         assert_eq!(count(&page, UNRESTRICTED), 1, "{page}");
         assert_eq!(count(&page, NOTHING_STORED), 4, "{page}");
@@ -732,11 +743,14 @@ mod tests {
             page.contains("Your Claude key is stored. Claude accepts it."),
             "{page}"
         );
-        assert!(page.contains("<code>sk-t…stuv</code>"), "{page}");
+        assert!(
+            page.contains(r#"<code translate="no">sk-t…stuv</code>"#),
+            "{page}"
+        );
         shows_no_key(&page);
         assert_eq!(count(&page, NOTHING_STORED), 3, "{page}");
         // What Binance tells of a key is shown of the Binance key only.
-        assert_eq!(count(&page, "<dt>Spot trading</dt>"), 1, "{page}");
+        assert_eq!(count(&page, "<span>Spot trading: "), 1, "{page}");
         assert_eq!(count(&page, UNRESTRICTED), 1, "{page}");
 
         // A key that is refused is not stored, and the form comes back
@@ -752,7 +766,10 @@ mod tests {
         );
         assert!(page.contains("Nothing was stored.</p>"), "{page}");
         shows_no_key(&page);
-        assert!(page.contains("<code>vmPU…Eh8A</code>"), "{page}");
+        assert!(
+            page.contains(r#"<code translate="no">vmPU…Eh8A</code>"#),
+            "{page}"
+        );
 
         let can_withdraw = KeyPermissions {
             withdrawals: true,
@@ -764,7 +781,10 @@ mod tests {
         let (status, _, page) = post(&state, "/credentials/binance", token, &other).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(page.contains("This key can withdraw."), "{page}");
-        assert!(page.contains("<code>vmPU…Eh8A</code>"), "{page}");
+        assert!(
+            page.contains(r#"<code translate="no">vmPU…Eh8A</code>"#),
+            "{page}"
+        );
 
         fakes.exchange.answer(ExchangeAnswer::Unreachable);
         let (status, _, page) = post(&state, "/credentials/binance", token, &other).await;
@@ -814,11 +834,14 @@ mod tests {
         );
         let (_, _, page) = get(&state, location(&headers), token).await;
         assert!(page.contains("Binance accepts your key.</p>"), "{page}");
-        assert!(page.contains("<dd>Restricted</dd>"), "{page}");
+        assert!(
+            page.contains("<span>IP addresses: Restricted</span>"),
+            "{page}"
+        );
         assert_eq!(count(&page, UNRESTRICTED), 0, "{page}");
         // EXC-006: and the position mode of its Futures account.
         assert!(
-            page.contains("<dt>Futures position mode</dt>\n          <dd>One-way</dd>"),
+            page.contains("<span>Futures position mode: One-way</span>"),
             "{page}"
         );
         assert!(!page.contains("hedge mode"), "{page}");
@@ -877,7 +900,10 @@ mod tests {
         let (status, headers, _) = post(&state, "/credentials/binance", token, &other).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         let (_, _, page) = get(&state, location(&headers), token).await;
-        assert!(page.contains("<code>Zq4f…6Du9</code>"), "{page}");
+        assert!(
+            page.contains(r#"<code translate="no">Zq4f…6Du9</code>"#),
+            "{page}"
+        );
         assert!(!page.contains("vmPU…Eh8A"), "{page}");
         assert_eq!(
             count(&page, r#"<span class="state valid">Valid</span>"#),
@@ -1121,7 +1147,7 @@ mod tests {
             ("Grok", "xAI"),
         ] {
             let told = format!(
-                "<p>A {provider} key is an API key of {company}. Create one in your {company} \
+                "<p class=\"hint\">A {provider} key is an API key of {company}. Create one in your {company} \
                  account, and paste it here.</p>"
             );
             assert_eq!(page.matches(&told).count(), 1, "{told}: {page}");

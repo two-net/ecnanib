@@ -905,12 +905,14 @@ mod tests {
         assert_eq!(testing::lines(&db, columns).await, defined);
         let all = applied(&db).await;
         let last = "m20261224_000017_reliability".to_owned();
-        assert_eq!(all.last(), Some(&last));
-        assert_eq!(last_migration(&db).await.unwrap(), Some(last.clone()));
 
         // What is stored beside it stays as it is.
         let at = Utc.with_ymd_and_hms(2026, 12, 24, 9, 0, 0).unwrap();
         testing::seed(&db, "ada", at).await;
+        // The one after it is taken back first.
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        assert_eq!(applied(&db).await.last(), Some(&last));
+        assert_eq!(last_migration(&db).await.unwrap(), Some(last.clone()));
         let stored = "SELECT format('%s users, %s halts, %s orders', \
                         (SELECT count(*) FROM users), (SELECT count(*) FROM halts), \
                         (SELECT count(*) FROM orders))";
@@ -934,6 +936,47 @@ mod tests {
         assert_eq!(applied(&db).await, all);
         assert_eq!(testing::lines(&db, counted).await, ["0"]);
         assert_eq!(testing::lines(&db, stored).await, rows);
+    }
+
+    /// The migration of the live interface is taken back whole, and applied
+    /// again. It adds what the system computed of a proposal and what the
+    /// agent had made to a decision record: null for the cycles before it.
+    /// Nothing else changes.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_live_interface_migration_is_reverted_and_applied_again() {
+        let _turn = testing::TURN.lock().await;
+        let db = testing::migrated_schema(testing::SCHEMA).await;
+        let columns = "SELECT format('%s %s %s', column_name, udt_name, is_nullable) \
+                       FROM information_schema.columns \
+                       WHERE table_schema = current_schema() AND table_name = 'decisions' \
+                       ORDER BY ordinal_position";
+        let defined = testing::lines(&db, columns).await;
+        let added = ["computed jsonb YES", "made numeric YES"];
+        assert_eq!(defined[defined.len() - 2..], added);
+        let all = applied(&db).await;
+        let last = "m20261225_000018_live_interface".to_owned();
+        assert_eq!(all.last(), Some(&last));
+        assert_eq!(last_migration(&db).await.unwrap(), Some(last.clone()));
+
+        let at = Utc.with_ymd_and_hms(2026, 12, 25, 9, 0, 0).unwrap();
+        testing::seed(&db, "ada", at).await;
+        let stored = "SELECT format('%s %s', status, final_decision) FROM decisions ORDER BY id";
+        let rows = testing::lines(&db, stored).await;
+        assert!(!rows.is_empty());
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        let without = testing::lines(&db, columns).await;
+        assert_eq!(without, defined[..defined.len() - 2]);
+        assert!(!applied(&db).await.contains(&last));
+        assert_eq!(testing::lines(&db, stored).await, rows);
+
+        migrate(&db).await.unwrap();
+        assert_eq!(testing::lines(&db, columns).await, defined);
+        assert_eq!(applied(&db).await, all);
+        assert_eq!(testing::lines(&db, stored).await, rows);
+        let known = "SELECT (count(computed) + count(made))::text FROM decisions";
+        assert_eq!(testing::lines(&db, known).await, ["0"]);
     }
 
     /// DB-003: a migration that fails is reported and leaves nothing behind,

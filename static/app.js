@@ -13,7 +13,14 @@
 //   changed. The styles show it by a movement, unless motion is off.
 // - Loading (ANI-003). A page that is on its way is told at the top of the
 //   one that is still shown.
-// - The header says which screen is open.
+// - Prices, as they move. A page opens one stream of the service. What it
+//   tells of a pair is put in the places that the page has for it, and what
+//   a position and an agent are worth at that price is counted here.
+// - What is opened in place: a link with `data-dialog` shows its page in a
+//   dialog, and one with `data-swap` puts the regions of its page in the
+//   open one. Both are links to a page of its own.
+// - The header says which screen is open, and its menu changes the theme.
+// - The page of an agent draws its market with `static/terminal.js`.
 //
 // Nothing here writes markup from text: what is put into a page is either
 // an element that the server rendered, or text. Nothing here moves anything
@@ -69,6 +76,19 @@
     }
     const seconds = found[6] === undefined ? '' : `:${part.second}`;
     return `${part.year}-${part.month}-${part.day} ${part.hour}:${part.minute}${seconds} ${part.timeZoneName}`;
+  }
+
+  // The parts of an instant as the page tells times: in the time zone of the
+  // browser, or in UTC.
+  function local_time(milliseconds) {
+    if (utc) {
+      const [day, time] = new Date(milliseconds).toISOString().split('T');
+      const [year, month, date] = day.split('-');
+      const [hour, minute, second] = time.slice(0, 8).split(':');
+      return { year, month, day: date, hour, minute, second };
+    }
+    const parts = clock.formatToParts(new Date(milliseconds));
+    return Object.fromEntries(parts.map(({ type, value }) => [type, value]));
   }
 
   // Says of `element` which instant it tells, and what the server wrote.
@@ -139,10 +159,13 @@
   const seen = new Map();
   const live = document.querySelector('main [data-live]') !== null;
   const source = document.querySelector('[data-live-src]');
-  const address = source ? source.dataset.liveSrc : location.href;
+  // The page that is asked for: the open one, or the one that it is a view
+  // of. What was put in its place by a link is asked for from then on.
+  let address = source ? source.dataset.liveSrc : location.href;
   let tag = NO_TAG;
   let failures = 0;
   let asking = false;
+  let again = false;
   let waiting = 0;
 
   // Whether the user is at work within `region`: it is then left as it is.
@@ -178,10 +201,21 @@
   const LINES = '[data-key]';
   // What a region says in one place: a figure, a state, a mode, a count.
   const VALUES = 'dd, td, .state, .mode, .count, .figure, .came';
+  // What the market says there, which changes all the time: it is no change
+  // of what the server wrote.
+  const MOVING = '[data-show], [data-until], [data-sum], [data-mark]';
   // How long a mark stays: longer than any movement that shows it.
   const MARKED = 1000;
 
-  const said = (element) => element.textContent.replace(/\s+/g, ' ').trim();
+  function said(element) {
+    let text = element.textContent;
+    if (element.matches(MOVING) || element.querySelector(MOVING)) {
+      const still = element.cloneNode(true);
+      still.querySelectorAll(MOVING).forEach((moving) => moving.remove());
+      text = element.matches(MOVING) ? '' : still.textContent;
+    }
+    return text.replace(/\s+/g, ' ').trim();
+  }
 
   // The values of `within` itself: those of no line within it.
   function values(within) {
@@ -246,7 +280,7 @@
   // was, what was opened stays open, and the keyboard stays where it was:
   // on the same link or button if it is still there, and never on another.
   function swap(shown, fresh) {
-    const scrolled = [...shown.querySelectorAll('.scroll')].map((table) => table.scrollLeft);
+    const scrolled = [...shown.querySelectorAll('.scroll, .tabs')].map((part) => part.scrollLeft);
     const opened = [...shown.querySelectorAll('details')].map((details) => details.open);
     const focused = shown.contains(document.activeElement) ? document.activeElement : null;
     const sought = focused && told_by(focused);
@@ -254,8 +288,10 @@
     localize(next);
     mark(shown, next);
     shown.replaceWith(next);
-    next.querySelectorAll('.scroll').forEach((table, nth) => {
-      table.scrollLeft = scrolled[nth] || 0;
+    price_all(next);
+    count_down();
+    next.querySelectorAll('.scroll, .tabs').forEach((part, nth) => {
+      part.scrollLeft = scrolled[nth] || 0;
     });
     next.querySelectorAll('details').forEach((details, nth) => {
       details.open = opened[nth] || details.open;
@@ -271,26 +307,23 @@
     }
   }
 
-  // Asks for the page again, and puts in the regions that changed.
-  async function refresh() {
-    const response = await fetch(address, {
-      headers: { 'If-None-Match': tag },
-      credentials: 'same-origin',
-      cache: 'no-store',
-    });
-    if (response.status === 304) {
-      return;
-    }
-    // The session has ended: the page itself leads to where to sign in.
+  // The document that `response` holds. Null where there is none to show:
+  // the session has ended, and the page itself leads to where to sign in.
+  async function read(response) {
     if (response.redirected) {
       location.reload();
-      return;
+      return null;
     }
     const type = response.headers.get('content-type') || '';
     if (!response.ok || !type.startsWith('text/html')) {
       throw new Error(`answered ${response.status}`);
     }
-    const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+    return new DOMParser().parseFromString(await response.text(), 'text/html');
+  }
+
+  // Puts in the regions of `page` that are not as they are shown. Answers
+  // whether one was left as it is, because the user is at work in it.
+  function take(page) {
     let held = false;
     for (const fresh of page.querySelectorAll('[data-live]')) {
       const name = fresh.dataset.live;
@@ -310,9 +343,29 @@
       swap(shown, fresh);
       seen.set(name, written);
     }
+    document.dispatchEvent(new CustomEvent('taken'));
+    return held;
+  }
+
+  // Asks for the page again, and puts in the regions that changed.
+  async function refresh() {
+    const asked = address;
+    const response = await fetch(asked, {
+      headers: { 'If-None-Match': tag },
+      credentials: 'same-origin',
+      cache: 'no-store',
+    });
+    if (response.status === 304) {
+      return;
+    }
+    const page = await read(response);
+    // Another view was opened while this one was on its way.
+    if (!page || asked !== address) {
+      return;
+    }
     // A region that was left as it is is asked for again: the page is not
     // as the server wrote it yet.
-    tag = held ? NO_TAG : response.headers.get('etag') || NO_TAG;
+    tag = take(page) ? NO_TAG : response.headers.get('etag') || NO_TAG;
   }
 
   // Tells below the page whether it still updates.
@@ -335,7 +388,12 @@
 
   async function tick() {
     // A page that nobody looks at asks nothing. It asks when it is shown.
-    if (document.hidden || asking) {
+    if (document.hidden) {
+      return;
+    }
+    // Something changed while the page was on its way: it may be older.
+    if (asking) {
+      again = true;
       return;
     }
     asking = true;
@@ -351,7 +409,415 @@
     } finally {
       asking = false;
     }
-    soon(failures >= 3 ? SLOWLY : EVERY);
+    soon(again ? 0 : failures >= 3 ? SLOWLY : EVERY);
+    again = false;
+  }
+
+  // ---- Numbers ----
+
+  const MINUS = '\u2212';
+  const NOTHING = '\u2014';
+
+  // `number` with `decimals` places, and its thousands apart.
+  function grouped(number, decimals) {
+    const [whole, part] = Math.abs(number).toFixed(decimals).split('.');
+    const digits = whole.replace(/\B(?=(\d{3})+$)/g, ',');
+    const negative = number < 0 && Number(Math.abs(number).toFixed(decimals)) !== 0;
+    return `${negative ? MINUS : ''}${digits}${part ? `.${part}` : ''}`;
+  }
+
+  // With its sign, whichever it is.
+  function signed(number, decimals) {
+    return `${number > 0 ? '+' : ''}${grouped(number, decimals)}`;
+  }
+
+  // A volume, in as few figures as tell it.
+  function compact(number) {
+    for (const [size, letter] of [[1e9, 'B'], [1e6, 'M'], [1e4, 'K']]) {
+      if (Math.abs(number) >= size) {
+        return `${grouped(number / (letter === 'K' ? 1e3 : size), 2)}${letter}`;
+      }
+    }
+    return grouped(number, Math.abs(number) >= 100 ? 0 : 2);
+  }
+
+  const places = (text) => (text.includes('.') ? text.length - text.indexOf('.') - 1 : 0);
+
+  function say(element, text) {
+    if (element.textContent !== text) {
+      element.textContent = text;
+    }
+  }
+
+  // Green for what is above nothing and red for what is below, next to the
+  // sign that tells it.
+  function tone(element, number) {
+    element.classList.toggle('rise', number > 0);
+    element.classList.toggle('fall', number < 0);
+  }
+
+  // ---- Prices ----
+
+  // The last that the market said of each pair, by its name on a page:
+  // "spot:BTCUSDT".
+  const tickers = new Map();
+
+  function ticked(told) {
+    const before = tickers.get(told.of);
+    const last = Number(told.last);
+    // A price is told in the steps of its pair: as many places as any of
+    // its prices was told with.
+    const seen_places = Math.max(before ? before.decimals : 0, ...[told.last, told.high, told.low].map(places));
+    const change = Number(told.change);
+    tickers.set(told.of, {
+      last,
+      change,
+      percent: Number(told.percent),
+      high: Number(told.high),
+      low: Number(told.low),
+      volume: Number(told.volume),
+      quote: Number(told.quote),
+      decimals: Math.max(seen_places, last >= 1 ? 2 : 4),
+      // Which way it last went, and whether it moved just now.
+      up: before && before.last !== last ? last > before.last : before ? before.up : change >= 0,
+      moved: before !== undefined && before.last !== last,
+    });
+    for (const place of document.querySelectorAll('[data-of]')) {
+      if (place.dataset.of === told.of) {
+        price(place, true);
+      }
+    }
+    totals();
+  }
+
+  // What an agent has made at `last`, from what the server wrote of it: what
+  // it made for good, and its open position. Null while that is not known.
+  function made(place, last) {
+    const { realized, side, quantity, entry } = place.dataset;
+    if (realized === undefined) {
+      return null;
+    }
+    if (side === undefined) {
+      return { open: null, all: Number(realized) };
+    }
+    if (last === undefined) {
+      return null;
+    }
+    const open = Number(quantity) * (last - Number(entry)) * (side === 'long' ? 1 : -1);
+    return { open, all: Number(realized) + open };
+  }
+
+  // Puts what is known of the pair of `place` in the places that it has.
+  function price(place, now) {
+    const ticker = tickers.get(place.dataset.of);
+    const worth = made(place, ticker && ticker.last);
+    const allocated = Number(place.dataset.allocated);
+    // How many decimal places an amount takes here: `web::places_of`.
+    const fine = Number(place.dataset.fine || 2);
+    for (const part of place.querySelectorAll('[data-show]')) {
+      if (part.closest('[data-of]') !== place) {
+        continue;
+      }
+      const shown = part.dataset.show;
+      if (ticker) {
+        if (shown === 'last') {
+          say(part, grouped(ticker.last, ticker.decimals));
+          tone(part, ticker.up ? 1 : -1);
+          if (now && ticker.moved) {
+            const way = ticker.up ? 'rise' : 'fall';
+            part.dataset.tick = part.dataset.tick === way ? `${way}-again` : way;
+          }
+        } else if (shown === 'percent') {
+          say(part, `${signed(ticker.percent, 2)}%`);
+          tone(part, ticker.percent);
+        } else if (shown === 'change') {
+          say(part, `${signed(ticker.change, ticker.decimals)} ${signed(ticker.percent, 2)}%`);
+          tone(part, ticker.change);
+        } else if (shown === 'high' || shown === 'low') {
+          say(part, grouped(ticker[shown], ticker.decimals));
+        } else if (shown === 'volume' || shown === 'quote') {
+          say(part, compact(ticker[shown]));
+        }
+      }
+      if (!worth) {
+        continue;
+      }
+      if (shown === 'open' && worth.open !== null) {
+        say(part, signed(worth.open, fine));
+        tone(part, worth.open);
+      } else if (shown === 'return' && worth.open !== null && Number(place.dataset.tied) > 0) {
+        say(part, `(${signed((worth.open / Number(place.dataset.tied)) * 100, 2)}%)`);
+        tone(part, worth.open);
+      } else if (shown === 'made') {
+        say(part, signed(worth.all, fine));
+        tone(part, worth.all);
+      } else if (shown === 'share' && allocated > 0) {
+        say(part, `${signed((worth.all / allocated) * 100, 2)}%`);
+        tone(part, worth.all);
+      } else if (shown === 'trend') {
+        trend(part, worth.all);
+      }
+    }
+  }
+
+  // The line of what an agent had made at its last cycles, up to `now`.
+  // `web::agents::Trend` draws the same without the last point.
+  function trend(drawing, now) {
+    const points = drawing.dataset.points ? drawing.dataset.points.split(' ').map(Number) : [];
+    points.push(now);
+    if (points.length < 2) {
+      return;
+    }
+    const { width, height } = drawing.viewBox.baseVal;
+    const [low, high] = [Math.min(...points), Math.max(...points)];
+    const across = (nth) => (2 + (nth * (width - 8)) / (points.length - 1)).toFixed(1);
+    const up = (point) => (5 + ((high - point) / (high - low || 1)) * (height - 10)).toFixed(1);
+    const line = points.map((point, nth) => `${across(nth)},${up(point)}`).join(' ');
+    const end = across(points.length - 1);
+    drawing.querySelector('.line').setAttribute('points', line);
+    drawing.querySelector('.under').setAttribute('points', `2,${height} ${line} ${end},${height}`);
+    const dot = drawing.querySelector('.now');
+    dot.setAttribute('cx', end);
+    dot.setAttribute('cy', up(now));
+    drawing.classList.toggle('falls', now < 0);
+  }
+
+  // What the agents of one mode are worth together, in one asset (UI-004).
+  // One that cannot be told keeps the whole from being told.
+  function totals() {
+    for (const total of document.querySelectorAll('[data-total]')) {
+      const agents = [...document.querySelectorAll('[data-in]')]
+        .filter((agent) => agent.dataset.in === total.dataset.total);
+      let [allocated, all] = [0, 0];
+      for (const agent of agents) {
+        const ticker = tickers.get(agent.dataset.of);
+        const worth = made(agent, ticker && ticker.last);
+        allocated += Number(agent.dataset.allocated);
+        all = worth && all !== null ? all + worth.all : null;
+      }
+      const cost = total.dataset.cost === undefined ? null : Number(total.dataset.cost);
+      const fine = Number(total.dataset.fine || 2);
+      for (const part of total.querySelectorAll('[data-sum]')) {
+        const shown = part.dataset.sum;
+        if (all === null || (shown === 'after' && cost === null)) {
+          continue;
+        }
+        if (shown === 'worth') {
+          say(part, grouped(allocated + all, fine));
+        } else if (shown === 'made') {
+          const share = allocated > 0 ? ` (${signed((all / allocated) * 100, 2)}%)` : '';
+          say(part, `${signed(all, fine)}${share}`);
+          tone(part, all);
+        } else if (shown === 'after') {
+          say(part, signed(all - cost, fine));
+          tone(part, all - cost);
+        }
+      }
+    }
+  }
+
+  // Everything within `root` that shows a price.
+  function price_all(root) {
+    const places = [...root.querySelectorAll('[data-of]')];
+    if (root instanceof Element && root.matches('[data-of]')) {
+      places.push(root);
+    }
+    places.forEach((place) => price(place, false));
+    totals();
+  }
+
+  // ---- Time that is left ----
+
+  let counting = 0;
+
+  // How long it is until `at`, in the two largest parts of it.
+  function left(at) {
+    const seconds = Math.max(0, Math.round((at - Date.now()) / 1000));
+    const [hours, minutes] = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60];
+    if (hours > 0) {
+      return `${hours} h ${minutes} min`;
+    }
+    return minutes > 0 ? `${minutes} min ${seconds % 60} s` : `${seconds} s`;
+  }
+
+  function count_down() {
+    clearTimeout(counting);
+    const places = document.querySelectorAll('[data-until]');
+    for (const place of places) {
+      const at = Number(place.dataset.until);
+      say(place, at > Date.now() ? `in ${left(at)}` : 'now');
+    }
+    if (places.length > 0 && !document.hidden) {
+      counting = setTimeout(count_down, 1000);
+    }
+  }
+
+  // ---- What the service tells ----
+
+  // What `standing` says in words: whether a price is the one of now.
+  const STANDING = {
+    opening: 'Connecting to the market',
+    live: 'Live prices',
+    lost: 'Not current: the market does not answer',
+    gone: 'Not current: Ecnanib does not answer',
+  };
+  // After a stream was refused: too many are open, or the service is busy.
+  const OPEN_AGAIN = 30000;
+
+  function stands(is) {
+    for (const place of document.querySelectorAll('[data-standing]')) {
+      place.dataset.is = is === 'gone' ? 'lost' : is;
+      say(place, STANDING[is]);
+    }
+  }
+
+  // What is done with each event of a stream. The page of an agent adds
+  // what it draws.
+  const told = {
+    ticker: ticked,
+    standing: ({ is }) => stands(is),
+    changed: () => soon(0),
+    notice: ({ written }) => {
+      soon(0);
+      if (written) {
+        toast(written);
+      }
+    },
+  };
+  let following = (document.body.dataset.stream || '').split(' ').filter(Boolean);
+  let streams = [];
+  let opening = 0;
+
+  function close_streams() {
+    clearTimeout(opening);
+    streams.forEach((stream) => stream.close());
+    streams = [];
+  }
+
+  // A page that nobody looks at follows nothing.
+  function open_streams() {
+    close_streams();
+    if (document.hidden) {
+      return;
+    }
+    for (const from of following) {
+      const stream = new EventSource(from);
+      for (const [name, act] of Object.entries(told)) {
+        stream.addEventListener(name, (event) => act(JSON.parse(event.data)));
+      }
+      stream.addEventListener('error', () => {
+        stands('gone');
+        // The browser opens one again that broke off, and none that was
+        // refused.
+        if (stream.readyState === EventSource.CLOSED) {
+          clearTimeout(opening);
+          opening = setTimeout(open_streams, OPEN_AGAIN);
+        }
+      });
+      streams.push(stream);
+    }
+  }
+
+  // Follows `from` in place of what is followed.
+  function follow(from) {
+    following = [from];
+    open_streams();
+  }
+
+  // ---- What is told over a page ----
+
+  const TOAST = 10000;
+
+  // A notification that was written while the page is open. It is on the
+  // Notifications page as well, so that nobody has to be quick.
+  function toast({ kind, message, link }) {
+    const [toasts, model] = [document.getElementById('toasts'), document.getElementById('toast')];
+    if (!toasts || !model) {
+      return;
+    }
+    const shown = model.content.firstElementChild.cloneNode(true);
+    shown.querySelector('b').textContent = kind;
+    shown.querySelector('p span').textContent = message;
+    if (link) {
+      const leads = shown.querySelector('a');
+      leads.href = link;
+      leads.hidden = false;
+    }
+    const gone = () => {
+      if (shown.matches(':hover, :focus-within')) {
+        setTimeout(gone, TOAST);
+      } else {
+        shown.remove();
+      }
+    };
+    shown.querySelector('button').addEventListener('click', () => shown.remove());
+    toasts.append(shown);
+    localize(shown);
+    setTimeout(gone, TOAST);
+  }
+
+  // ---- What is opened in place ----
+
+  const dialog = document.getElementById('dialog');
+
+  // Names the parts of `content` anew, so that none has the name of a part
+  // of the page under it.
+  function rename(content) {
+    for (const part of content.querySelectorAll('[id]')) {
+      part.id = `dialog-${part.id}`;
+    }
+    for (const name of ['for', 'aria-labelledby', 'aria-describedby', 'list']) {
+      for (const part of content.querySelectorAll(`[${name}]`)) {
+        const names = part.getAttribute(name).split(' ');
+        part.setAttribute(name, names.map((id) => `dialog-${id}`).join(' '));
+      }
+    }
+    for (const part of content.querySelectorAll('[data-live]')) {
+      delete part.dataset.live;
+    }
+  }
+
+  // Shows the page that `link` leads to over the open one.
+  async function show(link) {
+    const page = await read(await fetch(link.href, { credentials: 'same-origin', cache: 'no-store' }));
+    if (!page) {
+      return;
+    }
+    const content = document.importNode(page.querySelector('main'), true);
+    const title = content.querySelector('h1');
+    rename(content);
+    localize(content);
+    document.getElementById('dialog-title').textContent = title.textContent;
+    title.remove();
+    content.querySelectorAll('.back').forEach((back) => back.remove());
+    document.getElementById('dialog-page').href = link.href;
+    const within = dialog.querySelector('.within');
+    within.replaceChildren(...content.children);
+    if (!dialog.open) {
+      dialog.showModal();
+    }
+    dialog.scrollTop = 0;
+    const part = link.hash && document.getElementById(`dialog-${link.hash.slice(1)}`);
+    if (part) {
+      part.scrollIntoView({ block: 'center' });
+    }
+  }
+
+  // Puts the regions of the page that `link` leads to in the open one. The
+  // address says so, and it is what is kept current from then on.
+  async function turn(link) {
+    const to = link.href;
+    const response = await fetch(to, { credentials: 'same-origin', cache: 'no-store' });
+    const page = await read(response);
+    if (!page) {
+      return;
+    }
+    address = to;
+    tag = NO_TAG;
+    history.replaceState(null, '', to);
+    take(page);
+    show_tab();
+    soon(EVERY);
   }
 
   // ---- Loading ----
@@ -405,7 +871,7 @@
   // Which screen is open, in the header.
   function mark_screen() {
     let current = null;
-    for (const link of document.querySelectorAll('.top nav a[href]')) {
+    for (const link of document.querySelectorAll('.top nav a[href], .top .icon[href]')) {
       const to = link.getAttribute('href');
       const within = location.pathname === to || location.pathname.startsWith(`${to}/`);
       if (within && (!current || to.length > current.getAttribute('href').length)) {
@@ -415,6 +881,17 @@
     if (current) {
       current.setAttribute('aria-current', 'page');
       current.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }
+
+  // Where tabs have no room for all of them, the open one is in sight.
+  function show_tab() {
+    for (const tabs of document.querySelectorAll('.tabs')) {
+      const current = tabs.querySelector('[aria-current]');
+      if (current) {
+        const [around, tab] = [tabs, current].map((part) => part.getBoundingClientRect());
+        tabs.scrollLeft += tab.left - around.left - (around.width - tab.width) / 2;
+      }
     }
   }
 
@@ -433,15 +910,38 @@
     }
   }
   mark_screen();
+  show_tab();
 
   document.addEventListener('click', (event) => {
-    const link = event.target instanceof Element ? event.target.closest('a[href]') : null;
-    if (link && !event.defaultPrevented && leads_away(link, event)) {
-      leave();
+    const target = event.target instanceof Element ? event.target : null;
+    // A menu is closed by a click next to it.
+    for (const menu of document.querySelectorAll('.pop[open]')) {
+      if (!menu.contains(target)) {
+        menu.open = false;
+      }
+    }
+    const link = target && target.closest('a[href]');
+    if (!link || event.defaultPrevented || !leads_away(link, event)) {
+      return;
+    }
+    leave();
+    const open = link.matches('[data-dialog]') && dialog ? show : link.matches('[data-swap]') && turn;
+    if (open) {
+      event.preventDefault();
+      // What cannot be opened in place is a page of its own.
+      open(link).then(arrived, () => location.assign(link.href));
+    }
+  });
+  document.addEventListener('keydown', (event) => {
+    const menu = event.key === 'Escape' && document.querySelector('.pop[open]');
+    if (menu) {
+      menu.open = false;
+      menu.querySelector('summary').focus();
     }
   });
   document.addEventListener('submit', (event) => {
-    if (event.defaultPrevented) {
+    // One that closes a dialog leads nowhere.
+    if (event.defaultPrevented || event.target.method === 'dialog') {
       return;
     }
     leave();
@@ -452,13 +952,227 @@
   // Also a page that the browser kept, and shows again.
   addEventListener('pageshow', arrived);
 
+  // ---- The theme ----
+
+  const displays = document.querySelectorAll('form[action="/settings/display"]');
+  // As long as the colors take to change.
+  const TURNING = 300;
+
+  // THM-001, ANI-005: what is chosen in the header or on Settings is kept
+  // with the account, and the open page is shown so at once.
+  async function choose(form) {
+    const chosen = new URLSearchParams(new FormData(form));
+    const response = await fetch(form.action, { method: 'POST', body: chosen, credentials: 'same-origin' });
+    if (!response.ok) {
+      throw new Error(`answered ${response.status}`);
+    }
+    const theme = chosen.get('theme');
+    root.dataset.turning = '';
+    setTimeout(() => delete root.dataset.turning, TURNING);
+    if (theme === 'system') {
+      delete root.dataset.theme;
+    } else {
+      root.dataset.theme = theme;
+    }
+    document.querySelector('meta[name="color-scheme"]').content = theme === 'system' ? 'light dark' : theme;
+    if (chosen.get('motion') === 'off') {
+      root.dataset.motion = 'off';
+    } else {
+      delete root.dataset.motion;
+    }
+    for (const other of displays) {
+      for (const [name, value] of chosen) {
+        other.elements[name].value = value;
+      }
+    }
+    const kept = document.getElementById('kept');
+    if (kept) {
+      say(kept, 'Saved.');
+    }
+    document.dispatchEvent(new CustomEvent('taken'));
+    // Every time on the page is written anew.
+    if ((chosen.get('times') === 'utc') !== utc) {
+      location.reload();
+    }
+  }
+
+  for (const form of displays) {
+    // Where it is not kept, the form is sent as a form: the page that
+    // answers says why.
+    form.addEventListener('change', () => choose(form).catch(() => form.requestSubmit()));
+  }
+
+  // ---- Amounts that are hidden ----
+
+  const VEILED = 'ecnanib-amounts-hidden';
+
+  function veil(hidden) {
+    if (hidden) {
+      root.dataset.veiled = '';
+    } else {
+      delete root.dataset.veiled;
+    }
+    for (const button of document.querySelectorAll('[data-veil]')) {
+      button.setAttribute('aria-pressed', String(hidden));
+    }
+  }
+
+  // The browser remembers it, and tells it to nobody. One that remembers
+  // nothing shows the amounts of every page that is opened.
+  function remembered(hidden) {
+    try {
+      if (hidden === undefined) {
+        return localStorage.getItem(VEILED) !== null;
+      }
+      if (hidden) {
+        localStorage.setItem(VEILED, '');
+      } else {
+        localStorage.removeItem(VEILED);
+      }
+    } catch {
+      // It is as it was asked for on this page.
+    }
+    return Boolean(hidden);
+  }
+
+  veil(remembered());
+  // Until here, no amount that may be hidden was drawn.
+  root.dataset.ready = '';
+  document.addEventListener('taken', () => veil(root.dataset.veiled !== undefined));
+  document.addEventListener('click', (event) => {
+    if (event.target instanceof Element && event.target.closest('[data-veil]')) {
+      veil(remembered(root.dataset.veiled === undefined));
+    }
+  });
+
+  // ---- The form of an agent ----
+
+  const agent_form = document.querySelector('[data-agent-form]');
+
+  // The pairs that the chosen market trades are offered as one is typed. The
+  // service checks the pair that is sent, whatever is offered here.
+  async function offer_pairs(market) {
+    const list = agent_form.querySelector('#pairs');
+    list.replaceChildren();
+    const response = await fetch(`/pairs/${market}`, { credentials: 'same-origin' });
+    if (!response.ok || market_of(agent_form) !== market) {
+      return;
+    }
+    list.append(...(await response.json()).map((pair) => new Option(pair, pair)));
+  }
+
+  const market_of = (form) => new FormData(form).get('market_type');
+
+  // What is only for one market is shown for that market. A field that is
+  // out of sight must not keep the form from being sent.
+  function choose_market() {
+    const market = market_of(agent_form);
+    for (const part of agent_form.querySelectorAll('[data-only]')) {
+      part.hidden = part.dataset.only !== market;
+      const field = part.querySelector('[name]');
+      if (part.hidden && !field.checkValidity()) {
+        field.value = field.defaultValue;
+      }
+    }
+    offer_pairs(market).catch(() => {});
+  }
+
+  // A model is chosen in two steps: its provider, then the model. The
+  // groups of the list are the providers.
+  function by_provider(models) {
+    const groups = [...models.querySelectorAll('optgroup')];
+    const chosen = models.selectedOptions[0];
+    const providers = document.createElement('select');
+    providers.required = true;
+    providers.setAttribute('aria-label', `${models.dataset.byProvider}, provider`);
+    providers.append(new Option('Choose a provider', ''), ...groups.map((group) => new Option(group.label)));
+    const none = models.options[0];
+    const show = (label, value) => {
+      const group = groups.find((one) => one.label === label);
+      models.replaceChildren(none, ...(group ? group.children : []));
+      models.disabled = !group;
+      models.value = value;
+    };
+    // The options are moved, and not made anew: each keeps its group here.
+    const held = new Map(groups.map((group) => [group.label, [...group.children]]));
+    groups.forEach((group, nth) => {
+      groups[nth] = { label: group.label, children: held.get(group.label) };
+    });
+    providers.value = chosen && chosen.parentElement.label ? chosen.parentElement.label : '';
+    show(providers.value, models.value);
+    providers.addEventListener('change', () => {
+      const [first] = held.get(providers.value) || [];
+      show(providers.value, first ? first.value : '');
+      shared();
+    });
+    models.before(providers);
+    return providers;
+  }
+
+  let chosen_providers = [];
+
+  // TEAM-008: says at once where one provider holds more than one role.
+  function shared() {
+    const names = chosen_providers.map((select) => select.value.split(' \u00b7 ')[0]).filter(Boolean);
+    const twice = [...new Set(names.filter((name, nth) => names.indexOf(name) !== nth))];
+    const allowed = agent_form.querySelector('[name="same_provider"]').checked;
+    let told = '';
+    if (twice.length > 0) {
+      const hold = twice.length > 1 ? 'each hold' : 'holds';
+      told = `${twice.join(' and ')} ${hold} more than one role. That reduces independent review.`
+        + (allowed ? '' : ' Tick the box below to allow it.');
+    } else if (names.length === chosen_providers.length) {
+      told = 'Every role has a provider of its own.';
+    }
+    say(agent_form.querySelector('#shared'), told);
+  }
+
+  if (agent_form) {
+    chosen_providers = [...agent_form.querySelectorAll('[data-by-provider]')].map(by_provider);
+    for (const slider of agent_form.querySelectorAll('[data-slides]')) {
+      const field = agent_form.elements[slider.dataset.slides];
+      slider.addEventListener('input', () => { field.value = slider.value; });
+      field.addEventListener('input', () => { slider.value = field.value; });
+    }
+    agent_form.addEventListener('change', (event) => {
+      if (event.target.name === 'market_type') {
+        choose_market();
+      }
+      shared();
+    });
+    choose_market();
+    shared();
+  }
+
+  // ---- Following ----
+
   if (live) {
     tell(true);
-    document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) {
-        soon(0);
-      }
-    });
     soon(EVERY);
+  }
+  count_down();
+  document.addEventListener('visibilitychange', () => {
+    open_streams();
+    count_down();
+    if (live && !document.hidden) {
+      soon(0);
+    }
+  });
+  // A page that is left holds no stream open: a browser that keeps it opens
+  // them again when it shows it.
+  addEventListener('pagehide', close_streams);
+  addEventListener('pageshow', (event) => {
+    if (event.persisted) {
+      open_streams();
+    }
+  });
+
+  // The terminal first: it says what is done with what its stream brings.
+  if (document.querySelector('[data-terminal]')) {
+    import('/static/terminal.js').then((terminal) => terminal.start({
+      compact, count_down, follow, grouped, local_time, places, say, signed, told, tone,
+    })).finally(open_streams);
+  } else {
+    open_streams();
   }
 })();

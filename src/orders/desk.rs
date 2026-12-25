@@ -176,6 +176,12 @@ impl Desk<'_> {
         &self.state.db
     }
 
+    /// Tells the pages that the agent's owner has open that an order or a
+    /// position of theirs changed (UI-002).
+    fn tell(&self) {
+        self.state.changes.of(self.agent.user_id);
+    }
+
     fn exchange(&self) -> &dyn Exchange {
         self.state.exchange.as_ref()
     }
@@ -293,7 +299,11 @@ impl Desk<'_> {
             filled_quantity: said.filled_quantity,
             executions,
         };
-        Ok(ledger::record(self.db(), order, &report, now).await?)
+        let recorded = ledger::record(self.db(), order, &report, now).await?;
+        if recorded.changed {
+            self.tell();
+        }
+        Ok(recorded)
     }
 
     /// Sends the pending order `order` to the venue (EXC-004).
@@ -305,6 +315,8 @@ impl Desk<'_> {
     /// market order is not sent again, as one that was filled would be
     /// filled twice: it stays pending, and is asked after.
     async fn send(&self, order: &order::Model, now: DateTime<Utc>) -> Result<Sent, Error> {
+        // It is recorded, and on its way.
+        self.tell();
         let Some(keys) = self.keys else {
             return self.simulate(order, now).await;
         };
@@ -363,6 +375,7 @@ impl Desk<'_> {
         if order.kind != Kind::Market {
             let resting = ledger::record(self.db(), order, &report, now).await?;
             ledger::followed(self.db(), &resting.order, paper::minute_from(now)).await?;
+            self.tell();
             return Ok(Sent::Taken);
         }
         let price = self.exchange().price(order.market_type, &order.pair).await;
@@ -392,7 +405,9 @@ impl Desk<'_> {
     ) -> Result<order::Model, Error> {
         let order = ledger::cancel_requested(self.db(), order, now).await?;
         let Some(keys) = self.keys else {
-            return Ok(ledger::cancelled(self.db(), &order, now).await?);
+            let cancelled = ledger::cancelled(self.db(), &order, now).await?;
+            self.tell();
+            return Ok(cancelled);
         };
         let asked = self.exchange().cancel(keys, &self.reference(&order)).await;
         match self.noted(asked) {
@@ -435,6 +450,7 @@ impl Desk<'_> {
                 let waited = now - order.created_at > PENDING_GRACE;
                 if order.kind.protects() || waited {
                     ledger::reject(self.db(), order, now).await?;
+                    self.tell();
                     return Ok((true, true));
                 }
                 Ok((false, true))
@@ -442,6 +458,7 @@ impl Desk<'_> {
             // It rested, and is gone.
             None => {
                 ledger::cancelled(self.db(), order, now).await?;
+                self.tell();
                 Ok((true, true))
             }
         }
@@ -582,6 +599,7 @@ impl Desk<'_> {
             if events.is_empty() {
                 break;
             }
+            self.tell();
             for event in events {
                 match event {
                     Event::Opened(position) => {

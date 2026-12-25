@@ -179,6 +179,17 @@ impl Line {
     }
 }
 
+/// A notification as a page tells it that is open while it is written:
+/// what it is about, what it says, and where the user acts on it.
+pub fn in_short(notification: &notification::Model) -> serde_json::Value {
+    let link = link(notification).map(|(address, _)| address);
+    serde_json::json!({
+        "kind": kind(notification.event),
+        "message": notification.message,
+        "link": link,
+    })
+}
+
 /// What a notification is about, as the list says it.
 fn kind(event: Event) -> &'static str {
     match event {
@@ -204,7 +215,7 @@ fn link(notification: &notification::Model) -> Option<(String, &'static str)> {
         return Some((format!("/agents/{agent}"), "Go to the agent"));
     }
     match notification.event {
-        Event::CredentialInvalid => Some(("/credentials".to_owned(), "Go to Credentials")),
+        Event::CredentialInvalid => Some(("/credentials".to_owned(), "Go to API keys")),
         Event::ModelDeprecated | Event::ModelRemoved => {
             Some(("/models".to_owned(), "Go to Models"))
         }
@@ -360,7 +371,7 @@ mod tests {
 
     const PASSWORD: &str = "correct horse battery";
     const UNREAD: &str = r#"<span class="state unread">Unread</span>"#;
-    const MARK_ALL: &str = r#"<form method="post" action="/notifications/read-all">"#;
+    const MARK_ALL: &str = r#"<form class="end" method="post" action="/notifications/read-all">"#;
 
     fn count(page: &str, part: &str) -> usize {
         page.matches(part).count()
@@ -374,6 +385,7 @@ mod tests {
             theme: None,
             still: false,
             utc: false,
+            markets: &[],
         }
     }
 
@@ -516,13 +528,13 @@ mod tests {
         }
         assert_eq!(count(&page, UNREAD), 2, "{page}");
         for part in [
-            "<time>2026-12-21 16:20 UTC</time>",
-            r#"<span class="kind">Agent in error</span>"#,
-            r#"<span class="kind">Credential invalid</span>"#,
-            r#"<span class="kind">Exchange availability</span>"#,
-            "<p>Notification 3.</p>",
+            r#"<time class="when">2026-12-21 16:20 UTC</time>"#,
+            r#"<b>Agent in error</b>"#,
+            r#"<b>Credential invalid</b>"#,
+            r#"<b>Exchange availability</b>"#,
+            "<br>Notification 3.</p>",
             r#"<a href="/agents/7">Go to the agent</a>"#,
-            r#"<a href="/credentials">Go to Credentials</a>"#,
+            r#"<a href="/credentials">Go to API keys</a>"#,
             "2 notifications are unread.",
         ] {
             assert!(page.contains(part), "`{part}` is not in:\n{page}");
@@ -554,10 +566,7 @@ mod tests {
         let page = list_view(ada(0), all(), &read, false).render().unwrap();
         assert!(!page.contains("unread."), "{page}");
         assert!(!page.contains(UNREAD), "{page}");
-        assert_eq!(
-            count(&page, "<form method=\"post\" action=\"/notifications"),
-            0
-        );
+        assert_eq!(count(&page, r#" action="/notifications"#), 0, "{page}");
     }
 
     /// UI-004: a notification about an agent tells the mode that the agent
@@ -565,8 +574,8 @@ mod tests {
     /// that was written before the mode was recorded.
     #[test]
     fn a_notification_about_an_agent_tells_paper_from_live() {
-        const PAPER: &str = r#"<span class="kind">Position opened</span> <span class="mode paper">Paper</span> <span class="state unread">"#;
-        const LIVE: &str = r#"<span class="kind">Position closed</span> <span class="mode live">Live</span></div>"#;
+        const PAPER: &str = r#"<b>Position opened</b> <span class="mode paper">Paper</span> <span class="state unread">"#;
+        const LIVE: &str = r#"<b>Position closed</b> <span class="mode live">Live</span><br>"#;
 
         let with_real_funds = notification::Model {
             mode: Some(Mode::Live),
@@ -589,10 +598,7 @@ mod tests {
         assert_eq!(count(&page, PAPER), 1, "{page}");
         assert_eq!(count(&page, LIVE), 1, "{page}");
         assert_eq!(count(&page, r#"<span class="mode "#), 2, "{page}");
-        assert!(
-            page.contains(r#"<span class="kind">Agent paused</span></div>"#),
-            "{page}"
-        );
+        assert!(page.contains(r#"<b>Agent paused</b><br>"#), "{page}");
     }
 
     /// UI-002: the list is kept current while the page is open, with what
@@ -601,12 +607,13 @@ mod tests {
     fn the_list_is_a_part_that_is_kept_current() {
         let found = [told(3, Event::AgentError, Some(7), false)];
         let page = list_view(ada(1), all(), &found, false).render().unwrap();
-        assert_eq!(count(&page, r#"<div data-live="notifications">"#), 1);
-        let list = &page[page.find(r#"<div data-live="notifications">"#).unwrap()..];
+        const LIST: &str = r#" aria-label="Notification list" data-live="notifications">"#;
+        assert_eq!(count(&page, LIST), 1, "{page}");
+        let list = &page[page.find(LIST).unwrap()..];
         let list = &list[..list.find("</main>").unwrap()];
         for part in [
             r#"<input type="hidden" name="through" value="3">"#,
-            r#"<ul class="notifications">"#,
+            r#"<ol class="feed notes" role="list">"#,
             "1 notification is unread.",
         ] {
             assert_eq!(count(list, part), 1, "{part}: {list}");
@@ -670,8 +677,8 @@ mod tests {
     fn an_empty_list_says_so() {
         let page = list_view(ada(0), all(), &[], false).render().unwrap();
         assert!(page.contains("You have no notification yet."), "{page}");
-        assert!(!page.contains("<li>"), "{page}");
-        assert!(!page.contains("<li "), "{page}");
+        let main = crate::web::tests::main_of(&page);
+        assert!(!main.contains("<li"), "{main}");
         assert_eq!(count(&page, MARK_ALL), 0, "{page}");
 
         let page = list_view(ada(0), only_unread(), &[], false);
@@ -707,20 +714,16 @@ mod tests {
     /// unread, in a number and in words, and nothing while none is.
     #[test]
     fn the_header_tells_how_many_are_unread() {
+        let told = |unread: &str| {
+            format!(
+                r#"<span class="unseen">Notifications</span><span data-live="unread">{unread}</span></a>"#
+            )
+        };
         let page = list_view(ada(3), all(), &[], false).render().unwrap();
-        assert!(
-            page.contains(
-                r#"<a href="/notifications">Notifications<span data-live="unread"><span class="count"> 3<span class="unseen"> unread</span></span></span></a>"#
-            ),
-            "{page}"
-        );
+        let three = r#"<span class="count">3<span class="unseen"> unread</span></span>"#;
+        assert!(page.contains(&told(three)), "{page}");
         let page = list_view(ada(0), all(), &[], false).render().unwrap();
-        assert!(
-            page.contains(
-                r#"<a href="/notifications">Notifications<span data-live="unread"></span></a>"#
-            ),
-            "{page}"
-        );
+        assert!(page.contains(&told("")), "{page}");
         assert!(!page.contains(r#"class="count""#), "{page}");
     }
 
@@ -760,7 +763,7 @@ mod tests {
 
     /// The identifiers of the notifications that a page lists, in its order.
     fn listed(page: &str) -> Vec<i64> {
-        let message = "<p>Notification ";
+        let message = "<br>Notification ";
         let numbers = page.split(message).skip(1).map(|rest| {
             let (nth, _) = rest.split_once(' ').expect("the message has words");
             nth.parse().expect("a number")

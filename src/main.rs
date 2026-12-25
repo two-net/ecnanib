@@ -20,15 +20,18 @@ mod accounts;
 mod agents;
 mod audit;
 mod catalog;
+mod changes;
 mod config;
 mod costs;
 mod credentials;
 mod db;
 mod decisions;
+mod equity;
 mod exchange;
 mod experience;
 mod health;
 mod logging;
+mod market;
 mod notifications;
 mod orders;
 mod prompts;
@@ -80,6 +83,12 @@ pub struct AppState {
     /// What the service has measured of its own pace since it started
     /// (PRF-001, PRF-002, PRF-004).
     pub performance: Arc<health::Performance>,
+    /// The market as the pages show it, as it moves (UI-002).
+    pub market: Arc<market::Hub>,
+    /// Whose data changed, for the pages that are open (UI-002).
+    pub changes: Arc<changes::Changes>,
+    /// How many decisions the agents of the service have made.
+    pub decided: Arc<decisions::Decided>,
 }
 
 fn main() -> ExitCode {
@@ -151,8 +160,11 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
     db::migrate(&db).await?;
 
     let http = http_client(&settings.http)?;
+    let exchange: Arc<dyn Exchange> =
+        Arc::new(Binance::new(&settings.exchange.binance, http.clone()));
     let state = AppState {
-        exchange: Arc::new(Binance::new(&settings.exchange.binance, http.clone())),
+        market: Arc::new(market::Hub::new(exchange.clone())),
+        exchange,
         providers: Arc::new(provider::all(
             &settings.providers,
             settings.http.timeout,
@@ -168,6 +180,8 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
         work: Arc::new(health::Work::new(Utc::now())),
         throttle: Arc::default(),
         performance: Arc::default(),
+        changes: Arc::default(),
+        decided: Arc::default(),
     };
 
     // Before anything is served: an account whose address is no longer
@@ -256,6 +270,8 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
     // Asks for the review of every trade that has closed (TXP-004).
     jobs.keep(Some(Job::Reviews), experience::lessons::run);
     jobs.keep(Some(Job::Catalog), catalog::run);
+    // Follows the market for the pages that are open (UI-002).
+    jobs.keep(None, market::run);
     // Writes that the service runs (REL-004).
     jobs.keep(None, move |state, shutdown| {
         health::availability::run(state, run, shutdown)

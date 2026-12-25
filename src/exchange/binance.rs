@@ -7,7 +7,8 @@
 //!
 //! - **What it reads without a key** (EXC-002): candles, prices, funding,
 //!   what each market lists with its trading rules (EXC-003), and whether a
-//!   market is open (EXC-012).
+//!   market is open (EXC-012). What a page shows as it moves is streamed, in
+//!   [`stream`].
 //! - **What it does with the keys of one user** (EXC-002): orders, in
 //!   [`spot`] and [`futures`], each with the client identifier that the
 //!   service gave it (EXC-005).
@@ -19,7 +20,7 @@
 //! the list of what it calls.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -31,12 +32,16 @@ use reqwest::{Method, StatusCode, header::HeaderValue};
 use sea_orm::prelude::Decimal;
 use serde::{Deserialize, de::DeserializeOwned};
 use sha2::Sha256;
+use tokio::sync::{mpsc, watch};
 
-use self::limits::{Class, Gate};
+use self::{
+    limits::{Class, Gate},
+    stream::{Depth, Streams, Traded},
+};
 use super::{
-    ApiKeys, Candle, Exchange, ExchangeError, Fill, Funding, FundingEvent, Holding, Interval,
-    KeyPermissions, Listing, MarketType, NewOrder, OrderRef, OrderState, Protected, Protection,
-    RequestStanding, TradingRules,
+    ApiKeys, Candle, Exchange, ExchangeError, Feed, Fill, Funding, FundingEvent, Holding, Interval,
+    KeyPermissions, Listing, MarketTrade, MarketType, NewOrder, News, OrderBook, OrderRef,
+    OrderState, Protected, Protection, RequestStanding, Ticker, TradingRules,
 };
 use crate::{
     config::{BinanceSettings, Secret},
@@ -46,6 +51,7 @@ use crate::{
 mod futures;
 mod limits;
 mod spot;
+mod stream;
 
 /// The most candles that one request returns on both markets.
 const MOST_CANDLES: u32 = 1000;
@@ -77,6 +83,7 @@ pub struct Binance {
     futures_gate: Gate,
     /// What the Futures market lists, and when that was read.
     futures_listed: tokio::sync::Mutex<Option<(Instant, Listed)>>,
+    streams: Streams,
 }
 
 /// The perpetual contracts of the Futures market, by pair.
@@ -205,6 +212,7 @@ impl Binance {
             spot_gate: Gate::new("spot", ASSUMED_WEIGHT_LIMIT),
             futures_gate: Gate::new("futures", ASSUMED_WEIGHT_LIMIT),
             futures_listed: tokio::sync::Mutex::new(None),
+            streams: Streams::new(settings),
         }
     }
 
@@ -434,8 +442,35 @@ fn candle(row: &[serde_json::Value]) -> Option<(Candle, i64)> {
 }
 
 #[derive(Deserialize)]
-struct Ticker {
+struct Price {
     price: String,
+}
+
+/// The last 24 hours of a pair, as a request tells them.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Day {
+    last_price: String,
+    price_change: String,
+    price_change_percent: String,
+    high_price: String,
+    low_price: String,
+    volume: String,
+    quote_volume: String,
+}
+
+/// What Spot lists, by the names of its pairs alone.
+#[derive(Deserialize)]
+struct Names {
+    symbols: Vec<Name>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Name {
+    symbol: String,
+    #[serde(default)]
+    is_spot_trading_allowed: bool,
 }
 
 /// What `/fapi/v1/premiumIndex` tells of a perpetual contract, as far as
@@ -643,8 +678,109 @@ impl Exchange for Binance {
             MarketType::Futures => ("/fapi/v2/ticker/price", 1),
         };
         let query = [("symbol", pair.to_owned())];
-        let ticker: Ticker = self.of_pair(market, weight, path, &query).await?;
-        number(&ticker.price)
+        let latest: Price = self.of_pair(market, weight, path, &query).await?;
+        number(&latest.price)
+    }
+
+    async fn ticker(&self, market: MarketType, pair: &str) -> Result<Ticker, ExchangeError> {
+        let (path, weight) = match market {
+            MarketType::Spot => ("/api/v3/ticker/24hr", 2),
+            MarketType::Futures => ("/fapi/v1/ticker/24hr", 1),
+        };
+        let query = [("symbol", pair.to_owned())];
+        let day: Day = self.of_pair(market, weight, path, &query).await?;
+        Ok(Ticker {
+            last: number(&day.last_price)?,
+            change: number(&day.price_change)?,
+            change_percent: number(&day.price_change_percent)?,
+            high: number(&day.high_price)?,
+            low: number(&day.low_price)?,
+            volume: number(&day.volume)?,
+            quote_volume: number(&day.quote_volume)?,
+        })
+    }
+
+    async fn book(
+        &self,
+        market: MarketType,
+        pair: &str,
+        levels: u32,
+    ) -> Result<OrderBook, ExchangeError> {
+        // Futures gives a book of a few lengths only: the next one is asked
+        // for, and what is over is dropped. The longer, the more it weighs.
+        let lengths = [(20, 5, 2), (50, 5, 2), (100, 5, 5), (500, 25, 10)];
+        let (length, spot, futures) = lengths
+            .into_iter()
+            .find(|(length, ..)| levels <= *length)
+            .unwrap_or(lengths[lengths.len() - 1]);
+        let (path, weight) = match market {
+            MarketType::Spot => ("/api/v3/depth", spot),
+            MarketType::Futures => ("/fapi/v1/depth", futures),
+        };
+        let query = [("symbol", pair.to_owned()), ("limit", length.to_string())];
+        let depth: Depth = self.of_pair(market, weight, path, &query).await?;
+        let mut book = depth.book()?;
+        book.bids.truncate(levels as usize);
+        book.asks.truncate(levels as usize);
+        Ok(book)
+    }
+
+    async fn trades(
+        &self,
+        market: MarketType,
+        pair: &str,
+        count: u32,
+    ) -> Result<Vec<MarketTrade>, ExchangeError> {
+        // As the streams tell of them, and by the same numbers.
+        let (path, weight) = match market {
+            MarketType::Spot => ("/api/v3/aggTrades", 4),
+            MarketType::Futures => ("/fapi/v1/aggTrades", 20),
+        };
+        let query = [
+            ("symbol", pair.to_owned()),
+            ("limit", count.min(1000).to_string()),
+        ];
+        let traded: Vec<Traded> = self.of_pair(market, weight, path, &query).await?;
+        let mut trades = traded
+            .iter()
+            .map(Traded::trade)
+            .collect::<Result<Vec<_>, _>>()?;
+        trades.sort_by_key(|trade| trade.id);
+        Ok(trades)
+    }
+
+    async fn pairs(&self, market: MarketType) -> Result<Vec<String>, ExchangeError> {
+        let mut pairs: Vec<String> = match market {
+            MarketType::Futures => {
+                let listed = self.futures_listed().await?;
+                let trading = listed.iter().filter(|(_, listing)| listing.trading);
+                trading.map(|(pair, _)| pair.clone()).collect()
+            }
+            MarketType::Spot => {
+                let query = [
+                    ("permissions", "SPOT".to_owned()),
+                    ("symbolStatus", "TRADING".to_owned()),
+                    ("showPermissionSets", "false".to_owned()),
+                ];
+                let read = self.public(market, 20, "/api/v3/exchangeInfo", &query);
+                let names: Names = read.await.map_err(Failed::into_error)?;
+                let trading = names.symbols.into_iter();
+                trading
+                    .filter(|name| name.is_spot_trading_allowed)
+                    .map(|name| name.symbol)
+                    .collect()
+            }
+        };
+        pairs.sort();
+        Ok(pairs)
+    }
+
+    async fn follow(
+        &self,
+        wanted: watch::Receiver<HashSet<Feed>>,
+        news: mpsc::Sender<(Feed, News)>,
+    ) {
+        self.streams.follow(wanted, news).await;
     }
 
     async fn funding(&self, pair: &str) -> Result<Funding, ExchangeError> {
@@ -1020,6 +1156,9 @@ mod tests {
         BinanceSettings {
             spot_url: base_url.to_owned(),
             futures_url: base_url.to_owned(),
+            spot_stream_url: base_url.replacen("http", "ws", 1),
+            futures_public_stream_url: format!("{}/public", base_url.replacen("http", "ws", 1)),
+            futures_market_stream_url: format!("{}/market", base_url.replacen("http", "ws", 1)),
             ..testutil::settings().exchange.binance
         }
     }
@@ -1719,6 +1858,91 @@ mod tests {
                 "GET /api/v3/exchangeInfo symbol=NOSUCHPAIR",
                 "GET /fapi/v1/exchangeInfo",
             ]
+        );
+    }
+
+    /// UI-002: what a page shows of a market is read with no key: the last
+    /// day, the order book, the last trades and the names of the pairs. The
+    /// nearest price of a book comes first, and of the trades the oldest.
+    #[tokio::test]
+    async fn reads_what_a_page_shows_of_a_market() {
+        let log = Seen::default();
+        let router = binance_that(log.clone(), |call, asked| match call {
+            "GET /api/v3/ticker/24hr" | "GET /fapi/v1/ticker/24hr" => answer(json!({
+                "symbol": "BTCUSDT", "priceChange": "-120.50", "priceChangePercent": "-0.240",
+                "lastPrice": "50001.50", "highPrice": "51000.00", "lowPrice": "49500.10",
+                "volume": "1234.500", "quoteVolume": "61725000.00"
+            })),
+            "GET /api/v3/depth" | "GET /fapi/v1/depth" => {
+                let length: u32 = asked["limit"].parse().unwrap();
+                let side = |from: u32, step: i64| -> Vec<serde_json::Value> {
+                    let price = |nth: u32| i64::from(from) + step * i64::from(nth);
+                    let level = |nth| json!([format!("{}.00", price(nth)), "0.500"]);
+                    (0..length).map(level).collect()
+                };
+                answer(json!({ "bids": side(50_000, -1), "asks": side(50_001, 1) }))
+            }
+            "GET /api/v3/aggTrades" | "GET /fapi/v1/aggTrades" => answer(json!([
+                { "a": 12, "p": "50001.50", "q": "0.010", "f": 1, "l": 1,
+                  "T": 1_766_404_801_000_i64, "m": false },
+                { "a": 11, "p": "50001.40", "q": "0.200", "f": 0, "l": 0,
+                  "T": 1_766_404_800_000_i64, "m": true }
+            ])),
+            "GET /api/v3/exchangeInfo" => answer(json!({ "symbols": [
+                { "symbol": "ETHUSDT", "isSpotTradingAllowed": true },
+                { "symbol": "BTCUSDT", "isSpotTradingAllowed": true },
+                { "symbol": "OLDUSDT", "isSpotTradingAllowed": false }
+            ] })),
+            "GET /fapi/v1/exchangeInfo" => answer(json!({ "symbols": [
+                futures_symbol("BTCUSDT", "PERPETUAL", "TRADING"),
+                futures_symbol("ETHUSDT", "PERPETUAL", "SETTLING")
+            ] })),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        });
+        let exchange = binance(&testutil::serve(router).await);
+        for market in [SPOT, FUTURES] {
+            let ticker = exchange.ticker(market, "BTCUSDT").await.unwrap();
+            assert_eq!(ticker.last, decimal("50001.5"));
+            assert_eq!(ticker.change, decimal("-120.5"));
+            assert_eq!(ticker.change_percent, decimal("-0.24"));
+            assert_eq!(
+                (ticker.high, ticker.low),
+                (decimal("51000"), decimal("49500.1"))
+            );
+            assert_eq!(ticker.volume, decimal("1234.5"));
+            assert_eq!(ticker.quote_volume, decimal("61725000"));
+
+            let book = exchange.book(market, "BTCUSDT", 20).await.unwrap();
+            assert_eq!((book.bids.len(), book.asks.len()), (20, 20));
+            assert_eq!(book.bids[0].price, decimal("50000"));
+            assert_eq!(book.bids[19].price, decimal("49981"));
+            assert_eq!(book.asks[0].price, decimal("50001"));
+            assert_eq!(book.asks[0].quantity, decimal("0.5"));
+
+            let trades = exchange.trades(market, "BTCUSDT", 40).await.unwrap();
+            assert_eq!(trades.iter().map(|t| t.id).collect::<Vec<_>>(), [11, 12]);
+            // Who bought is told by who waited: `m` is a buyer that did.
+            assert_eq!(
+                trades.iter().map(|t| t.bought).collect::<Vec<_>>(),
+                [false, true]
+            );
+            assert_eq!(trades[1].quantity, decimal("0.01"));
+            assert_eq!(trades[0].at.timestamp(), 1_766_404_800);
+        }
+        // What does not trade is not named.
+        assert_eq!(exchange.pairs(SPOT).await.unwrap(), ["BTCUSDT", "ETHUSDT"]);
+        assert_eq!(exchange.pairs(FUTURES).await.unwrap(), ["BTCUSDT"]);
+        // The deep book is asked for in a length that the market gives, and
+        // nothing of all this was signed.
+        exchange.book(FUTURES, "BTCUSDT", 300).await.unwrap();
+        let asked = seen(&log);
+        assert_eq!(
+            asked.last().unwrap(),
+            "GET /fapi/v1/depth symbol=BTCUSDT&limit=500"
+        );
+        assert!(
+            asked.iter().all(|call| !call.contains("signature")),
+            "{asked:?}"
         );
     }
 
@@ -2789,16 +3013,21 @@ mod tests {
     /// calls it. One that withdraws or transfers is never added.
     #[test]
     fn no_function_withdraws_or_transfers_funds() {
-        const CALLED: [&str; 24] = [
+        const CALLED: [&str; 30] = [
             "/api/v3/account",
+            "/api/v3/aggTrades",
+            "/api/v3/depth",
             "/api/v3/exchangeInfo",
             "/api/v3/klines",
             "/api/v3/myTrades",
             "/api/v3/order",
             "/api/v3/orderList/oco",
+            "/api/v3/ticker/24hr",
             "/api/v3/ticker/price",
             "/api/v3/time",
+            "/fapi/v1/aggTrades",
             "/fapi/v1/algoOrder",
+            "/fapi/v1/depth",
             "/fapi/v1/exchangeInfo",
             "/fapi/v1/fundingRate",
             "/fapi/v1/income",
@@ -2809,6 +3038,7 @@ mod tests {
             // Read, and never changed (EXC-006).
             "/fapi/v1/positionSide/dual",
             "/fapi/v1/premiumIndex",
+            "/fapi/v1/ticker/24hr",
             "/fapi/v1/time",
             "/fapi/v1/userTrades",
             "/fapi/v2/ticker/price",

@@ -3,19 +3,19 @@
 {% block title %}{% if let Some(agent) = head.agent %}Provider experience of {{ agent.1 }}{% else %}Provider experience{% endif %} · Ecnanib{% endblock %}
 
 {% block content %}
-    <div class="sheet wide">
 {% include "experience_head.html" %}
 {% if let Some(agent) = head.agent %}
-      <p>How the models that decide for this agent have done in their roles. Every stance that a role gave is recorded and scored against the price move that followed, whether the agent traded on it or not. <a href="/experience">The experience of all your agents</a></p>
+      <p class="hint">How the models that decide for this agent have done in their roles. Every stance that a role gave is recorded and scored against the price move that followed, whether the agent traded on it or not. <a href="/experience">The experience of all your agents</a></p>
 {% else %}
-      <p>How the models that decide for your agents have done in their roles, across all your agents. Every stance that a role gave is recorded and scored against the price move that followed, whether an agent traded on it or not. The page of an agent leads to a report of that agent alone.</p>
+      <p class="hint">How the models that decide for your agents have done in their roles, across all your agents. Every stance that a role gave is recorded and scored against the price move that followed, whether an agent traded on it or not. The page of an agent leads to a report of that agent alone.</p>
 {% endif %}
 {% include "experience_filters.html" %}
+    <div class="sheet">
 {% if tables.is_empty() %}
 {% if head.narrowed %}
-      <p>Nothing is recorded in {{ head.mode }} mode for this choice. <a href="{{ head.address }}?mode={{ head.mode.slug() }}">Show everything</a></p>
+      <section><p>Nothing is recorded in {{ head.mode }} mode for this choice. <a href="{{ head.address }}?mode={{ head.mode.slug() }}">Show everything</a></p></section>
 {% else %}
-      <p>Nothing is recorded in {{ head.mode }} mode yet. A decision cycle records the stance of each role that it asks, and a stance is scored once its evaluation horizon has passed.</p>
+      <section><p>Nothing is recorded in {{ head.mode }} mode yet. A decision cycle records the stance of each role that it asks, and a stance is scored once its evaluation horizon has passed.</p></section>
 {% endif %}
 {% endif %}
 {% for table in tables %}
@@ -24,7 +24,7 @@
         <h2 id="{{ table.role.slug() }}">{{ table.role }}</h2>
         <p class="hint">{{ table.role.responsibility() }}</p>
         <div class="scroll" role="region" aria-label="{{ table.role }}" tabindex="0">
-          <table class="experience">
+          <table class="experience cards">
             <thead>
               <tr>
                 <th scope="col">Model</th>
@@ -37,9 +37,9 @@
             <tbody>
 {% for row in table.rows %}
               <tr>
-                <th scope="row">{{ row.model }} <small>{{ row.provider }}</small></th>
-                <td class="number">{{ row.counted }}</td>
-{% for cell in row.cells %}
+                <th scope="row"><span class="holder"><span class="key {{ row.provider.hue() }}"></span>{{ row.model }}</span> <small>{{ row.provider }}</small></th>
+                <td class="number" data-label="Decisions">{{ row.counted }}</td>
+{% for cell in row.cells %}{% let named = table.columns[loop.index0] %}
                 {% include "experience_cell.html" %}
 {% endfor %}
               </tr>
@@ -49,6 +49,18 @@
         </div>
       </section>
 {% endfor %}
+{% if !recommended.is_empty() %}
+
+      <section aria-labelledby="recommended">
+        <h2 id="recommended">Recommended role assignment</h2>
+        <dl class="facts">
+{% for item in recommended %}
+          <div><dt>{{ item.role }}</dt><dd>{% if let Some(model) = item.model %}<span class="holder"><span class="key {{ model.provider.hue() }}"></span>{{ model.name }}</span> <small>{{ model.measured }}</small>{% else %}<span class="sub">Not enough data yet: {{ min_scored }} scored decisions of one model in this role are needed</span>{% endif %}</dd></div>
+{% endfor %}
+        </dl>
+        <p class="hint">By all that is measured in {{ head.mode }} mode across all your agents, whatever is chosen above, and among the providers that you hold a valid key for. A recommendation is applied to an agent only after you confirm it on the page of the agent, unless you let the agent reassign its roles automatically.</p>
+      </section>
+{% endif %}
 
       <section aria-labelledby="measured">
         <h2 id="measured">How this is measured</h2>

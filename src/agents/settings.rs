@@ -95,7 +95,7 @@ pub enum Invalid {
     /// TEAM-005.
     #[error(
         "You hold no valid {service} key, so the {role} cannot take a {service} model. Store \
-         your key on the Credentials page, or choose a model of another provider."
+         your key on the API keys page, or choose a model of another provider."
     )]
     NoValidKey { role: Role, service: Service },
     /// TEAM-008.
@@ -790,7 +790,7 @@ pub mod tests {
             }
             .to_string(),
             "You hold no valid GPT key, so the Strategist cannot take a GPT model. Store your \
-             key on the Credentials page, or choose a model of another provider."
+             key on the API keys page, or choose a model of another provider."
         );
         assert_eq!(
             Invalid::SameProvider(Service::Claude).to_string(),

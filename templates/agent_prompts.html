@@ -3,21 +3,23 @@
 {% block title %}Prompts of {{ name }} · Ecnanib{% endblock %}
 
 {% block content %}
-    <div class="sheet wide">
+    <div class="head">
       <p class="back"><a href="/agents/{{ id }}">{{ name }}</a></p>
       <h1>Prompts of {{ name }}</h1>
       <p class="badges"><span class="mode {{ mode.slug() }}">{{ mode }}</span></p>
+    </div>
+    <div class="sheet">
       <p>What each role of this agent is told before it decides: the prompts for {{ market }} {{ timeframe }}, with the agent's own settings. An Administrator of the service writes the instructions, and the service adds everything after them.</p>
       <p>When a new version of a prompt is published, the agent uses it from its next decision cycle.</p>
 {% if records %}
-      <p>Each role is also told how the latest stances of its model were scored for this agent, under "Your record", once one of them is scored. You switch that off in the <a href="/agents/{{ id }}/edit">editor</a>.</p>
+      <p>Each role is also told how the latest stances of its model were scored for this agent, under "Your record", once one of them is scored.{% if !archived %} You switch that off in the <a href="/agents/{{ id }}/edit">editor</a>.{% endif %}</p>
 {% else %}
-      <p>The roles of this agent are not told how the stances of their models were scored. You switch that on in the <a href="/agents/{{ id }}/edit">editor</a>.</p>
+      <p>The roles of this agent are not told how the stances of their models were scored.{% if !archived %} You switch that on in the <a href="/agents/{{ id }}/edit">editor</a>.{% endif %}</p>
 {% endif %}
 {% if lessons %}
-      <p>The Strategist and the Risk Reviewer are also told the latest closed trades of this agent, each with its result and its lesson, under "Trades and lessons", once a trade has closed. You switch that off in the <a href="/agents/{{ id }}/edit">editor</a>.</p>
+      <p>The Strategist and the Risk Reviewer are also told the latest closed trades of this agent, each with its result and its lesson, under "Trades and lessons", once a trade has closed.{% if !archived %} You switch that off in the <a href="/agents/{{ id }}/edit">editor</a>.{% endif %}</p>
 {% else %}
-      <p>The Strategist and the Risk Reviewer are not told the trades of this agent or their lessons. You switch that on in the <a href="/agents/{{ id }}/edit">editor</a>.</p>
+      <p>The Strategist and the Risk Reviewer are not told the trades of this agent or their lessons.{% if !archived %} You switch that on in the <a href="/agents/{{ id }}/edit">editor</a>.{% endif %}</p>
 {% endif %}
 {% if prompts.is_empty() %}
       <p class="warning" role="note">No prompt is stored for {{ market }} {{ timeframe }}.</p>

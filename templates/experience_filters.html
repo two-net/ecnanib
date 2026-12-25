@@ -1,19 +1,29 @@
-      <nav class="tabs" aria-label="Mode">
-{% for tab in head.tabs %}
-        <a href="{{ tab.address }}"{% if tab.current %} aria-current="page"{% endif %}>{{ tab.mode }}</a>
+    </div>
+    <nav class="tabs" aria-label="Report">
+{% for view in head.views %}
+      <a href="{{ view.address }}"{% if view.current %} aria-current="page"{% endif %}>{{ view.label }}</a>
 {% endfor %}
-      </nav>
-      <p class="badges"><span class="mode {{ head.mode.slug() }}">{{ head.mode }}</span> {% if head.mode == Mode::Paper %}What the agents decided and traded on paper. Live experience is kept and counted apart.{% else %}What the agents decided and traded with real funds. Paper experience is kept and counted apart.{% endif %}</p>
-      <form method="get" action="{{ head.address }}" class="filters">
-        <input type="hidden" name="mode" value="{{ head.mode.slug() }}">
+    </nav>
+    <div class="card">
+      <div class="filters">
+        <form method="get" action="{{ head.address }}" class="filters">
+          <input type="hidden" name="mode" value="{{ head.mode.slug() }}">
 {% for select in head.selects %}
-        <label>{{ select.label }}
-          <select name="{{ select.name }}">
+          <label>{{ select.label }}
+            <select name="{{ select.name }}">
 {% for choice in select.options %}
-            <option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>
+              <option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>
 {% endfor %}
-          </select>
-        </label>
+            </select>
+          </label>
 {% endfor %}
-        <button type="submit">Show</button>
-      </form>
+          <button type="submit" class="quiet">Show</button>
+        </form>
+        <nav class="segments" aria-label="Mode">
+{% for tab in head.tabs %}
+          <a href="{{ tab.address }}"{% if tab.current %} aria-current="page"{% endif %}>{{ tab.mode }}</a>
+{% endfor %}
+        </nav>
+      </div>
+      <p class="hint"><span class="mode {{ head.mode.slug() }}">{{ head.mode }}</span> {% if head.mode == Mode::Paper %}What the agents decided and traded on paper. Live experience is kept and counted apart.{% else %}What the agents decided and traded with real funds. Paper experience is kept and counted apart.{% endif %}</p>
+    </div>

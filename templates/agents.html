@@ -1,135 +1,206 @@
 {% extends "base.html" %}
+{% import "signs.html" as signs %}
 
 {% block title %}Dashboard · Ecnanib{% endblock %}
 
 {% block content %}
-    <div class="sheet wide" data-live-src="/agents">
-      <h1>Dashboard</h1>
+    <div class="sheet" data-live-src="/agents">
+      <h1 class="unseen">Dashboard</h1>
 {% if let Some(notice) = notice %}
       <p class="notice" role="status">{{ notice }}</p>
 {% endif %}
 {% if let Some(error) = error %}
       <p class="error" role="alert">{{ error }}</p>
 {% endif %}
-      <p>Your agents, each with its state, its mode, what its trades came to and what its AI calls cost. An agent trades one pair on one market, and decides at the close of every candle of its timeframe. A new agent trades on paper. It trades with real funds only after you switch it to Live.</p>
-      <div data-live="agents">
+      <div class="said-first" data-live="warnings">
 {% if halted %}
-      <p class="warning" role="note"><strong>New positions are halted</strong> for the whole service. Your agents open none, and go on managing the positions they hold. The <a href="/risk">Risk page</a> tells more.</p>
+        <p class="warning" role="note"><strong>New positions are halted</strong> for the whole service. Your agents open none, and go on managing the positions they hold. The <a href="/risk">Risk page</a> tells more.</p>
 {% endif %}
+      </div>
+      <div class="said-first" data-live="guide">
 {% if let Some(guide) = guide %}
-      <section class="start" aria-labelledby="start">
-        <h2 id="start">Getting started</h2>
-        <p>Three steps lead to an agent that trades on paper. It sends no order to Binance, and needs no Binance key.</p>
-        <ol class="steps">
-          <li{% if guide.next() == 1 %} aria-current="step"{% endif %}>
-            <strong>Store a key of an AI provider.</strong> <span class="state {{ guide.stands(1).0 }}">{{ guide.stands(1).1 }}</span>
-            <p>An agent decides with your own keys for {{ crate::provider::in_words("and") }}. One key is enough to begin. With a key for each, every role of an agent has a provider of its own.{% if let Some(keys) = guide.keys %} You hold a valid key for {{ keys }}.{% endif %}</p>
-            <p><a href="/credentials">{% if guide.keys.is_some() %}Store another key{% else %}Store a key{% endif %}</a></p>
-          </li>
-          <li{% if guide.next() == 2 %} aria-current="step"{% endif %}>
-            <strong>Create an agent.</strong> <span class="state {{ guide.stands(2).0 }}">{{ guide.stands(2).1 }}</span>
-            <p>Give it a name, a pair such as BTCUSDT and the capital that it counts with. Everything else is proposed, and can be left as it is.</p>
+        <section class="card start" aria-labelledby="start">
+          <h2 id="start">Getting started</h2>
+          <p>Three steps lead to an agent that trades on paper. It sends no order to Binance, and needs no Binance key.</p>
+          <ol class="steps">
+            <li{% if guide.next() == 1 %} aria-current="step"{% endif %}>
+              <strong>Store a key of an AI provider.</strong> <span class="state {{ guide.stands(1).0 }}">{{ guide.stands(1).1 }}</span>
+              <p>An agent decides with your own keys for {{ crate::provider::in_words("and") }}. One key is enough to begin. With a key for each, every role of an agent has a provider of its own.{% if let Some(keys) = guide.keys %} You hold a valid key for {{ keys }}.{% endif %}</p>
+              <p><a href="/credentials">{% if guide.keys.is_some() %}Store another key{% else %}Store a key{% endif %}</a></p>
+            </li>
+            <li{% if guide.next() == 2 %} aria-current="step"{% endif %}>
+              <strong>Create an agent.</strong> <span class="state {{ guide.stands(2).0 }}">{{ guide.stands(2).1 }}</span>
+              <p>Give it a name, a pair such as BTCUSDT and the capital that it counts with. Everything else is proposed, and can be left as it is.</p>
 {% if guide.keys.is_some() && guide.draft.is_none() %}
-            <p><a href="/agents/new">Create an agent</a></p>
+              <p><a href="/agents/new">Create an agent</a></p>
 {% endif %}
-          </li>
-          <li{% if guide.next() == 3 %} aria-current="step"{% endif %}>
-            <strong>Start it.</strong> <span class="state {{ guide.stands(3).0 }}">{{ guide.stands(3).1 }}</span>
-            <p>On the page of the agent, press Start. The agent then decides at the close of every candle of its timeframe, and this page shows what its trades come to.</p>
+            </li>
+            <li{% if guide.next() == 3 %} aria-current="step"{% endif %}>
+              <strong>Start it.</strong> <span class="state {{ guide.stands(3).0 }}">{{ guide.stands(3).1 }}</span>
+              <p>On the page of the agent, press Start. The agent then decides at the close of every candle of its timeframe, and this page shows what its trades come to.</p>
 {% if let Some(draft) = guide.draft %}
-            <p><a href="/agents/{{ draft.0 }}">Open {{ draft.1 }}</a></p>
+              <p><a href="/agents/{{ draft.0 }}">Open {{ draft.1 }}</a></p>
 {% endif %}
-          </li>
-        </ol>
-      </section>
+            </li>
+          </ol>
+        </section>
 {% endif %}
-      <dl>
-        <dt>Agents</dt>
-        <dd>{{ in_use.0 }} of {{ in_use.1 }}</dd>
-        <dt>Running</dt>
-        <dd>{{ running.0 }} of {{ running.1 }}</dd>
-      </dl>
-      <div class="actions">
+      </div>
+
+      <section class="card balances" aria-labelledby="balances" data-live="balances">
+        <div class="equity">
+{% if worth.is_empty() %}
+          <div>
+            <h2 id="balances">Equity across agents</h2>
+            <p class="sub">What your agents are worth together is told here once one has been started.</p>
+          </div>
+{% endif %}
+{% for one in worth %}
+          <div data-total="{{ one.key }}" data-fine="{{ one.places() }}"{% if let Some(cost) = one.cost %} data-cost="{{ cost.normalize() }}"{% endif %}>
+            <h2{% if loop.first %} id="balances"{% endif %}><span class="mode {{ one.mode.slug() }}">{{ one.mode }}</span> equity across agents{% if loop.first %} <button type="button" class="icon small scripted" data-veil aria-pressed="false" title="Hide the amounts">{% call signs::sign("eye") %}{% endcall %}<span class="unseen">Hide the amounts</span></button>{% endif %}</h2>
+            <p class="balance"><span class="veiled" data-sum="worth">{% if let Some(worth) = one.worth() %}{{ worth }}{% else %}—{% endif %}</span><span class="veil" aria-label="Hidden">••••••</span> <small translate="no">{{ one.unit }}</small></p>
+            <p class="sub">From <span class="veiled">{{ one.allocated() }}</span><span class="veil" aria-label="Hidden">••••</span> allocated to {{ one.agents }} agent{% if one.agents != 1 %}s{% endif %}{% if one.mode == Mode::Paper %}, in paper money{% endif %}</p>
+            <dl class="figures-line">
+              <div><dt>{{ one.mode }} result</dt><dd><span class="veiled {{ one.tone() }}" data-sum="made">{% if let Some(made) = one.made() %}{{ made }}{% else %}—{% endif %}</span><span class="veil" aria-label="Hidden">••••</span></dd></div>
+              <div><dt>Result after AI cost</dt><dd>{% if let Some(without) = one.without %}<small>{{ without }}</small>{% else %}<span class="veiled" data-sum="after">{% if let Some(after) = one.after() %}{{ after }}{% else %}—{% endif %}</span><span class="veil" aria-label="Hidden">••••</span>{% endif %}</dd></div>
+            </dl>
+          </div>
+{% endfor %}
+        </div>
+        <div class="actions">
 {% if in_use.0 < in_use.1 as usize %}
-        <a class="button" href="/agents/new">New agent</a>
+          <a class="button" href="/agents/new">Create agent</a>
 {% endif %}
 {% if any_to_stop %}
-        <form method="post" action="/agents/stop-all">
-          <button type="submit" class="destructive">Stop all agents</button>
-        </form>
+          <a class="button quiet" href="/agents/stop-all" data-dialog>Stop all agents</a>
 {% endif %}
-      </div>
+        </div>
+        <dl class="figures">
+          <div><dt>AI cost so far</dt><dd><span class="veiled">{{ spent.figure }}</span><span class="veil" aria-label="Hidden">••••</span>{% for note in spent.notes %} <small>{{ note }}</small>{% endfor %}</dd></div>
+          <div><dt>Running agents</dt><dd>{{ running.0 }} of {{ running.1 }}</dd></div>
+          <div><dt>Agents</dt><dd>{{ in_use.0 }} of {{ in_use.1 }}</dd></div>
+        </dl>
 {% if in_use.0 >= in_use.1 as usize %}
-      <p class="hint">Your account has as many agents as it may. Archive one to make room for another.</p>
+        <p class="hint">Your account has as many agents as it may. Archive one to make room for another.</p>
 {% endif %}
-{% if any_to_stop %}
-      <p class="hint">Stops every agent that runs, is paused or is in error. A position that is open stays open, under the protective orders it has at the exchange.</p>
+{% if !unlisted.is_empty() %}
+        <p class="hint">Not counted, because the exchange has not told yet which asset the pair is paid in: {{ unlisted|join(", ") }}.</p>
 {% endif %}
+        <noscript><p class="hint">What an open position is worth needs a browser that runs the scripts of this page.</p></noscript>
+      </section>
+
+      <section class="card" aria-labelledby="agents">
+        <div class="top-line"><h2 id="agents">Agents</h2><span class="standing scripted" role="status" data-standing data-is="opening">Connecting to the market</span></div>
+        <div data-live="agents" class="stack">
 {% if agents.is_empty() %}
-      <p>You have no agent yet.</p>
+          <div class="empty">{% call signs::sign("document") %}{% endcall %}<p><b>You have no agent yet</b></p><p class="sub">An agent trades one pair on one market, and decides at the close of every candle of its timeframe.</p></div>
 {% else %}
-      <div class="scroll" role="region" aria-label="Your agents" tabindex="0">
-        <table class="agents cards" role="table">
-          <thead role="rowgroup">
-            <tr role="row">
-              <th scope="col" role="columnheader">Agent</th>
-              <th scope="col" role="columnheader">Mode</th>
-              <th scope="col" role="columnheader">State</th>
-              <th scope="col" role="columnheader">Market</th>
-              <th scope="col" role="columnheader">Pair</th>
-              <th scope="col" role="columnheader">Timeframe</th>
-              <th scope="col" role="columnheader">Trading result</th>
-{% for period in periods %}
-              <th scope="col" role="columnheader" class="number">AI cost, {{ period|lower }}</th>
-{% endfor %}
-              <th scope="col" role="columnheader">Actions</th>
-            </tr>
-          </thead>
-          <tbody role="rowgroup">
+          <div class="scroll" role="region" aria-label="Your agents" tabindex="0">
+            <table class="agents cards" role="table">
+              <thead role="rowgroup">
+                <tr role="row">
+                  <th scope="col" role="columnheader">Agent</th>
+                  <th scope="col" role="columnheader" class="number">Last price</th>
+                  <th scope="col" role="columnheader" class="number">24h change</th>
+                  <th scope="col" role="columnheader">Position</th>
+                  <th scope="col" role="columnheader" class="number">Result</th>
+                  <th scope="col" role="columnheader">Equity</th>
+                  <th scope="col" role="columnheader" class="number">AI cost, 30 days</th>
+                  <th scope="col" role="columnheader">Team at work</th>
+                  <th scope="col" role="columnheader">State</th>
+                </tr>
+              </thead>
+              <tbody role="rowgroup">
 {% for agent in agents %}
-            <tr role="row" data-mode="{{ agent.mode.slug() }}" data-key="{{ agent.id }}">
-              <th scope="row" role="rowheader"><a href="/agents/{{ agent.id }}">{{ agent.name }}</a></th>
-              <td role="cell" data-label="Mode"><span class="mode {{ agent.mode.slug() }}">{{ agent.mode }}</span></td>
-              <td role="cell" data-label="State"><span class="state {{ agent.state.slug() }}">{{ agent.state }}</span></td>
-              <td role="cell" data-label="Market">{{ agent.market }}</td>
-              <td role="cell" data-label="Pair" translate="no">{{ agent.pair }}</td>
-              <td role="cell" data-label="Timeframe">{{ agent.timeframe }}</td>
-              <td role="cell" data-label="Trading result">
-{% if agent.results.is_empty() %}
-                No closed trade
-{% else %}
-                <ul class="results" role="list">
-{% for came in agent.results %}
-                  <li><span class="mode {{ came.mode.slug() }}">{{ came.mode }}</span> {% for amount in came.amounts %}<span class="figure">{{ amount }}</span>{% if !loop.last %}, {% endif %}{% endfor %}<span class="measured">{{ came.trades }}</span></li>
-{% endfor %}
-                </ul>
-{% endif %}
-              </td>
-{% for cell in agent.cost %}
-              <td role="cell" class="number" data-label="AI cost, {{ periods[loop.index0]|lower }}"><a href="/agents/{{ agent.id }}/cost">{{ cell.figure }}</a>{% for note in cell.notes %}<span class="measured">{{ note }}</span>{% endfor %}</td>
-{% endfor %}
-              <td role="cell" data-label="Actions">
-                <div class="actions inline">
+                <tr role="row" data-mode="{{ agent.mode.slug() }}" data-key="{{ agent.id }}" data-of="{{ agent.market.slug() }}:{{ agent.pair }}"{% if let Some(of) = agent.of %} data-in="{{ of }}"{% endif %} data-fine="{{ agent.places() }}" data-allocated="{{ agent.allocated.normalize() }}" data-realized="{{ agent.realized.normalize() }}"{% if let Some(holding) = agent.holding %} data-side="{% if holding.long %}long{% else %}short{% endif %}" data-quantity="{{ holding.quantity.1 }}" data-entry="{{ holding.entry }}"{% endif %}>
+                  <th scope="row" role="rowheader"><a class="name" href="/agents/{{ agent.id }}">{{ agent.name }}</a><span class="tags"><b translate="no">{{ agent.pair }}</b> <span class="tag">{{ agent.market }}{% if agent.market == MarketType::Futures %} {{ agent.leverage }}x{% endif %}</span> <span class="tag">{{ agent.timeframe }}</span> <span class="mode {{ agent.mode.slug() }}">{{ agent.mode }}</span></span></th>
+                  <td role="cell" class="number" data-label="Last price"><span class="price" data-show="last">—</span></td>
+                  <td role="cell" class="number" data-label="24h change"><span data-show="percent">—</span></td>
+                  <td role="cell" data-label="Position">{% if let Some(holding) = agent.holding %}<span class="{% if holding.long %}rise{% else %}fall{% endif %}">{% if holding.long %}Long{% else %}Short{% endif %}</span> {{ holding.quantity.0 }} <span translate="no">{{ agent.assets.base }}</span><span class="measured"><span class="veiled" data-show="open">—</span><span class="veil" aria-label="Hidden">••••</span> unrealized</span>{% else %}<span class="sub">None</span>{% endif %}</td>
+                  <td role="cell" class="number" data-label="Result"><span class="{{ agent.tone() }}" data-show="share">{% if let Some(share) = agent.share() %}{{ share }}{% else %}—{% endif %}</span><span class="measured"><span class="veiled {{ agent.tone() }}" data-show="made">{% if let Some(made) = agent.made() %}{{ made }}{% else %}—{% endif %}</span><span class="veil" aria-label="Hidden">••••</span> <span translate="no">{{ agent.assets.quote }}</span></span></td>
+                  <td role="cell" data-label="Equity"><svg class="trend{% if agent.trend.falls %} falls{% endif %}" viewBox="0 0 {{ Trend::WIDTH }} {{ Trend::HEIGHT }}" data-show="trend" data-points="{{ agent.trend.points }}" aria-hidden="true"><polygon class="under" points="{{ agent.trend.under }}"/><polyline class="line" points="{{ agent.trend.line }}"/><circle class="now" r="3.5"{% if !agent.trend.now.0.is_empty() %} cx="{{ agent.trend.now.0 }}" cy="{{ agent.trend.now.1 }}"{% else %} cx="-9" cy="-9"{% endif %}/></svg></td>
+                  <td role="cell" class="number" data-label="AI cost, 30 days"><a href="/agents/{{ agent.id }}/cost">{{ agent.cost[0].figure }}</a>{% for note in agent.cost[0].notes %}<span class="measured">{{ note }}</span>{% endfor %}<span class="measured">{{ agent.cost[1].figure }} today</span></td>
+                  <td role="cell" data-label="Team at work"><span class="lamps" aria-hidden="true">{% for step in agent.steps %}<span class="lamp {{ step.state }}{% if let Some(provider) = step.provider %} {{ provider }}{% endif %}"></span>{% endfor %}</span><span class="stage">{{ agent.stage }}{% if let Some(next) = agent.next %} <span data-until="{{ next.0 }}">{{ next.1 }}</span>{% endif %}</span></td>
+                  <td role="cell" data-label="State"><span class="state {{ agent.state.slug() }}">{{ agent.state }}</span>
+                    <div class="actions inline">
 {% for action in agent.actions %}
-                  <form method="post" action="/agents/{{ agent.id }}/{{ action.slug() }}">
-                    <button type="submit" class="small">{{ action }}</button>
-                  </form>
+                      <form method="post" action="/agents/{{ agent.id }}/{{ action.slug() }}">
+                        <button type="submit" class="quiet small">{{ action }}<span class="unseen"> {{ agent.name }}</span></button>
+                      </form>
 {% endfor %}
-                </div>
-              </td>
-            </tr>
+                    </div>
+                  </td>
+                </tr>
 {% endfor %}
-          </tbody>
-        </table>
-      </div>
-      <p class="hint">A trading result is what the closed trades of an agent came to, after their fees and their funding, in the quote asset of the pair. Paper and Live are counted apart, and never added up.</p>
-      <p class="hint">An AI cost is an estimate in US dollars, from the tokens that the provider reported and the prices in the model catalog when the call was made. Your provider's own invoice is authoritative. Unknown means that a price was missing, not that the calls were free. A day is a UTC day. <a href="/cost/export" download>Export the records of your AI calls</a> as a CSV file.</p>
+              </tbody>
+            </table>
+          </div>
+          <p class="hint">A result is what an agent made in the mode that it is in, after fees and funding, with what its open position is worth at the last price before the fee of its exit. The equity line is drawn of its last {{ crate::equity::POINTS }} cycles.</p>
+          <details>
+            <summary>What the closed trades came to</summary>
+            <div class="scroll" role="region" aria-label="Closed trades of your agents" tabindex="0">
+              <table class="matrix">
+                <thead>
+                  <tr><th scope="col">Agent</th><th scope="col">Trading result</th></tr>
+                </thead>
+                <tbody>
+{% for agent in agents %}
+                  <tr>
+                    <th scope="row">{{ agent.name }}</th>
+                    <td>
+{% if agent.results.is_empty() %}
+                      No closed trade
+{% else %}
+                      <ul class="results" role="list">
+{% for came in agent.results %}
+                        <li><span class="mode {{ came.mode.slug() }}">{{ came.mode }}</span> <span class="veiled">{% for amount in came.amounts %}<span class="figure">{{ amount }}</span>{% if !loop.last %}, {% endif %}{% endfor %}</span><span class="veil" aria-label="Hidden">••••</span> <span class="measured">{{ came.trades }}</span></li>
+{% endfor %}
+                      </ul>
 {% endif %}
+                    </td>
+                  </tr>
+{% endfor %}
+                </tbody>
+              </table>
+            </div>
+            <p class="hint">After fees and funding, in the quote asset of the pair. Paper and Live are counted apart, and never added up.</p>
+          </details>
+{% endif %}
+        </div>
+      </section>
+
+      <div class="pair-of-cards">
+        <section class="card" aria-labelledby="cost" data-live="cost">
+          <div class="top-line"><h2 id="cost">AI cost by provider</h2><a class="end" href="/cost/export" download>Export as CSV</a></div>
+{% if by_provider.is_empty() %}
+          <p class="sub">No AI call has been made yet.</p>
+{% else %}
+          <ul class="bars">
+{% for bar in by_provider %}
+            {% include "bar.html" %}
+{% endfor %}
+          </ul>
+{% endif %}
+          <p class="hint">An estimate in US dollars across all agents that are not archived, from the tokens that the providers reported and the prices in the model catalog when each call was made. Your provider's own invoice is authoritative. Unknown means that a price was missing, not that the calls were free. A day is a UTC day.</p>
+        </section>
+        <section class="card" aria-labelledby="decisions" data-live="decisions">
+          <h2 id="decisions">Latest decisions</h2>
+{% if latest.is_empty() %}
+          <p class="sub">Your agents have decided nothing yet.</p>
+{% else %}
+          <ol class="feed" role="list">
+{% for item in latest %}
+            <li data-key="{{ item.2.id }}"><time class="when">{{ item.2.close }}</time><span><a href="/agents/{{ item.0 }}">{{ item.1 }}</a>: <a href="/agents/{{ item.0 }}/decisions/{{ item.2.id }}" data-dialog>{{ item.2.action }}</a> <span class="mode {{ item.2.mode.slug() }}">{{ item.2.mode }}</span></span><span class="end">{{ item.2.cost }}</span><span class="why">{{ item.2.why }}</span></li>
+{% endfor %}
+          </ol>
+{% endif %}
+        </section>
+      </div>
 {% if !archived.is_empty() %}
 
-      <section aria-labelledby="archived">
+      <section class="card" aria-labelledby="archived">
         <h2 id="archived">Archived</h2>
-        <p>An archived agent keeps its records and takes no further action. It does not count against the number of agents your account may have.</p>
+        <p class="hint">An archived agent keeps its records and takes no further action. It does not count against the number of agents your account may have.</p>
         <ul class="plain">
 {% for agent in archived %}
           <li><a href="/agents/{{ agent.id }}">{{ agent.name }}</a> <span class="mode {{ agent.mode.slug() }}">{{ agent.mode }}</span> {{ agent.market }} <span translate="no">{{ agent.pair }}</span> {{ agent.timeframe }}</li>
@@ -137,6 +208,5 @@
         </ul>
       </section>
 {% endif %}
-      </div>
     </div>
 {% endblock %}

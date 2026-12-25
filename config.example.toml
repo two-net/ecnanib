@@ -120,6 +120,13 @@ connect_timeout_seconds = 5
 [exchange.binance]
 spot_url = "https://api.binance.com"
 futures_url = "https://fapi.binance.com"
+# Where Binance streams the market data that the pages show: prices, the order
+# book, trades and candles as they form. Public data: no key is sent there.
+# The Futures order book is at the public address, and everything else of the
+# Futures market at the market one.
+spot_stream_url = "wss://stream.binance.com:9443"
+futures_public_stream_url = "wss://fstream.binance.com/public"
+futures_market_stream_url = "wss://fstream.binance.com/market"
 # How often the state of the open Live orders is read from Binance, in
 # seconds. A fill is noticed within this time. A position is safe meanwhile:
 # its stop-loss and take-profit rest at Binance.

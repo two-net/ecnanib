@@ -394,21 +394,21 @@ impl fmt::Display for Blocker {
             ),
             Self::NoKey(service) => write!(
                 f,
-                "No {service} key is stored. Add one on the Credentials page."
+                "No {service} key is stored. Add one on the API keys page."
             ),
             Self::InvalidKey(service) => write!(
                 f,
-                "Your {service} key is not valid. Check it or replace it on the Credentials page."
+                "Your {service} key is not valid. Check it or replace it on the API keys page."
             ),
             Self::CannotTrade(market) => write!(
                 f,
                 "Your Binance key may not trade on the {market} market. Turn that on for the key \
-                 at Binance, then check the key on the Credentials page."
+                 at Binance, then check the key on the API keys page."
             ),
             Self::HedgeMode => write!(
                 f,
                 "Your Binance Futures account is in hedge mode. Set it to one-way mode at \
-                 Binance, then check the key on the Credentials page."
+                 Binance, then check the key on the API keys page."
             ),
             Self::Setting(invalid) => write!(f, "{invalid}"),
             Self::TooManyRunning(limit) => write!(
@@ -889,6 +889,7 @@ pub async fn act(
     };
     let changed = change_state(&transaction, this, agent.state, &change, now).await?;
     transaction.commit().await?;
+    state.changes.of(agent.user_id);
     // The agent is held, so it was in that state and is the one that changed.
     changed
         .into_iter()
@@ -1460,6 +1461,29 @@ pub async fn team(
         .collect())
 }
 
+/// How many agents of the user `user_id` have each model in a role, by the
+/// number of the model. An archived agent has none: it asks nobody again.
+pub async fn on_models(
+    db: &impl ConnectionTrait,
+    user_id: i64,
+) -> Result<HashMap<i64, u64>, DbErr> {
+    let held: Vec<(i64, i64)> = role_assignment::Entity::owned_by(user_id)
+        .inner_join(agent::Entity)
+        .filter(agent::Column::ArchivedAt.is_null())
+        .select_only()
+        .column(role_assignment::Column::ProviderModelId)
+        .column(role_assignment::Column::AgentId)
+        .distinct()
+        .into_tuple()
+        .all(db)
+        .await?;
+    let mut agents: HashMap<i64, u64> = HashMap::new();
+    for (model, _) in held {
+        *agents.entry(model).or_default() += 1;
+    }
+    Ok(agents)
+}
+
 /// Whether the agent `agent_id` holds a position: a trade of it is open.
 pub async fn holds_position(db: &impl ConnectionTrait, agent_id: i64) -> Result<bool, DbErr> {
     let open = trade::Entity::find()
@@ -1577,6 +1601,7 @@ pub async fn enter_error(
     let about = Some((agent.id, agent.mode));
     notifications::notify(&transaction, agent.user_id, about, event, message, now).await?;
     transaction.commit().await?;
+    state.changes.of(agent.user_id);
     tracing::error!(
         user = agent.user_id,
         agent = agent.id,
@@ -1727,6 +1752,7 @@ pub async fn apply_loss_limits(
     let about = Some((agent.id, agent.mode));
     notifications::notify(&transaction, user_id, about, event, message, now).await?;
     transaction.commit().await?;
+    state.changes.of(user_id);
     Ok(Some(reached))
 }
 
@@ -1812,6 +1838,7 @@ async fn resume_when_due(
         let this = Condition::all().add(agent::Column::Id.eq(agent.id));
         change_state(&transaction, this, State::Paused, &change, now).await?;
         transaction.commit().await?;
+        state.changes.of(agent.user_id);
         return Ok(true);
     }
     // It stays paused, and is not looked at again: its user resumes it
@@ -1837,6 +1864,7 @@ async fn resume_when_due(
     let event = notification::Event::AgentPaused;
     notifications::notify(&transaction, user_id, about, event, message, now).await?;
     transaction.commit().await?;
+    state.changes.of(user_id);
     Ok(false)
 }
 
@@ -2008,6 +2036,9 @@ pub async fn apply_ai_budgets(
         told.exec(&transaction).await?;
     }
     transaction.commit().await?;
+    if any_told || paused {
+        state.changes.of(user_id);
+    }
     Ok(Budgeted {
         level,
         used_up: used_up.first().map(|budget| budget.kind),
@@ -2684,6 +2715,37 @@ pub mod tests {
             .collect()
     }
 
+    /// CAT-002: the Models page tells how many agents of its user have a
+    /// model in a role. Two roles of one agent are one, an archived agent is
+    /// none, and another user's agents are nobody's business.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_model_is_counted_once_for_each_agent_that_has_it() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let ready = ready(&state).await;
+        let [gemini, grok, gpt, claude] = ready.team.clone().map(|model| model.id);
+        let second = another(&state, &ready, &ready.user, "Second").await;
+        let mut twice: role_assignment::ActiveModel = role_assignment::Entity::find()
+            .filter(role_assignment::Column::AgentId.eq(second.id))
+            .filter(role_assignment::Column::Role.eq(Role::RiskReviewer))
+            .one(&state.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+        twice.provider_model_id = Set(gpt);
+        twice.update(&state.db).await.unwrap();
+        let third = another(&state, &ready, &ready.user, "Third").await;
+        archive(&state, &ready.user, third.id, now()).await.unwrap();
+
+        let counted = on_models(&state.db, ready.user.id).await.unwrap();
+        let expected = [(gemini, 2), (grok, 2), (gpt, 2), (claude, 1)];
+        assert_eq!(counted, HashMap::from(expected));
+        let nobody = on_models(&state.db, ready.user.id + 1).await.unwrap();
+        assert!(nobody.is_empty());
+    }
+
     async fn close_trade(db: &DatabaseConnection, trade: trade::Model) {
         let mut closed: trade::ActiveModel = trade.into();
         closed.closed_at = Set(Some(later()));
@@ -2836,9 +2898,9 @@ pub mod tests {
         ];
         assert_eq!(
             Refusal::Blocked(blockers).to_string(),
-            "The agent cannot run as it is. No Gemini key is stored. Add one on the Credentials \
+            "The agent cannot run as it is. No Gemini key is stored. Add one on the API keys \
              page. Your Binance key may not trade on the Futures market. Turn that on for the \
-             key at Binance, then check the key on the Credentials page."
+             key at Binance, then check the key on the API keys page."
         );
         let same = Blocker::SamePair {
             name: "Scalper".to_owned(),
@@ -3173,7 +3235,7 @@ pub mod tests {
         assert_eq!(
             hedge[0].to_string(),
             "Your Binance Futures account is in hedge mode. Set it to one-way mode at Binance, \
-             then check the key on the Credentials page."
+             then check the key on the API keys page."
         );
         let refused = act(&state, &user, agent.id, Action::Start, now()).await;
         assert_eq!(refusal(refused), Refusal::Blocked(hedge.to_vec()));
@@ -5302,7 +5364,7 @@ pub mod tests {
             told[1].2,
             "Scalper stays paused. The day in which it reached its daily loss limit has passed, \
              but it cannot run as it is. Your GPT key is not valid. Check it or replace it on \
-             the Credentials page."
+             the API keys page."
         );
         // It is an agent that is paused, like any other: the service does
         // not look at it again, and its user resumes it.

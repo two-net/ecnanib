@@ -111,10 +111,10 @@ struct SettingsPage<'a> {
 
 #[derive(Template)]
 #[template(path = "message.html")]
-struct MessagePage<'a> {
-    account: Option<Account<'a>>,
-    title: &'a str,
-    message: &'a str,
+pub(super) struct MessagePage<'a> {
+    pub(super) account: Option<Account<'a>>,
+    pub(super) title: &'a str,
+    pub(super) message: &'a str,
 }
 
 // The forms. None can be printed: each holds a secret.
@@ -273,8 +273,8 @@ async fn sign_up(
     .await;
     match registered.map_err(refused) {
         Ok((signed_in, recovery_code)) => {
-            // A new account has been told nothing yet.
-            let account = Account::of(&signed_in.user, 0);
+            // A new account has been told nothing yet, and has no agent.
+            let account = Account::of(&signed_in.user, 0, &[]);
             let shown = recovery_code_page(
                 account,
                 "Your account is ready, and you are signed in.",
@@ -377,14 +377,14 @@ async fn reset(
     match recovered.map_err(refused) {
         Ok((signed_in, recovery_code)) => {
             // The code is shown this once, whatever else fails: the header
-            // then tells of no unread notification.
+            // then tells of no unread notification, and of no market.
             let user = &signed_in.user;
             let unread = notifications::unread(&state.db, user.id).await;
             let unread = unread.unwrap_or_else(|error| {
                 tracing::warn!(%error, "counting the unread notifications after a reset");
                 0
             });
-            let account = Account::of(user, unread);
+            let account = Account::of(user, unread, &[]);
             let shown = recovery_code_page(
                 account,
                 "Your password is changed, and you are signed in. Every other sign-in has ended. \
@@ -756,7 +756,7 @@ mod tests {
         let (status, _, body) = get(&state, "/", Some(&token)).await;
         assert_eq!(status, StatusCode::OK);
         assert!(
-            body.contains("<span class=\"who\">ada@example.com</span>"),
+            body.contains("<p class=\"who\">ada@example.com</p>"),
             "{body}"
         );
         assert!(body.contains("action=\"/sign-out\""), "{body}");
@@ -1320,7 +1320,7 @@ mod tests {
         let (_, _, page) = get(&state, "/settings", token).await;
         assert!(page.contains(r#"<h2 id="display">Display</h2>"#), "{page}");
         assert!(
-            page.contains(r#"<form method="post" action="/settings/display">"#),
+            page.contains(r#"<form method="post" action="/settings/display" class="set">"#),
             "{page}"
         );
         assert!(page.contains(&format!("{LOCAL} checked>")), "{page}");
@@ -1450,8 +1450,12 @@ mod tests {
             assert!(page.contains(SAVED), "{page}");
             assert!(page.contains(&format!("{radio} checked>")), "{page}");
             assert!(page.contains(&format!("{SYSTEM}>")), "{page}");
-            // One theme, one motion, and one way to show times.
-            assert_eq!(page.matches(" checked>").count(), 3, "{page}");
+            // One theme, one motion, and one way to show times. The menu of
+            // the header holds the same theme.
+            let main = crate::web::tests::main_of(&page);
+            assert_eq!(main.matches(" checked>").count(), 3, "{main}");
+            assert_eq!(page.matches(&format!("{radio} checked>")).count(), 2);
+            assert_eq!(page.matches(" checked>").count(), 4, "{page}");
         }
 
         // Beside how times are shown: the form sets both.
@@ -1569,7 +1573,7 @@ mod tests {
         // follow the device.
         assert_eq!(motion(&state, email).await, user::Motion::System);
         let (_, _, page) = get(&state, "/settings", token).await;
-        assert!(page.contains("<legend>Motion</legend>"), "{page}");
+        assert!(page.contains(r#"<b id="motion_name">Motion</b>"#), "{page}");
         assert!(page.contains(&format!("{SYSTEM} checked>")), "{page}");
         assert!(page.contains(&format!("{OFF}>")), "{page}");
         assert!(page.contains(MOVES), "{page}");

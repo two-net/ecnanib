@@ -13,12 +13,17 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use chrono::{TimeDelta, Utc};
-use sea_orm::Select;
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DbErr, FromQueryResult, QueryFilter, QueryOrder, QuerySelect,
+    Select,
+};
 
 use crate::{
     AppState, accounts,
-    db::entity::{Owned, user},
+    db::entity::{Owned, agent, user},
+    exchange::MarketType,
     notifications,
+    scheduler::Timeframe,
 };
 
 /// The cookie that holds the session token.
@@ -84,6 +89,32 @@ pub struct CurrentUser {
     /// How many of the user's notifications were unread when the request
     /// came (NTF-002).
     unread: u64,
+    markets: Vec<Market>,
+}
+
+/// The market of an agent, as the line under the header of every page names
+/// it: the script of the page puts its price there (UI-002).
+#[derive(Debug, Clone, PartialEq, Eq, FromQueryResult)]
+pub struct Market {
+    pub agent: i64,
+    pub market: MarketType,
+    pub pair: String,
+    pub timeframe: Timeframe,
+}
+
+/// The markets of the agents of `user_id` that are not archived, in the
+/// order that the dashboard lists the agents in.
+async fn markets(db: &impl ConnectionTrait, user_id: i64) -> Result<Vec<Market>, DbErr> {
+    agent::Entity::owned_by(user_id)
+        .filter(agent::Column::ArchivedAt.is_null())
+        .select_only()
+        .column_as(agent::Column::Id, "agent")
+        .column_as(agent::Column::MarketType, "market")
+        .columns([agent::Column::Pair, agent::Column::Timeframe])
+        .order_by_asc(agent::Column::Id)
+        .into_model()
+        .all(db)
+        .await
 }
 
 /// What every page shows of the signed-in user: in its header who they are,
@@ -108,11 +139,14 @@ pub struct Account<'a> {
     /// The user asks for times in UTC. Otherwise `static/app.js` rewrites
     /// them in the time zone of the browser.
     pub utc: bool,
+    /// The markets of the user's agents.
+    pub markets: &'a [Market],
 }
 
 impl<'a> Account<'a> {
-    /// `user` as the header shows them, with `unread` notifications.
-    pub fn of(user: &'a user::Model, unread: u64) -> Self {
+    /// `user` as the header shows them, with `unread` notifications and
+    /// agents on `markets`.
+    pub fn of(user: &'a user::Model, unread: u64, markets: &'a [Market]) -> Self {
         Self {
             email: &user.email,
             unread,
@@ -124,6 +158,7 @@ impl<'a> Account<'a> {
             },
             still: user.motion == user::Motion::Off,
             utc: user.times == user::Times::Utc,
+            markets,
         }
     }
 }
@@ -135,7 +170,7 @@ impl CurrentUser {
 
     /// The user as the header of a page shows them.
     pub fn account(&self) -> Account<'_> {
-        Account::of(&self.user, self.unread)
+        Account::of(&self.user, self.unread, &self.markets)
     }
 
     /// The rows of `E` that this user owns. A row of another user is not
@@ -153,6 +188,7 @@ impl CurrentUser {
             user,
             token: String::new(),
             unread: 0,
+            markets: Vec::new(),
         }
     }
 }
@@ -194,11 +230,12 @@ async fn current_user(parts: &Parts, state: &AppState) -> Result<Option<CurrentU
     // On the request's span, so that every entry of the request carries the
     // user (LOG-003).
     tracing::Span::current().record("user", user.id);
-    // Every page tells it, so it is read with the user (NTF-001).
-    let unread = match notifications::unread(&state.db, user.id).await {
-        Ok(unread) => unread,
+    // Every page tells both, so they are read with the user (NTF-001).
+    let unread = notifications::unread(&state.db, user.id);
+    let (unread, markets) = match tokio::try_join!(unread, markets(&state.db, user.id)) {
+        Ok(read) => read,
         Err(error) => {
-            tracing::error!(%error, "counting the unread notifications of a request's user");
+            tracing::error!(%error, "reading what every page tells its user");
             return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
         }
     };
@@ -206,6 +243,7 @@ async fn current_user(parts: &Parts, state: &AppState) -> Result<Option<CurrentU
         user,
         token: token.to_owned(),
         unread,
+        markets,
     }))
 }
 
@@ -380,6 +418,7 @@ mod tests {
             user: testutil::user(7),
             token: String::new(),
             unread: 3,
+            markets: Vec::new(),
         };
         // NTF-001: what the header of a page shows of them.
         let shown = Account {
@@ -389,6 +428,7 @@ mod tests {
             theme: None,
             still: false,
             utc: false,
+            markets: &[],
         };
         assert_eq!(current.account(), shown);
         let sql = |query: sea_orm::sea_query::SelectStatement| {
@@ -419,7 +459,7 @@ mod tests {
                 theme: chosen,
                 ..testutil::user(7)
             };
-            assert_eq!(Account::of(&user, 0).theme, told, "{chosen:?}");
+            assert_eq!(Account::of(&user, 0, &[]).theme, told, "{chosen:?}");
         }
     }
 
@@ -432,7 +472,7 @@ mod tests {
                 motion: chosen,
                 ..testutil::user(7)
             };
-            assert_eq!(Account::of(&user, 0).still, still, "{chosen:?}");
+            assert_eq!(Account::of(&user, 0, &[]).still, still, "{chosen:?}");
         }
     }
 
@@ -452,6 +492,7 @@ mod tests {
             user: ada.user.clone(),
             token: String::new(),
             unread: 0,
+            markets: Vec::new(),
         };
 
         let agents = current.find::<agent::Entity>().all(&db).await.unwrap();

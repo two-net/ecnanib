@@ -61,11 +61,11 @@ struct RiskPage<'a> {
     safeguards: Vec<Safeguard>,
 }
 
-struct HaltView {
-    since: String,
-    reason: Option<String>,
+pub(super) struct HaltView {
+    pub(super) since: String,
+    pub(super) reason: Option<String>,
     /// The address of the Administrator who halted, for an Administrator.
-    by: Option<String>,
+    pub(super) by: Option<String>,
 }
 
 /// A parameter of the Aggressive profile, as the configuration file sets
@@ -152,13 +152,13 @@ fn safeguards(risk: &RiskSettings) -> Vec<Safeguard> {
 /// What an action that was carried out leaves in the address of the page it
 /// returns to.
 #[derive(Deserialize)]
-struct Done {
+pub(super) struct Done {
     done: Option<String>,
 }
 
 impl Done {
     /// Only what is known is said: nothing of the address reaches the page.
-    fn notice(&self) -> Option<String> {
+    pub(super) fn notice(&self) -> Option<String> {
         match self.done.as_deref()? {
             "halted" => Some(
                 "New positions are halted for the whole service. Open positions are managed as \
@@ -171,6 +171,23 @@ impl Done {
     }
 }
 
+/// The page that the form was sent from, where it is not this one.
+#[derive(Deserialize)]
+struct Sent {
+    from: Option<String>,
+}
+
+impl Sent {
+    /// Where the action leads back to. Only what is known is followed:
+    /// nothing of the address names a page.
+    fn page(&self) -> &'static str {
+        match self.from.as_deref() {
+            Some("administration") => "/administration",
+            _ => "/risk",
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct HaltForm {
     #[serde(default)]
@@ -179,7 +196,10 @@ struct HaltForm {
 
 /// The halt in force as the page of an `administrator`, or of a User,
 /// tells it.
-async fn halt_view(state: &AppState, administrator: bool) -> Result<Option<HaltView>, DbErr> {
+pub(super) async fn halt_view(
+    state: &AppState,
+    administrator: bool,
+) -> Result<Option<HaltView>, DbErr> {
     let Some(row) = risk::halt::current(&state.db).await? else {
         return Ok(None);
     };
@@ -256,11 +276,12 @@ async fn changed(
     state: &AppState,
     current: &CurrentUser,
     result: Result<halt_row::Model, Error>,
+    sent: &Sent,
     done: &str,
     typed: String,
 ) -> Response {
     match result {
-        Ok(_) => Redirect::to(&format!("/risk?done={done}")).into_response(),
+        Ok(_) => Redirect::to(&format!("{}?done={done}", sent.page())).into_response(),
         Err(Error::Refused(refusal)) => {
             let status = match refusal {
                 Refusal::AlreadyHalted | Refusal::NotHalted => StatusCode::CONFLICT,
@@ -280,16 +301,21 @@ async fn changed(
 async fn halt(
     State(state): State<AppState>,
     Administrator(current): Administrator,
+    Query(sent): Query<Sent>,
     Form(form): Form<HaltForm>,
 ) -> Response {
     let halted = risk::halt::halt(&state, &current.user, &form.reason, Utc::now()).await;
-    changed(&state, &current, halted, "halted", form.reason).await
+    changed(&state, &current, halted, &sent, "halted", form.reason).await
 }
 
 /// ADM-001: lets agents open new positions again.
-async fn resume(State(state): State<AppState>, Administrator(current): Administrator) -> Response {
+async fn resume(
+    State(state): State<AppState>,
+    Administrator(current): Administrator,
+    Query(sent): Query<Sent>,
+) -> Response {
     let resumed = risk::halt::resume(&state, &current.user, Utc::now()).await;
-    changed(&state, &current, resumed, "resumed", String::new()).await
+    changed(&state, &current, resumed, &sent, "resumed", String::new()).await
 }
 
 #[cfg(test)]
@@ -583,6 +609,12 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
         let (status, _, _) = post(&state, "/risk/resume", token, &[]).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+        // Nor as if it were sent from the Administration screen.
+        for address in ["/risk/halt", "/risk/resume"] {
+            let from = format!("{address}?from=administration");
+            let (status, _, page) = post(&state, &from, token, &[("reason", "Mine.")]).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{from}: {page}");
+        }
         let (status, _, _) = post(&state, "/risk/halt", None, &[]).await;
         assert_ne!(status, StatusCode::OK);
         assert_eq!(risk::halt::current(&state.db).await.unwrap(), None);
