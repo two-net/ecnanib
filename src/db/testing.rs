@@ -29,6 +29,10 @@ pub const SCHEMA: &str = "ecnanib_test";
 /// A second scratch schema, for a test that compares two.
 pub const OTHER_SCHEMA: &str = "ecnanib_test_entities";
 
+/// A scratch database, for the test that has the service create one. The
+/// user of `config.toml` needs the `CREATEDB` attribute for it.
+pub const DATABASE: &str = "ecnanib_test_created";
+
 /// A connection that works in the schema `name`, which is new and empty.
 pub async fn empty_schema(name: &str) -> DatabaseConnection {
     let settings = Settings::load("config.toml".as_ref()).unwrap();

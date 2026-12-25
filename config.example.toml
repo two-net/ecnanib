@@ -26,7 +26,9 @@ outbound_ips = []
 # supervisor of the service 15 seconds more before it kills it.
 shutdown_grace_seconds = 30
 
-# The PostgreSQL database. The password is a secret.
+# The PostgreSQL database. The password is a secret. If the server does not
+# have the database, the service creates it at start-up: the user then needs
+# the CREATEDB attribute.
 [database]
 host = "localhost"
 port = 5432

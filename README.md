@@ -21,7 +21,7 @@ the results are made up.
 
 ## Run it
 
-You need Rust 1.94.1 or later and a PostgreSQL database.
+You need Rust 1.94.1 or later and a PostgreSQL server.
 
 ```sh
 cp config.example.toml config.toml
@@ -48,9 +48,11 @@ trade on paper.
 
 Only one instance runs against a database. A second instance exits at start-up.
 
-The database starts empty. The service creates its schema at the first start
-and upgrades it at later ones, so its database user must be allowed to create
-tables.
+The service creates the database of `[database]` at start-up if the server
+does not have it, through the `postgres` database. Its database user needs the
+`CREATEDB` attribute for that. Without it, create an empty database yourself.
+The service creates its schema at the first start and upgrades it at later
+ones, so its database user must be allowed to create tables.
 
 The service speaks plain HTTP, and only on a loopback address. Browsers reach
 it through [a proxy on the same host](#the-proxy). To try it without TLS, use
@@ -290,9 +292,9 @@ care as the database. Each request gets a correlation id, repeated in the
 ## Database
 
 PostgreSQL is the only store. Entities in `src/db/entity/` define the schema,
-and migrations in `src/db/migration/` create it. The service applies pending
-migrations at start-up, before it serves anything. A migration that has been
-released is never edited.
+and migrations in `src/db/migration/` create it. At start-up, before it serves
+anything, the service creates the database if it does not exist and applies
+pending migrations. A migration that has been released is never edited.
 
 Prices and money are `numeric`. Times are `timestamptz`, in UTC. Deleting a
 user deletes what they own. A job removes snapshots, provider outputs and AI
@@ -307,8 +309,10 @@ cargo test -- --ignored   # also the tests that need the database of config.toml
 ```
 
 The database tests use their own schemas, `ecnanib_test` and
-`ecnanib_test_entities`, and leave the service schema alone. No instance may
-be running on that database while they run.
+`ecnanib_test_entities`, and leave the service schema alone. One creates and
+drops a database of its own, `ecnanib_test_created`, so the database user
+needs the `CREATEDB` attribute. No instance may be running on that database
+while they run.
 
 `cargo test -- --ignored one_instance_carries` is the capacity test. It
 starts 250 agents.

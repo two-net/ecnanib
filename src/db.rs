@@ -1,6 +1,7 @@
-//! The one database (ARC-002, DB-001): the connection, the lock that keeps
-//! one instance active (ARC-003), the schema and its migrations (DB-002,
-//! DB-003) and the retention job (DB-005).
+//! The one database (ARC-002, DB-001): the connection, which creates the
+//! database if the server does not have it (DB-003), the lock that keeps one
+//! instance active (ARC-003), the schema and its migrations (DB-002, DB-003)
+//! and the retention job (DB-005).
 
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use sea_orm::{
     ConnectionTrait, DatabaseConnection, DbErr, SqlxPostgresConnector,
     sqlx::{
         self, Connection, PgConnection,
-        postgres::{PgConnectOptions, PgPoolOptions},
+        postgres::{PgConnectOptions, PgPool, PgPoolOptions},
     },
 };
 use sea_orm_migration::MigratorTrait;
@@ -27,6 +28,20 @@ pub mod testing;
 
 const APPLICATION_NAME: &str = "ecnanib";
 
+/// The database that a PostgreSQL server has from the start. The one of the
+/// settings is created from a session in it, as `createdb` does.
+const MAINTENANCE_DATABASE: &str = "postgres";
+
+/// SQLSTATE `invalid_catalog_name`: the server has no database of that name.
+const UNDEFINED_DATABASE: &str = "3D000";
+
+/// SQLSTATE `duplicate_database`: the server has a database of that name.
+const DUPLICATE_DATABASE: &str = "42P04";
+
+/// SQLSTATE `unique_violation`: what the later of two `CREATE DATABASE` of
+/// one name gets when they run at the same time.
+const UNIQUE_VIOLATION: &str = "23505";
+
 /// "ECNANIB" in ASCII. Every instance asks PostgreSQL for the same advisory lock.
 const INSTANCE_LOCK_KEY: i64 = 0x45_43_4E_41_4E_49_42;
 
@@ -41,8 +56,67 @@ const LOCK_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// A lock session that does not answer within this time counts as lost.
 const LOCK_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Connects to the database of the settings. One that the server does not
+/// have yet is created first, empty: the migrations then give it its schema,
+/// so a first start takes no manual step (DB-003).
 pub async fn connect(settings: &DatabaseSettings) -> anyhow::Result<DatabaseConnection> {
-    connect_with(connect_options(settings), settings).await
+    let options = connect_options(settings);
+    match pool(options.clone(), settings).await {
+        Ok(pool) => Ok(SqlxPostgresConnector::from_sqlx_postgres_pool(pool)),
+        Err(error) if has_code(&error, UNDEFINED_DATABASE) => {
+            create_database(&options, settings).await?;
+            connect_with(options, settings).await
+        }
+        Err(error) => Err(cannot_connect(settings, &error)),
+    }
+}
+
+/// Creates the database of the settings, owned by their user, who needs the
+/// `CREATEDB` attribute for it.
+async fn create_database(
+    options: &PgConnectOptions,
+    settings: &DatabaseSettings,
+) -> anyhow::Result<()> {
+    let failed = |error: sqlx::Error| {
+        anyhow!(
+            "database `{}` does not exist at {}:{} and cannot be created: {error}",
+            settings.name,
+            settings.host,
+            settings.port
+        )
+    };
+    // A database is created from a session in another one.
+    let maintenance = pool(options.clone().database(MAINTENANCE_DATABASE), settings)
+        .await
+        .map_err(failed)?;
+    // The statement takes no parameter, so the name is written into it.
+    let create = format!("CREATE DATABASE {}", quoted(&settings.name));
+    let created = sqlx::query(sqlx::AssertSqlSafe(create))
+        .execute(&maintenance)
+        .await;
+    maintenance.close().await;
+    match created {
+        Ok(_) => tracing::info!(database = %settings.name, "database created"),
+        // Another instance that starts at the same time has created it. The
+        // instance lock then admits one of the two.
+        Err(error)
+            if has_code(&error, DUPLICATE_DATABASE) || has_code(&error, UNIQUE_VIOLATION) => {}
+        Err(error) => return Err(failed(error)),
+    }
+    Ok(())
+}
+
+/// `name` as PostgreSQL reads it in a statement: exactly as it is written.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Whether PostgreSQL refused with this SQLSTATE.
+fn has_code(error: &sqlx::Error, code: &str) -> bool {
+    error
+        .as_database_error()
+        .and_then(|error| error.code())
+        .is_some_and(|found| found == code)
 }
 
 fn connect_options(settings: &DatabaseSettings) -> PgConnectOptions {
@@ -75,24 +149,35 @@ async fn connect_with(
     options: PgConnectOptions,
     settings: &DatabaseSettings,
 ) -> anyhow::Result<DatabaseConnection> {
-    let pool = PgPoolOptions::new()
+    let pool = pool(options, settings)
+        .await
+        .map_err(|error| cannot_connect(settings, &error))?;
+    Ok(SqlxPostgresConnector::from_sqlx_postgres_pool(pool))
+}
+
+/// A pool that has opened its first connection.
+async fn pool(
+    options: PgConnectOptions,
+    settings: &DatabaseSettings,
+) -> Result<PgPool, sqlx::Error> {
+    PgPoolOptions::new()
         // PRF-004: as many as the configuration file says. The driver's own
         // number is 10, whatever the service has to carry.
         .max_connections(settings.max_connections.get())
         .acquire_timeout(settings.connect_timeout)
         .connect_with(options)
         .await
-        // The driver's errors already include their cause, so they are
-        // formatted into one message instead of being chained.
-        .map_err(|error| {
-            anyhow!(
-                "cannot connect to database `{}` at {}:{}: {error}",
-                settings.name,
-                settings.host,
-                settings.port
-            )
-        })?;
-    Ok(SqlxPostgresConnector::from_sqlx_postgres_pool(pool))
+}
+
+fn cannot_connect(settings: &DatabaseSettings, error: &sqlx::Error) -> anyhow::Error {
+    // The driver's errors already include their cause, so they are formatted
+    // into one message instead of being chained.
+    anyhow!(
+        "cannot connect to database `{}` at {}:{}: {error}",
+        settings.name,
+        settings.host,
+        settings.port
+    )
 }
 
 /// Applies the pending migrations (DB-003). On an error the caller must not
@@ -271,6 +356,51 @@ mod tests {
 
     async fn applied(db: &DatabaseConnection) -> Vec<String> {
         testing::lines(db, "SELECT version::text FROM seaql_migrations ORDER BY 1").await
+    }
+
+    #[test]
+    fn a_database_name_is_quoted_as_it_is_written() {
+        assert_eq!(quoted("ecnanib"), r#""ecnanib""#);
+        assert_eq!(quoted("Ecnanib-2"), r#""Ecnanib-2""#);
+        assert_eq!(
+            quoted(r#"a"; DROP DATABASE "b"#),
+            r#""a""; DROP DATABASE ""b""#
+        );
+    }
+
+    /// DB-003: a database that the server does not have is created at
+    /// start-up and gets the whole schema, with no manual step, also when two
+    /// instances start at once. One that is there is connected to as it is.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_missing_database_is_created_and_migrated() {
+        let _turn = testing::TURN.lock().await;
+        let mut settings = Settings::load("config.toml".as_ref()).unwrap();
+        let setup = connect(&settings.database).await.unwrap();
+        settings.database.name = testing::DATABASE.to_owned();
+        let drop = format!(
+            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+            quoted(testing::DATABASE)
+        );
+        setup.execute_unprepared(&drop).await.unwrap();
+
+        // Two instances that start at the same time both find it.
+        let (db, other) = tokio::join!(connect(&settings.database), connect(&settings.database));
+        other.unwrap().close().await.unwrap();
+        let db = db.unwrap();
+        let current = "SELECT current_database()::text";
+        assert_eq!(testing::lines(&db, current).await, [testing::DATABASE]);
+        assert!(testing::tables(&db).await.is_empty());
+        migrate(&db).await.unwrap();
+        let tables = testing::tables(&db).await;
+        assert!(tables.contains(&"users".to_owned()), "{tables:?}");
+        db.close().await.unwrap();
+
+        let again = connect(&settings.database).await.unwrap();
+        assert_eq!(testing::tables(&again).await, tables);
+        again.close().await.unwrap();
+
+        setup.execute_unprepared(&drop).await.unwrap();
     }
 
     /// DB-003: an empty database gets the whole schema with no manual step,

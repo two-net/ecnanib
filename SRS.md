@@ -407,7 +407,7 @@ These constraints come from the product brief. This document makes no other tech
 |---|---|
 | DB-001 | PostgreSQL shall be the only persistent data store. |
 | DB-002 | The schema shall be defined code-first through an object-relational mapper. No schema object shall be created outside its migrations. |
-| DB-003 | Pending migrations shall be applied automatically at start-up, with no manual step. If a migration fails, the application shall not start serving and shall log the failure. |
+| DB-003 | Pending migrations shall be applied automatically at start-up, with no manual step. A database that does not exist yet shall be created first. If the creation or a migration fails, the application shall not start serving and shall log the failure. |
 | DB-004 | Tables shall not be partitioned. |
 | DB-005 | Because tables are not partitioned, high-volume records (snapshots, provider outputs, AI call records) shall be removed or summarized by scheduled jobs after configurable retention periods. |
 | DB-006 | Prices, quantities and money shall be stored as exact decimals, and times in UTC. |
@@ -549,7 +549,7 @@ The system shall store at least the following logical entities.
 | Claude, Gemini, GPT and Grok working together, role by strength, model selectable per agent | TEAM-001 to TEAM-008, DEC-006, AGT-003 |
 | Dark, light or system theme, system by default | THM-001 to THM-004 |
 | Logging library like Serilog | LOG-001 to LOG-006 |
-| PostgreSQL, auto-migrate, no partition, code-first ORM | DB-001 to DB-007 |
+| PostgreSQL, auto-migrate with auto-create, no partition, code-first ORM | DB-001 to DB-007 |
 | Simple architecture | ARC-001 to ARC-005 |
 | Single config file, no environment variables, no vault | CFG-001 to CFG-006 |
 | Software as a service, free, no subscription, no tenant, users | SVC-001 to SVC-004, ACC-001 to ACC-008 |
