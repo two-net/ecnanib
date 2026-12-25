@@ -353,8 +353,8 @@ mod tests {
     }
 
     /// CAT-001: the list tells that a model is on its way out. The
-    /// operator's own fine-tuned models are not offered. What the list does
-    /// not tell apart stays in.
+    /// fine-tuned models of the key's own organization are not offered. What
+    /// the list does not tell apart stays in.
     #[tokio::test]
     async fn lists_models_with_what_the_api_tells_of_them() {
         let gpt = gpt(Router::new().route("/v1/models", get(models))).await;

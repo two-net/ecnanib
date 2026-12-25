@@ -210,8 +210,8 @@ struct Held {
 
 struct ProviderView {
     name: Service,
-    /// Whether the configuration file holds a key to read its catalog with.
-    configured: bool,
+    /// Whether an Administrator holds a valid key to read its catalog with.
+    keyed: bool,
     last: Option<Attempt>,
     /// When the catalog was last brought in line with the provider.
     succeeded: Option<String>,
@@ -466,7 +466,7 @@ impl HealthView {
             });
             ProviderView {
                 name: Service::from(provider.provider),
-                configured: provider.configured,
+                keyed: provider.keyed,
                 last,
                 succeeded: provider.synchronized.succeeded_at.map(minute),
             }
@@ -755,7 +755,9 @@ fn did(
             };
             let ended: Vec<String> = ProviderId::ALL.into_iter().filter_map(ended).collect();
             match ended.as_slice() {
-                [] => "Asked for the model catalog, but no provider has a catalog key.".to_owned(),
+                [] => "Asked for the model catalog, but no Administrator holds a valid key of a \
+                       provider."
+                    .to_owned(),
                 ended => format!("Synchronized the model catalog: {}.", ended.join(", ")),
             }
         }
@@ -1721,9 +1723,9 @@ mod tests {
             failures: 2,
             probed_at: Some(ago(8)),
         };
-        let provider = |provider, configured, last: Option<(bool, &str)>| Provider {
+        let provider = |provider, keyed, last: Option<(bool, &str)>| Provider {
             provider,
-            configured,
+            keyed,
             synchronized: Synchronized {
                 last: last.map(|(failed, error)| catalog_sync::Model {
                     id: 1,
@@ -1964,7 +1966,9 @@ mod tests {
             (
                 "catalog_synchronized",
                 Some(json!({})),
-                "Asked for the model catalog, but no provider has a catalog key.".to_owned(),
+                "Asked for the model catalog, but no Administrator holds a valid key of a \
+                 provider."
+                    .to_owned(),
             ),
             (
                 "model_price_set",
@@ -2264,7 +2268,7 @@ mod tests {
 
         // CAT-006: each provider, and its last synchronization.
         let claude = row(&page, "Claude");
-        assert!(claude.contains("<td>Configured</td>"), "{claude}");
+        assert!(claude.contains("<td>Held</td>"), "{claude}");
         assert!(
             claude.contains(r#"<span class="state ok">Succeeded</span></td>"#),
             "{claude}"
@@ -2280,7 +2284,7 @@ mod tests {
         assert!(gpt.contains("<td>Never</td>"), "{gpt}");
         let grok = row(&page, "Grok");
         assert!(
-            grok.contains(r#"<span class="state waiting">Not configured</span>"#),
+            grok.contains(r#"<span class="state waiting">None held</span>"#),
             "{grok}"
         );
         assert!(grok.contains("<td>Not yet</td>"), "{grok}");

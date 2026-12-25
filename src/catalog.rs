@@ -7,10 +7,16 @@
 //!
 //! - **Synchronized.** [`run`] brings the catalog in line with the providers
 //!   at every start and then every `catalog.sync_interval_hours`, and an
-//!   Administrator does it on demand with [`synchronize`] (CAT-002). Each
-//!   provider is asked for its model list with the operator's key of the
-//!   configuration file, which is used for that and for nothing else
-//!   (CAT-008).
+//!   Administrator does it on demand with [`synchronize`] (CAT-002). The
+//!   catalog of one provider is also read when an Administrator stores a key
+//!   for it ([`synchronize_one`]): so the first key fills the catalog.
+//! - **With an Administrator's key.** A provider is asked for its model list
+//!   with the valid key that an Administrator has stored for it as their own
+//!   (CAT-008). The service has no key of its own, and the configuration
+//!   file holds none. The key of the Administrator who asks comes first. A
+//!   key that its provider refuses is found invalid, as wherever a key is
+//!   refused (KEY-009), and the key of the next Administrator is tried. A
+//!   provider that no Administrator holds a valid key for is not asked.
 //! - **Each provider for itself.** The providers are asked at the same time,
 //!   and the catalog of each is changed in a transaction of its own. A
 //!   provider that fails leaves its part of the catalog as it was and holds
@@ -41,7 +47,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbErr,
-    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, Select, Set, TransactionTrait,
     prelude::{Decimal, Expr},
     sea_query::LockType,
 };
@@ -54,9 +60,14 @@ use crate::{
     AppState,
     agents::{self, Pause},
     audit,
+    config::Secret,
+    credentials::{self, Plain},
     db::entity::{
-        agent, catalog_sync, credential::Service, model_price, notification, provider_model,
-        provider_model::Status, role_assignment, user,
+        agent, catalog_sync, credential,
+        credential::{Service, ValidationState},
+        model_price, notification, provider_model,
+        provider_model::Status,
+        role_assignment, user,
     },
     health::Job,
     logging,
@@ -107,9 +118,9 @@ pub enum Error {
 /// How the synchronization of one provider ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// The configuration file holds no catalog key for the provider, so it
-    /// was not asked.
-    NotConfigured,
+    /// No Administrator holds a valid key for the provider, so it was not
+    /// asked.
+    NoKey,
     Synchronized(Changes),
     /// Why, for an Administrator. The provider's part of the catalog is as
     /// it was.
@@ -120,7 +131,7 @@ impl Outcome {
     /// The outcome as the audit trail names it.
     fn name(&self) -> &'static str {
         match self {
-            Self::NotConfigured => "not_configured",
+            Self::NoKey => "no_key",
             Self::Synchronized(_) => "succeeded",
             Self::Failed(_) => "failed",
         }
@@ -243,11 +254,42 @@ async fn scheduled(state: &AppState) {
 /// Returns how it ended for each provider, in the order a page shows them.
 ///
 /// The providers are asked at the same time, each in a task of its own: none
-/// waits for another or fails with another (CAT-006). `actor` is the Administrator who asked for
-/// it, or nobody for the schedule. An Administrator's request is written to
-/// the audit trail (ADM-003).
+/// waits for another or fails with another (CAT-006). `actor` is the
+/// Administrator who asked for it, or nobody for the schedule. An
+/// Administrator's request is written to the audit trail (ADM-003), and
+/// their own keys are the first that the providers are asked with (CAT-008).
 pub async fn synchronize(
     state: &AppState,
+    actor: Option<i64>,
+    now: DateTime<Utc>,
+) -> Result<Vec<(ProviderId, Outcome)>, DbErr> {
+    synchronize_these(state, &ProviderId::ALL, actor, now).await
+}
+
+/// Brings the catalog of `provider` alone in line with what it lists now:
+/// the Administrator `actor` has stored a key for it (CAT-008). So the
+/// catalog holds the models of a provider from the first key on, and does
+/// not wait for the schedule. Returns how it ended.
+///
+/// It is the Administrator's doing, and is written to the audit trail as a
+/// synchronization on demand is (ADM-003).
+pub async fn synchronize_one(
+    state: &AppState,
+    provider: ProviderId,
+    actor: i64,
+    now: DateTime<Utc>,
+) -> Result<Outcome, DbErr> {
+    let outcomes = synchronize_these(state, &[provider], Some(actor), now).await?;
+    let ended = outcomes.into_iter().next();
+    // A provider that was asked for has an outcome.
+    Ok(ended.map_or(Outcome::NoKey, |(_, outcome)| outcome))
+}
+
+/// Brings the catalog in line with what each of `providers` lists now.
+/// Returns how it ended for each, in the order a page shows them.
+async fn synchronize_these(
+    state: &AppState,
+    providers: &[ProviderId],
     actor: Option<i64>,
     now: DateTime<Utc>,
 ) -> Result<Vec<(ProviderId, Outcome)>, DbErr> {
@@ -255,12 +297,12 @@ pub async fn synchronize(
     // A task for each provider. Abandoning the synchronization stops them.
     let mut tasks = JoinSet::new();
     let mut asked = HashMap::new();
-    for provider in ProviderId::ALL {
+    for provider in providers.iter().copied() {
         let state = state.clone();
         // Whatever is logged for a provider, by the adapter or by a library,
         // carries it (LOG-003).
         let span = tracing::info_span!("catalog_provider", provider = %provider);
-        let one = async move { synchronize_provider(&state, provider, now).await };
+        let one = async move { synchronize_provider(&state, provider, actor, now).await };
         asked.insert(tasks.spawn(one.instrument(span)).id(), provider);
     }
     let mut ended = HashMap::new();
@@ -295,23 +337,27 @@ pub async fn synchronize(
 
 /// Asks one provider for its models and brings its part of the catalog in
 /// line with them. Whatever goes wrong is the outcome, and is kept for the
-/// Administrators.
+/// Administrators. The keys of the Administrator `first` are the first that
+/// the provider is asked with.
 async fn synchronize_provider(
     state: &AppState,
     provider: ProviderId,
+    first: Option<i64>,
     now: DateTime<Utc>,
 ) -> Outcome {
-    // The operator's key: it lists models here, and is read nowhere else
-    // (CAT-008).
-    let key = &state.settings.providers.get(provider).catalog_api_key;
-    if key.is_empty() {
-        tracing::info!("no catalog key configured; not synchronized");
-        return Outcome::NotConfigured;
-    }
     let name = name_of(provider);
-    let listed = match state.providers.get(&provider) {
-        Some(adapter) => adapter.list_models(key).await.map(whole_list),
-        None => Err(ProviderError::Unavailable("it has no adapter".to_owned())),
+    let listed = match administrator_keys(&state.db, provider, first).await {
+        Ok(keys) if keys.is_empty() => {
+            tracing::info!("no Administrator holds a valid key; not synchronized");
+            return Outcome::NoKey;
+        }
+        Ok(keys) => list(state, provider, &keys, now).await.map(whole_list),
+        Err(error) => {
+            tracing::error!(%error, "reading the keys of the Administrators");
+            let reason = "The keys of the Administrators could not be read. The log tells why.";
+            record_failure(&state.db, provider, reason, now).await;
+            return Outcome::Failed(reason.to_owned());
+        }
     };
     let stored = match listed {
         // No provider offers nothing. A list without a model is one that
@@ -342,12 +388,123 @@ async fn synchronize_provider(
             Outcome::Synchronized(changes)
         }
         Err(reason) => {
-            // The key is the operator's own, and still it is told to nobody.
-            let reason = shortened(&reason.replace(key.expose(), "***"));
+            let reason = shortened(&reason);
             tracing::warn!(reason, "catalog not synchronized; it is as it was");
             record_failure(&state.db, provider, &reason, now).await;
             Outcome::Failed(reason)
         }
+    }
+}
+
+/// The valid keys that the Administrators hold: the service reads the
+/// catalog with these and with no other key (CAT-008).
+///
+/// The account of an Administrator is never suspended, and one that is
+/// deleted holds no key (ACC-007).
+fn of_administrators() -> Select<credential::Entity> {
+    let administrators = user::Entity::find()
+        .select_only()
+        .column(user::Column::Id)
+        .filter(user::Column::Role.eq(user::Role::Administrator))
+        .filter(user::Column::DeletedAt.is_null())
+        .into_query();
+    credential::Entity::find()
+        .filter(credential::Column::UserId.in_subquery(administrators))
+        .filter(credential::Column::ValidationState.eq(ValidationState::Valid))
+}
+
+/// The stored keys that the catalog of `provider` is read with: the valid
+/// key of every Administrator for it. That of the Administrator `first`,
+/// who asks, comes first, and then those of the others in the order of
+/// their accounts.
+async fn administrator_keys(
+    db: &impl ConnectionTrait,
+    provider: ProviderId,
+    first: Option<i64>,
+) -> Result<Vec<credential::Model>, DbErr> {
+    let mut keys = of_administrators()
+        .filter(credential::Column::Service.eq(Service::from(provider)))
+        .order_by_asc(credential::Column::UserId)
+        .all(db)
+        .await?;
+    // The others stay in their order.
+    keys.sort_by_key(|key| Some(key.user_id) != first);
+    Ok(keys)
+}
+
+/// The providers that an Administrator holds a valid key for: those that a
+/// synchronization asks (CAT-008).
+pub async fn with_a_key(db: &impl ConnectionTrait) -> Result<HashSet<ProviderId>, DbErr> {
+    let held: Vec<Service> = of_administrators()
+        .select_only()
+        .column(credential::Column::Service)
+        .distinct()
+        .into_tuple()
+        .all(db)
+        .await?;
+    Ok(held.into_iter().filter_map(Service::provider).collect())
+}
+
+/// Asks `provider` for its models with the first of `keys` that it accepts.
+///
+/// A key lists models here and does nothing else (CAT-008). It is in the
+/// clear for the one call (KEY-005). A key that the provider refuses is
+/// found invalid: the agents of its Administrator that depend on it are
+/// paused, and the Administrator is notified (KEY-009). Then the next key is
+/// tried. Whatever else goes wrong would go wrong with every key.
+async fn list(
+    state: &AppState,
+    provider: ProviderId,
+    keys: &[credential::Model],
+    now: DateTime<Utc>,
+) -> Result<Vec<ModelInfo>, ProviderError> {
+    let Some(adapter) = state.providers.get(&provider) else {
+        return Err(ProviderError::Unavailable("it has no adapter".to_owned()));
+    };
+    let mut listed = Err(ProviderError::Auth);
+    for stored in keys {
+        let asking = credentials::with_keys(state, stored, async |plain| match plain {
+            // What went wrong is told to the Administrators, and the key to
+            // nobody.
+            Plain::Provider(key) => {
+                let listed = adapter.list_models(key).await;
+                listed.map_err(|error| without_key(error, key))
+            }
+            Plain::Exchange(_) => Err(ProviderError::Unavailable(
+                "the stored key is not a provider's".to_owned(),
+            )),
+        });
+        listed = match asking.await {
+            Ok(listed) => listed,
+            Err(error) => {
+                tracing::error!(%error, "a stored key could not be opened");
+                Err(ProviderError::Unavailable(
+                    "the stored key could not be opened".to_owned(),
+                ))
+            }
+        };
+        if !matches!(listed, Err(ProviderError::Auth)) {
+            break;
+        }
+        let refused = credentials::Refusal::Rejected(stored.service);
+        match credentials::found_invalid(state, stored, refused, None, now).await {
+            Ok(agents_paused) => {
+                tracing::warn!(agents_paused, "a provider rejected the stored key");
+            }
+            // The key was replaced since it was read, perhaps.
+            Err(error) => tracing::warn!(%error, "a rejected key was not marked as invalid"),
+        }
+    }
+    listed
+}
+
+/// `error` without `key`, wherever what a provider answered repeats it.
+fn without_key(error: ProviderError, key: &Secret) -> ProviderError {
+    let masked = |detail: String| detail.replace(key.expose(), "***");
+    match error {
+        ProviderError::Unavailable(detail) => ProviderError::Unavailable(masked(detail)),
+        ProviderError::InvalidResponse(detail) => ProviderError::InvalidResponse(masked(detail)),
+        error => error,
     }
 }
 
@@ -385,12 +542,12 @@ fn reason(provider: ProviderId, error: &ProviderError) -> String {
     let name = name_of(provider);
     match error {
         ProviderError::Auth => format!(
-            "{name} did not accept the catalog key. Check `providers.{provider}.catalog_api_key` \
-             in the configuration file."
+            "{name} did not accept the key that an Administrator holds for it. The key is \
+             marked invalid. Its holder replaces it on the API keys page."
         ),
-        ProviderError::RateLimited => {
-            format!("{name} is limiting the requests of the catalog key. It is asked again later.")
-        }
+        ProviderError::RateLimited => format!(
+            "{name} is limiting the requests of the Administrator's key. It is asked again later."
+        ),
         ProviderError::Timeout => format!("{name} did not answer in time."),
         ProviderError::Unavailable(detail) => format!("{name} could not be reached: {detail}."),
         ProviderError::InvalidResponse(detail) => {
@@ -881,14 +1038,11 @@ pub fn plain_decimal(text: &str, whole: usize, scale: u32) -> Option<Decimal> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use chrono::{TimeDelta, TimeZone};
     use sea_orm::{ActiveValue::NotSet, PaginatorTrait};
 
     use super::*;
     use crate::{
-        config::Settings,
         db::{
             entity::{Owned, ai_call, audit_event},
             testing,
@@ -1023,8 +1177,8 @@ mod tests {
     fn a_failure_says_what_went_wrong() {
         assert_eq!(
             reason(Gpt, &ProviderError::Auth),
-            "GPT did not accept the catalog key. Check `providers.gpt.catalog_api_key` in the \
-             configuration file."
+            "GPT did not accept the key that an Administrator holds for it. The key is marked \
+             invalid. Its holder replaces it on the API keys page."
         );
         assert_eq!(
             reason(Claude, &ProviderError::Timeout),
@@ -1040,6 +1194,17 @@ mod tests {
             "Gemini did not answer with a list of models: HTTP 404."
         );
         assert!(reason(Gpt, &ProviderError::RateLimited).starts_with("GPT is limiting"));
+
+        // CAT-008, KEY-004: what a provider answers is told without the key
+        // that it was asked with.
+        let key = Secret::new("sk-0123456789");
+        let repeated = ProviderError::Unavailable("HTTP 502 for sk-0123456789".to_owned());
+        let told = reason(Grok, &without_key(repeated, &key));
+        assert_eq!(told, "Grok could not be reached: HTTP 502 for ***.");
+        let odd = ProviderError::InvalidResponse("no list for sk-0123456789".to_owned());
+        assert!(!reason(Grok, &without_key(odd, &key)).contains("sk-"));
+        let refused = without_key(ProviderError::Auth, &key);
+        assert!(matches!(refused, ProviderError::Auth));
 
         assert_eq!(shortened("short"), "short");
         let long = shortened(&"é".repeat(LONGEST_REASON + 10));
@@ -1093,17 +1258,44 @@ mod tests {
     // The tests below need the database of `config.toml`:
     // `cargo test -- --ignored`
 
-    /// A service on an empty database with a catalog key for each of
-    /// `configured`, and its test doubles.
-    async fn service(configured: &[ProviderId]) -> (AppState, Fakes) {
+    /// The Administrator of [`service`], by name.
+    const KEYHOLDER: &str = "keyholder";
+
+    /// A service on an empty database with an Administrator who holds a
+    /// valid key for each of `keyed`, and its test doubles. Each of those
+    /// providers was asked about its key once, when it was stored.
+    async fn service(keyed: &[ProviderId]) -> (AppState, Fakes) {
         let (state, fakes) = testutil::state_with_fakes();
-        let text = testutil::config_with_catalog_keys(configured);
         let state = AppState {
-            settings: Arc::new(Settings::parse(&text).unwrap()),
             db: testing::migrated_schema(testing::SCHEMA).await,
             ..state
         };
+        testutil::administrator(&state, KEYHOLDER, keyed).await;
         (state, fakes)
+    }
+
+    /// The Administrator of [`service`].
+    async fn keyholder(db: &DatabaseConnection) -> user::Model {
+        let address = format!("{KEYHOLDER}@example.com");
+        let found = user::Entity::find().filter(user::Column::Email.eq(address));
+        found.one(db).await.unwrap().expect("the account exists")
+    }
+
+    /// The stored key of `holder` for `provider`, as it stands.
+    async fn stored_key(
+        db: &DatabaseConnection,
+        holder: &user::Model,
+        provider: ProviderId,
+    ) -> credential::Model {
+        let found = credential::Entity::owned_by(holder.id)
+            .filter(credential::Column::Service.eq(Service::from(provider)));
+        found.one(db).await.unwrap().expect("the key is stored")
+    }
+
+    /// The keys that `provider` was asked with since the first `after` of
+    /// its calls, oldest first.
+    fn asked_since(fakes: &Fakes, provider: ProviderId, after: usize) -> Vec<String> {
+        fakes.providers[&provider].asked_with().split_off(after)
     }
 
     /// The catalog of `provider`, in the order of the identifiers.
@@ -1224,11 +1416,12 @@ mod tests {
         notifications
     }
 
-    /// The audit trail but for what the seed of a user holds: each action
-    /// with its actor and its details, oldest first.
+    /// The audit trail but for what the seed of a user holds, and for the
+    /// keys that were stored: each action with its actor and its details,
+    /// oldest first.
     async fn audited(db: &DatabaseConnection) -> Vec<(String, Option<i64>, Value)> {
         audit_event::Entity::find()
-            .filter(audit_event::Column::Action.ne("sign_in"))
+            .filter(audit_event::Column::Action.is_not_in(["sign_in", "credential_saved"]))
             .order_by_asc(audit_event::Column::Id)
             .all(db)
             .await
@@ -1278,8 +1471,8 @@ mod tests {
     }
 
     /// CAT-001, CAT-002, CAT-008: a synchronization fills the catalog with
-    /// what each provider lists, asking each with the operator's key and for
-    /// its list only.
+    /// what each provider lists, asking each with the key that an
+    /// Administrator holds for it and for its list only.
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
     async fn a_synchronization_fills_the_catalog_with_what_each_provider_lists() {
@@ -1350,14 +1543,24 @@ mod tests {
             assert_eq!(models[0].model_id, format!("{provider}-fake-1"));
         }
 
-        // CAT-008: each provider was asked once, for its list, with the
-        // operator's key for it.
+        // CAT-008: each provider was asked once, for its list, with the key
+        // that the Administrator holds for it: the one it was asked about
+        // when the key was stored.
+        let holder = keyholder(db).await;
         for (provider, fake) in &fakes.providers {
-            assert_eq!(fake.asked_with(), [testutil::catalog_key(*provider)]);
+            let key = testutil::provider_key(&holder, *provider);
+            assert_eq!(fake.asked_with(), [key.clone(), key], "{provider}");
         }
-        // It is the operator's call, not a user's: no AI call is recorded
-        // for anyone. The schedule is nobody's action.
-        assert_eq!(ai_call::Entity::find().count(db).await.unwrap(), 0);
+        // The list is read for the catalog, and for no agent: no AI call is
+        // recorded for it. Those on record are the checks of the four keys
+        // when they were stored. The schedule is nobody's action.
+        let checks = ai_call::Entity::find()
+            .filter(ai_call::Column::Purpose.eq(ai_call::Purpose::Validation))
+            .count(db)
+            .await
+            .unwrap();
+        assert_eq!(checks, 4);
+        assert_eq!(ai_call::Entity::find().count(db).await.unwrap(), checks);
         assert_eq!(audited(db).await, []);
         for provider in ProviderId::ALL {
             let expected = [(catalog_sync::Outcome::Succeeded, None, now())];
@@ -1473,7 +1676,7 @@ mod tests {
 
     /// Service health is told how a synchronization of the schedule ended:
     /// it failed if the catalog of a provider could not be read, and a
-    /// provider without a catalog key is none that failed.
+    /// provider that no Administrator holds a key for is none that failed.
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
     async fn the_schedule_tells_service_health_how_it_ended() {
@@ -1529,8 +1732,8 @@ mod tests {
         };
         assert_eq!(changes(&outcomes[&Claude]), found);
         let timed_out = "Gemini did not answer in time.";
-        let refused = "GPT did not accept the catalog key. Check `providers.gpt.catalog_api_key` \
-                       in the configuration file.";
+        let refused = "GPT did not accept the key that an Administrator holds for it. The key \
+                       is marked invalid. Its holder replaces it on the API keys page.";
         let empty = "Grok listed no model that an agent can use. The catalog is as it was.";
         assert_eq!(outcomes[&Gemini], Outcome::Failed(timed_out.to_owned()));
         assert_eq!(outcomes[&Gpt], Outcome::Failed(refused.to_owned()));
@@ -1573,31 +1776,144 @@ mod tests {
         fakes.providers[&Gemini].answer(Answer::Models);
         let outcomes = sync(&state, much_later()).await;
         assert_eq!(changes(&outcomes[&Gemini]).listed, 1);
+        // GPT is not asked again with the key that it refused.
+        assert_eq!(outcomes[&Gpt], Outcome::NoKey);
         let last = last_synchronizations(db).await.unwrap();
         assert_eq!(last[&Gemini].succeeded_at, Some(much_later()));
         assert_eq!(last[&Gpt].succeeded_at, Some(now()));
+        let attempt = last[&Gpt].last.as_ref().unwrap();
+        assert_eq!((attempt.outcome, attempt.finished_at), (failed, later()));
     }
 
-    /// CAT-008: a provider without a catalog key in the configuration file
-    /// is not asked, and nothing stands in for the key.
+    /// CAT-008: a provider is asked with the valid key of an Administrator
+    /// and with no other. One that no Administrator holds a valid key for is
+    /// not asked, and nothing stands in for the key: not the key of a User,
+    /// and not a key that is known to be invalid.
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
-    async fn a_provider_without_a_catalog_key_is_not_asked() {
+    async fn a_provider_that_no_administrator_holds_a_valid_key_for_is_not_asked() {
         let _turn = testing::TURN.lock().await;
-        let (state, fakes) = service(&[Claude]).await;
+        let (state, fakes) = service(&[Claude, Gemini]).await;
         let db = &state.db;
+        let holder = keyholder(db).await;
+        // A User holds a valid key for GPT, and the key of the Administrator
+        // for Gemini is known to be invalid. Nobody holds one for Grok.
+        let ada = testing::account(db, "ada", now()).await;
+        testutil::store_keys(&state, &ada, &[Gpt]).await;
+        let mut invalid: credential::ActiveModel = stored_key(db, &holder, Gemini).await.into();
+        invalid.validation_state = Set(ValidationState::Invalid);
+        invalid.update(db).await.unwrap();
+        assert_eq!(with_a_key(db).await.unwrap(), HashSet::from([Claude]));
 
         let outcomes = sync(&state, now()).await;
         assert_eq!(changes(&outcomes[&Claude]).added, 1);
-        for provider in [Gemini, Gpt, Grok] {
-            assert_eq!(outcomes[&provider], Outcome::NotConfigured, "{provider}");
-            assert_eq!(fakes.providers[&provider].asked_with(), [""; 0]);
+        for (provider, stored) in [(Gemini, 1), (Gpt, 1), (Grok, 0)] {
+            assert_eq!(outcomes[&provider], Outcome::NoKey, "{provider}");
+            // Asked about the key that was stored, and not since.
+            assert_eq!(asked_since(&fakes, provider, stored), [""; 0], "{provider}");
             assert!(catalog(db, provider).await.is_empty());
             assert_eq!(synchronizations(db, provider).await, []);
         }
         let last = last_synchronizations(db).await.unwrap();
         assert_eq!(last[&Gpt], Synchronized::default());
         assert_eq!(last[&Claude].succeeded_at, Some(now()));
+
+        // The key of an account is one that the catalog is read with from
+        // when the account is an Administrator's.
+        let mut promoted: user::ActiveModel = ada.clone().into();
+        promoted.role = Set(user::Role::Administrator);
+        promoted.update(db).await.unwrap();
+        assert_eq!(with_a_key(db).await.unwrap(), HashSet::from([Claude, Gpt]));
+        let outcomes = sync(&state, later()).await;
+        assert_eq!(changes(&outcomes[&Gpt]).added, 1);
+        assert_eq!(
+            asked_since(&fakes, Gpt, 1),
+            [testutil::provider_key(&ada, Gpt)]
+        );
+        assert_eq!(outcomes[&Grok], Outcome::NoKey);
+    }
+
+    /// CAT-008, KEY-009: a provider is asked with the key of the
+    /// Administrator who asks, and otherwise with that of the first
+    /// Administrator who holds one. A key that the provider refuses is found
+    /// invalid, as wherever a key is refused, and the next is tried.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_refused_key_is_found_invalid_and_the_next_administrator_s_is_tried() {
+        let _turn = testing::TURN.lock().await;
+        let (state, fakes) = service(&[Claude]).await;
+        let db = &state.db;
+        let first = keyholder(db).await;
+        let second = testutil::administrator(&state, "second", &[Claude]).await;
+        let key = |holder: &user::Model| testutil::provider_key(holder, Claude);
+        // Each key was asked about when it was stored.
+        let mut asked = 2;
+        let mut since = |fakes: &Fakes| {
+            let with = asked_since(fakes, Claude, asked);
+            asked += with.len();
+            with
+        };
+
+        // The schedule: the key of the first Administrator who holds one.
+        let outcomes = sync(&state, now()).await;
+        assert_eq!(changes(&outcomes[&Claude]).added, 1);
+        assert_eq!(since(&fakes), [key(&first)]);
+        // On demand: the key of the Administrator who asks.
+        synchronize(&state, Some(second.id), now()).await.unwrap();
+        assert_eq!(since(&fakes), [key(&second)]);
+        synchronize(&state, Some(first.id), now()).await.unwrap();
+        assert_eq!(since(&fakes), [key(&first)]);
+
+        // Claude accepts the key of the first no longer: it is found
+        // invalid, its holder is told, and the key of the second lists.
+        fakes.providers[&Claude].refuse(&key(&first));
+        let outcomes = sync(&state, later()).await;
+        assert_eq!(changes(&outcomes[&Claude]).listed, 1);
+        assert_eq!(since(&fakes), [key(&first), key(&second)]);
+        let refused = stored_key(db, &first, Claude).await;
+        assert_eq!(refused.validation_state, ValidationState::Invalid);
+        assert_eq!(refused.validated_at, Some(later()));
+        let valid = stored_key(db, &second, Claude).await;
+        assert_eq!(valid.validation_state, ValidationState::Valid);
+        let told = notification::Entity::owned_by(first.id)
+            .filter(notification::Column::Event.eq(notification::Event::CredentialInvalid))
+            .all(db)
+            .await
+            .unwrap();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(
+            told[0]
+                .message
+                .starts_with("Your Claude key is no longer valid."),
+            "{told:?}"
+        );
+        let expected = [(catalog_sync::Outcome::Succeeded, None, later())];
+        assert_eq!(synchronizations(db, Claude).await[3..], expected);
+        // Nobody's action found it out: the service did.
+        let found: Vec<_> = audited(db).await.into_iter().rev().take(1).collect();
+        let details = json!({ "user": first.id, "service": "claude", "agents_paused": 0 });
+        assert_eq!(found, [("credential_invalid".to_owned(), None, details)]);
+
+        // From then on the key that is left is the one that is asked with,
+        // also for the Administrator whose own is invalid.
+        synchronize(&state, Some(first.id), later()).await.unwrap();
+        assert_eq!(since(&fakes), [key(&second)]);
+
+        // Once Claude accepts none, the synchronization fails, and says what
+        // is to be done. Then no key is left to ask with.
+        fakes.providers[&Claude].refuse(&key(&second));
+        let outcomes = sync(&state, much_later()).await;
+        let reason = "Claude did not accept the key that an Administrator holds for it. The key \
+                      is marked invalid. Its holder replaces it on the API keys page.";
+        assert_eq!(outcomes[&Claude], Outcome::Failed(reason.to_owned()));
+        assert_eq!(since(&fakes), [key(&second)]);
+        let refused = stored_key(db, &second, Claude).await;
+        assert_eq!(refused.validation_state, ValidationState::Invalid);
+        assert_eq!(catalog(db, Claude).await.len(), 1);
+        assert_eq!(with_a_key(db).await.unwrap(), HashSet::new());
+        let outcomes = sync(&state, much_later()).await;
+        assert_eq!(outcomes[&Claude], Outcome::NoKey);
+        assert_eq!(since(&fakes), [""; 0]);
     }
 
     /// CAT-004: where a provider's list tells prices, they are taken from
@@ -1969,11 +2285,33 @@ mod tests {
         let details = json!({
             "claude": "succeeded",
             "gemini": "failed",
-            "gpt": "not_configured",
-            "grok": "not_configured",
+            "gpt": "no_key",
+            "grok": "no_key",
         });
         let event = ("catalog_synchronized".to_owned(), Some(admin.id), details);
-        assert_eq!(audited(db).await, [event]);
+        assert_eq!(audited(db).await, std::slice::from_ref(&event));
         assert_eq!(catalog(db, Claude).await.len(), 1);
+
+        // CAT-008: so is the synchronization of the one provider that an
+        // Administrator stores a key for. No other provider is asked.
+        let holder = keyholder(db).await;
+        fakes.providers[&Gemini].answer(Answer::Models);
+        let asked = fakes.providers[&Claude].asked_with().len();
+        let ended = synchronize_one(&state, Gemini, holder.id, later()).await;
+        assert_eq!(changes(&ended.unwrap()).added, 1);
+        assert_eq!(fakes.providers[&Claude].asked_with().len(), asked);
+        let details = json!({ "gemini": "succeeded" });
+        let one = ("catalog_synchronized".to_owned(), Some(holder.id), details);
+        assert_eq!(audited(db).await, [event, one]);
+        let expected = [
+            (
+                catalog_sync::Outcome::Failed,
+                Some("Gemini did not answer in time.".to_owned()),
+                now(),
+            ),
+            (catalog_sync::Outcome::Succeeded, None, later()),
+        ];
+        assert_eq!(synchronizations(db, Gemini).await, expected);
+        assert_eq!(synchronizations(db, Claude).await.len(), 1);
     }
 }

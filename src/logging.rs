@@ -998,7 +998,6 @@ mod tests {
             "reset_token",
             "key",
             "api_key",
-            "catalog_api_key",
             "master_key",
             "apikey",
             "signature",
@@ -1085,11 +1084,7 @@ mod tests {
         let settings = crate::config::Settings::parse(
             &testutil::config_text()
                 .replace("password = \"change-me\"", "password = \"correct horse\"")
-                .replacen(
-                    "catalog_api_key = \"\"",
-                    "catalog_api_key = \"sk-catalog-1234\"",
-                    1,
-                ),
+                .replace(testutil::SIGN_UP_CODE, "sign-up-code-0123456789"),
         )
         .unwrap();
         let secrets = settings.secrets();
@@ -1101,15 +1096,16 @@ mod tests {
             let error = std::io::Error::other(format!(
                 "cannot connect to postgres://ecnanib:correct horse@db/ecnanib ({master_key})"
             ));
-            let _span = tracing::info_span!("start", note = "sk-catalog-1234 in a span").entered();
+            let _span =
+                tracing::info_span!("start", note = "sign-up-code-0123456789 in a span").entered();
             tracing::error!(
                 %error,
-                detail = ?("correct horse", "sk-catalog-1234"),
+                detail = ?("correct horse", "sign-up-code-0123456789"),
                 "the key {master_key} and the password correct horse were used"
             );
         }) {
             assert!(!line.contains("correct horse"), "{line}");
-            assert!(!line.contains("sk-catalog-1234"), "{line}");
+            assert!(!line.contains("sign-up-code-0123456789"), "{line}");
             assert!(!line.contains("BwcHBwcH"), "{line}");
             assert!(line.contains("were used"), "{line}");
         }
@@ -1194,10 +1190,10 @@ mod tests {
     /// its message. A library names its module as it likes.
     #[test]
     fn the_module_of_an_entry_is_redacted() {
-        for line in both_formats(&["sk-catalog-1234"], || {
-            tracing::info!(target: "library::sk-catalog-1234", "asked");
+        for line in both_formats(&["sign-up-code-0123456789"], || {
+            tracing::info!(target: "library::sign-up-code-0123456789", "asked");
         }) {
-            assert!(!line.contains("sk-catalog-1234"), "{line}");
+            assert!(!line.contains("sign-up-code-0123456789"), "{line}");
             assert!(line.contains("library::***"), "{line}");
         }
         for line in both_formats(&[], || {
@@ -1213,15 +1209,15 @@ mod tests {
     #[test]
     fn a_value_recorded_on_a_span_later_is_redacted() {
         use tracing::field::Empty;
-        for line in both_formats(&["sk-catalog-1234"], || {
+        for line in both_formats(&["sign-up-code-0123456789"], || {
             let span = tracing::info_span!("call", note = Empty, url = Empty, token = Empty);
-            span.record("note", "asked with sk-catalog-1234");
+            span.record("note", "asked with sign-up-code-0123456789");
             span.record("url", "https://two:hunter2@example.com/?api_key=hunter2");
             span.record("token", "hunter2");
             let _span = span.entered();
             tracing::info!("asked");
         }) {
-            assert!(!line.contains("sk-catalog-1234"), "{line}");
+            assert!(!line.contains("sign-up-code-0123456789"), "{line}");
             assert!(!line.contains("hunter2"), "{line}");
             assert!(line.contains("asked with ***"), "{line}");
             assert!(
@@ -1245,14 +1241,14 @@ mod tests {
             }
         };
         let outputs = vec![output(LogFormat::Text), output(LogFormat::Json)];
-        let secrets = vec!["sk-catalog-1234".to_owned()];
+        let secrets = vec!["sign-up-code-0123456789".to_owned()];
         let subscriber = subscriber(&settings(Level::INFO), secrets, outputs);
         with_default(subscriber, || {
             let _span = tracing::info_span!("call", session_token = "hunter2-span").entered();
             tracing::warn!(
                 password = "hunter2-plain",
                 url = "https://two:hunter2@example.com",
-                "asked with sk-catalog-1234"
+                "asked with sign-up-code-0123456789"
             );
         });
         let lines = lines.lock().unwrap().clone();
@@ -1263,7 +1259,7 @@ mod tests {
         assert_eq!(entry["password"], MASK);
         for line in &lines {
             assert!(!line.contains("hunter2"), "{line}");
-            assert!(!line.contains("sk-catalog-1234"), "{line}");
+            assert!(!line.contains("sign-up-code-0123456789"), "{line}");
         }
     }
 
@@ -1470,10 +1466,8 @@ mod tests {
             assert!(!line.contains("7, 7"), "{line}");
             assert!(!line.contains("BwcHBwcH"), "{line}");
             // The password, the master key, the key before it (here none,
-            // which is not told either), the sign-up code and the catalog
-            // key of each provider.
-            let providers = crate::provider::ProviderId::ALL.len();
-            assert_eq!(line.matches(MASK).count(), 4 + providers, "{line}");
+            // which is not told either) and the sign-up code.
+            assert_eq!(line.matches(MASK).count(), 4, "{line}");
             assert!(line.contains("localhost"), "{line}");
         }
     }

@@ -483,6 +483,8 @@ pub mod fake {
         pub id: ProviderId,
         models: Mutex<Vec<ModelInfo>>,
         answer: Mutex<Answer>,
+        /// The keys that it accepts no longer, whatever it says to others.
+        refused: Mutex<Vec<String>>,
         asked_with: Mutex<Vec<String>>,
         /// The answers to the next questions, in order.
         scripted: Mutex<VecDeque<Result<Reply, Fault>>>,
@@ -501,6 +503,7 @@ pub mod fake {
                 id,
                 models: Mutex::new(models),
                 answer: Mutex::new(Answer::Models),
+                refused: Mutex::new(Vec::new()),
                 asked_with: Mutex::new(Vec::new()),
                 scripted: Mutex::new(VecDeque::new()),
                 standing: Mutex::new(None),
@@ -564,6 +567,12 @@ pub mod fake {
             *self.answer.lock().unwrap() = answer;
         }
 
+        /// The provider accepts `key` no longer: it lists nothing for it,
+        /// whatever it says to the other keys.
+        pub fn refuse(&self, key: &str) {
+            self.refused.lock().unwrap().push(key.to_owned());
+        }
+
         /// The key of every call so far, oldest first.
         pub fn asked_with(&self) -> Vec<String> {
             self.asked_with.lock().unwrap().clone()
@@ -589,6 +598,10 @@ pub mod fake {
                 .lock()
                 .unwrap()
                 .push(key.expose().to_owned());
+            let refused = self.refused.lock().unwrap();
+            if refused.iter().any(|refused| refused == key.expose()) {
+                return Err(ProviderError::Auth);
+            }
             match *self.answer.lock().unwrap() {
                 Answer::Models => Ok(self.models.lock().unwrap().clone()),
                 Answer::Rejected => Err(ProviderError::Auth),

@@ -157,35 +157,34 @@ slippage_percent = 0.05
 # rates that Binance publishes.
 funding = true
 
-# AI providers. catalog_api_key is the operator's key (secret). It is used to
-# list models and for nothing else. Leave it empty to skip that provider.
+# AI providers. This file holds no key of a provider: the model catalog of a
+# provider is read with the key that an Administrator stores for it on the
+# API keys page. A provider that no Administrator holds a valid key for is
+# not synchronized.
 # default_model is the provider's model that a new agent is proposed, by the
 # identifier the provider gives it. Leave it empty to propose none: the user
 # then chooses one. A model that the catalog does not hold is not proposed.
 
 [providers.claude]
 base_url = "https://api.anthropic.com"
-catalog_api_key = ""
 default_model = ""
 
 [providers.gemini]
 base_url = "https://generativelanguage.googleapis.com"
-catalog_api_key = ""
 default_model = ""
 
 [providers.gpt]
 base_url = "https://api.openai.com"
-catalog_api_key = ""
 default_model = ""
 
 [providers.grok]
 base_url = "https://api.grok.com"
-catalog_api_key = ""
 default_model = ""
 
 [catalog]
 # How often the model catalog is synchronized with the providers. It is also
-# synchronized at every start, and by an Administrator on the Models page.
+# synchronized at every start, by an Administrator on the Models page, and
+# for one provider when an Administrator stores a key for it.
 sync_interval_hours = 24
 
 [decision]

@@ -15,6 +15,11 @@
 //! always as the signed-in user's: there is no address for the credential
 //! of another user (ACC-004, ADM-002).
 //!
+//! The key that an Administrator stores for a provider is also what the
+//! model catalog of that provider is read with (CAT-008). The page tells an
+//! Administrator so, and the catalog of the provider is read as soon as the
+//! key is stored.
+//!
 //! The page tells a new user what the way to a first agent needs of it
 //! (USE-001): that an agent on paper needs no Binance key, who gives out the
 //! key of each AI provider, and, once one is stored, where to go on.
@@ -39,12 +44,13 @@ use super::{
 };
 use crate::{
     AppState, agents,
-    catalog::in_words,
+    catalog::{self, in_words},
     config::Secret,
     credentials::{self, Checked, Refusal},
     db::entity::{
         agent,
         credential::{self, Service, ValidationState},
+        user,
     },
     provider::ProviderId,
 };
@@ -86,6 +92,9 @@ struct CredentialsPage<'a> {
     /// Where the service's requests come from (KEY-008).
     outbound_ips: &'a [IpAddr],
     services: Vec<ServiceView>,
+    /// The user is an Administrator: the model catalog is read with their
+    /// key of a provider (CAT-008).
+    administrator: bool,
     /// Whether the user holds a valid key of an AI provider: one that an
     /// agent can decide with.
     decides: bool,
@@ -446,6 +455,7 @@ async fn credentials(
         error,
         outbound_ips: &state.settings.server.outbound_ips,
         services,
+        administrator: current.user.role == user::Role::Administrator,
         decides,
         next,
     };
@@ -528,12 +538,35 @@ async fn save(
     )
     .await;
     match saved.map_err(refused) {
-        Ok(saved) => done("saved", service, saved.agents_paused),
+        Ok(saved) => {
+            read_catalog(&state, &current.user, service).await;
+            done("saved", service, saved.agents_paused)
+        }
         Err(Ok((status, error))) => {
             let error = format!("{error} Nothing was stored.");
             key_form(&state, &current, service, status, Some(error)).await
         }
         Err(Err(response)) => response,
+    }
+}
+
+/// CAT-008: the catalog of a provider is read with the key that an
+/// Administrator holds for it, so it is read as soon as `user`, an
+/// Administrator, has stored a key for `service`. The catalog does not wait
+/// for the schedule to hold the models of a provider that just got its
+/// first key.
+///
+/// The key is stored whatever comes of this: how the synchronization ended
+/// is kept with the catalog, and the Models page tells it.
+async fn read_catalog(state: &AppState, user: &user::Model, service: Service) {
+    let Some(provider) = service.provider() else {
+        return;
+    };
+    if user.role != user::Role::Administrator {
+        return;
+    }
+    if let Err(error) = catalog::synchronize_one(state, provider, user.id, Utc::now()).await {
+        tracing::error!(%error, "synchronizing the catalog with a key that was stored");
     }
 }
 
@@ -583,7 +616,7 @@ mod tests {
     use crate::{
         config::{LogFormat, LogLevel},
         db::{
-            entity::{agent, user},
+            entity::{agent, audit_event, provider_model, user},
             testing,
         },
         exchange::{
@@ -1471,13 +1504,99 @@ mod tests {
         assert_eq!(provider_warning["provider"], "gpt", "{provider_warning}");
         assert_eq!(provider_warning["user"], ada.id, "{provider_warning}");
     }
+    /// CAT-008: the key that an Administrator stores for a provider is what
+    /// the model catalog of that provider is read with, and it is read as
+    /// soon as the key is stored. The key of a User reads no catalog.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_key_that_an_administrator_stores_reads_the_catalog_of_its_provider() {
+        use ProviderId::{Claude, Gemini, Grok};
+        let _turn = testing::TURN.lock().await;
+        let (state, fakes) = service().await;
+        let key = [("api_key", PROVIDER_KEY)];
+        let models = async |provider: ProviderId| {
+            let held = provider_model::Entity::find()
+                .filter(provider_model::Column::Provider.eq(provider))
+                .count(&state.db);
+            held.await.unwrap()
+        };
+        let asked = |provider: ProviderId| fakes.providers[&provider].asked_with();
+
+        // A User stores a key: Claude is asked about the key, and for
+        // nothing else. The catalog is as it was.
+        let (token, _ada) = signed_up(&state, "ada@example.com").await;
+        let token = Some(token.as_str());
+        let (status, headers, body) = post(&state, "/credentials/claude", token, &key).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        assert_eq!(location(&headers), "/credentials?done=saved&service=claude");
+        assert_eq!(asked(Claude), [PROVIDER_KEY]);
+        assert_eq!(models(Claude).await, 0);
+        let (_, _, page) = get(&state, "/credentials", token).await;
+        assert!(!page.contains("Administrator"), "{page}");
+
+        // An Administrator stores one: Gemini is asked about the key, and
+        // then for its models with it.
+        let fields = [
+            ("email", "admin@example.com"),
+            ("password", PASSWORD),
+            ("sign_up_code", testutil::SIGN_UP_CODE),
+            testutil::ACCEPTED,
+        ];
+        let (status, headers, body) = post(&state, "/sign-up", None, &fields).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let admin = testutil::session_token(&headers).unwrap();
+        let admin = Some(admin.as_str());
+        let (_, _, page) = get(&state, "/credentials", admin).await;
+        assert_eq!(
+            count(&page, "You are an Administrator, so the "),
+            1,
+            "{page}"
+        );
+        let (status, headers, body) = post(&state, "/credentials/gemini", admin, &key).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        assert_eq!(location(&headers), "/credentials?done=saved&service=gemini");
+        assert_eq!(asked(Gemini), [PROVIDER_KEY, PROVIDER_KEY]);
+        assert_eq!(models(Gemini).await, 1);
+        // No other provider was asked, and none with the key of the User.
+        assert_eq!(asked(Claude), [PROVIDER_KEY]);
+        assert_eq!(models(Claude).await, 0);
+        // ADM-003: it is the Administrator's doing.
+        let synchronized = audit_event::Entity::find()
+            .filter(audit_event::Column::Action.eq("catalog_synchronized"))
+            .all(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(synchronized.len(), 1, "{synchronized:?}");
+        let details = serde_json::json!({ "gemini": "succeeded" });
+        assert_eq!(synchronized[0].details, Some(details));
+        assert!(synchronized[0].actor_user_id.is_some());
+        let (_, _, page) = get(&state, "/models", admin).await;
+        assert!(page.contains("gemini-fake-1"), "{page}");
+        let unkeyed = "Claude, GPT and Grok are not synchronized: no Administrator holds a valid \
+                       key for them.";
+        assert!(page.contains(unkeyed), "{page}");
+
+        // A key that its provider refuses is not stored, and reads nothing.
+        fakes.providers[&Grok].answer(ProviderAnswer::Rejected);
+        let (status, _, _) = post(&state, "/credentials/grok", admin, &key).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(asked(Grok), [PROVIDER_KEY]);
+        assert_eq!(models(Grok).await, 0);
+        // The Binance key of an Administrator reads no catalog either.
+        let binance = [("api_key", KEY), ("api_secret", SECRET)];
+        let (status, _, body) = post(&state, "/credentials/binance", admin, &binance).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        assert_eq!(asked(Gemini).len(), 2);
+        assert_eq!(asked(Claude).len(), 1);
+    }
+
     /// USE-001: the page tells a new user what the way to a first agent
     /// needs of it. An agent on paper needs no Binance key, each AI provider
     /// is named with who gives out its key, and with a key to decide with
     /// and no agent yet the page leads on to the agent.
     #[test]
     fn the_page_tells_a_new_user_which_key_comes_first() {
-        let shown = |next: bool| {
+        let shown_to = |administrator: bool, next: bool| {
             let services = Service::ALL
                 .into_iter()
                 .map(|service| ServiceView {
@@ -1492,11 +1611,13 @@ mod tests {
                 error: None,
                 outbound_ips: &[],
                 services,
+                administrator,
                 decides: next,
                 next,
             };
             page.render().unwrap()
         };
+        let shown = |next: bool| shown_to(false, next);
         const NEXT: &str = r#"<p>Next: <a href="/agents/new">create your first agent</a>.</p>"#;
 
         const BEGIN: &str = "An agent that trades on paper needs no Binance key: only a key for \
@@ -1525,5 +1646,15 @@ mod tests {
         let page = shown(true);
         assert_eq!(page.matches(NEXT).count(), 1, "{page}");
         assert!(!page.contains(BEGIN), "{page}");
+
+        // CAT-008: an Administrator is told that the model catalog is read
+        // with their key of a provider. A User is told nothing of it.
+        const CATALOG: &str = r#"You are an Administrator, so the <a href="/models">model catalog</a> of the service is read with your key for an AI provider"#;
+        for next in [false, true] {
+            assert_eq!(shown_to(true, next).matches(CATALOG).count(), 1);
+            let page = shown_to(false, next);
+            assert!(!page.contains("Administrator"), "{page}");
+            assert!(!page.contains("model catalog"), "{page}");
+        }
     }
 }

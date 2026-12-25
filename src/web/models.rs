@@ -4,11 +4,13 @@
 //! An Administrator finds here what ADM-001 gives them of the catalog: the
 //! outcome of the last synchronization of each provider, a synchronization
 //! on demand (CAT-002), and the prices that no provider tells (CAT-004). A
-//! User is shown none of it, and is refused at both addresses.
+//! provider is synchronized with the key that an Administrator holds for
+//! it, so the page names the providers that none holds a key for (CAT-008).
+//! A User is shown none of it, and is refused at both addresses.
 //!
 //! The rules are in [`catalog`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use askama::Template;
 use axum::{
@@ -57,7 +59,33 @@ struct ModelsPage<'a> {
     /// The page is an Administrator's: it has the outcome of each
     /// synchronization and the forms (CAT-006, ADM-001).
     administrator: bool,
+    /// The providers that no Administrator holds a valid key for, and that
+    /// are not synchronized for it (CAT-008). None if each has one.
+    unkeyed: Option<Unkeyed>,
     providers: Vec<ProviderView>,
+}
+
+/// The providers that no Administrator holds a valid key for.
+struct Unkeyed {
+    /// As a sentence names them: "Gemini, GPT and Grok".
+    names: String,
+    /// It is one provider.
+    one: bool,
+}
+
+impl Unkeyed {
+    /// None if an Administrator holds a valid key for every provider:
+    /// `keyed` holds those that one does.
+    fn of(keyed: &HashSet<ProviderId>) -> Option<Self> {
+        let without = ProviderId::ALL
+            .into_iter()
+            .filter(|provider| !keyed.contains(provider));
+        let names: Vec<String> = without.map(|provider| provider.name().to_owned()).collect();
+        (!names.is_empty()).then(|| Self {
+            names: catalog::in_words(&names),
+            one: names.len() == 1,
+        })
+    }
 }
 
 impl ModelsPage<'_> {
@@ -82,8 +110,6 @@ struct ProviderView {
     name: Service,
     /// When the catalog was last brought in line with the provider, in UTC.
     synchronized: Option<String>,
-    /// The configuration file holds a catalog key for it.
-    configured: bool,
     /// The last synchronization, whatever its outcome.
     last: Option<AttemptView>,
     /// The models that the provider lists.
@@ -296,9 +322,10 @@ async fn models(
         let prices = catalog::prices_in_force(&state.db, Utc::now()).await?;
         let synchronized = catalog::last_synchronizations(&state.db).await?;
         let used_by = agents::on_models(&state.db, current.user.id).await?;
-        Ok::<_, DbErr>((models, prices, synchronized, used_by))
+        let keyed = catalog::with_a_key(&state.db).await?;
+        Ok::<_, DbErr>((models, prices, synchronized, used_by, keyed))
     };
-    let (models, prices, synchronized, used_by) = match read.await {
+    let (models, prices, synchronized, used_by, keyed) = match read.await {
         Ok(read) => read,
         Err(error) => {
             tracing::error!(%error, "reading the catalog");
@@ -311,6 +338,7 @@ async fn models(
         notice,
         error,
         administrator,
+        unkeyed: Unkeyed::of(&keyed),
         providers: provider_views(
             state,
             administrator,
@@ -344,12 +372,10 @@ fn provider_views(
         let of_provider = models.iter().filter(|model| model.provider == provider);
         let (removed, listed): (Vec<_>, Vec<_>) =
             of_provider.partition(|model| model.status == Status::Removed);
-        let key = &state.settings.providers.get(provider).catalog_api_key;
         ProviderView {
             provider,
             name: Service::from(provider),
             synchronized: synchronized.succeeded_at.map(minute),
-            configured: !key.is_empty(),
             last: attempt(&synchronized),
             listed: views(&listed, prices, settable, used_by),
             // No price is set for a model that no agent can use.
@@ -409,7 +435,7 @@ async fn synchronize(
     let mut failed = Vec::new();
     for (provider, outcome) in &outcomes {
         match outcome {
-            Outcome::NotConfigured => {}
+            Outcome::NoKey => {}
             Outcome::Synchronized(changes) => {
                 asked += 1;
                 added += changes.added;
@@ -424,8 +450,8 @@ async fn synchronize(
     }
     // It was carried out, and this is what came of it.
     let error = if asked == 0 {
-        "No provider has a catalog key in the configuration file, so there is nothing to \
-         synchronize the catalog with."
+        "No Administrator holds a valid key of an AI provider, so there is nothing to \
+         synchronize the catalog with. Store yours on the API keys page."
             .to_owned()
     } else if failed.is_empty() {
         let count = |name: &str, count: u64| match count {
@@ -487,15 +513,12 @@ async fn set_price(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use axum::http::{HeaderMap, header};
     use chrono::TimeZone;
     use sea_orm::{ColumnTrait, PaginatorTrait, QueryFilter};
 
     use super::*;
     use crate::{
-        config::Settings,
         db::{
             entity::{audit_event, model_price},
             testing,
@@ -628,14 +651,10 @@ mod tests {
     }
 
     /// The page of a catalog, as an Administrator or as a User reads it.
-    /// Claude and Grok have a catalog key, and are synchronized: Claude
-    /// failed at the last attempt.
-    fn rendered(administrator: bool) -> String {
-        let text = testutil::config_with_catalog_keys(&[Claude, Grok]);
-        let state = AppState {
-            settings: Arc::new(Settings::parse(&text).unwrap()),
-            ..testutil::state()
-        };
+    /// An Administrator holds a valid key for each of `keyed`. Claude and
+    /// Grok are synchronized: Claude failed at the last attempt.
+    fn rendered_with(administrator: bool, keyed: &[ProviderId]) -> String {
+        let state = testutil::state();
         let models = [
             provider_model::Model {
                 display_name: "Claude <New>".to_owned(),
@@ -693,6 +712,7 @@ mod tests {
             notice: None,
             error: None,
             administrator,
+            unkeyed: Unkeyed::of(&keyed.iter().copied().collect()),
             providers: provider_views(
                 &state,
                 administrator,
@@ -703,6 +723,12 @@ mod tests {
             ),
         };
         testutil::unlabelled(&view.render().unwrap())
+    }
+
+    /// The same page, where an Administrator holds a valid key for Claude
+    /// and for Grok.
+    fn rendered(administrator: bool) -> String {
+        rendered_with(administrator, &[Claude, Grok])
     }
 
     /// What the page says of when a provider was last synchronized.
@@ -793,17 +819,14 @@ mod tests {
             "Outcome",
             "Failed",
             "did not answer",
-            "catalog key",
-            "catalog_api_key",
+            "not synchronized:",
+            "Administrator",
+            "/credentials\">API keys page",
             "Set a price",
             "usd_per_million",
             "<select",
         ] {
             assert!(!page.contains(part), "{part}: {page}");
-        }
-        // No key is on the page, of any provider.
-        for provider in ProviderId::ALL {
-            assert!(!page.contains(&testutil::catalog_key(provider)), "{page}");
         }
     }
 
@@ -835,15 +858,35 @@ mod tests {
         let gemini = attempt(&page, Gemini);
         assert!(gemini.contains("<td>None yet</td>"), "{gemini}");
         assert!(!gemini.contains(r#"class="state"#), "{gemini}");
-        // CAT-008: a provider without a key is told, and where its key goes.
-        for (provider, configured) in [(Claude, true), (Gemini, false), (Gpt, false), (Grok, true)]
-        {
-            let told = format!("No catalog key is configured for {},", provider.name());
-            assert_eq!(page.contains(&told), !configured, "{told}: {page}");
-            let setting = format!("<code>providers.{provider}.catalog_api_key</code>");
-            assert_eq!(page.contains(&setting), !configured, "{setting}: {page}");
-            assert!(!page.contains(&testutil::catalog_key(provider)), "{page}");
-        }
+        // CAT-008: the providers that no Administrator holds a valid key
+        // for are told, in one sentence, with where a key is stored.
+        let unkeyed = |keyed: &[ProviderId]| {
+            let page = rendered_with(true, keyed);
+            let (_, rest) = page.split_once(r#"<p class="warning" role="note">"#)?;
+            Some(rest.split_once("</p>").unwrap().0.to_owned())
+        };
+        let stored = r#" Store yours on the <a href="/credentials">API keys page</a>. The models of a provider are read as soon as an Administrator stores a key for it."#;
+        assert_eq!(
+            unkeyed(&[Claude, Grok]).unwrap(),
+            format!(
+                "Gemini and GPT are not synchronized: no Administrator holds a valid key for \
+                 them.{stored}"
+            )
+        );
+        assert_eq!(
+            unkeyed(&[Claude, Gemini, Grok]).unwrap(),
+            format!("GPT is not synchronized: no Administrator holds a valid key for it.{stored}")
+        );
+        assert!(
+            unkeyed(&[])
+                .unwrap()
+                .starts_with("Claude, Gemini, GPT and Grok are not synchronized: "),
+        );
+        assert_eq!(unkeyed(&ProviderId::ALL), None);
+        assert_eq!(count(&page, r#"<p class="warning" role="note">"#), 1);
+        // The configuration file holds no key, and the page names no setting.
+        assert!(!page.contains("configuration file and restart"), "{page}");
+        assert!(!page.contains("<code>providers."), "{page}");
 
         // CAT-004: a form for each price that the provider does not tell,
         // by what its models are priced by.
@@ -884,13 +927,11 @@ mod tests {
     // The tests below need the database of `config.toml`:
     // `cargo test -- --ignored`
 
-    /// A service on an empty database with a catalog key for each of
-    /// `configured`, and its test doubles.
-    async fn service(configured: &[ProviderId]) -> (AppState, Fakes) {
+    /// A service on an empty database, and its test doubles. Nobody holds
+    /// a key yet.
+    async fn service() -> (AppState, Fakes) {
         let (state, fakes) = testutil::state_with_fakes();
-        let text = testutil::config_with_catalog_keys(configured);
         let state = AppState {
-            settings: Arc::new(Settings::parse(&text).unwrap()),
             db: testing::migrated_schema(testing::SCHEMA).await,
             ..state
         };
@@ -1026,7 +1067,10 @@ mod tests {
     #[ignore = "needs a PostgreSQL database"]
     async fn a_user_reads_the_catalog_and_changes_nothing() {
         let _turn = testing::TURN.lock().await;
-        let (state, fakes) = service(&[Claude, Gemini, Grok]).await;
+        let (state, fakes) = service().await;
+        // An Administrator holds a key for three of the providers.
+        let keyed = [Claude, Gemini, Grok];
+        let holder = testutil::administrator(&state, "keyholder", &keyed).await;
         let mut claude_models = vec![
             ModelInfo {
                 id: "claude-new".to_owned(),
@@ -1133,13 +1177,18 @@ mod tests {
             "Synchronize now",
             "Outcome",
             "Failed",
-            "catalog key",
-            "catalog_api_key",
+            "not synchronized:",
+            "Administrator",
             "Set a price",
             "usd_per_million",
             "/prices",
         ] {
             assert!(!page.contains(part), "{part}: {page}");
+        }
+        // KEY-004: no key of the Administrator is on the page.
+        for provider in keyed {
+            let key = testutil::provider_key(&holder, provider);
+            assert!(!page.contains(&key), "{page}");
         }
         // Nor a notice of it.
         let (_, _, page) = get(&state, "/models?done=priced", token).await;
@@ -1179,7 +1228,7 @@ mod tests {
     #[ignore = "needs a PostgreSQL database"]
     async fn an_administrator_synchronizes_the_catalog_and_sets_prices() {
         let _turn = testing::TURN.lock().await;
-        let (state, fakes) = service(&[Claude, Gemini, Grok]).await;
+        let (state, fakes) = service().await;
         fakes.providers[&Grok].list(grok_models());
         let (token, admin) = signed_up(&state, "admin@example.com", true).await;
         let token = Some(token.as_str());
@@ -1193,12 +1242,30 @@ mod tests {
             let part = attempt(&page, provider);
             assert!(part.contains(">None yet</td>"), "{part}");
         }
-        // CAT-008: the provider without a key is named, and where it goes.
-        assert_eq!(count(&page, "No catalog key is configured"), 1, "{page}");
-        assert!(page.contains("<code>providers.gpt.catalog_api_key</code>"));
-        // No key is shown, of any provider.
-        for provider in ProviderId::ALL {
-            assert!(!page.contains(&testutil::catalog_key(provider)), "{page}");
+        // CAT-008: no Administrator holds a key yet, and the page says so
+        // of every provider. With no key there is nothing to ask with.
+        let nobody = "Claude, Gemini, GPT and Grok are not synchronized: no Administrator holds \
+                      a valid key for them.";
+        assert!(page.contains(nobody), "{page}");
+        let (status, _, page) = post(&state, "/models/synchronize", token, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let nothing = r#"<p class="error" role="alert">No Administrator holds a valid key of an AI provider, so there is nothing to synchronize the catalog with. Store yours on the API keys page.</p>"#;
+        assert!(page.contains(nothing), "{page}");
+        assert!(page.contains(nobody), "{page}");
+        assert_eq!(fakes.asked(), 0);
+
+        // The Administrator stores a key for three of the providers, as the
+        // rules store it: each is asked about its key once.
+        let keyed = [Claude, Gemini, Grok];
+        testutil::store_keys(&state, &admin, &keyed).await;
+        let (_, _, page) = get(&state, "/models", token).await;
+        let one = "GPT is not synchronized: no Administrator holds a valid key for it.";
+        assert!(page.contains(one), "{page}");
+        assert_eq!(count(&page, "not synchronized: "), 1, "{page}");
+        // KEY-004: no key is shown, of any provider.
+        for provider in keyed {
+            let key = testutil::provider_key(&admin, provider);
+            assert!(!page.contains(&key), "{page}");
         }
 
         // CAT-002: on demand.
@@ -1225,7 +1292,10 @@ mod tests {
                 part.contains(r#"<td class="whole" data-label="Reason"><span class="sub">"#),
                 "{part}"
             );
-            assert_eq!(fakes.providers[&provider].asked_with().len(), 1);
+            // CAT-008: about the key when it was stored, and for the list,
+            // both with the key of the Administrator.
+            let key = testutil::provider_key(&admin, provider);
+            assert_eq!(fakes.providers[&provider].asked_with(), [key.clone(), key]);
         }
         assert_eq!(synchronized(&page, Gpt), "Not synchronized yet");
         assert!(fakes.providers[&Gpt].asked_with().is_empty());
@@ -1352,33 +1422,28 @@ mod tests {
         let gemini = attempt(&page, Gemini);
         assert!(
             gemini.contains(
-                ">Gemini did not accept the catalog key. Check \
-                 `providers.gemini.catalog_api_key` in the configuration file.</td>"
+                ">Gemini did not accept the key that an Administrator holds for it. The key is \
+                 marked invalid. Its holder replaces it on the API keys page.</td>"
             ),
             "{gemini}"
         );
         let grok = attempt(&page, Grok);
         assert!(grok.contains(r#"<span class="state valid">Succeeded</span>"#));
-        assert_eq!(fakes.providers[&Grok].asked_with().len(), 2);
-
-        // With no key for any provider there is nothing to ask.
-        let unconfigured = AppState {
-            settings: Arc::new(testutil::settings()),
-            ..state.clone()
-        };
-        let (status, _, page) = post(&unconfigured, "/models/synchronize", token, &[]).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(page.contains("No provider has a catalog key"), "{page}");
-        assert_eq!(count(&page, "No catalog key is configured"), 4, "{page}");
+        assert_eq!(fakes.providers[&Grok].asked_with().len(), 3);
+        // KEY-009: the key that Gemini refused is invalid now, so Gemini is
+        // one more provider that no Administrator holds a valid key for.
+        let both = "Gemini and GPT are not synchronized: no Administrator holds a valid key for \
+                    them.";
+        assert!(page.contains(both), "{page}");
 
         // ADM-003: each action is in the audit trail.
         assert_eq!(
             audited(&state, &admin).await,
             [
                 "catalog_synchronized",
-                "model_price_set",
-                "model_price_set",
                 "catalog_synchronized",
+                "model_price_set",
+                "model_price_set",
                 "catalog_synchronized",
             ]
         );

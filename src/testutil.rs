@@ -16,14 +16,18 @@ use axum::{
 };
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use chrono::{DateTime, Utc};
-use sea_orm::DatabaseConnection;
+use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
 
 use crate::{
     AppState,
     config::{ProviderSettings, Secret, Settings},
-    db::entity::user,
+    credentials,
+    db::{
+        entity::{credential::Service, user},
+        testing,
+    },
     exchange::fake::FakeExchange,
     health,
     market::Hub,
@@ -72,25 +76,33 @@ pub fn settings() -> Settings {
     Settings::parse(&config_text()).unwrap()
 }
 
-/// The operator's key for the model list of `provider`.
-pub fn catalog_key(provider: ProviderId) -> String {
-    format!("catalog-{provider}-0123456789")
+/// The key that `holder` has for `provider`, as [`store_keys`] stores it.
+pub fn provider_key(holder: &user::Model, provider: ProviderId) -> String {
+    format!("key-{}-{provider}-0123456789", holder.id)
 }
 
-/// The same template, with a catalog key for each of `configured`. No other
-/// provider has one.
-pub fn config_with_catalog_keys(configured: &[ProviderId]) -> String {
-    const EMPTY: &str = "catalog_api_key = \"\"";
-    let mut text = config_text();
-    for provider in configured {
-        let section = text
-            .find(&format!("[providers.{provider}]"))
-            .expect("the template has the provider");
-        let at = section + text[section..].find(EMPTY).expect("it has the key");
-        let key = format!("catalog_api_key = \"{}\"", catalog_key(*provider));
-        text.replace_range(at..at + EMPTY.len(), &key);
+/// Stores a key of `holder` for each of `providers`, as the API keys page
+/// does: each provider is asked about its key once, and accepts it.
+pub async fn store_keys(state: &AppState, holder: &user::Model, providers: &[ProviderId]) {
+    for provider in providers {
+        let key = Secret::new(provider_key(holder, *provider));
+        let none = Secret::new("");
+        let service = Service::from(*provider);
+        credentials::save(state, holder, service, &key, &none, exchange_time())
+            .await
+            .unwrap();
     }
-    text
+}
+
+/// Stores an Administrator named `name` who holds a valid key for each of
+/// `providers`: the keys that the model catalog is read with (CAT-008).
+pub async fn administrator(state: &AppState, name: &str, providers: &[ProviderId]) -> user::Model {
+    let account = testing::account(&state.db, name, exchange_time()).await;
+    let mut promoted: user::ActiveModel = account.into();
+    promoted.role = Set(user::Role::Administrator);
+    let administrator = promoted.update(&state.db).await.unwrap();
+    store_keys(state, &administrator, providers).await;
+    administrator
 }
 
 /// The client the application builds, with the template's timeouts. It
@@ -161,7 +173,6 @@ pub async fn redirecting_server() -> (String, Arc<AtomicBool>) {
 pub fn provider_settings(base_url: &str) -> ProviderSettings {
     ProviderSettings {
         base_url: base_url.to_owned(),
-        catalog_api_key: key(),
         default_model: String::new(),
     }
 }

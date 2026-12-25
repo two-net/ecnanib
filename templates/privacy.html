@@ -33,7 +33,7 @@
         <h2 id="sent">What is sent to others</h2>
         <ul>
           <li><strong>To Binance.</strong> Your agents read market data there, which is public. Your Binance key goes to Binance when you store or check it, and with the orders of your agents in Live mode and with what they read of your account.</li>
-          <li><strong>To an AI provider.</strong> Your key for that provider, when you store or check it and with every question of your agents. A question holds market data, the risk settings, the capital and the position of the agent, how its model was scored before, and its latest trades with what was learned from them. The providers are {{ crate::provider::in_words("and") }}. An agent asks only those that you chose for it.</li>
+          <li><strong>To an AI provider.</strong> Your key for that provider, when you store or check it and with every question of your agents. A question holds market data, the risk settings, the capital and the position of the agent, how its model was scored before, and its latest trades with what was learned from them. The providers are {{ crate::provider::in_words("and") }}. An agent asks only those that you chose for it. The key of an Administrator also goes to its provider when the service reads the list of that provider's models.</li>
           <li>Your email address, your password and your recovery code are sent to nobody. A key is sent only to the service that it belongs to.</li>
           <li>Nothing is sold, and nothing is shared with another user. What your agents record is shown to you alone.</li>
         </ul>

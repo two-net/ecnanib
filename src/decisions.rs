@@ -3659,13 +3659,15 @@ pub mod tests {
     async fn a_model_that_a_provider_lists_for_the_first_time_decides() {
         const NEW: &str = "orchid-7-preview";
         let _turn = testing::TURN.lock().await;
-        // The operator has a key for the model list of the provider.
         let lists = ProviderId::Gpt;
-        let desk = desk_with(&testutil::config_with_catalog_keys(&[lists])).await;
+        let desk = desk().await;
         let db = &desk.state.db;
         let Ready { user, team, agent } = &desk.ready;
         let strategist = desk.role(Role::Strategist);
         assert_eq!(team[2].provider, lists);
+        // CAT-008: an Administrator holds a key for the provider, which its
+        // model list is read with.
+        let administrator = testutil::administrator(&desk.state, "grace", &[lists]).await;
 
         // CAT-002: the provider lists its model of before, and a new one,
         // of which it tells the identifier and a name.
@@ -3688,9 +3690,11 @@ pub mod tests {
             (2, 1, 0),
             "{changes:?}"
         );
-        // It was asked with the key of the operator, and not with a user's.
+        // It was asked with the key of the Administrator, and not with the
+        // key of the user whose agent decides.
         let with = strategist.asked_with();
-        assert_eq!(with.last(), Some(&testutil::catalog_key(lists)));
+        let key = testutil::provider_key(&administrator, lists);
+        assert_eq!(with.last(), Some(&key));
         let new = provider_model::Entity::find()
             .filter(provider_model::Column::ModelId.eq(NEW))
             .one(db)
@@ -3703,7 +3707,6 @@ pub mod tests {
         );
 
         // CAT-004: the list told no price, so an Administrator gives one.
-        let administrator = testing::account(db, "grace", now()).await;
         for (token_type, usd) in [(token_type::INPUT, "4"), (token_type::OUTPUT, "20")] {
             let priced = close() - hours(1);
             catalog::set_price(&desk.state, &administrator, new.id, token_type, usd, priced)

@@ -123,12 +123,10 @@
             </tbody>
           </table>
         </div>
-{% for item in providers %}
-{% if !item.configured %}
-        <p class="warning" role="note">No catalog key is configured for {{ item.name }}, so its models are not synchronized. Set <code>providers.{{ item.provider }}.catalog_api_key</code> in the configuration file and restart the service.</p>
+{% if let Some(unkeyed) = unkeyed %}
+        <p class="warning" role="note">{{ unkeyed.names }} {% if unkeyed.one %}is{% else %}are{% endif %} not synchronized: no Administrator holds a valid key for {% if unkeyed.one %}it{% else %}them{% endif %}. Store yours on the <a href="/credentials">API keys page</a>. The models of a provider are read as soon as an Administrator stores a key for it.</p>
 {% endif %}
-{% endfor %}
-        <p class="hint">Synchronize now asks every provider that has a catalog key for its models. The catalog is also synchronized when the service starts and on the schedule of the configuration file.</p>
+        <p class="hint">A provider is asked for its models with the key that an Administrator holds for it, yours first. The key lists models here and decides nothing. The catalog is also synchronized when the service starts and on the schedule of the configuration file.</p>
       </section>
 {% endif %}
 {% if any_removed() %}

@@ -113,6 +113,16 @@ trades that followed. An Administrator publishes prompts, synchronizes the
 model catalog, sets prices a provider does not tell, suspends accounts and
 can halt the opening of new positions.
 
+The model catalog of a provider is read with the key that an Administrator
+stores for it on the API keys page: `config.toml` holds no key of a provider.
+The catalog is synchronized at every start, every
+`catalog.sync_interval_hours`, on demand on the Models page, and for one
+provider as soon as an Administrator stores a key for it. A provider that no
+Administrator holds a valid key for is not synchronized, so its models cannot
+be chosen. A `config.toml` from 0.2.0 or earlier still has `catalog_api_key`
+in each `[providers.*]` section: remove those lines, or the service names the
+setting and does not start.
+
 ## Screens
 
 | Dashboard | A decision, role by role |
@@ -267,7 +277,7 @@ An open position stays under its protective orders.
 2. Read the terms of Binance and of each AI provider with counsel. The
    service stores a user's key and trades with it from the operator's
    addresses, decides trades with the models, stores and compares their
-   answers, lists models with the operator's `catalog_api_key`, and names
+   answers, lists models with the keys of the Administrators, and names
    Binance and the providers on its pages.
 
 The terms of service and the privacy notice, in `templates/terms.html` and

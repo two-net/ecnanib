@@ -99,7 +99,7 @@
         <form method="post" action="/models/synchronize">
           <button type="submit" class="quiet">Synchronize now</button>
         </form>
-        <p class="hint">Synchronizing asks every provider that has a catalog key for its models. On Models you set the price of a model that its provider tells none for.</p>
+        <p class="hint">Synchronizing asks each provider for its models with the key that an Administrator holds for it. On Models you set the price of a model that its provider tells none for.</p>
       </section>
 
       <div class="head" data-live="health">
@@ -143,7 +143,7 @@
             <thead>
               <tr>
                 <th scope="col">AI provider</th>
-                <th scope="col">Catalog key</th>
+                <th scope="col">Administrator key</th>
                 <th scope="col">Last synchronization</th>
                 <th scope="col">Outcome</th>
                 <th scope="col">Last success</th>
@@ -153,7 +153,7 @@
 {% for provider in health.providers %}
               <tr>
                 <th scope="row">{{ provider.name }}</th>
-                <td data-label="Catalog key">{% if provider.configured %}Configured{% else %}<span class="state waiting">Not configured</span>{% endif %}</td>
+                <td data-label="Administrator key">{% if provider.keyed %}Held{% else %}<span class="state waiting">None held</span>{% endif %}</td>
 {% if let Some(last) = provider.last %}
                 <td data-label="Last synchronization">{{ last.at }}</td>
                 <td class="why" data-label="Outcome"><span class="state {{ last.ended.class }}">{{ last.ended.word }}</span>{% if let Some(reason) = last.reason %} {{ reason }}{% endif %}</td>
@@ -167,7 +167,7 @@
             </tbody>
           </table>
         </div>
-        <p class="hint">The catalog of a provider is read with the key of the configuration file. A provider without one is not synchronized. A user's calls to a provider are made with the user's own key, and are counted below.</p>
+        <p class="hint">The catalog of a provider is read with the key that an Administrator holds for it, as stored on the API keys page. A provider that no Administrator holds a valid key for is not synchronized. An agent's calls to a provider are made with its user's own key, and are counted below.</p>
       </section>
 
       <section aria-labelledby="background" data-live="background">

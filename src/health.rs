@@ -428,8 +428,9 @@ pub struct Market {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Provider {
     pub provider: ProviderId,
-    /// Whether the configuration file holds a key to read its catalog with.
-    pub configured: bool,
+    /// Whether an Administrator holds a valid key to read its catalog with
+    /// (CAT-008).
+    pub keyed: bool,
     pub synchronized: Synchronized,
 }
 
@@ -538,13 +539,11 @@ pub async fn report(state: &AppState, now: DateTime<Utc>) -> Result<Report, DbEr
         requests: state.exchange.request_standing(market, now),
     };
     let mut synchronized = catalog::last_synchronizations(db).await?;
-    let provider = |provider: ProviderId| {
-        let key = &state.settings.providers.get(provider).catalog_api_key;
-        Provider {
-            provider,
-            configured: !key.is_empty(),
-            synchronized: synchronized.remove(&provider).unwrap_or_default(),
-        }
+    let keyed = catalog::with_a_key(db).await?;
+    let provider = |provider: ProviderId| Provider {
+        provider,
+        keyed: keyed.contains(&provider),
+        synchronized: synchronized.remove(&provider).unwrap_or_default(),
     };
     let providers = ProviderId::ALL.into_iter().map(provider).collect();
 

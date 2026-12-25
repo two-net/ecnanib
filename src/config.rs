@@ -464,8 +464,6 @@ impl<'de> Deserialize<'de> for ProvidersSettings {
 pub struct ProviderSettings {
     #[serde(deserialize_with = "base_url")]
     pub base_url: String,
-    /// The operator's key. It lists models and makes no decision (CAT-008).
-    pub catalog_api_key: Secret,
     /// The model of the provider that a new agent is proposed (TEAM-004), by
     /// the identifier its provider gives it. Empty in the file for none.
     #[serde(deserialize_with = "trimmed")]
@@ -772,7 +770,6 @@ impl Settings {
     /// Every secret in the file, as the file writes it, for the log redaction
     /// (LOG-004). A new secret setting is added here.
     pub fn secrets(&self) -> Vec<String> {
-        let providers = &self.providers;
         let security = &self.security;
         // Without the padding, so that a key is found with and without it.
         let as_written = |key: &MasterKey| {
@@ -785,9 +782,6 @@ impl Settings {
             self.administrators.sign_up_code.expose().to_owned(),
         ];
         secrets.extend(security.previous_master_key.as_ref().map(as_written));
-        secrets.extend(
-            ProviderId::ALL.map(|id| providers.get(id).catalog_api_key.expose().to_owned()),
-        );
         secrets
     }
 
@@ -1302,13 +1296,7 @@ mod tests {
             settings.exchange.binance.spot_stream_url,
             "wss://stream.binance.com:9443"
         );
-        assert!(
-            settings
-                .providers
-                .get(ProviderId::Grok)
-                .catalog_api_key
-                .is_empty()
-        );
+        assert_eq!(settings.providers.get(ProviderId::Grok).default_model, "");
         assert_eq!(settings.catalog.sync_interval_hours.get(), 24);
         assert_eq!(settings.team.min_scored_decisions.get(), 30);
         assert_eq!(settings.experience.horizon_candles.get(), 4);
@@ -1875,7 +1863,7 @@ mod tests {
         }
 
         let more = "[providers.hunter2]\nbase_url = \"https://example.com\"\n\
-                    catalog_api_key = \"\"\ndefault_model = \"\"\n\n[catalog]";
+                    default_model = \"\"\n\n[catalog]";
         let error = error_after("[catalog]", more);
         assert!(error.starts_with("setting `providers"), "{error}");
         assert!(error.contains("unknown field"), "{error}");
@@ -1906,10 +1894,25 @@ mod tests {
         }
     }
 
+    /// CAT-008: the file holds no key of a provider. A file from before,
+    /// which still has one, is refused: the setting is named, and the key is
+    /// not repeated.
+    #[test]
+    fn a_catalog_key_is_no_setting_of_the_file() {
+        let model = "default_model = \"\"";
+        let with_key = format!("catalog_api_key = \"hunter2-hunter2\"\n{model}");
+        let error = error_after(model, &with_key);
+        assert_eq!(
+            error,
+            "setting `providers.claude.catalog_api_key`: unknown field `catalog_api_key`, \
+             expected `base_url` or `default_model`"
+        );
+    }
+
     #[test]
     fn errors_name_the_setting_but_never_its_value() {
-        let error = error_after("catalog_api_key = \"\"", "catalog_api_key = 424242");
-        assert_names(&error, "providers.claude.catalog_api_key", "424242");
+        let error = error_after("default_model = \"\"", "default_model = 424242");
+        assert_names(&error, "providers.claude.default_model", "424242");
 
         for address in [
             "ftp://hunter2@example.com",
@@ -1966,7 +1969,7 @@ mod tests {
         assert_eq!(settings.security.master_key.expose(), &testutil::MASTER_KEY);
         // LOG-004: it is a secret like the key it stood for.
         let secrets = settings.secrets();
-        assert_eq!(secrets.len(), 4 + ProviderId::ALL.len());
+        assert_eq!(secrets.len(), 4);
         assert!(
             secrets.contains(&other.trim_end_matches('=').to_owned()),
             "{secrets:?}"
@@ -2090,18 +2093,12 @@ mod tests {
     #[test]
     fn every_secret_of_the_file_is_listed() {
         let text = testutil::config_text()
-            .replace("password = \"change-me\"", "password = \"database-secret\"")
-            .replacen(
-                "catalog_api_key = \"\"",
-                "catalog_api_key = \"claude-secret\"",
-                1,
-            );
+            .replace("password = \"change-me\"", "password = \"database-secret\"");
         let secrets = Settings::parse(&text).unwrap().secrets();
         assert!(
             secrets.contains(&"database-secret".to_owned()),
             "{secrets:?}"
         );
-        assert!(secrets.contains(&"claude-secret".to_owned()), "{secrets:?}");
         // 32 bytes of 7, in base64, as `openssl rand -base64 32` writes a key.
         let master_key = BASE64_STANDARD.encode(testutil::MASTER_KEY);
         assert!(master_key.ends_with('='));
@@ -2113,9 +2110,9 @@ mod tests {
             secrets.contains(&testutil::SIGN_UP_CODE.to_owned()),
             "{secrets:?}"
         );
-        // One for each secret setting: the password, the key, the sign-up
-        // code, and the catalog key of each provider.
-        assert_eq!(secrets.len(), 3 + ProviderId::ALL.len());
+        // One for each secret setting: the password, the key and the
+        // sign-up code. The file holds no key of a provider (CAT-008).
+        assert_eq!(secrets.len(), 3);
     }
 
     /// LOG-004, MNT-001: the list of the secrets is whole. With every
@@ -2125,20 +2122,12 @@ mod tests {
     #[test]
     fn every_secret_setting_is_among_the_secrets() {
         let previous = BASE64_STANDARD.encode([9; 32]);
-        let text = testutil::config_with_catalog_keys(&ProviderId::ALL).replace(
+        let text = testutil::config_text().replace(
             "previous_master_key = \"\"",
             &format!("previous_master_key = \"{previous}\""),
         );
         let settings = Settings::parse(&text).unwrap();
         let secrets = settings.secrets();
-        for provider in ProviderId::ALL {
-            let key = testutil::catalog_key(provider);
-            assert_eq!(
-                settings.providers.get(provider).catalog_api_key.expose(),
-                key
-            );
-            assert!(secrets.contains(&key), "{provider}: {secrets:?}");
-        }
         let master_key = BASE64_STANDARD.encode(testutil::MASTER_KEY);
         for secret in [
             "change-me",

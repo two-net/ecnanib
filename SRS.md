@@ -86,7 +86,7 @@ One decision cycle runs as follows:
 4. "Aggressive" is the product's single trading posture, bounded by fixed limits (3.8).
 5. Paper mode, the Risk Guard and the rejection of keys that can withdraw are added as safeguards.
 6. An Administrator role exists for operating the service.
-7. The catalog is synchronized with operator credentials used for listing models only.
+7. The catalog is synchronized with the provider keys that Administrators store as their own. For the catalog they list models only.
 8. The interface is in English.
 
 ### 2.5 Dependencies
@@ -142,7 +142,7 @@ One decision cycle runs as follows:
 | CAT-005 | A model without pricing shall be flagged as unpriced wherever it can be selected or reported. |
 | CAT-006 | A failed synchronization for one provider shall not block the others. Administrators shall see the outcome of the last synchronization per provider, and users shall see its time. |
 | CAT-007 | When a model an agent uses becomes deprecated, the system shall notify the affected users. When it becomes removed or unusable, the system shall pause the affected agents and notify their users. |
-| CAT-008 | Synchronization shall use operator credentials held in the configuration file. They shall be used to list models only, never to make trading decisions (assumption). |
+| CAT-008 | Synchronization shall use the provider keys that Administrators have stored as their own credentials (KEY-001). The configuration file shall hold no provider key. For the catalog a key shall be used to list models only. A provider for which no Administrator holds a valid key shall not be synchronized. When an Administrator stores a key for a provider, the catalog of that provider shall be synchronized at once. |
 
 ### 3.4 Agents
 
@@ -374,7 +374,7 @@ Trading experience is each provider's record on trades that were actually execut
 | System | Used for | Credential |
 |---|---|---|
 | Binance | Candles, prices, trading rules and funding rates; account balances, positions and orders; key permissions. | None for public market data. The owning user's key for everything else. |
-| Claude, Gemini, GPT, Grok | Model lists; decisions in structured form; token usage for each call; live search where a model offers it. | The operator's key for model lists. The owning user's key for decisions. |
+| Claude, Gemini, GPT, Grok | Model lists; decisions in structured form; token usage for each call; live search where a model offers it. | An Administrator's own key for model lists. The owning user's key for decisions. |
 
 ## 6. Design and implementation constraints
 
@@ -397,7 +397,7 @@ These constraints come from the product brief. This document makes no other tech
 | CFG-001 | All application settings shall be held in exactly one configuration file, comparable to an `appsettings` file. |
 | CFG-002 | The application shall read no setting from environment variables. The only environment variable in use shall be the hosting platform's standard environment-name variable (for example `ASPNETCORE_ENVIRONMENT`), left at its default behavior and never used to carry settings. |
 | CFG-003 | The application shall use no secret vault or external secret manager. Secrets, including the database connection and the master encryption key, shall be held in the configuration file. |
-| CFG-004 | The file shall hold at least: the database connection; the master encryption key; logging settings; exchange and provider addresses; operator catalog credentials; schedules and timeouts; the defaults and limits of Table 3; the initial role map; per-user limits; retention periods; Administrator identities; and the service's outbound IP addresses. |
+| CFG-004 | The file shall hold at least: the database connection; the master encryption key; logging settings; exchange and provider addresses; schedules and timeouts; the defaults and limits of Table 3; the initial role map; per-user limits; retention periods; Administrator identities; and the service's outbound IP addresses. |
 | CFG-005 | The application shall validate the file at start-up and refuse to start on a missing or invalid setting, naming the setting but never its value. |
 | CFG-006 | A changed setting shall take effect at the next start. |
 
@@ -564,7 +564,7 @@ The system shall store at least the following logical entities.
 6. May users edit prompts or add their own instructions to an agent?
 7. Is Paper mode as an internal simulation acceptable, or should it use Binance's test environment?
 8. Is outbound email available for verification, password reset and notifications?
-9. Whose credentials list models for catalog synchronization (CAT-008), and who maintains prices?
+9. Who maintains prices (CAT-004)? Answered for the credentials that list models: catalog synchronization uses the Administrators' own keys (CAT-008).
 10. Should anonymized experience be combined across all users into a service-wide provider ranking?
 11. What are the capacity and performance targets of 8.2?
 12. Does "single config file" exclude environment-specific override files entirely (CFG-001)?
