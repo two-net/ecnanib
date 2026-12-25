@@ -6,7 +6,8 @@
 //! on demand (CAT-002), and the prices that no provider tells (CAT-004). A
 //! provider is synchronized with the key that an Administrator holds for
 //! it, so the page names the providers that none holds a key for (CAT-008).
-//! A User is shown none of it, and is refused at both addresses.
+//! Such a price leads to the form of it, a page of its own that the script
+//! opens over this one. A User is shown none of it, and is refused at both addresses.
 //!
 //! The rules are in [`catalog`].
 
@@ -39,7 +40,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/models", get(models_page))
         .route("/models/synchronize", post(synchronize))
-        .route("/models/{id}/prices", post(set_price))
+        .route("/models/{id}/prices", get(price_page).post(set_price))
 }
 
 /// The token types in the order a page shows them, as a person reads them.
@@ -134,24 +135,45 @@ struct ModelView {
     structured_output: &'static str,
     live_search: &'static str,
     context: String,
-    /// The prices in force for what goes in and for what comes out.
-    input: Option<PriceView>,
-    output: Option<PriceView>,
-    /// Those for what a provider keeps of a prompt, where it has any.
-    cache: Vec<PriceView>,
-    /// The prices that an Administrator sets: those its provider does not
-    /// tell. Empty on the page of a User.
-    settable: Vec<TokenTypeView>,
+    /// What goes in and what comes out.
+    rates: Vec<RateView>,
+    /// What a provider keeps of a prompt: what has a price, or can be given
+    /// one.
+    cache: Vec<RateView>,
     first_seen: String,
     last_seen: String,
     /// How many agents of the user have it in their team.
     used_by: u64,
 }
 
-struct PriceView {
+/// One token type of a model, with its price in force.
+struct RateView {
+    slug: &'static str,
     label: &'static str,
+    price: Option<PriceView>,
+    /// An Administrator sets it: the provider does not tell it. The price
+    /// leads to its form then. Never on the page of a User.
+    settable: bool,
+}
+
+struct PriceView {
     usd: String,
     since: String,
+}
+
+/// The page that takes a price that no provider tells (CAT-004).
+#[derive(Template)]
+#[template(path = "model_price.html")]
+struct PricePage<'a> {
+    account: Option<Account<'a>>,
+    error: Option<String>,
+    id: i64,
+    name: String,
+    /// The token types to choose from.
+    settable: Vec<TokenTypeView>,
+    /// The one that the page opens with: that of the price that led here, or
+    /// of a form that was refused.
+    chosen: &'a str,
 }
 
 struct TokenTypeView {
@@ -159,22 +181,24 @@ struct TokenTypeView {
     label: &'static str,
 }
 
-impl ModelView {
-    /// What goes in and what comes out, each with its price in force.
-    fn rates(&self) -> [(&'static str, Option<&PriceView>); 2] {
-        [
-            ("Input", self.input.as_ref()),
-            ("Output", self.output.as_ref()),
-        ]
-    }
+/// The token types that an Administrator sets the price of (CAT-004): of
+/// those that a model is `priced_by`, the ones its provider does not tell.
+fn settable(priced_by: &[&str], prices: &Prices) -> Vec<TokenTypeView> {
+    TOKEN_TYPES
+        .into_iter()
+        .filter(|(slug, _)| priced_by.contains(slug) && !prices.told_by_provider(slug))
+        .map(|(slug, label)| TokenTypeView { slug, label })
+        .collect()
+}
 
-    /// `settable` holds the token types that the model's provider prices by,
-    /// or nothing where no price is set on this page. `used_by` tells how
+impl ModelView {
+    /// `priced_by` holds the token types that the model's provider prices by,
+    /// or nothing where no price is set from this page. `used_by` tells how
     /// many agents of the user have each model.
     fn of(
         model: &provider_model::Model,
         prices: Option<&Prices>,
-        settable: &[&str],
+        priced_by: &[&str],
         used_by: &HashMap<i64, u64>,
     ) -> Self {
         let none = Prices::default();
@@ -184,19 +208,18 @@ impl ModelView {
             Some(false) => "No",
             None => "Not reported",
         };
-        let in_force = |(slug, label): (&str, &'static str)| {
-            let price = prices.get(slug)?;
-            Some(PriceView {
-                label,
+        let settable = settable(priced_by, prices);
+        let rate = |(slug, label): (&'static str, &'static str)| RateView {
+            slug,
+            label,
+            price: prices.get(slug).map(|price| PriceView {
                 usd: usd(price.usd_per_million),
                 since: day(price.effective_from),
-            })
+            }),
+            settable: settable.iter().any(|kind| kind.slug == slug),
         };
         let [input, output, cache @ ..] = TOKEN_TYPES;
-        let settable = TOKEN_TYPES
-            .iter()
-            .filter(|(slug, _)| settable.contains(slug) && !prices.told_by_provider(slug))
-            .map(|(slug, label)| TokenTypeView { slug, label });
+        let cache = cache.into_iter().map(rate);
         Self {
             id: model.id,
             model_id: model.model_id.clone(),
@@ -211,10 +234,10 @@ impl ModelView {
             context: model
                 .context_tokens
                 .map_or_else(|| "Not reported".to_owned(), grouped),
-            input: in_force(input),
-            output: in_force(output),
-            cache: cache.into_iter().filter_map(in_force).collect(),
-            settable: settable.collect(),
+            rates: vec![rate(input), rate(output)],
+            cache: cache
+                .filter(|rate| rate.price.is_some() || rate.settable)
+                .collect(),
             first_seen: day(model.first_seen_at),
             last_seen: day(model.last_seen_at),
             used_by: used_by.get(&model.id).copied().unwrap_or_default(),
@@ -247,6 +270,13 @@ fn grouped(count: i64) -> String {
 
 fn day(at: DateTime<Utc>) -> String {
     at.format("%Y-%m-%d").to_string()
+}
+
+/// What the link of a price says in the address of the form.
+#[derive(Deserialize)]
+struct Asked {
+    #[serde(default)]
+    token_type: String,
 }
 
 /// The form of a price. What is missing is refused by the rules, with the
@@ -351,6 +381,12 @@ async fn models(
     page(status, &view)
 }
 
+/// The token types that the adapter of `provider` prices by.
+fn priced_by(state: &AppState, provider: ProviderId) -> &'static [&'static str] {
+    let adapter = state.providers.get(&provider);
+    adapter.map_or(&[], |adapter| adapter.token_types())
+}
+
 /// The four providers, each with its part of the catalog. An
 /// `administrator` is also given the prices to set.
 fn provider_views(
@@ -365,9 +401,9 @@ fn provider_views(
         let synchronized = synchronized.remove(&provider).unwrap_or_default();
         // An Administrator sets a price by the token types that the
         // provider's adapter prices by.
-        let settable = match state.providers.get(&provider) {
-            Some(adapter) if administrator => adapter.token_types(),
-            _ => &[],
+        let priced_by = match administrator {
+            true => priced_by(state, provider),
+            false => &[],
         };
         let of_provider = models.iter().filter(|model| model.provider == provider);
         let (removed, listed): (Vec<_>, Vec<_>) =
@@ -377,7 +413,7 @@ fn provider_views(
             name: Service::from(provider),
             synchronized: synchronized.succeeded_at.map(minute),
             last: attempt(&synchronized),
-            listed: views(&listed, prices, settable, used_by),
+            listed: views(&listed, prices, priced_by, used_by),
             // No price is set for a model that no agent can use.
             removed: views(&removed, prices, &[], used_by),
         }
@@ -388,11 +424,11 @@ fn provider_views(
 fn views(
     models: &[&provider_model::Model],
     prices: &HashMap<i64, Prices>,
-    settable: &[&str],
+    priced_by: &[&str],
     used_by: &HashMap<i64, u64>,
 ) -> Vec<ModelView> {
     let view = |model: &&provider_model::Model| {
-        ModelView::of(model, prices.get(&model.id), settable, used_by)
+        ModelView::of(model, prices.get(&model.id), priced_by, used_by)
     };
     models.iter().map(view).collect()
 }
@@ -473,6 +509,70 @@ async fn synchronize(
     models(&state, &current, StatusCode::OK, None, Some(error)).await
 }
 
+/// The form of a price of the model `id`, after one that was refused with
+/// `error`, or anew. It opens with the token type `chosen`, if that is one to
+/// set. None if no price of the model is set here: it is not in the catalog, its provider
+/// no longer lists it, or its provider tells every price of it.
+async fn price_form(
+    state: &AppState,
+    current: &CurrentUser,
+    id: i64,
+    status: StatusCode,
+    error: Option<&str>,
+    chosen: &str,
+) -> Option<Response> {
+    let read = async {
+        let model = provider_model::Entity::find_by_id(id)
+            .one(&state.db)
+            .await?;
+        let prices = catalog::prices_of(&state.db, id, Utc::now()).await?;
+        Ok::<_, DbErr>((model, prices))
+    };
+    let (model, prices) = match read.await {
+        Ok((model, prices)) => (model?, prices),
+        Err(error) => {
+            tracing::error!(%error, "reading the prices of a model");
+            return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+    };
+    let settable = settable(priced_by(state, model.provider), &prices);
+    if model.status == Status::Removed || settable.is_empty() {
+        return None;
+    }
+    let view = PricePage {
+        account: Some(current.account()),
+        error: error.map(str::to_owned),
+        id,
+        name: model.display_name,
+        settable,
+        chosen,
+    };
+    Some(page(status, &view))
+}
+
+async fn price_page(
+    State(state): State<AppState>,
+    Administrator(current): Administrator,
+    Path(id): Path<String>,
+    Query(asked): Query<Asked>,
+) -> Response {
+    // An address that names no model does not exist.
+    let Ok(id) = id.parse::<i64>() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let form = price_form(
+        &state,
+        &current,
+        id,
+        StatusCode::OK,
+        None,
+        &asked.token_type,
+    )
+    .await;
+    // There is no price to set: the catalog tells what there is.
+    form.unwrap_or_else(|| Redirect::to("/models").into_response())
+}
+
 /// CAT-004: a price that no provider tells.
 async fn set_price(
     State(state): State<AppState>,
@@ -502,7 +602,12 @@ async fn set_price(
                 _ => StatusCode::UNPROCESSABLE_ENTITY,
             };
             let error = format!("{refusal} No price was set.");
-            models(&state, &current, status, None, Some(error)).await
+            let chosen = &form.token_type;
+            match price_form(&state, &current, id, status, Some(&error), chosen).await {
+                Some(form) => form,
+                // The model has no form to come back to.
+                None => models(&state, &current, status, None, Some(error)).await,
+            }
         }
         Err(error) => {
             tracing::error!(%error, "setting the price of a model");
@@ -822,9 +927,9 @@ mod tests {
             "not synchronized:",
             "Administrator",
             "/credentials\">API keys page",
-            "Set a price",
-            "usd_per_million",
-            "<select",
+            "Set the price",
+            "/prices",
+            "is yours to set",
         ] {
             assert!(!page.contains(part), "{part}: {page}");
         }
@@ -888,40 +993,117 @@ mod tests {
         assert!(!page.contains("configuration file and restart"), "{page}");
         assert!(!page.contains("<code>providers."), "{page}");
 
-        // CAT-004: a form for each price that the provider does not tell,
-        // by what its models are priced by.
-        let options = |row: &str| -> Vec<&str> {
-            ["input", "output", "cache_read", "cache_write"]
-                .into_iter()
-                .filter(|slug| row.contains(&format!(r#"<option value="{slug}">"#)))
-                .collect()
-        };
-        let form = |id: i64| format!(r#"<form method="post" action="/models/{id}/prices">"#);
-        for (model_id, id, settable) in [
+        // CAT-004: each price that its provider does not tell leads to the
+        // form of it, which opens over the page. The table holds no form, and
+        // nothing beside the prices.
+        for (model_id, id, name, leads) in [
             // One that an Administrator set can be set again.
-            ("claude-new", 1, vec!["input", "output", "cache_read"]),
-            ("claude-old", 2, vec!["input", "output", "cache_read"]),
-            ("grok-partly", 5, vec!["input", "cache_read"]),
+            (
+                "claude-new",
+                1,
+                "Claude &#60;New&#62;",
+                vec![
+                    ("input", "Input", "$3.00"),
+                    ("output", "Output", "Unpriced"),
+                    ("cache_read", "Cache read", "Not set"),
+                ],
+            ),
+            (
+                "claude-old",
+                2,
+                "claude old",
+                vec![
+                    ("input", "Input", "Unpriced"),
+                    ("output", "Output", "Unpriced"),
+                    ("cache_read", "Cache read", "Not set"),
+                ],
+            ),
+            // Grok tells its output.
+            (
+                "grok-partly",
+                5,
+                "grok partly",
+                vec![
+                    ("input", "Input", "Unpriced"),
+                    ("cache_read", "Cache read", "Not set"),
+                ],
+            ),
             // Grok tells every price of it.
-            ("grok-priced", 4, vec![]),
+            ("grok-priced", 4, "", vec![]),
+            // No price is set for a model that is removed.
+            ("claude-gone", 3, "", vec![]),
         ] {
             let row = row(&page, model_id);
-            assert_eq!(options(row), settable, "{row}");
-            assert_eq!(count(row, &form(id)), usize::from(!settable.is_empty()));
-            assert_eq!(count(row, r#"name="usd_per_million""#), count(row, "<form"));
-        }
-        assert!(row(&page, "claude-new").contains(r#"<option value="input">Input</option>"#));
-        // No price is set for a model that is removed.
-        let gone = row(&page, "claude-gone");
-        assert!(!gone.contains("<form"), "{gone}");
-        assert_eq!(count(&page, "<summary>Set a price</summary>"), 3, "{page}");
-        // Every field has a label of its own.
-        for id in [1, 2, 5] {
-            for field in ["type", "usd"] {
-                assert_eq!(count(&page, &format!(r#"<label for="{field}_{id}">"#)), 1);
-                assert_eq!(count(&page, &format!(r#" id="{field}_{id}" "#)), 1);
+            assert!(!row.contains("<form"), "{row}");
+            assert_eq!(count(row, "<a "), leads.len(), "{row}");
+            for (slug, label, shown) in leads {
+                let link = to_form(id, slug, label, name, shown);
+                assert_eq!(count(row, &link), 1, "{link}: {row}");
             }
         }
+        assert!(page.contains("An underlined price is yours to set."));
+    }
+
+    /// CAT-004: the form of a price takes those that the provider does not
+    /// tell, by what its models are priced by. One that was refused comes
+    /// back with the reason and with the token type that was chosen, so that
+    /// the next price is not set for another.
+    #[test]
+    fn the_form_of_a_price_offers_what_the_provider_does_not_tell() {
+        let state = testutil::state();
+        let form = |provider, in_force: &Prices, error: Option<&str>, chosen| {
+            let view = PricePage {
+                account: Some(testutil::account("admin@example.com")),
+                error: error.map(str::to_owned),
+                id: 7,
+                name: "Claude <New>".to_owned(),
+                settable: settable(priced_by(&state, provider), in_force),
+                chosen,
+            };
+            view.render().unwrap()
+        };
+        let options = |page: &str| -> Vec<String> {
+            let options = page.split("<option value=\"").skip(1);
+            let slug = |option: &str| option.split_once('"').unwrap().0.to_owned();
+            options.map(slug).collect()
+        };
+
+        let page = form(Claude, &Prices::default(), None, "");
+        assert!(
+            page.contains("<h1>Set a price of Claude &#60;New&#62;</h1>"),
+            "{page}"
+        );
+        assert!(page.contains(r#"<form method="post" action="/models/7/prices">"#));
+        assert_eq!(options(&page), ["input", "output", "cache_read"]);
+        assert!(page.contains(r#"<option value="input">Input</option>"#));
+        assert!(!page.contains(" selected"), "{page}");
+        assert!(!page.contains(r#"class="error""#), "{page}");
+        for field in ["token_type", "usd_per_million"] {
+            let label = format!(r#"<label for="{field}">"#);
+            assert_eq!(count(&page, &label), 1, "{page}");
+            let named = format!(r#" id="{field}" name="{field}" "#);
+            assert_eq!(count(&page, &named), 1, "{page}");
+        }
+        // It is left as a dialog is, or back to the catalog.
+        let stays = r#"<a class="button quiet large" href="/models" data-stays>Not now</a>"#;
+        assert!(page.contains(stays), "{page}");
+
+        // What the provider tells is not offered. What an Administrator set
+        // can be set again.
+        let told = [("output", "10")];
+        let (_, by_provider) = prices(7, model_price::Source::Provider, &told);
+        let page = form(Grok, &by_provider, None, "");
+        assert_eq!(options(&page), ["input", "cache_read"]);
+        let (_, by_hand) = prices(7, model_price::Source::Administrator, &told);
+        let page = form(Grok, &by_hand, None, "");
+        assert_eq!(options(&page), ["input", "output", "cache_read"]);
+
+        let page = form(Claude, &Prices::default(), Some("Not <that>."), "output");
+        let error = r#"<p class="error" role="alert">Not &#60;that&#62;.</p>"#;
+        assert!(page.contains(error), "{page}");
+        let chosen = r#"<option value="output" selected>Output</option>"#;
+        assert!(page.contains(chosen), "{page}");
+        assert_eq!(count(&page, " selected"), 1, "{page}");
     }
 
     // The tests below need the database of `config.toml`:
@@ -997,6 +1179,17 @@ mod tests {
 
     fn count(page: &str, part: &str) -> usize {
         page.matches(part).count()
+    }
+
+    /// A price that leads to the form of it, as `shown` in the table.
+    fn to_form(id: i64, slug: &str, label: &str, name: &str, shown: &str) -> String {
+        let class = match shown {
+            "Unpriced" => r#"class="state unpriced" "#,
+            _ => "",
+        };
+        format!(
+            r#"<a {class}href="/models/{id}/prices?token_type={slug}" data-dialog>{shown}<span class="unseen"> Set the price: {label}, {name}</span></a>"#
+        )
     }
 
     /// The part of a page about one provider.
@@ -1179,8 +1372,7 @@ mod tests {
             "Failed",
             "not synchronized:",
             "Administrator",
-            "Set a price",
-            "usd_per_million",
+            "Set the price",
             "/prices",
         ] {
             assert!(!page.contains(part), "{part}: {page}");
@@ -1203,6 +1395,9 @@ mod tests {
         let new = model(&state, "claude-new").await;
         let fields = [("token_type", "input"), ("usd_per_million", "3")];
         let path = format!("/models/{}/prices", new.id);
+        let (status, _, body) = get(&state, &path, token).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, "");
         let (status, _, body) = post(&state, &path, token, &fields).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body, "");
@@ -1301,25 +1496,54 @@ mod tests {
         assert!(fakes.providers[&Gpt].asked_with().is_empty());
 
         // CAT-004: a form for the prices that the provider does not tell,
-        // by what its models are priced by.
+        // by what its models are priced by. It is a page of its own.
         let claude = model(&state, "claude-fake-1").await;
         let path = format!("/models/{}/prices", claude.id);
+        let name = claude.display_name.as_str();
+        let link = |slug, label, shown| to_form(claude.id, slug, label, name, shown);
         let form = format!(r#"<form method="post" action="{path}">"#);
         let unpriced = row(&page, "claude-fake-1");
-        assert_eq!(count(unpriced, &form), 1, "{unpriced}");
-        assert_eq!(count(unpriced, UNPRICED), 2, "{unpriced}");
+        for link in [
+            link("input", "Input", "Unpriced"),
+            link("output", "Output", "Unpriced"),
+            link("cache_read", "Cache read", "Not set"),
+        ] {
+            assert_eq!(count(unpriced, &link), 1, "{link}: {unpriced}");
+        }
+        assert!(!row(&page, "grok-priced").contains("<a "), "{page}");
+        // It opens with the token type of the price that led to it. One that
+        // is not to be set is not taken from the address.
+        for (asked, chosen) in [("output", 1), ("cache_write", 0), ("%3Cb%3E", 0)] {
+            let to = format!("{path}?token_type={asked}");
+            let (status, _, page) = get(&state, &to, token).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(count(&page, " selected"), chosen, "{page}");
+            let output = r#"<option value="output" selected>Output</option>"#;
+            assert_eq!(count(&page, output), chosen, "{page}");
+        }
+        let (status, _, page) = get(&state, &path, token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(count(&page, &form), 1, "{page}");
         for option in [
             r#"<option value="input">Input</option>"#,
             r#"<option value="output">Output</option>"#,
             r#"<option value="cache_read">Cache read</option>"#,
         ] {
-            assert_eq!(count(unpriced, option), 1, "{unpriced}");
+            assert_eq!(count(&page, option), 1, "{page}");
         }
-        assert!(!unpriced.contains("cache_write"), "{unpriced}");
-        // Grok tells every price of its model: none is set here.
-        let told = row(&page, "grok-priced");
-        assert!(!told.contains("<form"), "{told}");
-        assert_eq!(count(&page, "<summary>Set a price</summary>"), 2, "{page}");
+        assert!(!page.contains("cache_write"), "{page}");
+        // Grok tells every price of its model: none is set here. Nor is one
+        // of a model that the catalog does not hold.
+        let grok = model(&state, "grok-priced").await;
+        let of_grok = format!("/models/{}/prices", grok.id);
+        for path in [of_grok.as_str(), "/models/0/prices"] {
+            let (status, headers, _) = get(&state, path, token).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(location(&headers), "/models", "{path}");
+        }
+        let (status, _, body) = get(&state, "/models/claude/prices", token).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, "");
 
         let input = [("token_type", "input"), ("usd_per_million", "3")];
         let (status, headers, body) = post(&state, &path, token, &input).await;
@@ -1335,7 +1559,7 @@ mod tests {
         let priced = row(&page, "claude-fake-1");
         assert!(priced.contains(">$3.00<"), "{priced}");
         // CAT-005: unpriced until its output has a price too.
-        assert_eq!(count(priced, UNPRICED), 1, "{priced}");
+        assert_eq!(count(priced, ">Unpriced<"), 1, "{priced}");
         let output = [("token_type", "output"), ("usd_per_million", "15.5")];
         let (status, _, _) = post(&state, &path, token, &output).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
@@ -1345,11 +1569,10 @@ mod tests {
         assert!(of_input.unwrap() < of_output.unwrap(), "{priced}");
         assert!(!priced.contains("Unpriced"), "{priced}");
         // It can be set again.
-        assert_eq!(count(priced, &form), 1, "{priced}");
+        let again = link("input", "Input", "$3.00");
+        assert_eq!(count(priced, &again), 1, "{priced}");
 
         // What is refused says why, and sets nothing.
-        let grok = model(&state, "grok-priced").await;
-        let of_grok = format!("/models/{}/prices", grok.id);
         let unprocessable = StatusCode::UNPROCESSABLE_ENTITY;
         for (path, fields, expected, reason) in [
             (
@@ -1391,6 +1614,12 @@ mod tests {
             // What was typed is not on the page.
             assert!(!page.contains("three"), "{page}");
         }
+        // The form comes back with the token type that was chosen in it.
+        let wrong = [("token_type", "output"), ("usd_per_million", "three")];
+        let (_, _, page) = post(&state, &path, token, &wrong).await;
+        assert_eq!(count(&page, &form), 1, "{page}");
+        let chosen = r#"<option value="output" selected>Output</option>"#;
+        assert_eq!(count(&page, chosen), 1, "{page}");
         // A form without its fields, and an address that names no model.
         let (status, _, page) = post(&state, &path, token, &[]).await;
         assert_eq!(status, unprocessable);

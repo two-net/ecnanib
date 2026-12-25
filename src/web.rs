@@ -889,11 +889,13 @@ pub mod tests {
             assert_eq!(headers[header::LOCATION], "/sign-in", "{path}");
         }
         // The catalog, and what an Administrator does with it (ADM-001).
-        let request = testutil::page("/models", None);
-        let (status, headers, body) = testutil::send(state.clone(), request).await;
-        assert_eq!(status, StatusCode::SEE_OTHER);
-        assert_eq!(headers[header::LOCATION], "/sign-in");
-        assert_eq!(body, "");
+        for path in ["/models", "/models/1/prices"] {
+            let request = testutil::page(path, None);
+            let (status, headers, body) = testutil::send(state.clone(), request).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(headers[header::LOCATION], "/sign-in", "{path}");
+            assert_eq!(body, "", "{path}");
+        }
         for path in ["/models/synchronize", "/models/1/prices"] {
             let fields = [("token_type", "input"), ("usd_per_million", "1")];
             let request = testutil::form(path, None, &fields);

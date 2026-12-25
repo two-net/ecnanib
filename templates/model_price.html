@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+
+{% block title %}Set a price of {{ name }} · Ecnanib{% endblock %}
+
+{% block content %}
+    <div class="head">
+      <p class="back"><a href="/models">Models</a></p>
+      <h1>Set a price of {{ name }}</h1>
+    </div>
+    <div class="sheet narrow-form">
+{% if let Some(error) = error %}
+      <p class="error" role="alert">{{ error }}</p>
+{% endif %}
+      <form method="post" action="/models/{{ id }}/prices">
+        <div class="field">
+          <label for="token_type">Tokens</label>
+          <select id="token_type" name="token_type" required>
+{% for kind in settable %}
+            <option value="{{ kind.slug }}"{% if kind.slug == chosen %} selected{% endif %}>{{ kind.label }}</option>
+{% endfor %}
+          </select>
+        </div>
+        <div class="field">
+          <label for="usd_per_million">US dollars for one million</label>
+          <input id="usd_per_million" name="usd_per_million" inputmode="decimal" autocomplete="off" spellcheck="false" maxlength="14" placeholder="1.25" required>
+        </div>
+        <p class="hint">In force from now. The price before it is kept.</p>
+        <div class="either">
+          <button type="submit" class="button large">Set the price</button>
+          <a class="button quiet large" href="/models" data-stays>Not now</a>
+        </div>
+      </form>
+    </div>
+{% endblock %}
