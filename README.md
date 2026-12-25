@@ -13,6 +13,12 @@ account is one person. `[limits]` caps how many agents an account may have
 and how many may run, the same for every account, and how many the service
 runs over all accounts. The home page shows the three numbers.
 
+![The page of an agent: the order book, the candle chart with the entry, stop-loss and take-profit of the open position, the steps of the last decision cycle, the order that it placed, and the position](docs/screenshots/agent.webp)
+
+The page of an agent. [More screens](#screens) are below. All of them show
+demo data: paper agents on live Binance prices. The models, the decisions and
+the results are made up.
+
 ## Run it
 
 You need Rust 1.94.1 or later and a PostgreSQL database.
@@ -104,6 +110,16 @@ on this process staying up. The service scores each model's stances and the
 trades that followed. An Administrator publishes prompts, synchronizes the
 model catalog, sets prices a provider does not tell, suspends accounts and
 can halt the opening of new positions.
+
+## Screens
+
+| Dashboard | A decision, role by role |
+|---|---|
+| ![The Dashboard: equity across agents, each agent with its position, result, equity line and AI cost, the AI cost by provider, and the latest decisions](docs/screenshots/dashboard.webp) | ![A decision: the stance, the confidence and the reasoning of the Market Analyst, the Sentiment & News Analyst, the Strategist and the Risk Reviewer](docs/screenshots/decision.webp) |
+
+| Provider experience | Home page, in the light theme |
+|---|---|
+| ![Provider experience: how often each model was correct in a role, how sure it was, and what a decision cost](docs/screenshots/providers.webp) | ![The home page: the number of decisions made so far, prices on Binance Spot, the suggested roles, how to start, and what the service is and is not](docs/screenshots/home.webp) |
 
 ## The proxy
 
