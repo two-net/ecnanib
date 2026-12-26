@@ -973,7 +973,8 @@ mod tests {
         };
 
         // One client is built: here, from the settings. The other builder
-        // is the SDK's, which is given this client to send with.
+        // is the SDK's, which is given this client to send with, each
+        // request with the limit of its own call.
         assert_eq!(
             listed(found(r"Client(?:Builder)?::(?:builder|new)\(")),
             expected(&[
@@ -985,7 +986,8 @@ mod tests {
             .iter()
             .find(|(file, _)| file.ends_with("provider/claude.rs"));
         let claude = &claude.unwrap().1;
-        assert!(claude.contains(".http_client(self.http.clone())"));
+        assert!(claude.contains(".http_client(Limited(self.http.clone()))"));
+        assert!(claude.contains("self.0.execute(request)"));
         assert!(claude.contains(".base_url(self.base_url.as_str())"));
         assert!(claude.contains(".max_redirects(0)"));
         // Nothing asks without a client of its own making, or waits on one.

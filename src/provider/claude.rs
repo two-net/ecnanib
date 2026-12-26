@@ -1,10 +1,15 @@
 //! Claude adapter, built on Anthropic's official Rust SDK.
 
-use std::time::Duration;
+use std::{
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use anthropic::{
     CallError, Client,
     error::{ConfigError, RequestError},
+    transport::{AttemptOptions, Body, Bytes, HttpClient, TransportError, http, http_body},
     types::{
         messages::{MessageCreateParams, MessageParam, StopReason, WebSearchTool20250305},
         models::{ModelInfoLifecycle, ModelListParams},
@@ -48,6 +53,79 @@ impl Adapter for Claude {
     }
 }
 
+/// How the SDK sends with the shared client: each request with the limit of
+/// its own attempt.
+///
+/// The shared client has a limit of its own, `http.timeout_seconds`, and
+/// holds every request to it that names no other. Handed the client as it
+/// is, the SDK names none: it only stops waiting at its own limit. So the
+/// shorter of the two would end a call, and a question could not take longer
+/// than the client allows, whatever `decision.call_timeout_seconds` gives it
+/// (DEC-010).
+struct Limited(reqwest::Client);
+
+impl HttpClient for Limited {
+    async fn send(
+        &self,
+        request: http::Request<Body>,
+        options: AttemptOptions,
+    ) -> Result<http::Response<Body>, TransportError> {
+        let request = request.map(|body| match body.try_into_bytes() {
+            Ok(bytes) => reqwest::Body::from(bytes),
+            Err(streamed) => reqwest::Body::wrap(streamed),
+        });
+        let mut request = reqwest::Request::try_from(request).map_err(sending_error)?;
+        // An attempt with no limit keeps that of the client.
+        if let Some(limit) = options.timeout {
+            *request.timeout_mut() = Some(limit);
+        }
+        let response = self.0.execute(request).await.map_err(sending_error)?;
+        Ok(http::Response::from(response).map(|body| Body::new(Arriving(body))))
+    }
+}
+
+/// The body of a response while it arrives. What goes wrong with it is told
+/// as [`sending_error`] tells it, so that a limit that passes meanwhile is a
+/// limit to the SDK too.
+struct Arriving(reqwest::Body);
+
+impl http_body::Body for Arriving {
+    type Data = Bytes;
+    type Error = TransportError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, TransportError>>> {
+        Pin::new(&mut self.0).poll_frame(cx).map_err(sending_error)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.0.size_hint()
+    }
+}
+
+/// What the shared client could not do, in the words of the SDK. The address
+/// is left out of it, as it is of the failures of every other adapter.
+fn sending_error(error: reqwest::Error) -> TransportError {
+    let error = error.without_url();
+    if error.is_timeout() && error.is_connect() {
+        TransportError::connect_timeout(error)
+    } else if error.is_timeout() {
+        TransportError::timeout(error)
+    } else if error.is_connect() {
+        TransportError::connect(error)
+    } else if error.is_builder() {
+        TransportError::other(error)
+    } else {
+        TransportError::io(error)
+    }
+}
+
 impl Claude {
     /// An SDK client for one call, which may take `timeout`. It is cheap:
     /// the connection pool is the shared one. `Client::builder()` reads no
@@ -57,7 +135,7 @@ impl Claude {
         Client::builder()
             .api_key(key.expose())
             .base_url(self.base_url.as_str())
-            .http_client(self.http.clone())
+            .http_client(Limited(self.http.clone()))
             .timeout(timeout)
             .max_retries(0)
             // The SDK follows redirects itself, and one could lead to a host
@@ -216,7 +294,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::testutil;
+    use crate::{config::HttpSettings, testutil};
 
     type Received = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
 
@@ -483,6 +561,58 @@ mod tests {
         };
         let result = claude.ask(&testutil::key(), &hurried).await;
         assert!(matches!(result, Err(ProviderError::Timeout)), "{result:?}");
+    }
+
+    /// DEC-010: the limit of a question is its own also where it is the
+    /// longer one. The client that an adapter is handed has a limit too,
+    /// `http.timeout_seconds`, for a call that names none, and a model that
+    /// reasons before it answers may take longer than that.
+    #[tokio::test]
+    async fn a_question_may_take_longer_than_the_shared_client_allows() {
+        let of_the_client = Duration::from_millis(100);
+        let answer = message(
+            json!([text("{\"verdict\": \"approve\"}")]),
+            "end_turn",
+            json!({ "input_tokens": 11000, "output_tokens": 3000 }),
+        );
+        let slow = axum::routing::post(move || async move {
+            tokio::time::sleep(of_the_client * 4).await;
+            Json(answer)
+        });
+        let base_url = testutil::serve(Router::new().route("/v1/messages", slow)).await;
+        let limits = HttpSettings {
+            timeout: of_the_client,
+            connect_timeout: Duration::from_secs(5),
+        };
+        let claude = Claude::new(
+            &testutil::provider_settings(&base_url),
+            crate::plain_http_client(&limits),
+            of_the_client,
+        );
+
+        let patient = question(false);
+        assert!(patient.timeout > of_the_client * 4);
+        let reply = claude.ask(&testutil::key(), &patient).await.unwrap();
+        assert_eq!(reply.text, "{\"verdict\": \"approve\"}");
+        assert_eq!(
+            reply.tokens,
+            [(token_type::INPUT, 11000), (token_type::OUTPUT, 3000)]
+        );
+
+        // The limit of the question is still one: past the client's, and
+        // before the answer.
+        let hurried = Question {
+            timeout: of_the_client * 2,
+            ..question(false)
+        };
+        let asked = std::time::Instant::now();
+        let result = claude.ask(&testutil::key(), &hurried).await;
+        assert!(matches!(result, Err(ProviderError::Timeout)), "{result:?}");
+        assert!(
+            asked.elapsed() >= of_the_client * 2,
+            "{:?}",
+            asked.elapsed()
+        );
     }
 
     async fn models(headers: HeaderMap) -> Response {
