@@ -13,6 +13,10 @@ account is one person. `[limits]` caps how many agents an account may have
 and how many may run, the same for every account, and how many the service
 runs over all accounts. The home page shows the three numbers.
 
+Ecnanib is independent: it is not affiliated with, and not endorsed by,
+Binance or any AI provider: Anthropic (Claude), Google (Gemini), OpenAI (GPT)
+and xAI (Grok).
+
 ![The page of an agent: the order book, the candle chart with the entry, stop-loss and take-profit of the open position, the steps of the last decision cycle, the order that it placed, and the position](docs/screenshots/agent.webp)
 
 The page of an agent. [More screens](#screens) are below. All of them show
@@ -344,3 +348,9 @@ starts 250 agents.
 Agent logic reaches Binance and the providers through the contracts in
 `src/exchange.rs` and `src/provider.rs`. A provider's protocol stays inside
 its adapter.
+
+## License
+
+Ecnanib is under the [MIT License](LICENSE). The IBM Plex Sans fonts in
+`static/fonts/` are under the SIL Open Font License, in
+[static/fonts/OFL.txt](static/fonts/OFL.txt).
