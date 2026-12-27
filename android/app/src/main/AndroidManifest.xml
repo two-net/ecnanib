@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- All that the app asks for: it reaches the service that its user names (APP-002), and
+         nothing else. network_security_config.xml allows HTTPS only (APP-003). -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Nothing of the app is backed up or moved to another device (APP-006): allowBackup up to
+         Android 11, data_extraction_rules.xml from Android 12. What it keeps is the address of a
+         service and a session, and a session belongs to the device that it was opened on. -->
+    <application
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Ecnanib">
+
+        <!-- Where the app starts. It gives way to the two below while there is no service or
+             no session (Screen.start). -->
+        <activity
+            android:name=".DashboardActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".SignInActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".ServerActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+    </application>
+
+</manifest>

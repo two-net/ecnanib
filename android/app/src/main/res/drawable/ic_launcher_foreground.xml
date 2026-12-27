@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The four bars of static/icon.svg, twice their size in the middle of the 108 dp of an
+     adaptive icon: inside the 66 dp that every shape of icon shows. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="2"
+        android:scaleY="2"
+        android:translateX="28"
+        android:translateY="28">
+        <path
+            android:fillColor="@color/icon_bars"
+            android:pathData="M4.1,12h1a1.6,1.6 0 0 1 1.6,1.6v7.8a1.6,1.6 0 0 1 -1.6,1.6h-1a1.6,1.6 0 0 1 -1.6,-1.6v-7.8a1.6,1.6 0 0 1 1.6,-1.6z M9.8,5h1a1.6,1.6 0 0 1 1.6,1.6v14.8a1.6,1.6 0 0 1 -1.6,1.6h-1a1.6,1.6 0 0 1 -1.6,-1.6v-14.8a1.6,1.6 0 0 1 1.6,-1.6z M15.5,9h1a1.6,1.6 0 0 1 1.6,1.6v10.8a1.6,1.6 0 0 1 -1.6,1.6h-1a1.6,1.6 0 0 1 -1.6,-1.6v-10.8a1.6,1.6 0 0 1 1.6,-1.6z M21.2,2.5h1a1.6,1.6 0 0 1 1.6,1.6v17.3a1.6,1.6 0 0 1 -1.6,1.6h-1a1.6,1.6 0 0 1 -1.6,-1.6v-17.3a1.6,1.6 0 0 1 1.6,-1.6z" />
+    </group>
+</vector>

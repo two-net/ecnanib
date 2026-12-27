@@ -1,8 +1,10 @@
 //! The web interface (ARC-001): server-rendered pages. Templates and static
 //! files are compiled into the binary.
 //!
-//! The browser is the only client, and a page needs nothing that the user
-//! would have to install (SVC-001).
+//! A page needs nothing that the user would have to install (SVC-001): a
+//! browser is all it takes. The Android app (APP-001) reads no page. It
+//! asks the programming interface in [`api`], which answers in JSON what a
+//! page would show (API-001).
 //!
 //! A page is whole as the server writes it, and `static/app.js` adds to it
 //! in the browser:
@@ -64,6 +66,7 @@ use crate::{
 mod account;
 mod administration;
 mod agents;
+mod api;
 mod costs;
 mod credentials;
 mod cycle;
@@ -126,6 +129,7 @@ pub fn router(state: AppState) -> Router {
         .merge(account::routes())
         .merge(administration::routes())
         .merge(agents::routes())
+        .merge(api::routes())
         .merge(costs::routes())
         .merge(credentials::routes())
         .merge(decisions::routes())
@@ -268,10 +272,11 @@ async fn correlate(State(state): State<AppState>, request: Request, next: Next) 
     serve.instrument(span).await
 }
 
-/// Whether what `path` answers is a page, or a form of one: what a user
-/// waits for (PRF-004). The files that are compiled in are not, and nor is
-/// the check that a monitor asks for. Nor is the market data that an open
-/// page takes in: it is there as fast as the exchange tells it.
+/// Whether what `path` answers is a page, a form of one, or an answer of
+/// the programming interface: what a user waits for (PRF-004). The files
+/// that are compiled in are not, and nor is the check that a monitor asks
+/// for. Nor is the market data that an open page takes in: it is there as
+/// fast as the exchange tells it.
 fn is_page(path: &str) -> bool {
     path != "/health" && !path.starts_with("/static/") && !live::is_data(path)
 }

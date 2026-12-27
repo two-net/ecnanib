@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- With a keyboard or a remote the screen itself can hold the focus, to be scrolled. It is not
+     marked for it: the mark of the platform would lie over all of the screen, and dim it. -->
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/content"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:clipToPadding="false"
+    android:defaultFocusHighlightEnabled="false"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="24dp">
+
+        <ImageView
+            android:layout_width="40dp"
+            android:layout_height="40dp"
+            android:layout_marginTop="24dp"
+            android:importantForAccessibility="no"
+            android:src="@drawable/logo" />
+
+        <TextView
+            style="@style/Title"
+            android:layout_marginTop="16dp"
+            android:accessibilityHeading="true"
+            android:text="@string/sign_in_title" />
+
+        <TextView
+            android:id="@+id/server"
+            style="@style/Sub"
+            android:layout_marginTop="8dp" />
+
+        <!-- A link stands where the text above it does: its padding is for the finger. -->
+        <Button
+            android:id="@+id/change_server"
+            style="@style/Link"
+            android:layout_marginStart="-8dp"
+            android:text="@string/change_server" />
+
+        <TextView
+            android:id="@+id/error"
+            style="@style/Error"
+            android:layout_marginTop="12dp"
+            android:visibility="gone" />
+
+        <TextView
+            style="@style/Label"
+            android:layout_marginTop="16dp"
+            android:labelFor="@+id/email"
+            android:text="@string/email" />
+
+        <EditText
+            android:id="@id/email"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:autofillHints="username"
+            android:imeOptions="actionNext"
+            android:inputType="textEmailAddress"
+            android:minHeight="48dp" />
+
+        <TextView
+            style="@style/Label"
+            android:layout_marginTop="12dp"
+            android:labelFor="@+id/password"
+            android:text="@string/password" />
+
+        <EditText
+            android:id="@id/password"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:autofillHints="password"
+            android:imeOptions="actionDone"
+            android:inputType="textPassword"
+            android:minHeight="48dp" />
+
+        <Button
+            android:id="@+id/sign_in"
+            style="@style/Primary"
+            android:layout_marginTop="16dp"
+            android:text="@string/sign_in" />
+
+        <ProgressBar
+            android:id="@+id/waiting"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center_horizontal"
+            android:layout_marginTop="16dp"
+            android:contentDescription="@string/waiting"
+            android:visibility="gone" />
+
+        <Button
+            android:id="@+id/reset_password"
+            style="@style/Link"
+            android:layout_marginStart="-8dp"
+            android:layout_marginTop="16dp"
+            android:text="@string/reset_password" />
+
+        <Button
+            android:id="@+id/sign_up"
+            style="@style/Link"
+            android:layout_marginStart="-8dp"
+            android:text="@string/sign_up" />
+
+        <TextView
+            style="@style/Label"
+            android:text="@string/in_browser" />
+    </LinearLayout>
+</ScrollView>

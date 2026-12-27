@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- With a keyboard or a remote the screen itself can hold the focus, to be scrolled. It is not
+     marked for it: the mark of the platform would lie over all of the screen, and dim it. -->
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/content"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:clipToPadding="false"
+    android:defaultFocusHighlightEnabled="false"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="24dp">
+
+        <ImageView
+            android:layout_width="40dp"
+            android:layout_height="40dp"
+            android:layout_marginTop="24dp"
+            android:importantForAccessibility="no"
+            android:src="@drawable/logo" />
+
+        <TextView
+            style="@style/Title"
+            android:layout_marginTop="16dp"
+            android:accessibilityHeading="true"
+            android:text="@string/server_title" />
+
+        <TextView
+            style="@style/Sub"
+            android:layout_marginTop="8dp"
+            android:text="@string/server_explained" />
+
+        <TextView
+            style="@style/Label"
+            android:layout_marginTop="24dp"
+            android:labelFor="@+id/address"
+            android:text="@string/server_address" />
+
+        <EditText
+            android:id="@id/address"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:imeOptions="actionGo"
+            android:importantForAutofill="no"
+            android:inputType="textUri"
+            android:minHeight="48dp" />
+
+        <TextView
+            android:id="@+id/error"
+            style="@style/Error"
+            android:layout_marginTop="12dp"
+            android:visibility="gone" />
+
+        <Button
+            android:id="@+id/connect"
+            style="@style/Primary"
+            android:layout_marginTop="16dp"
+            android:text="@string/server_connect" />
+
+        <ProgressBar
+            android:id="@+id/waiting"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center_horizontal"
+            android:layout_marginTop="16dp"
+            android:contentDescription="@string/waiting"
+            android:visibility="gone" />
+    </LinearLayout>
+</ScrollView>

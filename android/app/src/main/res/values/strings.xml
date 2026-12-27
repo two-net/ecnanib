@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name" translatable="false">Ecnanib</string>
+
+    <!-- Every screen. A refusal of the service is shown in its own words, and is not here. -->
+    <string name="unreachable">%1$s does not answer. Check your connection, and try again.</string>
+    <string name="not_understood">%1$s gave an answer that this app cannot read. The app may be older than the service.</string>
+    <string name="no_browser">No browser on this device opens the web interface.</string>
+    <string name="waiting">Waiting for the service</string>
+    <string name="paper">Paper</string>
+    <string name="unknown" translatable="false">—</string>
+    <string name="unknown_said">Not known</string>
+    <string name="amount" translatable="false">%1$s %2$s</string>
+
+    <!-- The address of the service (APP-002, APP-003). -->
+    <string name="server_title">Connect to Ecnanib</string>
+    <string name="server_explained">Enter the address of the Ecnanib service that you use: the one that you open in a browser, such as ecnanib.example</string>
+    <string name="server_address">Address of the service</string>
+    <string name="server_connect">Connect</string>
+    <string name="server_empty">Enter the address of the service.</string>
+    <string name="server_not_an_address">This is not an address. An address looks like ecnanib.example</string>
+    <string name="server_not_over_https">The app reaches a service over HTTPS only. Use an address that starts with https://</string>
+    <string name="server_unreachable">Nothing answers at %1$s. Check the address and your connection.</string>
+    <string name="server_not_ecnanib">What answers at %1$s is not an Ecnanib service that this app can use.</string>
+
+    <!-- Sign-in (APP-004). -->
+    <string name="sign_in_title">Sign in</string>
+    <string name="sign_in_at">To the service at %1$s</string>
+    <string name="change_server">Change the service</string>
+    <string name="email">Email address</string>
+    <string name="password">Password</string>
+    <string name="sign_in">Sign in</string>
+    <string name="sign_in_empty">Enter your email address and your password.</string>
+    <string name="sign_in_not_kept">This device could not keep the sign-in safely, so you are not signed in. Try again.</string>
+    <string name="reset_password">Forgot your password?</string>
+    <string name="sign_up">New here? Sign up</string>
+    <string name="in_browser">Signing up and resetting a password open in your browser.</string>
+    <string name="session_ended">Your sign-in has ended. Sign in again.</string>
+
+    <!-- The dashboard (APP-005). -->
+    <string name="sign_out">Sign out</string>
+    <string name="read_at">%1$s What is shown is what the service told at %2$s.</string>
+    <string name="halted">New positions are halted for the whole service. Your agents open none, and go on managing the positions they hold.</string>
+    <string name="total_paper">Paper equity across agents</string>
+    <string name="total_live">Live equity across agents</string>
+    <plurals name="total_from_paper">
+        <item quantity="one">From %1$s allocated to %2$d agent, in paper money</item>
+        <item quantity="other">From %1$s allocated to %2$d agents, in paper money</item>
+    </plurals>
+    <plurals name="total_from_live">
+        <item quantity="one">From %1$s allocated to %2$d agent</item>
+        <item quantity="other">From %1$s allocated to %2$d agents</item>
+    </plurals>
+    <string name="total_open">An agent holds a position. What that is worth now is told in the web interface.</string>
+    <string name="no_totals">What your agents are worth together is told here once one has been started.</string>
+    <string name="counts">Running agents: %1$d of %2$d · Agents: %3$d of %4$d</string>
+    <string name="spent">AI cost so far: %1$s</string>
+    <plurals name="archived">
+        <item quantity="one">%1$d archived agent is in the web interface.</item>
+        <item quantity="other">%1$d archived agents are in the web interface.</item>
+    </plurals>
+    <string name="unlisted">Not counted, because the exchange has not told yet which asset the pair is paid in: %1$s.</string>
+    <string name="no_agents_title">You have no agent yet</string>
+    <string name="no_agents">An agent trades one pair on one market, and decides at the close of every candle of its timeframe. Create one in the web interface.</string>
+    <string name="agents_title">Your agents</string>
+    <string name="web_explained">Creating an agent, starting and stopping one, and every other screen are in the web interface.</string>
+    <string name="web">Open the web interface</string>
+
+    <!-- An agent. -->
+    <string name="agent_futures">%1$s · Futures %2$dx · %3$s</string>
+    <string name="agent_spot">%1$s · Spot · %2$s</string>
+    <string name="of_position">Position</string>
+    <string name="of_result">Result</string>
+    <string name="of_cost">AI cost</string>
+    <string name="of_team">Team</string>
+    <string name="agent_no_position">None</string>
+    <string name="agent_long">Long %1$s %2$s, entered at %3$s</string>
+    <string name="agent_short">Short %1$s %2$s, entered at %3$s</string>
+    <string name="agent_result" translatable="false">%1$s · %2$s</string>
+    <string name="agent_realized">%1$s %2$s from closed trades</string>
+    <string name="agent_open">What the open position makes is told in the web interface.</string>
+    <string name="agent_cost">%1$s in 30 days · %2$s today</string>
+    <string name="agent_next">%1$s at %2$s</string>
+    <string name="state_draft">Draft</string>
+    <string name="state_running">Running</string>
+    <string name="state_paused">Paused</string>
+    <string name="state_stopped">Stopped</string>
+    <string name="state_error">Error</string>
+</resources>

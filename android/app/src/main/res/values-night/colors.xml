@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="page">#0b0e11</color>
+    <color name="panel">#181a20</color>
+    <color name="line">#2b3139</color>
+    <color name="edge">#474d57</color>
+    <color name="ink">#eaecef</color>
+    <color name="soft">#b7bdc6</color>
+    <color name="muted">#929cab</color>
+    <color name="accent_text">#f0b90b</color>
+    <color name="accent_tint">#36301d</color>
+    <color name="rise_text">#0ecb81</color>
+    <color name="fall_text">#fa7082</color>
+    <color name="fall_tint">#3c212a</color>
+</resources>

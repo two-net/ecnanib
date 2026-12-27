@@ -6,6 +6,7 @@ Every setting is documented in [config.example.toml](config.example.toml).
 Ecnanib is one application. The same binary serves the web interface, runs the
 agents and schedules their decision cycles. Its only backing service is one
 PostgreSQL database. The operator runs it, and users reach it with a browser.
+An [Android app](#android-app) shows a user their agents.
 
 The service is free. A user brings their own Binance key and their own keys
 for Claude, Gemini, GPT and Grok, and pays those services themselves. An
@@ -136,6 +137,58 @@ setting and does not start.
 | Provider experience | Home page, in the light theme |
 |---|---|
 | ![Provider experience: how often each model was correct in a role, how sure it was, and what a decision cost](docs/screenshots/providers.webp) | ![The home page: the number of decisions made so far, prices on Binance Spot, the suggested roles, how to start, and what the service is and is not](docs/screenshots/home.webp) |
+
+## Android app
+
+`android/` holds an app for Android 10 and later. A user enters the address
+of the service, signs in with the account of the web interface, and sees the
+Dashboard: what their agents are worth together, and each agent with its
+state, its position, its result and its AI cost. The app reads it again every
+15 seconds, and changes nothing. Signing up, resetting a password and every
+other screen stay in the web interface, which the app opens in the browser.
+
+While an agent holds a position, the app shows the position and what the
+closed trades made. What the open position makes depends on a current price,
+and is told in the web interface.
+
+The app reaches a service over HTTPS only, through [the proxy](#the-proxy)
+as a browser does. It keeps the address of the service and the token of its
+session, the token encrypted under a key of the Android Keystore. It keeps no
+password and no key of Binance or of an AI provider, and nothing of it goes
+into a backup of the device.
+
+Build it with JDK 17 and the Android SDK with platform 36. Name the SDK in
+`android/local.properties`, as `sdk.dir=/path/to/sdk`, or in `ANDROID_HOME`.
+
+```sh
+cd android
+./gradlew assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+There is no release signing yet: `./gradlew assembleRelease` builds an
+unsigned package.
+
+To try the app against a service on your own machine, forward the port of
+the service to the device and enter `http://localhost:8080` in the app. Plain
+HTTP is accepted for `localhost` and `127.0.0.1` alone.
+
+```sh
+adb reverse tcp:8080 tcp:8080
+```
+
+The app asks the service in JSON, under `/app/v1`:
+
+| Request | Answer |
+|---|---|
+| `GET /app/v1` | That the service is Ecnanib, and the version of the interface. It needs no session. |
+| `POST /app/v1/session` | Signs in with `email` and `password`, and answers the token of a session. |
+| `DELETE /app/v1/session` | Signs out. |
+| `GET /app/v1/agents` | The Dashboard of the signed-in user. |
+
+The token goes in the `Authorization` header, after `Bearer`. A cookie is no
+session there. A sign-in counts toward the same limits and the same lockout
+as one on the page, and is written to the same audit trail.
 
 ## The proxy
 
@@ -331,6 +384,12 @@ while they run.
 `cargo test -- --ignored one_instance_carries` is the capacity test. It
 starts 250 agents.
 
+The Android app has tests of its own. They need no device and no service.
+
+```sh
+cd android && ./gradlew test lint
+```
+
 ## Layout
 
 | Path | Holds |
@@ -338,12 +397,13 @@ starts 250 agents.
 | `src/main.rs` | Start-up, background jobs, shutdown |
 | `src/config.rs`, `src/logging.rs` | Settings, log outputs, masking of secrets |
 | `src/db/` | Connections, entities, migrations, retention |
-| `src/web/` | The pages |
+| `src/web/` | The pages, and in `api.rs` what the Android app asks |
 | `src/accounts.rs`, `src/credentials.rs`, `src/catalog.rs` | Accounts, encrypted keys, the model catalog |
 | `src/agents.rs`, `src/prompts.rs`, `src/decisions.rs` | Agents, prompts, decision cycles |
 | `src/experience.rs`, `src/costs.rs`, `src/risk.rs`, `src/orders.rs` | Scores and trades, AI cost, the Risk Guard, orders |
 | `src/exchange/`, `src/provider/`, `src/market.rs` | Binance, the four providers, the prices the pages show |
 | `templates/`, `static/` | Pages, styles and scripts, compiled into the binary |
+| `android/` | The Android app |
 
 Agent logic reaches Binance and the providers through the contracts in
 `src/exchange.rs` and `src/provider.rs`. A provider's protocol stays inside

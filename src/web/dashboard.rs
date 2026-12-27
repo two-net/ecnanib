@@ -16,6 +16,9 @@
 //! The dashboard leads a new user to an agent that runs on paper, without
 //! any documentation (USE-001): it shows the three steps until an agent of
 //! the account has been started.
+//!
+//! The programming interface tells the same of the agents, in JSON
+//! (API-004): [`told`] reads what the page reads.
 
 use std::collections::HashMap;
 
@@ -23,6 +26,7 @@ use askama::Template;
 use axum::{http::StatusCode, response::Response};
 use chrono::Utc;
 use sea_orm::{DbErr, QueryOrder, prelude::Decimal};
+use serde_json::{Value, json};
 
 use super::{
     agents::{allowed, halted_by},
@@ -195,6 +199,21 @@ impl Together {
     fn after(&self) -> Option<String> {
         Some(signed_to(self.made? - self.cost?, self.places()))
     }
+
+    /// The total as the programming interface tells it (API-004).
+    fn told(&self) -> Value {
+        json!({
+            "mode": self.mode.slug(),
+            "unit": self.unit,
+            "agents": self.agents,
+            "allocated": self.allocated(),
+            "worth": self.worth(),
+            "made": self.made(),
+            "tone": self.tone(),
+            "after": self.after(),
+            "without": self.without,
+        })
+    }
 }
 
 /// An open position, as the line of its agent tells it.
@@ -330,6 +349,41 @@ impl Row {
         let share = (self.made? * Decimal::ONE_HUNDRED).checked_div(self.allocated)?;
         Some(format!("{}%", signed_to(share, 2)))
     }
+
+    /// The agent as the programming interface tells it (API-004).
+    fn told(&self) -> Value {
+        let [thirty_days, today] = &self.cost;
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "pair": self.pair,
+            "market": self.market.slug(),
+            "leverage": self.leverage,
+            "timeframe": self.timeframe.to_string(),
+            "mode": self.mode.slug(),
+            "state": self.state.slug(),
+            "halted_by": self.halted_by,
+            "unit": self.assets.quote,
+            "allocated": money(self.allocated),
+            "realized": signed_to(self.realized, self.places()),
+            "made": self.made(),
+            "share": self.share(),
+            "tone": self.tone(),
+            "holding": self.holding.as_ref().map(|holding| json!({
+                "long": holding.long,
+                "quantity": holding.quantity.0,
+                "asset": self.assets.base,
+                "entry": grouped(holding.entry),
+            })),
+            "cost": {
+                "thirty_days": thirty_days.figure.text,
+                "today": today.figure.text,
+                "notes": thirty_days.notes,
+            },
+            "stage": self.stage,
+            "next": self.next.as_ref().map(|(at, _)| at),
+        })
+    }
 }
 
 /// What the closed trades of an agent came to in one mode, after their fees
@@ -420,6 +474,48 @@ pub(super) async fn dashboard(
     notice: Option<String>,
     error: Option<String>,
 ) -> Result<Response, DbErr> {
+    let view = DashboardPage {
+        notice,
+        error,
+        ..read(state, current).await?
+    };
+    Ok(page(status, &view))
+}
+
+/// The dashboard of `current` as the programming interface tells it
+/// (API-004): the agents, and what they are worth together.
+///
+/// An amount is told as the page words it, so that the app counts nothing
+/// and words nothing of its own. It is told of no live price: what an agent
+/// that holds a position has made is not known here, and is told as nothing
+/// known, never as zero. A market, a mode and a state are told as the
+/// database writes them, for the app to word, and a time in milliseconds,
+/// for it to tell in the time zone of the device (UI-003).
+pub(super) async fn told(state: &AppState, current: &CurrentUser) -> Result<Value, DbErr> {
+    let view = read(state, current).await?;
+    let account = current.account();
+    let (agents, may_have) = view.in_use;
+    let (running, may_run) = view.running;
+    Ok(json!({
+        "account": {
+            "email": account.email,
+            "administrator": account.administrator,
+            "unread": account.unread,
+        },
+        "agents": view.agents.iter().map(Row::told).collect::<Vec<_>>(),
+        "worth": view.worth.iter().map(Together::told).collect::<Vec<_>>(),
+        "unlisted": view.unlisted,
+        "archived": view.archived.len(),
+        "in_use": { "agents": agents, "of": may_have },
+        "running": { "agents": running, "of": may_run },
+        "halted": view.halted,
+        "spent": { "figure": view.spent.figure.text, "notes": view.spent.notes },
+    }))
+}
+
+/// What the dashboard of `current` shows, as it stands now, with nothing to
+/// say of an action.
+async fn read<'a>(state: &AppState, current: &'a CurrentUser) -> Result<DashboardPage<'a>, DbErr> {
     let (db, now) = (&state.db, Utc::now());
     let all = current
         .find::<agent::Entity>()
@@ -488,10 +584,10 @@ pub(super) async fn dashboard(
     }
     let in_modes = costs::of_modes(db, &listed).await?;
     let worth = together(state, &mut rows, &in_modes);
-    let view = DashboardPage {
+    Ok(DashboardPage {
         account: Some(current.account()),
-        notice,
-        error,
+        notice: None,
+        error: None,
         worth,
         unlisted: rows
             .iter()
@@ -526,8 +622,7 @@ pub(super) async fn dashboard(
                 mode: agent.mode,
             })
             .collect(),
-    };
-    Ok(page(status, &view))
+    })
 }
 
 /// The line of `agent`, whose AI calls cost `spent` in each of [`SHOWN`] and

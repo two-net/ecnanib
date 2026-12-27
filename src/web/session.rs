@@ -1,6 +1,7 @@
-//! Who a request comes from (ACC-002, ACC-004, ACC-006): the session cookie,
-//! and the extractors that a handler takes the signed-in user from. And
-//! where it comes from (SEC-004): the address of its client.
+//! Who a request comes from (ACC-002, ACC-004, ACC-006): the session cookie
+//! of a page, the session token of the programming interface (API-002), and
+//! the extractors that a handler takes the signed-in user from. And where it
+//! comes from (SEC-004): the address of its client.
 
 use std::{
     convert::Infallible,
@@ -8,6 +9,7 @@ use std::{
 };
 
 use axum::{
+    Json,
     extract::{FromRequestParts, OptionalFromRequestParts},
     http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Redirect, Response},
@@ -17,6 +19,7 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DbErr, FromQueryResult, QueryFilter, QueryOrder, QuerySelect,
     Select,
 };
+use serde_json::json;
 
 use crate::{
     AppState, accounts,
@@ -71,6 +74,15 @@ pub fn cookie(token: &str, lifetime: TimeDelta) -> HeaderValue {
 /// The header that makes the browser forget its session token.
 pub fn no_cookie() -> HeaderValue {
     HeaderValue::from_static("__Host-session=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax")
+}
+
+/// The session token of a request of the programming interface (API-002):
+/// what follows `Bearer` in its `Authorization` header.
+pub fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let told = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = told.split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
 /// The signed-in user of a request.
@@ -197,7 +209,7 @@ impl FromRequestParts<AppState> for CurrentUser {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Response> {
-        current_user(parts, state)
+        current_user(token(&parts.headers), state)
             .await?
             .ok_or_else(|| Redirect::to("/sign-in").into_response())
     }
@@ -211,12 +223,49 @@ impl OptionalFromRequestParts<AppState> for CurrentUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Option<Self>, Response> {
-        current_user(parts, state).await
+        current_user(token(&parts.headers), state).await
     }
 }
 
-async fn current_user(parts: &Parts, state: &AppState) -> Result<Option<CurrentUser>, Response> {
-    let Some(token) = token(&parts.headers) else {
+/// What a request of the programming interface is told that comes without a
+/// session, or with one that has ended.
+const SIGNED_OUT: &str = "Sign in to go on.";
+
+/// The signed-in user of a request of the programming interface (API-002).
+///
+/// The session is one that a sign-in opened, at a page or at the interface:
+/// both are the same to [`accounts::signed_in`]. Its token is taken from the
+/// `Authorization` header alone. A browser sends its cookie along with
+/// whatever a page makes it ask, and this header with nothing, so no page of
+/// another site reads or changes anything here on a user's behalf (SEC-005).
+///
+/// A request without a session is answered 401, in words: there is no page
+/// to send it to.
+pub struct ApiUser(pub CurrentUser);
+
+impl FromRequestParts<AppState> for ApiUser {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Response> {
+        let current = current_user(bearer(&parts.headers), state).await?;
+        current.map(Self).ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Bearer")],
+                Json(json!({ "error": SIGNED_OUT })),
+            )
+                .into_response()
+        })
+    }
+}
+
+/// The user that the session `token` of a request belongs to, with what
+/// every answer tells them.
+async fn current_user(
+    token: Option<&str>,
+    state: &AppState,
+) -> Result<Option<CurrentUser>, Response> {
+    let Some(token) = token else {
         return Ok(None);
     };
     let user = match accounts::signed_in(state, token, Utc::now()).await {

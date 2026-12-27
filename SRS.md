@@ -25,6 +25,8 @@ Ecnanib is a free, hosted web service in which a registered user creates AI trad
 - Users bring their own exchange and AI provider keys, which the service stores encrypted.
 - The service measures what each provider costs, how well it decides and how well it trades.
 
+The service is used through its web interface. An Android app goes with it: a user signs in to it with the same account and sees their agents (4.4).
+
 ### 1.3 Definitions
 
 | Term | Meaning |
@@ -52,7 +54,7 @@ Ecnanib is a free, hosted web service in which a registered user creates AI trad
 
 ### 2.1 Product perspective
 
-Ecnanib is a standalone service. Its only client is the user's browser. It depends on two kinds of external system: Binance, for market data, account data and orders; and the four AI providers, for model lists and decisions.
+Ecnanib is a standalone service. Its clients are the user's browser and the Android app (4.4), which reads the service through a programming interface (5.1). It depends on two kinds of external system: Binance, for market data, account data and orders; and the four AI providers, for model lists and decisions.
 
 One decision cycle runs as follows:
 
@@ -75,6 +77,7 @@ One decision cycle runs as follows:
 ### 2.3 Operating environment
 
 - Current desktop and mobile web browsers.
+- For the Android app, Android 10 or later.
 - One application instance and one PostgreSQL database, hosted by the operator (section 6).
 - All internal times in UTC.
 
@@ -369,12 +372,38 @@ Trading experience is each provider's record on trades that were actually execut
 | ANI-005 | The interface shall honor the device's reduced-motion preference and shall offer a setting that turns animations off. No information shall be conveyed by animation alone. |
 | ANI-006 | Animations should run smoothly, at a target of 60 frames per second, on the reference devices defined for testing. |
 
+### 4.4 Android app
+
+The Android app is a second client of the same service, for the same account. It is added to the web interface and replaces none of it. UI-001, UI-005, THM-001, THM-003 and section 4.3 describe the web interface alone.
+
+| ID | Requirement |
+|---|---|
+| APP-001 | The product shall include an Android app that a user uses with the account of the web interface. It shall read the service through the programming interface of 5.1 and shall show no page of the web interface inside itself. |
+| APP-002 | At first launch the app shall ask for the address of the Ecnanib service. It shall accept the address only when an Ecnanib service answers there in the version of the interface that the app speaks. It shall remember the address and shall let the user change it. |
+| APP-003 | The app shall reach a service over HTTPS only, with a certificate that the device trusts. Plain HTTP shall be accepted for the device itself alone, for development. |
+| APP-004 | A user shall be able to sign in and sign out in the app with their email address and password. Registration and password reset shall stay in the web interface, which the app shall open in the browser. |
+| APP-005 | The app shall provide the Dashboard of Table 4, to read alone: the user's agents with state, mode, trading result and AI cost, and what the agents are worth together. UI-002 and UI-004 shall hold for it, and times shall be shown in the device's time zone. Where a figure depends on a current price, the app may refer to the web interface in its place. |
+| APP-006 | The app shall store no password and no key of an exchange or of an AI provider. It shall store the session token encrypted under a key that the device's keystore holds, and shall keep what it stores out of device backups and transfers. |
+| APP-007 | The app shall follow the device's color-scheme preference, including when that preference changes while the app is open, and shall be fully usable in both Dark and Light. |
+| APP-008 | The app shall be built on the Android SDK alone: what is installed shall contain no third-party library. The product owner set this constraint with the app, after the brief. |
+
 ## 5. External interfaces
 
 | System | Used for | Credential |
 |---|---|---|
 | Binance | Candles, prices, trading rules and funding rates; account balances, positions and orders; key permissions. | None for public market data. The owning user's key for everything else. |
 | Claude, Gemini, GPT, Grok | Model lists; decisions in structured form; token usage for each call; live search where a model offers it. | An Administrator's own key for model lists. The owning user's key for decisions. |
+
+### 5.1 Programming interface
+
+The systems above are called by the service. The service also offers one interface of its own, which the Android app calls (4.4).
+
+| ID | Requirement |
+|---|---|
+| API-001 | The service shall offer a programming interface in JSON under a path that carries its version, `/app/v1`. Without a session it shall tell only that the service is Ecnanib and which version of the interface it speaks. |
+| API-002 | Signing in through the interface shall open a session like that of the web interface, under the same rules for its lifetime, for lockout and for suspended accounts (ACC-002, SEC-004). The interface shall take the session token in the `Authorization` header alone. It shall neither set nor accept a cookie. |
+| API-003 | The interface shall be under the same authorization, rate limits, protections and audit trail as the pages (SEC-003, SEC-004, SEC-005, SEC-009). It shall answer a refusal with the fitting status and with words that can be shown to the user as they are. |
+| API-004 | The interface shall tell a signed-in user what the Dashboard of Table 4 shows, for their own agents alone (ACC-004). Amounts shall be worded as the web interface words them, so that a client computes nothing. |
 
 ## 6. Design and implementation constraints
 
@@ -526,7 +555,7 @@ The system shall store at least the following logical entities.
 - Copy trading, social features and sharing agents between users.
 - Payments, plans and subscriptions.
 - Tenants, organizations and teams.
-- Native mobile applications.
+- Native applications for iOS and for desktop systems. In the Android app, every screen of Table 4 but the Dashboard, and every action on an agent (4.4).
 - Secret vaults and configuration through environment variables.
 - Table partitioning.
 - AI providers other than the four named.
@@ -553,6 +582,7 @@ The system shall store at least the following logical entities.
 | Simple architecture | ARC-001 to ARC-005 |
 | Single config file, no environment variables, no vault | CFG-001 to CFG-006 |
 | Software as a service, free, no subscription, no tenant, users | SVC-001 to SVC-004, ACC-001 to ACC-008 |
+| Not in the brief, asked for after it: an Android app | APP-001 to APP-008, API-001 to API-004 |
 
 ## 11. Open questions
 
@@ -569,3 +599,4 @@ The system shall store at least the following logical entities.
 11. What are the capacity and performance targets of 8.2?
 12. Does "single config file" exclude environment-specific override files entirely (CFG-001)?
 13. Who performs the legal review of LEG-006, and which regions will the service be offered in?
+14. Which further screens of Table 4 does the Android app get, and in which order (APP-005)?

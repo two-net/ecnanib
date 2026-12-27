@@ -182,7 +182,7 @@ struct Done {
 
 /// What to tell the user about an action that was not carried out. An error
 /// that is not the user's to mend is logged and answered as it is.
-fn refused(error: accounts::Error) -> Result<(StatusCode, String), Response> {
+pub(super) fn refused(error: accounts::Error) -> Result<(StatusCode, String), Response> {
     match error {
         accounts::Error::Refused(refusal) => {
             let status = match refusal {
@@ -203,14 +203,18 @@ fn refused(error: accounts::Error) -> Result<(StatusCode, String), Response> {
 /// Counts a `form` that needs no session against what its `client` may
 /// send (SEC-004). A form that is one too many is not looked at: it reaches
 /// no account, and costs the service no password hash.
-fn admitted(state: &AppState, form: throttle::Form, client: Client) -> Result<(), Refusal> {
+pub(super) fn admitted(
+    state: &AppState,
+    form: throttle::Form,
+    client: Client,
+) -> Result<(), Refusal> {
     let limits = &state.settings.accounts.rate_limits;
     state.throttle.admit(form, client.0, limits, Utc::now())
 }
 
 /// The `page` of a form that was one too many, which also tells a client
 /// that is no browser when to try again.
-fn too_many(refusal: &Refusal, page: Response) -> Response {
+pub(super) fn too_many(refusal: &Refusal, page: Response) -> Response {
     let Refusal::TooMany(minutes) = refusal else {
         return page;
     };

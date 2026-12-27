@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical">
+
+    <TextView
+        android:id="@+id/halted"
+        style="@style/Note"
+        android:layout_marginBottom="12dp"
+        android:text="@string/halted"
+        android:visibility="gone" />
+
+    <LinearLayout
+        android:id="@+id/totals"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical" />
+
+    <TextView
+        android:id="@+id/no_totals"
+        style="@style/Sub"
+        android:text="@string/no_totals"
+        android:visibility="gone" />
+
+    <TextView
+        android:id="@+id/figures"
+        style="@style/Sub"
+        android:layout_marginTop="8dp" />
+
+    <TextView
+        android:id="@+id/unlisted"
+        style="@style/Label"
+        android:layout_marginTop="8dp"
+        android:visibility="gone" />
+
+    <LinearLayout
+        android:id="@+id/no_agents"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="24dp"
+        android:background="@drawable/panel"
+        android:orientation="vertical"
+        android:padding="16dp"
+        android:visibility="gone">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/no_agents_title"
+            android:textColor="@color/ink"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <TextView
+            style="@style/Sub"
+            android:layout_marginTop="4dp"
+            android:text="@string/no_agents" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/agents_title"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="24dp"
+        android:accessibilityHeading="true"
+        android:text="@string/agents_title"
+        android:textColor="@color/ink"
+        android:textSize="18sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
+</LinearLayout>

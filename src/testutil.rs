@@ -12,7 +12,7 @@ use std::{
 use axum::{
     Router,
     body::Body,
-    http::{HeaderMap, Request, StatusCode, Uri, header},
+    http::{HeaderMap, Method, Request, StatusCode, Uri, header},
 };
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use chrono::{DateTime, Utc};
@@ -231,6 +231,32 @@ pub fn form(path: &str, token: Option<&str>, fields: &[(&str, &str)]) -> Request
         .header("sec-fetch-site", "same-origin")
         .body(Body::from(body.join("&")))
         .unwrap()
+}
+
+/// A request of the programming interface (API-001): `method` at `path`,
+/// with the session `token` in its `Authorization` header if there is one,
+/// and with `body` if there is one. It is sent as the app sends it, which is
+/// no browser: it names no site that it comes from, and carries no cookie.
+pub fn json(
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&serde_json::Value>,
+) -> Request<Body> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::ACCEPT, "application/json");
+    if let Some(token) = token {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    match body {
+        Some(body) => request
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+        None => request.body(Body::empty()).unwrap(),
+    }
 }
 
 fn with_session(

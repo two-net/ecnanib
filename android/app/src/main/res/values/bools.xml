@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Whether the system draws its bars for a light page: dark signs on it. -->
+    <bool name="light_page">true</bool>
+</resources>
