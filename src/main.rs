@@ -504,6 +504,12 @@ async fn system_lookup(name: String) -> Found {
 /// itself goes on to its end, and what it finds is for the next call. A
 /// name that was never resolved has nothing to fall back on: it waits for
 /// its look-up, as long as the limit for connecting lets it.
+///
+/// The system asks for the IPv4 and the IPv6 addresses of a name apart, and
+/// gives one kind alone when the answer for the other does not come. So a
+/// name also keeps its addresses of a kind until a look-up finds others of
+/// that kind: what is left of a late look-up may be the kind that the host
+/// has no route for.
 struct Remembered<L> {
     lookup: L,
     patience: Duration,
@@ -543,10 +549,10 @@ where
                 if found.is_empty() {
                     return Err(io::Error::other("the name has no address"));
                 }
-                known
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(name, found.clone());
+                let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
+                let had = known.get(&name).map_or(&[][..], Vec::as_slice);
+                let found = with_the_other_kind(found, had);
+                known.insert(name, found.clone());
                 Ok(found)
             }
         });
@@ -568,6 +574,18 @@ where
             Ok(Box::new(addresses.into_iter()) as Addrs)
         })
     }
+}
+
+/// `found`, and after it the addresses among `had` of a kind, IPv4 or IPv6,
+/// that `found` has none of.
+fn with_the_other_kind(mut found: Vec<SocketAddr>, had: &[SocketAddr]) -> Vec<SocketAddr> {
+    for ipv4 in [true, false] {
+        let of_the_kind = |address: &&SocketAddr| address.is_ipv4() == ipv4;
+        if !found.iter().any(|address| of_the_kind(&address)) {
+            found.extend(had.iter().filter(of_the_kind));
+        }
+    }
+    found
 }
 
 /// The client of [`http_client`], which also speaks plain HTTP: to the
@@ -1143,6 +1161,24 @@ mod tests {
         let (found, _) = resolve("exchange.test").await;
         assert_eq!(found.unwrap_err(), "the name has no address");
         assert_eq!(script.made(), 7);
+
+        // A look-up that finds one kind of address only, as a late one
+        // does, leaves the name the other kind that it had: here the kind
+        // that a host without IPv6 reaches.
+        let (newer, other) = (at("[2001:db8::1]:0"), at("[2001:db8::2]:0"));
+        script.then(patience * 9, Ok(vec![newer]));
+        assert_eq!(resolve("provider.test").await.0.unwrap(), [first]);
+        tokio::time::sleep(patience * 9).await;
+        script.then(patience * 9, failed());
+        let (found, _) = resolve("provider.test").await;
+        assert_eq!(found.unwrap(), [newer, first]);
+        // Each kind is the name's until others of the kind are found.
+        script.then(Duration::ZERO, Ok(vec![moved]));
+        assert_eq!(resolve("provider.test").await.0.unwrap(), [moved, newer]);
+        script.then(Duration::ZERO, Ok(vec![other, first]));
+        assert_eq!(resolve("provider.test").await.0.unwrap(), [other, first]);
+        script.then(Duration::ZERO, failed());
+        assert_eq!(resolve("provider.test").await.0.unwrap(), [other, first]);
     }
 
     /// DEC-011: a call is not lost to a resolver that answers late. The
@@ -1192,6 +1228,18 @@ mod tests {
         assert!(asked.elapsed() >= patience);
         assert_eq!((script.made(), reached.load(Ordering::SeqCst)), (2, 2));
 
+        // A late look-up that found an IPv6 address alone, where nothing
+        // listens, does not leave the name without the one that answers.
+        let nowhere: SocketAddr = "[::1]:0".parse().unwrap();
+        script.then(patience * 2, Ok(vec![nowhere]));
+        let answer = known.get(&address).send().await.unwrap();
+        assert_eq!(answer.text().await.unwrap(), "reached");
+        tokio::time::sleep(patience * 2).await;
+        script.then(never, Ok(vec![local]));
+        let answer = known.get(&address).send().await.unwrap();
+        assert_eq!(answer.text().await.unwrap(), "reached");
+        assert_eq!((script.made(), reached.load(Ordering::SeqCst)), (4, 4));
+
         let script = LookUps::default();
         let unknown = client(&script);
         script.then(never, Ok(vec![local]));
@@ -1199,7 +1247,7 @@ mod tests {
         let error = unknown.get(&address).send().await.unwrap_err();
         assert!(error.is_connect() && error.is_timeout(), "{error:?}");
         assert!(asked.elapsed() >= limits.connect_timeout);
-        assert_eq!(reached.load(Ordering::SeqCst), 2);
+        assert_eq!(reached.load(Ordering::SeqCst), 4);
     }
 
     /// SEC-006: outbound requests go to the exchange and provider addresses
