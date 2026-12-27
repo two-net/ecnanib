@@ -117,6 +117,9 @@ keep_files = 30
 [http]
 # Limit for one call to the exchange or to a provider.
 timeout_seconds = 30
+# Limit for connecting, the look-up of the name included. A name that was
+# resolved before is looked up for a fifth of it: when the resolver takes
+# longer or fails, the call connects to the addresses that the name had.
 connect_timeout_seconds = 5
 
 [exchange.binance]

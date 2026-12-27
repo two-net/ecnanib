@@ -1,10 +1,20 @@
 //! Ecnanib: one application that serves the interface, runs the agents and
 //! schedules their decision cycles (ARC-001).
 
-use std::{collections::HashMap, path::Path, process::ExitCode, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    io,
+    net::SocketAddr,
+    path::Path,
+    process::ExitCode,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use anyhow::{Context, anyhow, bail};
 use chrono::Utc;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use sea_orm::DatabaseConnection;
 use tokio::{net::TcpListener, sync::Semaphore};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -59,6 +69,11 @@ const RESTART_PAUSE_MOST: Duration = Duration::from_secs(60);
 /// How long a stop waits for the database to take the end of the run. A
 /// stop is not held up by a database that does not answer.
 const END_WITHIN: Duration = Duration::from_secs(5);
+
+/// The part of the limit for connecting that the look-up of a name gets
+/// when the name has addresses from before: a fifth. The rest is for the
+/// connection, which is then made to those (see [`Remembered`]).
+const LOOKUP_SHARE: u32 = 5;
 
 /// What every part of the application shares. Cloning is cheap.
 #[derive(Clone)]
@@ -450,13 +465,109 @@ pub fn http_client(settings: &HttpSettings) -> anyhow::Result<reqwest::Client> {
 /// What every outbound call is made with, whatever it is sent over. A test
 /// builds the client of its local servers from this, which speak plain HTTP.
 fn outbound(settings: &HttpSettings) -> reqwest::ClientBuilder {
+    let patience = settings.connect_timeout / LOOKUP_SHARE;
     reqwest::Client::builder()
         .timeout(settings.timeout)
         .connect_timeout(settings.connect_timeout)
+        // The limit for connecting covers the look-up of the name. A slow
+        // look-up does not use it up for a name that was found before.
+        .dns_resolver(Remembered::new(system_lookup, patience))
         // A redirect could lead to a host that is not in the configuration.
         .redirect(reqwest::redirect::Policy::none())
         // Proxy settings would come from the environment (CFG-002).
         .no_proxy()
+}
+
+/// What a look-up found: the addresses of a name, each with port 0, which
+/// the client replaces with the port of the call.
+type Found = io::Result<Vec<SocketAddr>>;
+
+/// The look-up of the system: the one that the client makes when it is
+/// given no resolver.
+async fn system_lookup(name: String) -> Found {
+    Ok(tokio::net::lookup_host((name, 0)).await?.collect())
+}
+
+/// How the one client resolves a name: with `lookup`, and with a memory of
+/// what each name resolved to.
+///
+/// A call mostly begins with a new connection, and so with a look-up of the
+/// name: a cycle asks its providers once a candle, and no connection rests
+/// for that long. The limit for connecting, `http.connect_timeout_seconds`,
+/// covers the look-up. So a resolver that answers late ends the call before
+/// anything is sent, and the call that is made again right away ends the
+/// same way, though the provider is where it was. The resolver of a
+/// container host is late like that now and then, by seconds.
+///
+/// So a name keeps the addresses it had. A later look-up that fails, or is
+/// not done within `patience`, leaves the call with those. The look-up
+/// itself goes on to its end, and what it finds is for the next call. A
+/// name that was never resolved has nothing to fall back on: it waits for
+/// its look-up, as long as the limit for connecting lets it.
+struct Remembered<L> {
+    lookup: L,
+    patience: Duration,
+    known: Arc<Mutex<HashMap<String, Vec<SocketAddr>>>>,
+}
+
+impl<L> Remembered<L> {
+    fn new(lookup: L, patience: Duration) -> Self {
+        Self {
+            lookup,
+            patience,
+            known: Arc::default(),
+        }
+    }
+}
+
+impl<L, F> Resolve for Remembered<L>
+where
+    L: Fn(String) -> F + Send + Sync,
+    F: Future<Output = Found> + Send + 'static,
+{
+    fn resolve(&self, name: Name) -> Resolving {
+        let name = name.as_str().to_owned();
+        let known = self.known.clone();
+        let had = known
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&name)
+            .cloned();
+        let lookup = (self.lookup)(name.clone());
+        // A task of its own: the look-up is not over when the call stops
+        // waiting for it.
+        let looking = tokio::spawn({
+            let name = name.clone();
+            async move {
+                let found = lookup.await?;
+                if found.is_empty() {
+                    return Err(io::Error::other("the name has no address"));
+                }
+                known
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(name, found.clone());
+                Ok(found)
+            }
+        });
+        let patience = self.patience;
+        Box::pin(async move {
+            let found = async { looking.await.map_err(io::Error::other)? };
+            let Some(had) = had else {
+                return Ok(Box::new(found.await?.into_iter()) as Addrs);
+            };
+            let in_time = tokio::time::timeout(patience, found).await;
+            let addresses = match in_time.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())) {
+                Ok(found) => found,
+                Err(error) => {
+                    // LOG-005. The name is one of the configuration file.
+                    tracing::warn!(name, %error, "a name was not resolved: its last addresses are used");
+                    had
+                }
+            };
+            Ok(Box::new(addresses.into_iter()) as Addrs)
+        })
+    }
 }
 
 /// The client of [`http_client`], which also speaks plain HTTP: to the
@@ -930,6 +1041,167 @@ mod tests {
         assert!(!reached_elsewhere.load(std::sync::atomic::Ordering::SeqCst));
     }
 
+    /// The look-ups of a test, in order: each is done after a while, and
+    /// finds what the test says.
+    #[derive(Clone, Default)]
+    struct LookUps {
+        next: Arc<Mutex<std::collections::VecDeque<(Duration, Found)>>>,
+        made: Arc<AtomicUsize>,
+    }
+
+    impl LookUps {
+        fn then(&self, after: Duration, found: Found) {
+            self.next.lock().unwrap().push_back((after, found));
+        }
+
+        fn made(&self) -> usize {
+            self.made.load(Ordering::SeqCst)
+        }
+
+        /// What a [`Remembered`] looks a name up with.
+        fn lookup(
+            &self,
+        ) -> impl Fn(String) -> std::pin::Pin<Box<dyn Future<Output = Found> + Send>> + use<>
+        {
+            let script = self.clone();
+            move |_| {
+                script.made.fetch_add(1, Ordering::SeqCst);
+                let next = script.next.lock().unwrap().pop_front();
+                let (after, found) = next.expect("a look-up that the test did not expect");
+                Box::pin(async move {
+                    tokio::time::sleep(after).await;
+                    found
+                })
+            }
+        }
+    }
+
+    /// The look-up of the system finds the addresses of a name, and names
+    /// no port.
+    #[tokio::test]
+    async fn the_system_looks_a_name_up() {
+        let found = system_lookup("localhost".to_owned()).await.unwrap();
+        assert!(!found.is_empty());
+        let local = |address: &SocketAddr| address.ip().is_loopback() && address.port() == 0;
+        assert!(found.iter().all(local), "{found:?}");
+    }
+
+    /// A name keeps the addresses it had while its look-up is late or
+    /// fails, and gets new ones from every look-up that is done, also from
+    /// one that nobody waited for. A name that was never resolved waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_name_keeps_its_addresses_while_its_lookup_is_late() {
+        let patience = Duration::from_secs(1);
+        let at = |address: &str| -> SocketAddr { address.parse().unwrap() };
+        let (first, moved) = (at("192.0.2.1:0"), at("192.0.2.2:0"));
+        let failed = || Err(io::Error::other("the resolver did not answer"));
+        let script = LookUps::default();
+        let names = Remembered::new(script.lookup(), patience);
+        let resolve = |name: &str| {
+            let resolving = names.resolve(name.parse().unwrap());
+            async move {
+                let asked = tokio::time::Instant::now();
+                let found = resolving.await.map(Iterator::collect::<Vec<_>>);
+                (found.map_err(|error| error.to_string()), asked.elapsed())
+            }
+        };
+
+        // Never resolved: there is nothing but the look-up, however late.
+        script.then(patience * 3, Ok(vec![first]));
+        let (found, took) = resolve("provider.test").await;
+        assert_eq!(found.unwrap(), [first]);
+        assert!(took >= patience * 3, "{took:?}");
+
+        // Done in time: what it finds.
+        script.then(patience / 2, Ok(vec![moved]));
+        let (found, took) = resolve("provider.test").await;
+        assert_eq!(found.unwrap(), [moved]);
+        assert!(took < patience, "{took:?}");
+
+        // Late: the addresses that the name had, and no later than that.
+        script.then(patience * 9, Ok(vec![first]));
+        let (found, took) = resolve("provider.test").await;
+        assert_eq!(found.unwrap(), [moved]);
+        assert!(took >= patience && took < patience * 2, "{took:?}");
+
+        // The late look-up went on. What it found is the name's once it is
+        // done, and a look-up that fails leaves the name with it, at once.
+        tokio::time::sleep(patience * 9).await;
+        script.then(Duration::ZERO, failed());
+        let (found, took) = resolve("provider.test").await;
+        assert_eq!(found.unwrap(), [first]);
+        assert!(took < patience, "{took:?}");
+        // So does one that finds no address.
+        script.then(Duration::ZERO, Ok(Vec::new()));
+        assert_eq!(resolve("provider.test").await.0.unwrap(), [first]);
+
+        // The addresses are those of the one name. Another has none yet.
+        script.then(Duration::ZERO, failed());
+        let (found, _) = resolve("exchange.test").await;
+        assert_eq!(found.unwrap_err(), "the resolver did not answer");
+        script.then(Duration::ZERO, Ok(Vec::new()));
+        let (found, _) = resolve("exchange.test").await;
+        assert_eq!(found.unwrap_err(), "the name has no address");
+        assert_eq!(script.made(), 7);
+    }
+
+    /// DEC-011: a call is not lost to a resolver that answers late. The
+    /// client connects to the addresses that the name had, within its limit
+    /// for connecting. A client that has none for the name gives up at
+    /// that limit, before anything is sent: what a decision records as a
+    /// call that timed out.
+    #[tokio::test]
+    async fn a_call_connects_while_the_resolver_does_not_answer() {
+        let reached = Arc::new(AtomicUsize::new(0));
+        let count = reached.clone();
+        let base_url = testutil::serve(axum::Router::new().fallback(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            async { "reached" }
+        }))
+        .await;
+        // The server by a name, which only the look-ups of the test know.
+        let (_, port) = base_url.rsplit_once(':').unwrap();
+        let address = format!("http://provider.test:{port}/v1/models");
+        let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let limits = HttpSettings {
+            timeout: Duration::from_secs(5),
+            connect_timeout: Duration::from_millis(500),
+        };
+        let patience = limits.connect_timeout / LOOKUP_SHARE;
+        let never = Duration::from_secs(3600);
+        let client = |script: &LookUps| {
+            outbound(&limits)
+                .dns_resolver(Remembered::new(script.lookup(), patience))
+                // Every call connects anew, as the call of the next candle
+                // does.
+                .pool_max_idle_per_host(0)
+                .build()
+                .unwrap()
+        };
+
+        let script = LookUps::default();
+        let known = client(&script);
+        script.then(Duration::ZERO, Ok(vec![local]));
+        let answer = known.get(&address).send().await.unwrap();
+        assert_eq!(answer.text().await.unwrap(), "reached");
+        script.then(never, Ok(vec![local]));
+        let asked = std::time::Instant::now();
+        let answer = known.get(&address).send().await.unwrap();
+        assert_eq!(answer.text().await.unwrap(), "reached");
+        // It waited for the look-up, as long as a name with addresses does.
+        assert!(asked.elapsed() >= patience);
+        assert_eq!((script.made(), reached.load(Ordering::SeqCst)), (2, 2));
+
+        let script = LookUps::default();
+        let unknown = client(&script);
+        script.then(never, Ok(vec![local]));
+        let asked = std::time::Instant::now();
+        let error = unknown.get(&address).send().await.unwrap_err();
+        assert!(error.is_connect() && error.is_timeout(), "{error:?}");
+        assert!(asked.elapsed() >= limits.connect_timeout);
+        assert_eq!(reached.load(Ordering::SeqCst), 2);
+    }
+
     /// SEC-006: outbound requests go to the exchange and provider addresses
     /// of the configuration file, and nowhere else.
     ///
@@ -1000,7 +1272,14 @@ mod tests {
             )),
             expected(&[("main.rs", "TcpListener::bind")])
         );
-        assert_eq!(found(r"\b(?:lookup_host|to_socket_addrs)\b"), []);
+        // One name is looked up in one place: for the one client, the way
+        // the client would do it itself.
+        assert_eq!(
+            listed(found(r"\b(?:lookup_host|to_socket_addrs)\b")),
+            expected(&[("main.rs", "lookup_host")])
+        );
+        let (main, _) = include_str!("main.rs").split_once("\nmod tests {").unwrap();
+        assert!(main.contains(".dns_resolver(Remembered::new(system_lookup, patience))"));
         // No other program is started, which could ask in its place.
         assert_eq!(found(r"\bprocess::Command\b|\bCommand::new\b"), []);
 
