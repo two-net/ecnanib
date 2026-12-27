@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What is said of a card, or of a figure in it, in a line of its own. -->
+<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    style="@style/Label"
+    android:layout_marginTop="4dp"
+    android:lineSpacingMultiplier="1.15" />

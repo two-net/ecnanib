@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What somebody should know of the records that follow. -->
+<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    style="@style/Note"
+    android:layout_marginTop="12dp" />

@@ -2,27 +2,22 @@ package io.github.twonet.ecnanib
 
 import android.app.Activity
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.text.format.DateUtils
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.ListView
-import android.widget.ProgressBar
 import android.widget.TextView
 
 /**
  * The dashboard (APP-005): what the agents of the account are worth together, and each agent
  * with its market, its state, its result and its AI cost. It tells what the service tells, and
- * changes nothing.
+ * changes nothing. The card of an agent leads to the agent ([AgentActivity], APP-009).
  *
  * It is also where the app starts. Without a service or without a session it shows nothing,
  * and [Screen.start] leads to [ServerActivity] or to [SignInActivity].
  *
- * While it is shown it is read again every [EVERY] milliseconds, so it stays current without
- * anybody asking (UI-002). What could not be read again stays, and is said to be of when it
- * was read.
+ * While it is shown it is read again and again, so it stays current without anybody asking
+ * (UI-002): by [Reading], which also says what could not be read.
  */
 class DashboardActivity : Activity() {
     private lateinit var store: Store
@@ -30,16 +25,9 @@ class DashboardActivity : Activity() {
     private lateinit var rows: AgentRows
     private lateinit var header: View
     private lateinit var agents: ListView
-    private lateinit var waiting: ProgressBar
-    private lateinit var status: TextView
 
-    private val later = Handler(Looper.getMainLooper())
-    private val again = Runnable { read() }
-    private var shown = false
-    private var asking = false
-
-    /** When the dashboard that is shown was read. */
-    private var readAt: Long? = null
+    /** None while the screen gives way to another, without a service or a session. */
+    private var reading: Reading<Dashboard>? = null
 
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
@@ -52,8 +40,6 @@ class DashboardActivity : Activity() {
 
         setContentView(R.layout.dashboard)
         Screen.keepClear(findViewById(R.id.content))
-        waiting = findViewById(R.id.waiting)
-        status = findViewById(R.id.status)
         agents = findViewById(R.id.agents)
         findViewById<TextView>(R.id.email).text = store.email
 
@@ -63,76 +49,49 @@ class DashboardActivity : Activity() {
         agents.addFooterView(footer, null, false)
         rows = AgentRows(this)
         agents.adapter = rows
+        // The header and the footer are no agents, and lead nowhere.
+        agents.setOnItemClickListener { list, _, position, _ ->
+            (list.getItemAtPosition(position) as? Dashboard.Agent)?.let { agent ->
+                AgentActivity.open(this, agent.id, agent.name)
+            }
+        }
         footer.findViewById<View>(R.id.web).setOnClickListener {
             Screen.browse(this, server, "/agents")
         }
+        val reading = Reading(
+            screen = this,
+            store = store,
+            server = server,
+            status = findViewById(R.id.status),
+            waiting = findViewById(R.id.waiting),
+            ask = { api, token -> api.dashboard(token) },
+            show = ::show,
+        )
+        this.reading = reading
         val signOut = findViewById<Button>(R.id.sign_out)
         signOut.setOnClickListener {
             signOut.isEnabled = false
-            signOut()
+            signOut(reading)
         }
     }
 
     override fun onResume() {
         super.onResume()
-        shown = true
-        if (::rows.isInitialized) read()
+        reading?.resume()
     }
 
     override fun onPause() {
-        shown = false
-        later.removeCallbacks(again)
+        reading?.pause()
         super.onPause()
     }
 
-    private fun read() {
-        later.removeCallbacks(again)
-        if (asking) return
-        asking = true
-        val ask = { store.token()?.let { Api(server).dashboard(it) } ?: Answer.SignedOut }
-        Work.run(this, ask) { answer ->
-            asking = false
-            when (answer) {
-                is Answer.Done -> show(answer.value)
-                // The session has ended, at the service or on the device.
-                Answer.SignedOut -> return@run leave(getString(R.string.session_ended))
-                is Answer.Refused -> say(answer.words)
-                Answer.Unreachable -> say(getString(R.string.unreachable, server.host))
-                Answer.NotUnderstood -> say(getString(R.string.not_understood, server.host))
-            }
-            if (shown) later.postDelayed(again, EVERY)
-        }
-    }
-
     /** Ends the session at the service, and forgets it here whatever the service answers. */
-    private fun signOut() {
-        later.removeCallbacks(again)
-        Work.run(this, { store.token()?.let { Api(server).signOut(it) } }) { leave(null) }
-    }
-
-    private fun leave(notice: String?) {
-        store.signOut()
-        Screen.start(this, notice)
-    }
-
-    /** Says that the dashboard could not be read, and of when what is shown is. */
-    private fun say(words: String) {
-        val read = readAt
-        status.text = when (read) {
-            null -> words
-            else -> {
-                val at = DateUtils.formatDateTime(this, read, DateUtils.FORMAT_SHOW_TIME)
-                getString(R.string.read_at, words, at)
-            }
-        }
-        status.visibility = View.VISIBLE
-        waiting.visibility = View.GONE
+    private fun signOut(reading: Reading<Dashboard>) {
+        reading.pause()
+        Work.run(this, { store.token()?.let { Api(server).signOut(it) } }) { reading.leave(null) }
     }
 
     private fun show(dashboard: Dashboard) {
-        readAt = System.currentTimeMillis()
-        status.visibility = View.GONE
-        waiting.visibility = View.GONE
         agents.visibility = View.VISIBLE
         rows.show(dashboard.agents)
 
@@ -188,12 +147,4 @@ class DashboardActivity : Activity() {
         return total
     }
 
-    private fun visibleIf(visible: Boolean): Int = if (visible) View.VISIBLE else View.GONE
-
-    private fun View.text(id: Int): TextView = findViewById(id)
-
-    private companion object {
-        /** How often the dashboard is read again while it is shown. */
-        const val EVERY = 15_000L
-    }
 }

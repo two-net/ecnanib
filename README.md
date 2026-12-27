@@ -143,13 +143,17 @@ setting and does not start.
 `android/` holds an app for Android 10 and later. A user enters the address
 of the service, signs in with the account of the web interface, and sees the
 Dashboard: what their agents are worth together, and each agent with its
-state, its position, its result and its AI cost. The app reads it again every
-15 seconds, and changes nothing. Signing up, resetting a password and every
-other screen stay in the web interface, which the app opens in the browser.
+state, its position, its result and its AI cost. Selecting an agent opens it:
+its team at work on the latest cycle, and its position with the orders that
+rest for it, its decisions, its closed trades, its AI cost or the experience
+of its team, one at a time. The app reads what it shows again every 15
+seconds, and changes nothing. Signing up, resetting a password, every action
+on an agent and every other screen stay in the web interface, which the app
+opens in the browser.
 
 While an agent holds a position, the app shows the position and what the
 closed trades made. What the open position makes depends on a current price,
-and is told in the web interface.
+and is told in the web interface, as are the chart and the order book.
 
 The app reaches a service over HTTPS only, through [the proxy](#the-proxy)
 as a browser does. It keeps the address of the service and the token of its
@@ -185,6 +189,7 @@ The app asks the service in JSON, under `/app/v1`:
 | `POST /app/v1/session` | Signs in with `email` and `password`, and answers the token of a session. |
 | `DELETE /app/v1/session` | Signs out. |
 | `GET /app/v1/agents` | The Dashboard of the signed-in user. |
+| `GET /app/v1/agents/{id}` | An agent of the signed-in user, with one of its records: `?records=` names `positions`, `decisions`, `trades`, `cost` or `experience`. Without a name it is the first. |
 
 The token goes in the `Authorization` header, after `Bearer`. A cookie is no
 session there. A sign-in counts toward the same limits and the same lockout

@@ -21,6 +21,7 @@ use chrono::{DateTime, Utc};
 use futures_util::{StreamExt, stream};
 use sea_orm::{DbErr, prelude::Decimal};
 use serde::Deserialize;
+use serde_json::{Value, json};
 use tracing::Instrument;
 
 use super::{
@@ -124,6 +125,17 @@ impl Cell {
     pub(super) fn said(&self) -> String {
         self.notes.join(", ")
     }
+
+    /// The figure of `name` as the programming interface tells it
+    /// (API-005).
+    pub(super) fn told(&self, name: &str) -> Value {
+        json!({
+            "name": name,
+            "figure": self.figure.told(),
+            "others": self.others.iter().map(Shown::told).collect::<Vec<_>>(),
+            "notes": self.notes,
+        })
+    }
 }
 
 /// A cost in US dollars. One that is not known is said to be unknown, and is
@@ -223,6 +235,27 @@ impl BudgetView {
     }
 }
 
+impl BudgetView {
+    /// The budget as the programming interface tells it (API-005): how far
+    /// it is used in a hundred, and whether that is `within` it, `near` it
+    /// or `over` it.
+    fn told(&self) -> Value {
+        let (used, standing) = self.drawn;
+        json!({
+            "name": self.name,
+            "used": self.used,
+            "level": self.level.map(|(word, _)| word),
+            "percent": u32::try_from(used.round()).ok(),
+            "standing": match standing.trim() {
+                "" => "within",
+                standing => standing,
+            },
+            "then": self.then,
+            "not_counted": self.not_counted,
+        })
+    }
+}
+
 /// The budgets of an agent as a page tells them, the daily one first.
 pub(super) fn budgets(standing: &budget::Standing) -> Vec<BudgetView> {
     standing.budgets.iter().map(BudgetView::of).collect()
@@ -238,6 +271,16 @@ pub(super) struct Bar {
     /// How long the bar is, in a hundred: the longest is that of the
     /// largest cost.
     pub(super) length: Decimal,
+}
+
+impl Bar {
+    /// The bar as the programming interface tells it (API-005): its figure,
+    /// and how long it is in a hundred.
+    fn told(&self) -> Value {
+        let mut told = self.cost.told(&self.name);
+        told["share"] = json!(u32::try_from(self.length.round()).ok());
+        told
+    }
 }
 
 /// A bar for each of `parts`. One whose cost is not known has none, and
@@ -314,6 +357,23 @@ impl InShort {
                 })
                 .unwrap_or_default(),
             budgets: budgets(&standing),
+        })
+    }
+
+    /// The same as the programming interface tells it (API-005).
+    pub(super) fn told(&self) -> Value {
+        let named = |cells: &mut dyn Iterator<Item = (&str, &Cell)>| -> Vec<Value> {
+            cells.map(|(name, cell)| cell.told(name)).collect()
+        };
+        let bars = |bars: &[Bar]| bars.iter().map(Bar::told).collect::<Vec<_>>();
+        json!({
+            "periods": named(&mut self.periods.iter().map(|(name, cell)| (*name, cell))),
+            "by_provider": bars(&self.by_provider),
+            "by_role": bars(&self.by_role),
+            "efficiency": named(
+                &mut self.efficiency.iter().map(|(name, cell)| (name.as_str(), cell)),
+            ),
+            "budgets": self.budgets.iter().map(BudgetView::told).collect::<Vec<_>>(),
         })
     }
 }

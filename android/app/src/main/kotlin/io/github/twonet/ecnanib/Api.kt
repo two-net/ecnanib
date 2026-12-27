@@ -60,6 +60,13 @@ class Api(private val address: ServerAddress) {
     fun dashboard(token: String): Answer<Dashboard> =
         ask("GET", "/agents", token) { Answer.Done(Dashboard.read(it)) }
 
+    /**
+     * The agent [id] of the account of [token], with [records] of it (APP-009). An agent that
+     * is not of the account is refused in words, as one that does not exist.
+     */
+    fun agent(token: String, id: Long, records: AgentDetail.Tab): Answer<AgentDetail> =
+        ask("GET", "/agents/$id?records=${records.slug}", token) { Answer.Done(AgentDetail.read(it)) }
+
     private fun <T> ask(
         method: String,
         path: String,
@@ -134,7 +141,7 @@ class Api(private val address: ServerAddress) {
         const val CONNECT_WITHIN = 10_000
         const val ANSWER_WITHIN = 15_000
 
-        /** Far more than a dashboard takes, and little enough to hold whatever else answers. */
+        /** Far more than a dashboard or an agent takes, and little enough to hold whatever else answers. */
         const val LONGEST = 2 * 1024 * 1024
     }
 }

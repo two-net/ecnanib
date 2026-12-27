@@ -1,4 +1,4 @@
-//! The programming interface (API-001 to API-004): what the Android app
+//! The programming interface (API-001 to API-005): what the Android app
 //! asks the service (APP-001), in JSON, under `/app/v1`.
 //!
 //! Its addresses begin with `/app` and not with `/api`: those are the
@@ -6,8 +6,8 @@
 //! names one, which a test of the adapter checks (EXC-001).
 //!
 //! It is the same service as the pages, and nothing is decided here: the
-//! rules of an account are in [`accounts`], and what the dashboard tells is
-//! read where the page reads it. So an account is locked, suspended and
+//! rules of an account are in [`accounts`], and what the dashboard and an
+//! agent tell is read where their pages read it. So an account is locked, suspended and
 //! audited the same whichever of the two it is used through (SEC-004,
 //! SEC-009), and its user sees what is theirs and nothing else (ACC-004,
 //! SEC-003).
@@ -20,7 +20,9 @@
 //!   them as they are.
 //! - **Versions (API-001).** `/app/v1` tells that this is Ecnanib, and which
 //!   version of the interface it speaks. What changes an answer so that an
-//!   app could no longer read it gets a new version beside this one.
+//!   app could no longer read it gets a new version beside this one. What
+//!   adds an address, as an agent of its own was added (API-005), changes no
+//!   answer: an app that asks an older service for it is told 404.
 //!
 //! Every answer passes what every page passes: it is correlated and timed
 //! (LOG-003, PRF-004), refused over plain HTTP (SEC-001), and refused when
@@ -28,7 +30,10 @@
 
 use axum::{
     Json, Router,
-    extract::{State, rejection::JsonRejection},
+    extract::{
+        Path, Query, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::{HeaderName, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -39,12 +44,16 @@ use serde_json::{Value, json};
 
 use super::{
     account::{admitted, refused, too_many},
+    agents::{detail, owned},
     dashboard,
+    decisions::identifier,
+    records::Tab,
     session::{ApiUser, Client},
 };
 use crate::{
     AppState,
     accounts::{self, SignedIn, throttle},
+    agents::Refusal,
     db::entity::user,
 };
 
@@ -66,6 +75,7 @@ pub fn routes() -> Router<AppState> {
         .route("/app/v1", get(service))
         .route("/app/v1/session", post(sign_in).delete(sign_out))
         .route("/app/v1/agents", get(agents))
+        .route("/app/v1/agents/{id}", get(agent))
 }
 
 /// A refusal, in the words that a person reads (API-003).
@@ -149,6 +159,48 @@ async fn agents(State(state): State<AppState>, ApiUser(current): ApiUser) -> Res
     }
 }
 
+/// Which records of an agent a request asks for, by the name of their tab on
+/// its page.
+#[derive(Deserialize)]
+struct Of {
+    records: Option<String>,
+}
+
+/// An agent of the signed-in user (API-005): what its page shows, with the
+/// records that the request names, or with the first of them.
+///
+/// Another user's agent does not exist here, as on its page (ACC-004), and
+/// neither does one that the address names by no number. Both are answered
+/// in the same words, which tell nothing of whether there is such an agent.
+async fn agent(
+    State(state): State<AppState>,
+    ApiUser(current): ApiUser,
+    Path(named): Path<String>,
+    of: Result<Query<Of>, QueryRejection>,
+) -> Response {
+    let no_agent = || told(StatusCode::NOT_FOUND, &Refusal::NoAgent.to_string());
+    let Some(id) = identifier(&named) else {
+        return no_agent();
+    };
+    // What names no records asks for the first, as it does at the page.
+    let records = of.ok().and_then(|Query(of)| of.records);
+    let tab = Tab::told(records.as_deref());
+    let read = async {
+        match owned(&state, &current, id).await? {
+            Some(agent) => detail(&state, &current, &agent, tab).await.map(Some),
+            None => Ok(None),
+        }
+    };
+    match read.await {
+        Ok(Some(agent)) => (NOT_KEPT, Json(agent)).into_response(),
+        Ok(None) => no_agent(),
+        Err(error) => {
+            tracing::error!(%error, "reading an agent of an account");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use axum::http::{HeaderMap, HeaderValue, Method};
@@ -215,6 +267,8 @@ mod tests {
     async fn a_request_without_a_token_is_signed_out() {
         for (method, path) in [
             (Method::GET, "/app/v1/agents"),
+            (Method::GET, "/app/v1/agents/1"),
+            (Method::GET, "/app/v1/agents/nothing"),
             (Method::DELETE, "/app/v1/session"),
         ] {
             let (status, headers, body) = asked(&testutil::state(), method, path, None).await;
@@ -453,5 +507,177 @@ mod tests {
         assert_eq!(told["next"], Value::Null);
         assert_eq!(dashboard["in_use"]["agents"], 1);
         assert_eq!(dashboard["running"]["agents"], 0);
+    }
+
+    /// The user of [`testing::seed`] named `name`, signed in at the
+    /// interface, with everything that is stored for them: an agent that
+    /// holds a position, the cycle that opened it, and what it cost.
+    async fn seeded(state: &AppState, name: &str) -> (testing::Seed, String) {
+        let seed = testing::seed(&state.db, name, Utc::now()).await;
+        let mut account = seed.user.clone().into_active_model();
+        account.password_hash = Set(accounts::password::hash(PASSWORD).await.unwrap());
+        account.update(&state.db).await.unwrap();
+        let (status, _, body) = signing_in(state, &seed.user.email, PASSWORD).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let token = read(&body)["token"].as_str().unwrap().to_owned();
+        (seed, token)
+    }
+
+    /// API-005: an agent is told as its page shows it, with the records
+    /// that the request names. A time is a number, for the app to tell in
+    /// the time zone of its device, and nothing is told that takes a price
+    /// of now.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn an_agent_is_told_with_the_records_that_are_asked_for() {
+        let _turn = testing::TURN.lock().await;
+        let state = service().await;
+        let (seed, token) = seeded(&state, "bob").await;
+        let at = seed.trade.opened_at.timestamp_millis();
+        let address = format!("/app/v1/agents/{}", seed.agent.id);
+        let asked_for = async |records: &str| {
+            let address = format!("{address}{records}");
+            let (status, headers, body) = asked(&state, Method::GET, &address, Some(&token)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+            read(&body)
+        };
+
+        // Without a name, the first: the position, and the orders that rest.
+        let told = asked_for("").await;
+        assert_eq!(told["id"], seed.agent.id);
+        assert_eq!(told["name"], "Scalper");
+        assert_eq!(told["pair"], "BTCUSDT");
+        assert_eq!(told["market"], "futures");
+        assert_eq!(told["leverage"], 5);
+        assert_eq!(told["timeframe"], "15m");
+        assert_eq!(told["mode"], "paper");
+        assert_eq!(told["state"], "draft");
+        assert_eq!(told["archived"], Value::Null);
+        assert_eq!(told["next"], Value::Null);
+        assert_eq!(told["holds"], json!({ "positions": 1, "orders": 0 }));
+        // The cycle that asked somebody last, and its seven steps.
+        assert_eq!(told["cycle"]["id"], seed.decision.id);
+        assert_eq!(told["cycle"]["at"], at);
+        assert_eq!(told["cycle"]["status"], "completed");
+        assert_eq!(told["cycle"]["action"], "Open long");
+        let steps = told["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 7, "{steps:?}");
+        for step in steps {
+            let state = step["state"].as_str().unwrap();
+            let known = ["waiting", "running", "completed", "failed", "skipped"];
+            assert!(known.contains(&state), "{step}");
+            assert!(
+                step["name"].is_string() && step["came"].is_string(),
+                "{step}"
+            );
+        }
+        let records = &told["records"];
+        assert_eq!(records["of"], "positions");
+        assert_eq!(records["orders"], json!([]));
+        let position = &records["position"];
+        assert_eq!(position["mode"], "paper");
+        assert_eq!(position["long"], true);
+        assert_eq!(position["quantity"], "0.015");
+        assert_eq!(position["leverage"], 5);
+        assert_eq!(position["opened"], at);
+        assert!(position["margin"].is_string(), "{position}");
+        assert_eq!(position["proposed"]["model"], "GPT fake");
+        assert_eq!(position["proposed"]["provider"], "GPT");
+        // When it was opened is a number, and not among the facts in UTC.
+        let facts = position["facts"].as_array().unwrap();
+        assert!(facts.iter().all(|fact| fact[0] != "Opened"), "{facts:?}");
+        assert!(
+            facts.iter().any(|fact| fact[0] == "Fees so far"),
+            "{facts:?}"
+        );
+        assert!(!told.to_string().contains(" UTC\""), "{told}");
+
+        let told = asked_for("?records=decisions").await;
+        let records = &told["records"];
+        assert_eq!(records["of"], "decisions");
+        let decisions = records["decisions"].as_array().unwrap();
+        assert_eq!(decisions.len(), 1, "{records}");
+        assert_eq!(decisions[0]["id"], seed.decision.id);
+        assert_eq!(decisions[0]["at"], at);
+        assert_eq!(decisions[0]["mode"], "paper");
+        assert_eq!(decisions[0]["status"], "completed");
+        assert_eq!(decisions[0]["action"], "Open long");
+        assert!(decisions[0]["why"].is_string());
+        assert_eq!(decisions[0]["cost"], "$0.0123");
+
+        // The position is open: no trade is closed yet.
+        let told = asked_for("?records=trades").await;
+        assert_eq!(told["records"], json!({ "of": "trades", "trades": [] }));
+
+        let told = asked_for("?records=cost").await;
+        let records = &told["records"];
+        assert_eq!(records["of"], "cost");
+        let periods = records["periods"].as_array().unwrap();
+        assert_eq!(periods.len(), 4, "{records}");
+        for period in periods {
+            assert!(period["name"].is_string(), "{period}");
+            assert!(period["figure"]["text"].is_string(), "{period}");
+        }
+        assert_eq!(records["by_provider"][0]["name"], "GPT");
+        assert_eq!(records["by_provider"][0]["share"], 100);
+        let budgets = records["budgets"].as_array().unwrap();
+        assert_eq!(budgets.len(), 1, "{records}");
+        assert_eq!(budgets[0]["name"], "Daily budget");
+        assert!(budgets[0]["percent"].is_u64(), "{budgets:?}");
+        let standing = budgets[0]["standing"].as_str().unwrap();
+        assert!(
+            ["within", "near", "over"].contains(&standing),
+            "{budgets:?}"
+        );
+
+        let told = asked_for("?records=experience").await;
+        let records = &told["records"];
+        assert_eq!(records["of"], "experience");
+        let members = records["members"].as_array().unwrap();
+        assert_eq!(members.len(), 4, "{records}");
+        let strategist = members
+            .iter()
+            .find(|member| member["role"] == "Strategist")
+            .unwrap_or_else(|| panic!("{members:?}"));
+        assert_eq!(strategist["model"]["name"], "GPT fake");
+        assert_eq!(strategist["model"]["provider"], "GPT");
+        assert!(strategist["measured"].is_string());
+        assert_eq!(records["automatic"], false);
+
+        // What names no records that are told is told the first: the
+        // prompts and the settings of an agent are in its pages alone.
+        for records in [
+            "?records=settings",
+            "?records=prompts",
+            "?records=",
+            "?records=a&records=b",
+        ] {
+            assert_eq!(asked_for(records).await["records"]["of"], "positions");
+        }
+    }
+
+    /// ACC-004, API-003, API-005: another user's agent does not exist, and
+    /// neither does one that an address names by no number. Both are told
+    /// in the same words.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn another_users_agent_does_not_exist() {
+        let _turn = testing::TURN.lock().await;
+        let state = service().await;
+        let (bob, his) = seeded(&state, "bob").await;
+        let hers = signed_in(&state, "ada@example.com").await;
+        let address = format!("/app/v1/agents/{}", bob.agent.id);
+
+        let (status, _, body) = asked(&state, Method::GET, &address, Some(&his)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let nowhere = ["/app/v1/agents/0", "/app/v1/agents/x", "/app/v1/agents/1.5"];
+        for address in [address.as_str()].into_iter().chain(nowhere) {
+            let (status, headers, body) = asked(&state, Method::GET, address, Some(&hers)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{address}: {body}");
+            assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+            assert_eq!(read(&body), json!({ "error": "There is no such agent." }));
+            assert!(!body.contains("Scalper"), "{body}");
+        }
     }
 }

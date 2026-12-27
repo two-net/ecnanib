@@ -38,7 +38,7 @@ use sea_orm::{
     prelude::Decimal,
 };
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{
     agents::owned,
@@ -106,6 +106,8 @@ pub(super) struct Line {
     pub mode: Mode,
     /// The candle close that it decided at, in UTC.
     pub close: String,
+    /// The same in milliseconds, for whoever tells it in another time zone.
+    pub at: i64,
     /// As a style names the status, and as a person reads it.
     pub status: (&'static str, &'static str),
     pub action: &'static str,
@@ -140,6 +142,7 @@ impl Line {
             id: decision.id,
             mode: decision.mode,
             close: minute(decision.candle_close_at),
+            at: decision.candle_close_at.timestamp_millis(),
             status,
             action,
             why,
@@ -148,6 +151,20 @@ impl Line {
                 _ => dollars(decision.ai_cost),
             },
         }
+    }
+
+    /// The decision as the programming interface tells it (API-005). Its
+    /// status is told as the styles name it, for the app to word.
+    pub(super) fn told(&self) -> Value {
+        json!({
+            "id": self.id,
+            "mode": self.mode.slug(),
+            "at": self.at,
+            "status": self.status.0,
+            "action": self.action,
+            "why": self.why,
+            "cost": self.cost,
+        })
     }
 }
 

@@ -6,9 +6,13 @@
 //! A tab is a link to the same page with another `tab` in its address, so
 //! it works without the script and can be kept. Only what the open tab
 //! shows is read. With the script, `data-swap` puts it in place.
+//!
+//! The programming interface tells five of them (API-005), each as the page
+//! shows it: [`Tab::TOLD`], by [`Records::told`].
 
 use chrono::{DateTime, Utc};
 use sea_orm::{DbErr, prelude::Decimal};
+use serde_json::{Value, json};
 
 use super::{
     agents::{Member, Told, members, told},
@@ -97,6 +101,25 @@ impl Tab {
         tabs.find(|tab| Some(tab.slug()) == slug)
             .unwrap_or(Self::Positions)
     }
+
+    /// The records that the programming interface tells (API-005): those of
+    /// the Agent detail of Table 4. The orders that rest are told with the
+    /// position, and the prompts and the settings are in the pages alone.
+    pub(super) const TOLD: [Self; 5] = [
+        Self::Positions,
+        Self::Decisions,
+        Self::Trades,
+        Self::Cost,
+        Self::Experience,
+    ];
+
+    /// The records that a request of the interface names. One that names
+    /// none that are told is told the first, as a page is shown it.
+    pub(super) fn told(slug: Option<&str>) -> Self {
+        let mut tabs = Self::TOLD.into_iter();
+        tabs.find(|tab| Some(tab.slug()) == slug)
+            .unwrap_or(Self::Positions)
+    }
 }
 
 /// What the open tab shows.
@@ -111,6 +134,32 @@ pub(super) enum Records {
     Experience(TeamView),
     Prompts(Vec<RolePrompt>),
     Settings(SettingsView),
+}
+
+impl Records {
+    /// What `tab` shows, as the programming interface tells it (API-005),
+    /// under the name of the tab. `resting` are the orders that rest for the
+    /// agent: they are told with its position, which they protect.
+    pub(super) fn told(&self, tab: Tab, resting: &[OrderRow]) -> Value {
+        let mut told = match self {
+            Self::Positions(position) => json!({
+                "position": position.as_ref().map(|position| position.told()),
+                "orders": resting.iter().map(OrderRow::told).collect::<Vec<_>>(),
+            }),
+            Self::Decisions(lines) => json!({
+                "decisions": lines.iter().map(Line::told).collect::<Vec<_>>(),
+            }),
+            Self::Trades(trades) => json!({
+                "trades": trades.iter().map(TradeRow::told).collect::<Vec<_>>(),
+            }),
+            Self::Cost(cost) => cost.told(),
+            Self::Experience(team) => team.told(),
+            // The interface asks for none of these: see [`Tab::TOLD`].
+            Self::Orders(_) | Self::Prompts(_) | Self::Settings(_) => json!({}),
+        };
+        told["of"] = json!(tab.slug());
+        told
+    }
 }
 
 /// The team of an agent, with what is measured of each model in its role
@@ -129,6 +178,21 @@ pub(super) struct TeamView {
     pub(super) automatic: bool,
     /// How many scored decisions a model needs in a role to be measured.
     pub(super) min_scored: u32,
+}
+
+impl TeamView {
+    /// The team as the programming interface tells it (API-005). The team
+    /// that is recommended is told in words, and not as a form applies it:
+    /// the interface changes nothing.
+    fn told(&self) -> Value {
+        let members = self.members.iter();
+        json!({
+            "members": members.map(|member| member.told(&self.columns)).collect::<Vec<_>>(),
+            "shared": self.shared.map(|provider| provider.to_string()),
+            "automatic": self.automatic,
+            "min_scored": self.min_scored,
+        })
+    }
 }
 
 pub(super) struct SettingsView {

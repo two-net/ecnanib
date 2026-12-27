@@ -41,6 +41,7 @@ use axum::{
 use chrono::{DateTime, TimeDelta, Utc};
 use sea_orm::{DbErr, prelude::Decimal, sea_query::prelude::rust_decimal::RoundingStrategy};
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 use super::{
     agents::owned,
@@ -432,6 +433,19 @@ impl Cell {
             unreliable: false,
             bar: None,
         }
+    }
+
+    /// The figure of `name` as the programming interface tells it
+    /// (API-005).
+    pub(super) fn told(&self, name: &str) -> Value {
+        json!({
+            "name": name,
+            "figure": self.figure.told(),
+            "others": self.others.iter().map(Shown::told).collect::<Vec<_>>(),
+            "sample": self.sample,
+            "note": self.note,
+            "unreliable": self.unreliable,
+        })
     }
 }
 

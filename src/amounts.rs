@@ -8,6 +8,7 @@
 use std::fmt;
 
 use sea_orm::prelude::Decimal;
+use serde_json::{Value, json};
 
 /// A number as a page tells it, exact and with its thousands apart. The
 /// script writes a price that moves in the same way.
@@ -131,6 +132,12 @@ impl Shown {
         self.text.push(' ');
         self.text.push_str(unit);
         self
+    }
+
+    /// The figure as the programming interface tells it (API-004): its text
+    /// as a page shows it, and whether it was made or lost.
+    pub fn told(&self) -> Value {
+        json!({ "text": self.text, "tone": self.tone })
     }
 }
 

@@ -34,6 +34,9 @@
 //! The page of an agent shows its position, the orders that rest for it and
 //! its last trades, and closes the position at once when its user asks for
 //! it (AGT-008).
+//!
+//! The programming interface tells the same of an agent, in JSON (API-005):
+//! [`detail`] reads what the page reads.
 
 use std::collections::{HashMap, HashSet};
 
@@ -50,6 +53,7 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, prelude::Decimal,
 };
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 use super::{
     cycle::{self, Assets, Cycle, SCALE, Station, Ticket},
@@ -57,7 +61,7 @@ use super::{
     decisions::{Chart, Line, Working},
     minute,
     models::usd,
-    orders::is_closing,
+    orders::{OrderRow, is_closing},
     page,
     records::{self, Held, Measured, Records, Tab},
     session::{Account, CurrentUser},
@@ -190,6 +194,9 @@ struct AgentPage<'a> {
     resting: usize,
     /// Whether an order that closes its position is on its way.
     closing: bool,
+    /// The orders that rest, for the programming interface, which tells
+    /// them with the position. The page lists them under a tab of their own.
+    orders: Vec<OrderRow>,
     records: Records,
 }
 
@@ -247,6 +254,27 @@ pub(super) struct MemberModel {
     pub(super) deprecated: bool,
     pub(super) removed: bool,
     pub(super) unpriced: bool,
+}
+
+impl Member {
+    /// The member as the programming interface tells it (API-005), with
+    /// each of its figures under the name of its column.
+    pub(super) fn told(&self, columns: &[&str]) -> Value {
+        let figures = columns.iter().zip(&self.cells);
+        json!({
+            "role": self.role.to_string(),
+            "model": self.model.as_ref().map(|model| json!({
+                "name": model.name,
+                "provider": model.provider.to_string(),
+                "deprecated": model.deprecated,
+                "removed": model.removed,
+                "unpriced": model.unpriced,
+            })),
+            "measured": self.measured,
+            "recommended": self.recommended,
+            "figures": figures.map(|(name, cell)| cell.told(name)).collect::<Vec<_>>(),
+        })
+    }
 }
 
 /// A line of the history of an agent.
@@ -550,6 +578,60 @@ async fn agent_view(
     notice: Option<String>,
     error: Option<String>,
 ) -> Result<Response, DbErr> {
+    let view = AgentPage {
+        notice,
+        error,
+        ..read(state, current, agent, tab).await?
+    };
+    Ok(page(status, &view))
+}
+
+/// `agent` as the programming interface tells it (API-005), with `tab` of
+/// its records: what its page shows, and nothing that takes a price of now.
+///
+/// As on the dashboard, an amount is told as the page words it, a market, a
+/// mode and a state as the database writes them, and a time in milliseconds,
+/// for the app to tell in the time zone of the device (UI-003). Nothing of
+/// what the agent may be made to do is told: the interface changes nothing.
+pub(super) async fn detail(
+    state: &AppState,
+    current: &CurrentUser,
+    agent: &agent::Model,
+    tab: Tab,
+) -> Result<Value, DbErr> {
+    let view = read(state, current, agent, tab).await?;
+    let steps = view.steps.iter().flatten().map(Station::told);
+    Ok(json!({
+        "id": view.id,
+        "name": view.name,
+        "pair": view.pair,
+        "market": view.market.slug(),
+        "leverage": view.leverage,
+        "timeframe": view.timeframe.to_string(),
+        "mode": view.mode.slug(),
+        "state": view.state.slug(),
+        "halted_by": view.halted_by,
+        "base": view.assets.base,
+        "unit": view.assets.quote,
+        "archived": agent.archived_at.map(|at| at.timestamp_millis()),
+        "next": view.next_close.as_ref().map(|(at, _)| at),
+        "halted": view.halted,
+        "blockers": view.blockers,
+        "cycle": view.cycle.as_ref().map(Line::told),
+        "steps": steps.collect::<Vec<_>>(),
+        "holds": { "positions": view.positions, "orders": view.resting },
+        "records": view.records.told(view.tab, &view.orders),
+    }))
+}
+
+/// What the page of `agent` shows with `tab` of its records open, as it
+/// stands now, with nothing to say of an action.
+async fn read<'a>(
+    state: &AppState,
+    current: &'a CurrentUser,
+    agent: &'a agent::Model,
+    tab: Tab,
+) -> Result<AgentPage<'a>, DbErr> {
     let (db, now) = (&state.db, Utc::now());
     let archived = agent.archived_at.is_some();
     let blockers = match archived {
@@ -605,10 +687,12 @@ async fn agent_view(
         assets: &assets,
     };
     let records = records::read(state, agent, tab, held, now).await?;
-    let view = AgentPage {
+    let resting = open.iter().map(|order| OrderRow::of(order, &assets));
+    let resting: Vec<OrderRow> = resting.collect();
+    Ok(AgentPage {
         account: Some(current.account()),
-        notice,
-        error,
+        notice: None,
+        error: None,
         id: agent.id,
         name: &agent.name,
         market: agent.market_type,
@@ -644,9 +728,9 @@ async fn agent_view(
         closing: position
             .as_ref()
             .is_some_and(|(position, _)| is_closing(position, &open)),
+        orders: resting,
         records,
-    };
-    Ok(page(status, &view))
+    })
 }
 
 /// The team that `review` is of, as the page of its agent lists it, with

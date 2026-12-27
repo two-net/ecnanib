@@ -4,7 +4,7 @@
 
     <!-- Every screen. A refusal of the service is shown in its own words, and is not here. -->
     <string name="unreachable">%1$s does not answer. Check your connection, and try again.</string>
-    <string name="not_understood">%1$s gave an answer that this app cannot read. The app may be older than the service.</string>
+    <string name="not_understood">%1$s gave an answer that this app cannot read. The app and the service may not be of the same version.</string>
     <string name="no_browser">No browser on this device opens the web interface.</string>
     <string name="waiting">Waiting for the service</string>
     <string name="paper">Paper</string>
@@ -63,7 +63,7 @@
     <string name="no_agents_title">You have no agent yet</string>
     <string name="no_agents">An agent trades one pair on one market, and decides at the close of every candle of its timeframe. Create one in the web interface.</string>
     <string name="agents_title">Your agents</string>
-    <string name="web_explained">Creating an agent, starting and stopping one, and every other screen are in the web interface.</string>
+    <string name="web_explained">Select an agent to see its team, its position, its decisions, its trades and its AI cost. Creating an agent, starting and stopping one, and every other screen are in the web interface.</string>
     <string name="web">Open the web interface</string>
 
     <!-- An agent. -->
@@ -86,4 +86,112 @@
     <string name="state_paused">Paused</string>
     <string name="state_stopped">Stopped</string>
     <string name="state_error">Error</string>
+
+    <!-- The screen of an agent (APP-009). What the service has worded is shown as it is. -->
+    <string name="back">Back</string>
+    <string name="none">None</string>
+    <string name="holder" translatable="false">%1$s · %2$s</string>
+    <string name="bullet" translatable="false">• %1$s</string>
+    <string name="agent_next_cycle">Next cycle at %1$s</string>
+    <string name="agent_archived">This agent was archived on %1$s. It keeps its records and takes no further action.</string>
+    <string name="agent_halted">New positions are halted for the whole service. This agent opens none, and goes on managing a position that it holds.</string>
+    <string name="blocked_title">Before it can run</string>
+    <string name="blocked_running_title">What would keep it from starting again</string>
+    <string name="blocked_web">A key, a model and a setting are changed in the web interface.</string>
+    <string name="team_title">Team at work</string>
+    <string name="cycle_at">The cycle at the candle close of %1$s.</string>
+    <string name="cycle_at_paper">The cycle at the candle close of %1$s, on paper.</string>
+    <string name="cycle_none">A cycle runs at every candle close of the timeframe of the agent, while the agent runs.</string>
+    <string name="progress_waiting">Waiting</string>
+    <string name="progress_running">Working</string>
+    <string name="progress_completed">Done</string>
+    <string name="progress_failed">Failed</string>
+    <string name="progress_skipped">Skipped</string>
+    <string name="decision_running">Running</string>
+    <string name="decision_completed">Decided</string>
+    <string name="tab_positions">Position</string>
+    <string name="tab_decisions">Decisions</string>
+    <string name="tab_trades">Trades</string>
+    <string name="tab_experience">Experience</string>
+    <string name="agent_web_explained">The chart, the order book, what each provider said, the prompts, the settings and every action are in the web interface.</string>
+    <string name="agent_web">Open this agent in the web interface</string>
+
+    <!-- Its position, and the orders that rest for it. -->
+    <string name="position_none_title">No open position</string>
+    <string name="position_none_futures">The agent waits for a long or a short setup that passes review.</string>
+    <string name="position_none_spot">The agent holds cash until a setup to buy passes review.</string>
+    <string name="position_long">Long %1$s</string>
+    <string name="position_short">Short %1$s</string>
+    <string name="of_entry_price">Entry price</string>
+    <string name="of_take_profit">Take-profit</string>
+    <string name="of_stop_loss">Stop-loss</string>
+    <string name="level_not_resting">%1$s, no order rests</string>
+    <string name="of_leverage">Leverage</string>
+    <string name="leverage_isolated">Isolated %1$dx</string>
+    <string name="of_margin">Margin</string>
+    <string name="of_liquidation">Liq. price</string>
+    <string name="estimated" translatable="false">≈ %1$s</string>
+    <string name="of_proposed">Proposed by</string>
+    <string name="of_approved">Approved by</string>
+    <string name="of_opened">Opened</string>
+    <string name="position_open">What it makes now is told in the web interface.</string>
+    <string name="position_closing">An order that closes it is on its way.</string>
+    <string name="position_unprotected">No stop-loss order rests for this position. It is placed again every few seconds. A position that has none in time is closed.</string>
+    <string name="position_estimated">The liquidation price is an estimate from the leverage: the exchange liquidates a little sooner.</string>
+    <string name="orders_title">Open orders</string>
+    <string name="orders_none">No order rests. The take-profit and the stop-loss order appear here while a position is open.</string>
+    <string name="of_state">State</string>
+    <string name="of_placed">Placed</string>
+    <string name="of_amount">Amount</string>
+    <string name="of_price">Price</string>
+    <string name="of_filled">Filled</string>
+
+    <!-- Its decisions. -->
+    <string name="decisions_none_title">No decisions yet</string>
+    <string name="decisions_none">The agent decides at the close of every candle of its timeframe while it runs.</string>
+    <string name="decision_cost">%1$s · AI cost %2$s</string>
+    <string name="decisions_web">What each provider said is in the web interface.</string>
+
+    <!-- Its closed trades. -->
+    <string name="trades_none_title">No closed trades yet</string>
+    <string name="trades_none">A trade appears here with its result once its position is closed.</string>
+    <string name="trade_long">Long</string>
+    <string name="trade_short">Short</string>
+    <string name="trade_closed">Closed %1$s</string>
+    <string name="of_quantity">Quantity</string>
+    <string name="of_entry">Entry</string>
+    <string name="of_exit">Exit</string>
+    <string name="of_fees">Fees</string>
+    <string name="of_funding">Funding</string>
+    <string name="of_net">After both</string>
+    <string name="of_risk_units">In risk units</string>
+    <string name="of_closed_by">What closed it</string>
+    <string name="trade_lesson">Lesson: %1$s</string>
+    <string name="trades_explained">A result is in the asset that the pair is paid in, before fees and funding. One risk unit, 1R, is what the position stood to lose at the stop-loss that it was opened with. A lesson is what the Strategist model wrote when it reviewed the trade.</string>
+
+    <!-- Its AI cost. -->
+    <string name="cost_by_provider">By provider</string>
+    <string name="cost_by_role">By role</string>
+    <string name="cost_each">For each cycle and trade</string>
+    <string name="cost_each_live">For each cycle and trade, in Live mode</string>
+    <string name="budgets_title">Budgets</string>
+    <string name="budgets_none">This agent has no AI budget. A daily or a monthly one is set in the web interface.</string>
+    <string name="cost_explained">Estimates in US dollars, from the tokens that the provider reported and the prices in the model catalog when the call was made. The invoice of your provider is authoritative. Unknown means that a price was missing, not that the calls were free.</string>
+
+    <!-- The experience of its team. -->
+    <string name="member_none">No model</string>
+    <string name="model_removed">Removed</string>
+    <string name="model_deprecated">Deprecated</string>
+    <string name="model_unpriced">Unpriced</string>
+    <string name="member_recommended">Recommended: %1$s.</string>
+    <string name="unreliable">Not yet reliable</string>
+    <string name="shared_provider">%1$s holds more than one role. This reduces independent review: a provider then checks its own work.</string>
+    <string name="experience_paper">What each model did in its role for this agent, on paper. Paper and Live experience are kept and counted apart.</string>
+    <string name="experience_live">What each model did in its role for this agent, in Live mode. Paper and Live experience are kept and counted apart.</string>
+    <plurals name="experience_measured">
+        <item quantity="one">A model is measured once %1$d of its decisions in the role is scored.</item>
+        <item quantity="other">A model is measured once %1$d of its decisions in the role are scored.</item>
+    </plurals>
+    <string name="roles_automatic">Automatic role assignment is on: a recommended team is applied without your confirmation.</string>
+    <string name="roles_confirmed">Automatic role assignment is off: a recommended team is applied only when you confirm it, in the web interface.</string>
 </resources>

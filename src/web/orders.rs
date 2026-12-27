@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, prelude::Decimal};
+use serde_json::{Value, json};
 
 use super::{cycle::Assets, minute};
 use crate::{
@@ -54,8 +55,9 @@ pub(super) struct OrderRow {
     /// What tells it from the other lines of a list, so that the page knows
     /// a line that is new (ANI-001).
     pub(super) id: i64,
-    /// When it was recorded, in UTC.
+    /// When it was recorded, in UTC, and in milliseconds.
     pub(super) placed: String,
+    pub(super) at: i64,
     pub(super) kind: &'static str,
     pub(super) side: &'static str,
     pub(super) quantity: String,
@@ -89,6 +91,7 @@ impl OrderRow {
         Self {
             id: order.id,
             placed: minute(order.created_at),
+            at: order.created_at.timestamp_millis(),
             kind: order.kind.name(),
             side: order.side.name(),
             quantity: grouped(order.quantity),
@@ -96,6 +99,21 @@ impl OrderRow {
             filled,
             state,
         }
+    }
+
+    /// The order as the programming interface tells it (API-005).
+    pub(super) fn told(&self) -> Value {
+        json!({
+            "id": self.id,
+            "at": self.at,
+            "kind": self.kind,
+            "side": self.side,
+            "buys": self.side == order::Side::Buy.name(),
+            "quantity": self.quantity,
+            "price": self.price,
+            "filled": self.filled,
+            "state": self.state,
+        })
     }
 }
 
@@ -109,6 +127,18 @@ pub(super) fn is_closing(position: &trade::Model, open: &[order::Model]) -> bool
 
 /// A model that held a role, and its provider.
 pub(super) type Holder = (String, Service);
+
+/// A model that held a role as the programming interface tells it
+/// (API-005): by its name, and by that of its provider.
+pub(super) fn holder(holder: Option<&Holder>) -> Value {
+    match holder {
+        Some((model, provider)) => json!({ "model": model, "provider": provider.to_string() }),
+        None => Value::Null,
+    }
+}
+
+/// What tells when a position was opened, among what else is said of it.
+const OPENED: &str = "Opened";
 
 /// The open position of an agent.
 pub(super) struct PositionView {
@@ -138,6 +168,8 @@ pub(super) struct PositionView {
     /// The models that proposed and approved it.
     pub(super) proposed: Option<Holder>,
     pub(super) approved: Option<Holder>,
+    /// When it was opened, in milliseconds. The facts tell the same in UTC.
+    pub(super) opened: i64,
     /// What else there is to say of it.
     pub(super) facts: Vec<(&'static str, String)>,
     /// Whether an order that closes it is on its way.
@@ -210,7 +242,7 @@ impl PositionView {
         if futures {
             facts.push(("Funding so far", funding(position.funding, fine)));
         }
-        facts.push(("Opened", minute(position.opened_at)));
+        facts.push((OPENED, minute(position.opened_at)));
         if held != position.quantity {
             facts.push(("Opened with", grouped(position.quantity)));
         }
@@ -232,10 +264,41 @@ impl PositionView {
             stop_loss: level(position.stop_loss, order::Kind::StopLoss),
             proposed: holder(position.strategist_model_id),
             approved: holder(position.risk_reviewer_model_id),
+            opened: position.opened_at.timestamp_millis(),
             facts,
             closing: is_closing(position, open),
             unprotected: risk::execution::resting_stop_loss(position, open).is_none(),
         }
+    }
+
+    /// The position as the programming interface tells it (API-005).
+    ///
+    /// What it makes is not told: that takes a price of now, which the
+    /// script of a page knows and the service does not write. When it was
+    /// opened is told in milliseconds and not among the facts, for the app
+    /// to tell in the time zone of the device (UI-003). A margin and a
+    /// liquidation price are those of Futures.
+    pub(super) fn told(&self) -> Value {
+        let level = |level: &Level| json!({ "price": level.price, "rests": level.rests });
+        let facts = self.facts.iter().filter(|(name, _)| *name != OPENED);
+        json!({
+            "mode": self.mode.slug(),
+            "long": self.long,
+            "quantity": self.quantity,
+            "entry": self.entry,
+            "leverage": self.leverage,
+            "margin": self.futures.then_some(&self.margin),
+            "liquidation": self.liquidation,
+            "estimated": self.estimated,
+            "take_profit": level(&self.take_profit),
+            "stop_loss": level(&self.stop_loss),
+            "proposed": holder(self.proposed.as_ref()),
+            "approved": holder(self.approved.as_ref()),
+            "opened": self.opened,
+            "facts": facts.map(|(name, fact)| json!([name, fact])).collect::<Vec<_>>(),
+            "closing": self.closing,
+            "unprotected": self.unprotected,
+        })
     }
 }
 
@@ -245,10 +308,12 @@ pub(super) struct TradeRow {
     pub(super) id: i64,
     /// Paper or Live (UI-004).
     pub(super) mode: Mode,
-    /// When it closed, in UTC.
+    /// When it closed, in UTC, and in milliseconds.
     pub(super) closed: String,
+    pub(super) at: Option<i64>,
     /// The decision that opened it.
     pub(super) decision: Option<i64>,
+    pub(super) long: bool,
     pub(super) direction: &'static str,
     pub(super) quantity: String,
     pub(super) entry: String,
@@ -298,7 +363,9 @@ impl TradeRow {
             id: closed.id,
             mode: closed.mode,
             closed: closed.closed_at.map_or_else(|| "Open".to_owned(), minute),
+            at: closed.closed_at.map(|at| at.timestamp_millis()),
             decision: closed.entry_decision_id,
+            long: closed.direction == trade::Direction::Long,
             direction: direction(closed.direction),
             quantity: grouped(closed.quantity),
             entry: assets.average(closed.entry_price),
@@ -322,6 +389,28 @@ impl TradeRow {
                 .map_or("Unknown", trade::ExitReason::name),
             lesson,
         }
+    }
+
+    /// The trade as the programming interface tells it (API-005).
+    pub(super) fn told(&self) -> Value {
+        json!({
+            "id": self.id,
+            "mode": self.mode.slug(),
+            "at": self.at,
+            "long": self.long,
+            "quantity": self.quantity,
+            "entry": self.entry,
+            "exit": self.exit,
+            "result": self.result.told(),
+            "fees": self.fees,
+            "funding": self.funding,
+            "net": self.net.told(),
+            "in_risk_units": self.in_risk_units,
+            "why": self.why,
+            "proposed": holder(self.proposed.as_ref()),
+            "approved": holder(self.approved.as_ref()),
+            "lesson": self.lesson,
+        })
     }
 }
 
@@ -608,5 +697,126 @@ mod tests {
         let row = TradeRow::of(&closed, Some(decimal("51000")), None, &models(), &assets());
         assert_eq!(row.net, made("Unknown", ""));
         assert_eq!(row.in_risk_units, None);
+    }
+
+    /// API-005: the interface tells a position, an order and a trade as the
+    /// page shows them, with every time in milliseconds and with nothing
+    /// that the script of the page counts with.
+    #[test]
+    fn the_interface_tells_what_the_page_shows() {
+        let agent = agent(MarketType::Futures, Timeframe::H1);
+        let mut held = position(&agent, Direction::Long);
+        held.quantity = decimal("0.020");
+        held.entry_price = decimal("50001.50");
+        held.stop_loss = Some(decimal("49000"));
+        held.strategist_model_id = Some(3);
+        let mut stop = stop_loss(&agent);
+        stop.trade_id = Some(held.id);
+        let opened = held.opened_at.timestamp_millis();
+        let resting = std::slice::from_ref(&stop);
+        let view = PositionView::of(
+            &agent,
+            &held,
+            held.quantity,
+            None,
+            resting,
+            &models(),
+            &assets(),
+        );
+        let told = view.told();
+        assert_eq!(told["mode"], agent.mode.slug());
+        assert_eq!(told["long"], true);
+        assert_eq!(told["quantity"], "0.02");
+        assert_eq!(told["entry"], "50,001.5");
+        assert_eq!(
+            (&told["leverage"], &told["margin"]),
+            (&json!(5), &json!("200.01"))
+        );
+        assert_eq!(
+            (&told["liquidation"], &told["estimated"]),
+            (&json!("40,001.2"), &json!(true))
+        );
+        assert_eq!(
+            told["stop_loss"],
+            json!({ "price": "49,000.0", "rests": true })
+        );
+        assert_eq!(told["take_profit"]["rests"], false);
+        let proposed = json!({ "model": "Claude Opus", "provider": "Claude" });
+        assert_eq!(
+            (&told["proposed"], &told["approved"]),
+            (&proposed, &Value::Null)
+        );
+        // When it was opened is a number, and the facts say it no second
+        // time in UTC.
+        assert_eq!(told["opened"], opened);
+        assert_eq!(fact(&view, OPENED), Some("2026-12-22 09:00 UTC"));
+        let facts = told["facts"].as_array().unwrap();
+        assert_eq!(facts.len(), view.facts.len() - 1);
+        assert!(facts.contains(&json!(["Fees so far", "0.98"])), "{facts:?}");
+        assert_eq!(
+            (&told["closing"], &told["unprotected"]),
+            (&json!(false), &json!(false))
+        );
+        // The exact numbers are for the script of the page alone.
+        assert!(told.get("exact_entry").is_none() && told.get("tied").is_none());
+
+        // Spot has no margin to tell.
+        let on_spot = crate::decisions::snapshot::tests::agent(MarketType::Spot, Timeframe::H1);
+        let bought = position(&on_spot, Direction::Long);
+        let view = PositionView::of(
+            &on_spot,
+            &bought,
+            bought.quantity,
+            None,
+            &[],
+            &models(),
+            &assets(),
+        );
+        let told = view.told();
+        assert_eq!(
+            (&told["margin"], &told["liquidation"]),
+            (&Value::Null, &Value::Null)
+        );
+
+        let told = OrderRow::of(&stop, &assets()).told();
+        assert_eq!(told["id"], stop.id);
+        assert_eq!(told["at"], stop.created_at.timestamp_millis());
+        assert_eq!(
+            (&told["kind"], &told["side"]),
+            (&json!("Stop-loss"), &json!("Sell"))
+        );
+        assert_eq!(told["buys"], false);
+        assert_eq!(told["state"], "Resting");
+
+        let mut closed = position(&agent, Direction::Short);
+        closed.quantity = decimal("0.02");
+        closed.entry_price = decimal("50500");
+        closed.exit_price = Some(decimal("51025.5"));
+        closed.result = Some(decimal("-10.51"));
+        closed.exit_reason = Some(ExitReason::StopLoss);
+        closed.closed_at = Some(close());
+        let lesson = Some("The stop was too tight.".to_owned());
+        let row = TradeRow::of(
+            &closed,
+            Some(decimal("51000")),
+            lesson,
+            &models(),
+            &assets(),
+        );
+        let told = row.told();
+        assert_eq!(told["at"], close().timestamp_millis());
+        assert_eq!(
+            (&told["mode"], &told["long"]),
+            (&json!(agent.mode.slug()), &json!(false))
+        );
+        assert_eq!(told["result"], json!({ "text": "−10.51", "tone": "fall" }));
+        assert_eq!(told["net"]["tone"], "fall");
+        assert_eq!(told["in_risk_units"], row.in_risk_units.as_deref().unwrap());
+        assert_eq!(told["why"], "Stop-loss");
+        assert_eq!(told["lesson"], "The stop was too tight.");
+        // A trade that is still open has closed at no time.
+        closed.closed_at = None;
+        let row = TradeRow::of(&closed, None, None, &models(), &assets());
+        assert_eq!(row.told()["at"], Value::Null);
     }
 }

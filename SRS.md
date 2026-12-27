@@ -386,6 +386,7 @@ The Android app is a second client of the same service, for the same account. It
 | APP-006 | The app shall store no password and no key of an exchange or of an AI provider. It shall store the session token encrypted under a key that the device's keystore holds, and shall keep what it stores out of device backups and transfers. |
 | APP-007 | The app shall follow the device's color-scheme preference, including when that preference changes while the app is open, and shall be fully usable in both Dark and Light. |
 | APP-008 | The app shall be built on the Android SDK alone: what is installed shall contain no third-party library. The product owner set this constraint with the app, after the brief. |
+| APP-009 | The app shall provide the Agent detail of Table 4, to read alone, opened from the agent on the Dashboard: the team at work, the open position with the orders that rest for it, the decision timeline, the trades, the AI cost and the experience of the team. What APP-005 requires of the Dashboard shall hold for it. The chart, the market as it moves, the record of a decision, the prompts, the settings and every action on an agent shall stay in the web interface, which the app shall open in the browser. |
 
 ## 5. External interfaces
 
@@ -404,6 +405,7 @@ The systems above are called by the service. The service also offers one interfa
 | API-002 | Signing in through the interface shall open a session like that of the web interface, under the same rules for its lifetime, for lockout and for suspended accounts (ACC-002, SEC-004). The interface shall take the session token in the `Authorization` header alone. It shall neither set nor accept a cookie. |
 | API-003 | The interface shall be under the same authorization, rate limits, protections and audit trail as the pages (SEC-003, SEC-004, SEC-005, SEC-009). It shall answer a refusal with the fitting status and with words that can be shown to the user as they are. |
 | API-004 | The interface shall tell a signed-in user what the Dashboard of Table 4 shows, for their own agents alone (ACC-004). Amounts shall be worded as the web interface words them, so that a client computes nothing. |
+| API-005 | The interface shall tell a signed-in user what the Agent detail of Table 4 shows of one of their own agents, with one of its records for each request: the open position with the orders that rest, the decisions, the trades, the AI cost or the experience of the team. Another user's agent shall not exist for it (ACC-004). API-004 shall hold for its amounts, and it shall tell a time as an instant, so that a client shows it in the time zone of its device. It shall change nothing of an agent. |
 
 ## 6. Design and implementation constraints
 
@@ -582,7 +584,7 @@ The system shall store at least the following logical entities.
 | Simple architecture | ARC-001 to ARC-005 |
 | Single config file, no environment variables, no vault | CFG-001 to CFG-006 |
 | Software as a service, free, no subscription, no tenant, users | SVC-001 to SVC-004, ACC-001 to ACC-008 |
-| Not in the brief, asked for after it: an Android app | APP-001 to APP-008, API-001 to API-004 |
+| Not in the brief, asked for after it: an Android app | APP-001 to APP-009, API-001 to API-005 |
 
 ## 11. Open questions
 
@@ -599,4 +601,4 @@ The system shall store at least the following logical entities.
 11. What are the capacity and performance targets of 8.2?
 12. Does "single config file" exclude environment-specific override files entirely (CFG-001)?
 13. Who performs the legal review of LEG-006, and which regions will the service be offered in?
-14. Which further screens of Table 4 does the Android app get, and in which order (APP-005)?
+14. Which further screens of Table 4 does the Android app get, and in which order (APP-005)? Answered for the first: the Agent detail, to read alone (APP-009).

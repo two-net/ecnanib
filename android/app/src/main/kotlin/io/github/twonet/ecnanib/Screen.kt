@@ -9,9 +9,10 @@ import android.os.Build
 import android.view.View
 import android.view.WindowInsets
 import android.view.inputmethod.InputMethodManager
+import android.widget.TextView
 import android.widget.Toast
 
-/** What the three screens share. */
+/** What the screens share. */
 object Screen {
     /**
      * Goes to the screen that what [Store] keeps leads to: the address of a service while
@@ -78,3 +79,9 @@ object Screen {
         }
     }
 }
+
+/** The text of a screen, or of a part of one, that is named [id]. */
+internal fun View.text(id: Int): TextView = findViewById(id)
+
+/** How a part of a screen is shown that is there only while [visible]: or it takes no room. */
+internal fun visibleIf(visible: Boolean): Int = if (visible) View.VISIBLE else View.GONE

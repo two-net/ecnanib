@@ -1,6 +1,5 @@
 package io.github.twonet.ecnanib
 
-import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 
@@ -98,13 +97,13 @@ class Dashboard(
         private fun count(told: JSONObject) = Count(told.getInt("agents"), told.getInt("of"))
 
         private fun worth(told: JSONObject) = Worth(
-            live = live(told.getString("mode")),
+            live = Told.live(told.getString("mode")),
             unit = told.getString("unit"),
             agents = told.getInt("agents"),
             allocated = told.getString("allocated"),
             worth = told.text("worth"),
             made = told.text("made"),
-            tone = tone(told.getString("tone")),
+            tone = Told.tone(told.getString("tone")),
         )
 
         private fun agent(told: JSONObject): Agent {
@@ -116,20 +115,20 @@ class Dashboard(
                 futures = told.getString("market") == "futures",
                 leverage = told.getInt("leverage"),
                 timeframe = told.getString("timeframe"),
-                live = live(told.getString("mode")),
-                state = state(told.getString("state")),
+                live = Told.live(told.getString("mode")),
+                state = Told.state(told.getString("state")),
                 haltedBy = told.text("halted_by"),
                 unit = told.getString("unit"),
                 realized = told.getString("realized"),
                 made = told.text("made"),
                 share = told.text("share"),
-                tone = tone(told.getString("tone")),
-                holding = if (told.isNull("holding")) null else holding(told.getJSONObject("holding")),
+                tone = Told.tone(told.getString("tone")),
+                holding = told.told("holding", ::holding),
                 costThirtyDays = cost.getString("thirty_days"),
                 costToday = cost.getString("today"),
                 costNotes = cost.getJSONArray("notes").texts(),
                 stage = told.getString("stage"),
-                next = if (told.isNull("next")) null else told.getLong("next"),
+                next = told.time("next"),
             )
         }
 
@@ -139,31 +138,5 @@ class Dashboard(
             asset = told.getString("asset"),
             entry = told.getString("entry"),
         )
-
-        /** Whatever is not Live is shown as Paper: no agent is taken for Live by mistake (UI-004). */
-        private fun live(mode: String) = mode == "live"
-
-        /** A state that this version does not know is shown as an error, not as running. */
-        private fun state(told: String) = when (told) {
-            "draft" -> State.DRAFT
-            "running" -> State.RUNNING
-            "paused" -> State.PAUSED
-            "stopped" -> State.STOPPED
-            else -> State.ERROR
-        }
-
-        private fun tone(told: String) = when (told) {
-            "rise" -> Tone.RISE
-            "fall" -> Tone.FALL
-            else -> Tone.NEITHER
-        }
-
-        /** The text at [name], or `null` where the service tells none. */
-        private fun JSONObject.text(name: String): String? = if (isNull(name)) null else getString(name)
-
-        private fun <T> JSONArray.each(read: (JSONObject) -> T): List<T> =
-            (0 until length()).map { read(getJSONObject(it)) }
-
-        private fun JSONArray.texts(): List<String> = (0 until length()).map { getString(it) }
     }
 }

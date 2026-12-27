@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 
 use sea_orm::{ActiveEnum, prelude::Decimal};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::decisions::AtWork;
 use crate::{
@@ -128,6 +128,19 @@ pub(super) struct Station {
     /// The mark before what it came to, by its name in `signs.html`.
     pub mark: Option<&'static str>,
     pub came: String,
+}
+
+impl Station {
+    /// The step as the programming interface tells it (API-005). How far it
+    /// is is told as the styles name it, for the app to word.
+    pub fn told(&self) -> Value {
+        json!({
+            "name": self.name,
+            "holder": self.holder,
+            "state": self.state,
+            "came": self.came,
+        })
+    }
 }
 
 /// The order of an agent, as its cycle fills it in.

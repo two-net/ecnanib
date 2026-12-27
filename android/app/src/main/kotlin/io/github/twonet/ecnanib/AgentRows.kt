@@ -1,14 +1,15 @@
 package io.github.twonet.ecnanib
 
 import android.app.Activity
+import android.content.Context
 import android.text.format.DateUtils
 import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
-import android.widget.TextView
 
 /**
- * The agents of the dashboard, one card each (APP-005).
+ * The agents of the dashboard, one card each (APP-005). A card is pressed to open its agent
+ * (APP-009).
  *
  * Paper is told from Live by a badge, which Live has not (UI-004). A state, a side and a result
  * are told in words and by their signs: a color says nothing that the text does not.
@@ -29,13 +30,11 @@ class AgentRows(private val screen: Activity) : BaseAdapter() {
 
     override fun hasStableIds(): Boolean = true
 
-    // A card leads nowhere yet: nothing of it is pressed.
-    override fun areAllItemsEnabled(): Boolean = false
-
-    override fun isEnabled(position: Int): Boolean = false
-
     override fun getView(position: Int, recycled: View?, parent: ViewGroup): View {
-        val row = recycled ?: screen.layoutInflater.inflate(R.layout.agent_row, parent, false)
+        val row = recycled ?: screen.layoutInflater.inflate(R.layout.agent_row, parent, false).also {
+            // That it is pressed shows within its rounded corners.
+            it.clipToOutline = true
+        }
         val agent = agents[position]
         row.text(R.id.name).text = agent.name
         row.text(R.id.market).text = market(agent)
@@ -59,12 +58,8 @@ class AgentRows(private val screen: Activity) : BaseAdapter() {
         return row
     }
 
-    private fun market(agent: Dashboard.Agent): String = when {
-        agent.futures -> screen.getString(
-            R.string.agent_futures, agent.pair, agent.leverage, agent.timeframe,
-        )
-        else -> screen.getString(R.string.agent_spot, agent.pair, agent.timeframe)
-    }
+    private fun market(agent: Dashboard.Agent): String =
+        Words.market(screen, agent.pair, agent.futures, agent.leverage, agent.timeframe)
 
     private fun position(agent: Dashboard.Agent): String {
         val holding = agent.holding ?: return screen.getString(R.string.agent_no_position)
@@ -93,16 +88,31 @@ class AgentRows(private val screen: Activity) : BaseAdapter() {
     /** What the team is at, with when the next cycle begins, in the time of the device (UI-003). */
     private fun stage(agent: Dashboard.Agent): String {
         val next = agent.next ?: return agent.stage
-        val day = if (DateUtils.isToday(next)) 0 else DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH
-        val at = DateUtils.formatDateTime(screen, next, DateUtils.FORMAT_SHOW_TIME or day)
-        return screen.getString(R.string.agent_next, agent.stage, at)
+        return screen.getString(R.string.agent_next, agent.stage, Words.at(screen, next))
     }
-
-    private fun View.text(id: Int): TextView = findViewById(id)
 }
 
-/** How a state and a result are worded and colored, wherever they are shown. */
+/** How a state, a result and a time are worded and colored, wherever they are shown. */
 object Words {
+    /**
+     * A time as the device tells it, in its own time zone (UI-003): the time of day, with the
+     * day where that is not today, and with the year where that is not this one.
+     */
+    fun at(context: Context, time: Long): String {
+        val day = when {
+            DateUtils.isToday(time) -> 0
+            else -> DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH
+        }
+        return DateUtils.formatDateTime(context, time, DateUtils.FORMAT_SHOW_TIME or day)
+    }
+
+    /** The market of an agent in a line: its pair, its market and its timeframe. */
+    fun market(context: Context, pair: String, futures: Boolean, leverage: Int, timeframe: String): String =
+        when {
+            futures -> context.getString(R.string.agent_futures, pair, leverage, timeframe)
+            else -> context.getString(R.string.agent_spot, pair, timeframe)
+        }
+
     fun of(state: Dashboard.State): Int = when (state) {
         Dashboard.State.DRAFT -> R.string.state_draft
         Dashboard.State.RUNNING -> R.string.state_running
@@ -122,5 +132,44 @@ object Words {
         Dashboard.Tone.RISE -> R.color.rise_text
         Dashboard.Tone.FALL -> R.color.fall_text
         Dashboard.Tone.NEITHER -> R.color.ink
+    }
+
+    /** The records of an agent, as their tab names them. */
+    fun of(tab: AgentDetail.Tab): Int = when (tab) {
+        AgentDetail.Tab.POSITIONS -> R.string.tab_positions
+        AgentDetail.Tab.DECISIONS -> R.string.tab_decisions
+        AgentDetail.Tab.TRADES -> R.string.tab_trades
+        AgentDetail.Tab.COST -> R.string.of_cost
+        AgentDetail.Tab.EXPERIENCE -> R.string.tab_experience
+    }
+
+    /** How far a step of a cycle is. */
+    fun of(progress: AgentDetail.Progress): Int = when (progress) {
+        AgentDetail.Progress.WAITING -> R.string.progress_waiting
+        AgentDetail.Progress.RUNNING -> R.string.progress_running
+        AgentDetail.Progress.COMPLETED -> R.string.progress_completed
+        AgentDetail.Progress.FAILED -> R.string.progress_failed
+        AgentDetail.Progress.SKIPPED -> R.string.progress_skipped
+    }
+
+    /** How far a cycle is: one that has come to its end has decided. */
+    fun ofCycle(progress: AgentDetail.Progress): Int = when (progress) {
+        AgentDetail.Progress.RUNNING -> R.string.decision_running
+        AgentDetail.Progress.COMPLETED -> R.string.decision_completed
+        else -> of(progress)
+    }
+
+    /** What has come to its end is in no color: what it came to is told beside it. */
+    fun colorOf(progress: AgentDetail.Progress): Int = when (progress) {
+        AgentDetail.Progress.RUNNING -> R.color.accent_text
+        AgentDetail.Progress.COMPLETED -> R.color.ink
+        AgentDetail.Progress.FAILED -> R.color.fall_text
+        AgentDetail.Progress.WAITING, AgentDetail.Progress.SKIPPED -> R.color.muted
+    }
+
+    fun colorOf(standing: AgentDetail.Standing): Int = when (standing) {
+        AgentDetail.Standing.WITHIN -> R.color.rise_text
+        AgentDetail.Standing.NEAR -> R.color.accent_text
+        AgentDetail.Standing.OVER -> R.color.fall_text
     }
 }

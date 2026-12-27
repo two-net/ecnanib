@@ -29,6 +29,12 @@
             </intent-filter>
         </activity>
 
+        <!-- An agent of the dashboard (APP-009). Nothing outside the app opens it. -->
+        <activity
+            android:name=".AgentActivity"
+            android:exported="false"
+            android:parentActivityName=".DashboardActivity" />
+
         <activity
             android:name=".SignInActivity"
             android:exported="false"
