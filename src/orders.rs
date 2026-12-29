@@ -54,6 +54,11 @@
 //!   (EXC-007, EXC-008). A position on the pair that its orders do not
 //!   explain cannot be brought in line from here: while it stands, the
 //!   agent opens nothing.
+//! - **Nothing rests against the records.** The exchange may say of an
+//!   order that rests that it knows none. An order that the records hold as
+//!   ended and that rests all the same is cancelled, at every
+//!   reconciliation and before every entry (EXC-007): it would close a
+//!   later position at a level that is not its own.
 //! - **Nothing new during an outage.** [`outage`] knows whether each market
 //!   is open, and the Risk Guard opens no position on one that is not
 //!   (EXC-012).
@@ -2137,6 +2142,110 @@ mod tests {
         floor.reconcile(start + seconds(300)).await;
         assert_eq!(floor.agent_state().await, agent::State::Running);
         assert_eq!(floor.events().await, [notification::Event::PositionOpened]);
+    }
+
+    /// EXC-007: the exchange may say of an order that rests that it knows
+    /// none. The records then hold as ended what rests on with nobody
+    /// watching it, and what would close a later position at a level that
+    /// is not its own. It is cancelled at the next reconciliation, and
+    /// before any entry. An order that the service did not place is left
+    /// alone.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn an_order_that_rests_against_the_records_is_cancelled() {
+        let _turn = testing::TURN.lock().await;
+        let floor = floor(MarketType::Futures, agent::Mode::Live).await;
+        let exchange = &floor.fakes.exchange;
+        let start = floor.start;
+        let quantity = decimal("0.02");
+        let long = open(Direction::Long, None, ("49000", "52000"), "0.02");
+        assert_eq!(floor.carry_out(&long, start).await, Outcome::Done);
+        let trail = plan(Action::Adjust, Some("49500"), None);
+        assert_eq!(
+            floor.carry_out(&trail, start + seconds(60)).await,
+            Outcome::Done
+        );
+
+        // The exchange says that it knows no such stop-loss, a moment after
+        // it took it. On its word the order is recorded as cancelled
+        // there, and another is placed: now two rest.
+        let moved = floor.orders().await.pop().unwrap();
+        assert_eq!((moved.kind, moved.state), (Kind::StopLoss, State::New));
+        exchange.overlook(&moved.client_order_id);
+        floor.follow(start + seconds(61)).await;
+        let orders = floor.orders().await;
+        let (overlooked, again) = (&orders[3], &orders[4]);
+        assert_eq!(overlooked.id, moved.id);
+        assert_eq!(
+            (overlooked.state, overlooked.external),
+            (State::Canceled, true)
+        );
+        assert_eq!((again.kind, again.state), (Kind::StopLoss, State::New));
+        let stop = (Kind::StopLoss, Some(decimal("49500")), quantity);
+        let profit = (Kind::TakeProfit, Some(decimal("52000")), quantity);
+        assert_eq!(floor.resting(), [profit, stop, stop]);
+
+        // The reconciliation cancels the one that the records hold as
+        // ended, and leaves the one that protects the position.
+        floor.reconcile(start + seconds(300)).await;
+        assert_eq!(floor.resting(), [profit, stop]);
+        let held = |order: &order::Model| exchange.held(&order.client_order_id).state.state;
+        assert_eq!(
+            (held(overlooked), held(again)),
+            (State::Canceled, State::New)
+        );
+        // In the records nothing changed: it had ended there already.
+        assert_eq!(floor.orders().await, orders);
+
+        // An order that its user placed on Binance is none of the
+        // service's, and rests on.
+        exchange.rests_outside(MarketType::Futures, "BTCUSDT", "placed-by-hand");
+        let by_hand = (Kind::StopLoss, None, Decimal::ONE);
+        floor.reconcile(start + seconds(600)).await;
+        assert_eq!(floor.resting(), [profit, stop, by_hand]);
+
+        // The same again, and this time the position is closed before the
+        // next reconciliation: its take-profit is filled, and the stop-loss
+        // that the records hold is cancelled. The other rests on.
+        exchange.overlook(&again.client_order_id);
+        floor.follow(start + seconds(610)).await;
+        assert_eq!(floor.resting(), [profit, stop, by_hand, stop]);
+        let take_profit = &orders[2];
+        let closed = start + seconds(620);
+        exchange.fill(&take_profit.client_order_id, decimal("52000"), closed);
+        floor.follow(closed).await;
+        assert_eq!(floor.position().await, None);
+        assert_eq!(floor.resting(), [stop, by_hand]);
+        assert_eq!(held(again), State::New);
+
+        // No entry is sent while the orders that rest cannot be read, or
+        // while the one of the service cannot be cancelled.
+        set_state(floor.db(), &floor.agent, agent::State::Running).await;
+        let unreachable = || ExchangeError::Unavailable("HTTP 503".to_owned());
+        let placed = floor.called("place");
+        exchange.fail("resting", unreachable());
+        let next = closed + seconds(60);
+        assert_eq!(floor.carry_out(&long, next).await, Outcome::Unavailable);
+        exchange.fail("cancel", unreachable());
+        let next = next + seconds(60);
+        assert_eq!(floor.carry_out(&long, next).await, Outcome::Unavailable);
+        assert_eq!(floor.called("place"), placed);
+        assert_eq!(floor.resting(), [stop, by_hand]);
+
+        // It is cancelled before the margin of the pair is set, which the
+        // exchange refuses while an order rests, and before the entry.
+        let before = exchange.calls().len();
+        let next = next + seconds(60);
+        assert_eq!(floor.carry_out(&long, next).await, Outcome::Done);
+        let calls = exchange.calls()[before..].to_vec();
+        let index = |call: &str| calls.iter().position(|made| made.starts_with(call));
+        let cancelled = format!("cancel {}", again.client_order_id);
+        assert!(index("resting") < index(&cancelled), "{calls:?}");
+        assert!(index(&cancelled) < index("prepare_futures"), "{calls:?}");
+        assert!(index("prepare_futures") < index("place"), "{calls:?}");
+        assert_eq!(held(again), State::Canceled);
+        let stop = (Kind::StopLoss, Some(decimal("49000")), quantity);
+        assert_eq!(floor.resting(), [by_hand, stop, profit]);
     }
 
     /// EXC-010: a fee is recorded in the asset that it was charged in, and

@@ -969,6 +969,64 @@ impl Desk<'_> {
         Ok(found)
     }
 
+    /// Cancels the orders that rest on the pair though the records hold them
+    /// as ended (EXC-007). Returns whether none of them rests on.
+    ///
+    /// The records end an order on the word of the exchange, and the
+    /// exchange has been wrong about it: it says of an order that rests
+    /// that it knows none. What rests on with nobody watching it would
+    /// close a later position at a level that is not its own, and on
+    /// Futures the exchange sets no margin for a pair while it rests.
+    ///
+    /// They are the orders of the agent's owner by their client
+    /// identifiers, whichever agent placed them. An order that the records
+    /// do not hold is not the service's, and is left alone.
+    pub async fn sweep(&self) -> Result<bool, Error> {
+        let Some(keys) = self.keys else {
+            return Ok(true);
+        };
+        let (market, pair) = (self.agent.market_type, self.agent.pair.as_str());
+        let resting = self.exchange().resting(keys, market, pair).await;
+        let resting = self.noted(resting).map_err(Error::Exchange)?;
+        if resting.is_empty() {
+            return Ok(true);
+        }
+        let ended = order::Entity::owned_by(self.agent.user_id)
+            .filter(order::Column::ClientOrderId.is_in(resting))
+            .filter(order::Column::State.is_not_in(State::OPEN))
+            .all(self.db())
+            .await?;
+        let mut swept = true;
+        for order in ended {
+            let (user, agent, id) = (order.user_id, order.agent_id, order.id);
+            let asked = self.exchange().cancel(keys, &self.reference(&order)).await;
+            match self.noted(asked) {
+                Ok(Some(held)) if held.state.is_open() => {
+                    swept = false;
+                    tracing::warn!(
+                        user,
+                        agent,
+                        order = id,
+                        "an order that the records hold as ended rests on the exchange, and is not cancelled yet"
+                    );
+                }
+                Ok(_) => {
+                    tracing::warn!(
+                        user,
+                        agent,
+                        order = id,
+                        "an order that the records hold as ended rested on the exchange, and is cancelled"
+                    );
+                }
+                Err(error) => {
+                    swept = false;
+                    tracing::warn!(user, agent, order = id, %error, "an order that the records hold as ended rests on the exchange, and could not be cancelled");
+                }
+            }
+        }
+        Ok(swept)
+    }
+
     /// Cancels the entries of the agent that still rest: a limit entry
     /// belongs to the candle that it was decided at. What it has filled
     /// stays, as a position.
@@ -1081,6 +1139,13 @@ impl Desk<'_> {
             if risk::execution::entry_abandoned(decided_at, price, &self.state.settings.risk) {
                 return Ok(Outcome::PriceMoved);
             }
+        }
+        // EXC-007: nothing rests on the pair that the records hold as ended.
+        // It would close the position at a level that is not its own.
+        match self.sweep().await {
+            Ok(true) => {}
+            Ok(false) | Err(Error::Exchange(_)) => return Ok(Outcome::Unavailable),
+            Err(error) => return Err(error),
         }
         if let Some(keys) = self.keys
             && self.futures()

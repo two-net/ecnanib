@@ -572,6 +572,17 @@ pub trait Exchange: Send + Sync {
         order: &OrderRef,
     ) -> Result<Option<OrderState>, ExchangeError>;
 
+    /// The client identifiers of the orders that rest on `pair` on `market`
+    /// in the account of `keys` (EXC-007): every order that may still be
+    /// filled or triggered, whoever placed it. What the service holds as
+    /// ended must not be among them.
+    async fn resting(
+        &self,
+        keys: &ApiKeys,
+        market: MarketType,
+        pair: &str,
+    ) -> Result<Vec<String>, ExchangeError>;
+
     /// Every execution of `order` so far, oldest first, with its fee
     /// (EXC-010).
     async fn fills(&self, keys: &ApiKeys, order: &OrderRef) -> Result<Vec<Fill>, ExchangeError>;
@@ -740,6 +751,9 @@ pub mod fake {
         one_way: bool,
         arranged: Vec<Arranged>,
         orders: Vec<Held>,
+        /// The orders that the exchange says it does not know, the next
+        /// time it is asked for one of them.
+        overlooked: Vec<String>,
         holdings: HashMap<(MarketType, String), Holding>,
         prepared: Vec<(String, u32)>,
         fundings: Vec<FundingEvent>,
@@ -794,6 +808,7 @@ pub mod fake {
                     one_way: true,
                     arranged: Vec::new(),
                     orders: Vec::new(),
+                    overlooked: Vec::new(),
                     holdings: HashMap::new(),
                     prepared: Vec::new(),
                     fundings: Vec::new(),
@@ -1061,6 +1076,31 @@ pub mod fake {
             let mut book = self.book.lock().unwrap();
             book.orders
                 .retain(|order| order.client_order_id != client_order_id);
+        }
+
+        /// An order that rests on `pair`, placed on the exchange itself:
+        /// none that the service knows.
+        pub fn rests_outside(&self, market: MarketType, pair: &str, client_order_id: &str) {
+            let mut book = self.book.lock().unwrap();
+            let (side, kind, quantity) = (Side::Sell, Kind::StopLoss, Decimal::ONE);
+            book.rest(
+                market,
+                pair,
+                client_order_id,
+                side,
+                kind,
+                quantity,
+                None,
+                true,
+            )
+            .expect("the exchange has no order with this identifier");
+        }
+
+        /// The next time it is asked for the order `client_order_id`, the
+        /// exchange answers that it knows none, though the order rests.
+        pub fn overlook(&self, client_order_id: &str) {
+            let mut book = self.book.lock().unwrap();
+            book.overlooked.push(client_order_id.to_owned());
         }
 
         /// Notes a call that took keys, and what a test arranged for it: an
@@ -1493,7 +1533,15 @@ pub mod fake {
             if let Some((error, _)) = self.called(keys, "order", about) {
                 return Err(error);
             }
-            let book = self.book.lock().unwrap();
+            let mut book = self.book.lock().unwrap();
+            let overlooked = &mut book.overlooked;
+            if let Some(found) = overlooked
+                .iter()
+                .position(|id| *id == order.client_order_id)
+            {
+                overlooked.remove(found);
+                return Ok(None);
+            }
             let held = book.find(&order.client_order_id);
             Ok(held.map(|held| held.state.clone()))
         }
@@ -1523,6 +1571,24 @@ pub mod fake {
                 Some((error, _)) => Err(error),
                 None => Ok(ended),
             }
+        }
+
+        async fn resting(
+            &self,
+            keys: &ApiKeys,
+            market: MarketType,
+            pair: &str,
+        ) -> Result<Vec<String>, ExchangeError> {
+            let about = format!("{} {pair}", market.slug());
+            if let Some((error, _)) = self.called(keys, "resting", about) {
+                return Err(error);
+            }
+            let book = self.book.lock().unwrap();
+            let rests = |held: &&Held| {
+                held.market == market && held.pair == pair && held.state.state.is_open()
+            };
+            let resting = book.orders.iter().filter(rests);
+            Ok(resting.map(|held| held.client_order_id.clone()).collect())
         }
 
         async fn fills(

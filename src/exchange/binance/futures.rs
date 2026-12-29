@@ -7,6 +7,12 @@
 //!   itself, can only reduce the position, and becomes a market order once
 //!   the last traded price reaches its trigger. That order has an
 //!   identifier of its own, which the conditional order then names.
+//! - Binance at times answers that it knows no such order of a conditional
+//!   order that rests, and goes on doing so for minutes. Taken at its
+//!   word, the order would be recorded as gone and placed again, and the
+//!   first would rest on with nobody watching it. So a conditional order
+//!   that Binance does not find is looked for among those that rest on the
+//!   pair, which it lists as they are.
 //! - Before an entry the margin of the pair is set to isolated and its
 //!   leverage to the agent's (EXC-006). The position mode of the account is
 //!   read and never changed.
@@ -113,6 +119,26 @@ impl AlgoOrder {
             average_price: None,
         })
     }
+}
+
+/// One of the conditional orders that rest on a pair, as far as the service
+/// asks.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestingAlgo {
+    #[serde(default)]
+    algo_id: serde_json::Value,
+    /// The identifier that it was placed under.
+    #[serde(default)]
+    client_algo_id: String,
+}
+
+/// One of the orders that rest on a pair and are not conditional.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestingOrder {
+    #[serde(default)]
+    client_order_id: String,
 }
 
 /// What Futures answers to the cancellation of a conditional order.
@@ -359,7 +385,8 @@ impl Binance {
         match sent {
             Ok(placed) => placed.state(),
             Err(failed) if is_duplicate(&failed) => {
-                let held = self.futures_algo(keys, &leg.client_order_id).await?;
+                let held = self.futures_algo(keys, &protection.pair, &leg.client_order_id);
+                let held = held.await?;
                 match held {
                     Some(held) => self.futures_algo_state(keys, &protection.pair, &held).await,
                     None => Err(failed.into_refusal()),
@@ -369,10 +396,17 @@ impl Binance {
         }
     }
 
-    /// The conditional order that the service placed as `client_order_id`.
+    /// The conditional order that the service placed on `pair` as
+    /// `client_order_id`.
+    ///
+    /// One that Binance says it does not know may rest all the same, so it
+    /// is looked for among the conditional orders that rest on the pair.
+    /// None only if it is not there either: it never arrived, or it has
+    /// ended.
     async fn futures_algo(
         &self,
         keys: &ApiKeys,
+        pair: &str,
         client_order_id: &str,
     ) -> Result<Option<AlgoOrder>, ExchangeError> {
         let parameters = [("clientAlgoId", client_order_id.to_owned())];
@@ -389,9 +423,66 @@ impl Binance {
             .await;
         match read {
             Ok(held) => Ok(Some(held)),
-            Err(failed) if failed.is(&NO_SUCH_ORDER) => Ok(None),
+            Err(failed) if failed.is(&NO_SUCH_ORDER) => {
+                let resting = self.futures_algos_resting(keys, pair).await?;
+                let mut resting = resting.into_iter();
+                let found = resting.find(|held| held.client_algo_id == client_order_id);
+                // It rests, and has not triggered.
+                Ok(found.map(|held| AlgoOrder {
+                    algo_id: held.algo_id,
+                    algo_status: "NEW".to_owned(),
+                    actual_order_id: serde_json::Value::Null,
+                }))
+            }
             Err(failed) => Err(failed.into_error()),
         }
+    }
+
+    /// The conditional orders that rest on `pair`.
+    async fn futures_algos_resting(
+        &self,
+        keys: &ApiKeys,
+        pair: &str,
+    ) -> Result<Vec<RestingAlgo>, ExchangeError> {
+        let parameters = [("symbol", pair.to_owned())];
+        self.signed::<Vec<RestingAlgo>>(
+            keys,
+            FUTURES,
+            Class::Read,
+            1,
+            Method::GET,
+            "/fapi/v1/openAlgoOrders",
+            &parameters,
+        )
+        .await
+        .map_err(Failed::into_error)
+    }
+
+    /// The client identifiers of the orders that rest on `pair`: the
+    /// conditional orders, and those that are not.
+    pub(super) async fn futures_resting(
+        &self,
+        keys: &ApiKeys,
+        pair: &str,
+    ) -> Result<Vec<String>, ExchangeError> {
+        let conditional = self.futures_algos_resting(keys, pair).await?;
+        let parameters = [("symbol", pair.to_owned())];
+        let plain = self
+            .signed::<Vec<RestingOrder>>(
+                keys,
+                FUTURES,
+                Class::Read,
+                1,
+                Method::GET,
+                "/fapi/v1/openOrders",
+                &parameters,
+            )
+            .await
+            .map_err(Failed::into_error)?;
+        let conditional = conditional.into_iter().map(|held| held.client_algo_id);
+        let plain = plain.into_iter().map(|held| held.client_order_id);
+        let named = conditional.chain(plain).filter(|id| !id.is_empty());
+        Ok(named.collect())
     }
 
     /// The state of a conditional order: that of the order it became, once
@@ -451,7 +542,8 @@ impl Binance {
                 .futures_plain(keys, &order.pair, "origClientOrderId", id)
                 .await;
         }
-        match self.futures_algo(keys, &order.client_order_id).await? {
+        let held = self.futures_algo(keys, &order.pair, &order.client_order_id);
+        match held.await? {
             Some(held) => {
                 let state = self.futures_algo_state(keys, &order.pair, &held).await;
                 state.map(Some)
@@ -520,8 +612,9 @@ impl Binance {
     ) -> Result<Vec<Fill>, ExchangeError> {
         // The fills of a conditional order are those of the order it became.
         let id = if order.kind.protects() {
-            let held = self.futures_algo(keys, &order.client_order_id).await?;
-            held.and_then(|held| identifier(&held.actual_order_id))
+            let held = self.futures_algo(keys, &order.pair, &order.client_order_id);
+            held.await?
+                .and_then(|held| identifier(&held.actual_order_id))
         } else {
             match &order.exchange_order_id {
                 Some(id) => Some(id.clone()),

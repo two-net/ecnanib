@@ -70,6 +70,14 @@ struct OrderList {
     order_reports: Vec<SpotOrder>,
 }
 
+/// One of the orders that rest on a pair.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestingOrder {
+    #[serde(default)]
+    client_order_id: String,
+}
+
 /// One row of `/api/v3/myTrades`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -374,6 +382,29 @@ impl Binance {
             Err(failed) if failed.is(&NO_SUCH_ORDER) => Ok(None),
             Err(failed) => Err(failed.into_error()),
         }
+    }
+
+    /// The client identifiers of the orders that rest on `pair`.
+    pub(super) async fn spot_resting(
+        &self,
+        keys: &ApiKeys,
+        pair: &str,
+    ) -> Result<Vec<String>, ExchangeError> {
+        let parameters = [("symbol", pair.to_owned())];
+        let resting = self
+            .signed::<Vec<RestingOrder>>(
+                keys,
+                SPOT,
+                Class::Read,
+                6,
+                Method::GET,
+                "/api/v3/openOrders",
+                &parameters,
+            )
+            .await
+            .map_err(Failed::into_error)?;
+        let named = resting.into_iter().map(|held| held.client_order_id);
+        Ok(named.filter(|id| !id.is_empty()).collect())
     }
 
     pub(super) async fn spot_cancel(

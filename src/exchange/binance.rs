@@ -151,6 +151,13 @@ fn refusal(code: i64, message: &str) -> String {
         -4047 | -4048 => {
             "the margin of the pair cannot be changed while it has orders or a position"
         }
+        // Named for the position mode, which the service never sets. Binance
+        // answers it as well where the margin or the leverage of a pair is
+        // set while a conditional order rests on the pair.
+        -4067 => {
+            "the pair has orders on the exchange, and its margin and leverage cannot be set \
+             while they rest"
+        }
         -4116 => "the exchange has an order with this identifier",
         _ if message.contains("insufficient balance") => "the account has not enough balance",
         _ if message.contains("would trigger immediately") => "the order would trigger at once",
@@ -956,6 +963,18 @@ impl Exchange for Binance {
         match order.market {
             MarketType::Spot => self.spot_cancel(keys, order).await,
             MarketType::Futures => self.futures_cancel(keys, order).await,
+        }
+    }
+
+    async fn resting(
+        &self,
+        keys: &ApiKeys,
+        market: MarketType,
+        pair: &str,
+    ) -> Result<Vec<String>, ExchangeError> {
+        match market {
+            MarketType::Spot => self.spot_resting(keys, pair).await,
+            MarketType::Futures => self.futures_resting(keys, pair).await,
         }
     }
 
@@ -2319,7 +2338,9 @@ mod tests {
     }
 
     /// EXC-005, EXC-007: what became of an order is asked by the client
-    /// identifier of the service, and Binance may not know it.
+    /// identifier of the service, and Binance may not know it. A
+    /// conditional order that it says it does not know is looked for among
+    /// those that rest on the pair: Binance says so of one that rests.
     #[tokio::test]
     async fn asks_what_became_of_an_order() {
         let log = Seen::default();
@@ -2348,6 +2369,11 @@ mod tests {
                 "ecn-odd" => answer(algo_order("ecn-odd", "SOMETHING_NEW", "")),
                 _ => declined(-2013, "Order does not exist."),
             },
+            // One rests that Binance says it does not know.
+            "GET /fapi/v1/openAlgoOrders" => answer(json!([
+                algo_order("ecn-other", "NEW", ""),
+                algo_order("ecn-overlooked", "NEW", ""),
+            ])),
             _ => StatusCode::NOT_FOUND.into_response(),
         });
         let exchange = binance(&testutil::serve(router).await);
@@ -2399,8 +2425,21 @@ mod tests {
                 average_price: Some(decimal("85990.10")),
             }
         );
+        // Binance knows none, and none rests on the pair.
         let unknown = exchange.order(&keys, &conditional("ecn-9")).await;
         assert_eq!(unknown.unwrap(), None);
+        // Binance says that it knows none of an order that rests. It is not
+        // taken at its word: the order is there, and is not placed again.
+        let overlooked = exchange.order(&keys, &conditional("ecn-overlooked")).await;
+        assert_eq!(
+            overlooked.unwrap().unwrap(),
+            OrderState {
+                exchange_order_id: "2146760".to_owned(),
+                state: State::New,
+                filled_quantity: Decimal::ZERO,
+                average_price: None,
+            }
+        );
         // A state that is not documented is not guessed at.
         let odd = exchange.order(&keys, &conditional("ecn-odd")).await;
         assert!(
@@ -2421,7 +2460,59 @@ mod tests {
                 "GET /fapi/v1/algoOrder clientAlgoId=ecn-triggered",
                 "GET /fapi/v1/order symbol=BTCUSDT&orderId=777",
                 "GET /fapi/v1/algoOrder clientAlgoId=ecn-9",
+                "GET /fapi/v1/openAlgoOrders symbol=BTCUSDT",
+                "GET /fapi/v1/algoOrder clientAlgoId=ecn-overlooked",
+                "GET /fapi/v1/openAlgoOrders symbol=BTCUSDT",
                 "GET /fapi/v1/algoOrder clientAlgoId=ecn-odd",
+            ]
+        );
+    }
+
+    /// EXC-007: the orders that rest on a pair are read from the exchange
+    /// by their client identifiers, the conditional ones of Futures among
+    /// them, whoever placed them.
+    #[tokio::test]
+    async fn reads_the_orders_that_rest_on_a_pair() {
+        let log = Seen::default();
+        let router = binance_that(log.clone(), |call, asked| match call {
+            "GET /api/v3/openOrders" if asked["symbol"] == "BTCUSDT" => answer(json!([
+                spot_order("ecn-sl", "NEW", "0.00000000", "0.00000000"),
+                spot_order("ecn-tp", "NEW", "0.00000000", "0.00000000"),
+            ])),
+            "GET /fapi/v1/openAlgoOrders" if asked["symbol"] == "BTCUSDT" => answer(json!([
+                algo_order("ecn-sl", "NEW", ""),
+                algo_order("placed-by-hand", "NEW", ""),
+            ])),
+            "GET /fapi/v1/openOrders" if asked["symbol"] == "BTCUSDT" => answer(json!([{
+                "orderId": 502, "clientOrderId": "ecn-entry", "symbol": "BTCUSDT",
+                "status": "NEW", "executedQty": "0", "origQty": "0.020", "type": "LIMIT"
+            }])),
+            "GET /api/v3/openOrders"
+            | "GET /fapi/v1/openAlgoOrders"
+            | "GET /fapi/v1/openOrders" => answer(json!([])),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        });
+        let exchange = binance(&testutil::serve(router).await);
+        let keys = keys(API_KEY, API_SECRET);
+
+        let spot = exchange.resting(&keys, SPOT, "BTCUSDT").await.unwrap();
+        assert_eq!(spot, ["ecn-sl", "ecn-tp"]);
+        let futures = exchange.resting(&keys, FUTURES, "BTCUSDT").await.unwrap();
+        assert_eq!(futures, ["ecn-sl", "placed-by-hand", "ecn-entry"]);
+        let none = exchange.resting(&keys, SPOT, "ETHUSDT").await.unwrap();
+        assert!(none.is_empty());
+        let none = exchange.resting(&keys, FUTURES, "ETHUSDT").await.unwrap();
+        assert!(none.is_empty());
+
+        assert_eq!(
+            seen(&log),
+            [
+                "GET /api/v3/openOrders symbol=BTCUSDT",
+                "GET /fapi/v1/openAlgoOrders symbol=BTCUSDT",
+                "GET /fapi/v1/openOrders symbol=BTCUSDT",
+                "GET /api/v3/openOrders symbol=ETHUSDT",
+                "GET /fapi/v1/openAlgoOrders symbol=ETHUSDT",
+                "GET /fapi/v1/openOrders symbol=ETHUSDT",
             ]
         );
     }
@@ -2727,6 +2818,12 @@ mod tests {
                 -4048,
                 "Margin type cannot be changed if there exists position.",
             ),
+            // A conditional order rests on the pair. Binance names the
+            // position mode, which nothing asked it to change.
+            "POST /fapi/v1/marginType" if asked["symbol"] == "ADAUSDT" => declined(
+                -4067,
+                "Position side cannot be changed if there exists open orders.",
+            ),
             "POST /fapi/v1/marginType" => answer(json!({ "code": 200, "msg": "success" })),
             "POST /fapi/v1/leverage" if asked["symbol"] == "XRPUSDT" => answer(json!({
                 "leverage": 3, "maxNotionalValue": "1000000", "symbol": "XRPUSDT"
@@ -2749,6 +2846,16 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(held, ExchangeError::Refused(_)), "{held:?}");
+        // The pair has orders: the refusal says so, in words of the service.
+        let resting = exchange
+            .prepare_futures(&keys, "ADAUSDT", 5)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            resting.to_string(),
+            "exchange refused: the pair has orders on the exchange, and its margin and leverage \
+             cannot be set while they rest"
+        );
         // Binance set another leverage than was asked.
         let other = exchange
             .prepare_futures(&keys, "XRPUSDT", 5)
@@ -2766,6 +2873,7 @@ mod tests {
                 "POST /fapi/v1/marginType symbol=ETHUSDT&marginType=ISOLATED",
                 "POST /fapi/v1/leverage symbol=ETHUSDT&leverage=5",
                 "POST /fapi/v1/marginType symbol=SOLUSDT&marginType=ISOLATED",
+                "POST /fapi/v1/marginType symbol=ADAUSDT&marginType=ISOLATED",
                 "POST /fapi/v1/marginType symbol=XRPUSDT&marginType=ISOLATED",
                 "POST /fapi/v1/leverage symbol=XRPUSDT&leverage=5",
                 "GET /fapi/v1/positionSide/dual",
@@ -3033,13 +3141,14 @@ mod tests {
     /// calls it. One that withdraws or transfers is never added.
     #[test]
     fn no_function_withdraws_or_transfers_funds() {
-        const CALLED: [&str; 30] = [
+        const CALLED: [&str; 33] = [
             "/api/v3/account",
             "/api/v3/aggTrades",
             "/api/v3/depth",
             "/api/v3/exchangeInfo",
             "/api/v3/klines",
             "/api/v3/myTrades",
+            "/api/v3/openOrders",
             "/api/v3/order",
             "/api/v3/orderList/oco",
             "/api/v3/ticker/24hr",
@@ -3054,6 +3163,8 @@ mod tests {
             "/fapi/v1/klines",
             "/fapi/v1/leverage",
             "/fapi/v1/marginType",
+            "/fapi/v1/openAlgoOrders",
+            "/fapi/v1/openOrders",
             "/fapi/v1/order",
             // Read, and never changed (EXC-006).
             "/fapi/v1/positionSide/dual",

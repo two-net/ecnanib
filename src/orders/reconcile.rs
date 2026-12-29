@@ -17,6 +17,11 @@
 //! written to the audit trail, its user is notified, and the agent is
 //! paused until its user resumes it.
 //!
+//! The other way round is no difference of that kind: an order that the
+//! records hold as ended and that rests on the exchange all the same is the
+//! service's own, ended on a wrong answer of the exchange. It is cancelled
+//! there, here and before every entry (EXC-007).
+//!
 //! On Spot an account may hold more of an asset than the agent bought: that
 //! is its owner's, and no difference. On Futures the position of the pair
 //! is the agent's alone, as no other Live agent trades it (AGT-009).
@@ -178,6 +183,13 @@ pub async fn reconcile(desk: &Desk<'_>, now: DateTime<Utc>) -> Result<bool, Erro
     let mut found = desk.follow(now).await?.differences;
 
     if desk.is_live() {
+        // EXC-007: what rests there against the records is cancelled. What
+        // cannot be now is by the next reconciliation, and no entry is sent
+        // before it is.
+        if let Err(error) = desk.sweep().await {
+            let (user, agent) = (agent.user_id, agent.id);
+            tracing::warn!(user, agent, %error, "the orders that rest on the exchange could not be read");
+        }
         // What the account holds is compared with records that no order
         // changed while it was read.
         let mut holding = None;
