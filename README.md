@@ -18,7 +18,10 @@ Ecnanib is independent: it is not affiliated with, and not endorsed by,
 Binance or any AI provider: Anthropic (Claude), Google (Gemini), OpenAI (GPT)
 and xAI (Grok).
 
-![The page of an agent: the order book, the candle chart with the entry, stop-loss and take-profit of the open position, the steps of the last decision cycle, the order that it placed, and the position](docs/screenshots/agent.webp)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/agent-dark.webp">
+  <img src="docs/screenshots/agent-light.webp" alt="The page of an agent: the order book, the candle chart with the entry, stop-loss and take-profit of the open position, the steps of the last decision cycle, the order that it placed, and the position">
+</picture>
 
 The page of an agent. [More screens](#screens) are below. All of them show
 demo data: paper agents on live Binance prices. The models, the decisions and
@@ -132,11 +135,11 @@ setting and does not start.
 
 | Dashboard | A decision, role by role |
 |---|---|
-| ![The Dashboard: equity across agents, each agent with its position, result, equity line and AI cost, the AI cost by provider, and the latest decisions](docs/screenshots/dashboard.webp) | ![A decision: the stance, the confidence and the reasoning of the Market Analyst, the Sentiment & News Analyst, the Strategist and the Risk Reviewer](docs/screenshots/decision.webp) |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dashboard-dark.webp"><img src="docs/screenshots/dashboard-light.webp" alt="The Dashboard: equity across agents, each agent with its position, result, equity line and AI cost, the AI cost by provider, and the latest decisions"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/decision-dark.webp"><img src="docs/screenshots/decision-light.webp" alt="A decision: the stance, the confidence and the reasoning of the Market Analyst, the Sentiment &amp; News Analyst, the Strategist and the Risk Reviewer"></picture> |
 
-| Provider experience | Home page, in the light theme |
+| Provider experience | Home page |
 |---|---|
-| ![Provider experience: how often each model was correct in a role, how sure it was, and what a decision cost](docs/screenshots/providers.webp) | ![The home page: the number of decisions made so far, prices on Binance Spot, the suggested roles, how to start, and what the service is and is not](docs/screenshots/home.webp) |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/providers-dark.webp"><img src="docs/screenshots/providers-light.webp" alt="Provider experience: how often each model was correct in a role, how sure it was, and what a decision cost"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/home-dark.webp"><img src="docs/screenshots/home-light.webp" alt="The home page: the number of decisions made so far, prices on Binance Spot, the suggested roles, how to start, and what the service is and is not"></picture> |
 
 ## Android app
 

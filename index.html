@@ -10,7 +10,7 @@
   <meta property="og:title" content="Ecnanib: AI cryptocurrency trading agents">
   <meta property="og:description" content="Claude, Gemini, GPT and Grok, working as one trading desk. Open source, run by you.">
   <meta property="og:url" content="https://two-net.github.io/ecnanib/">
-  <meta property="og:image" content="https://two-net.github.io/ecnanib/docs/screenshots/agent.webp">
+  <meta property="og:image" content="https://two-net.github.io/ecnanib/docs/screenshots/agent-dark.webp">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="static/icon.svg" type="image/svg+xml">
   <link rel="preload" href="static/fonts/plex-sans-600.woff2" as="font" type="font/woff2" crossorigin>
@@ -57,13 +57,13 @@
   --ink: light-dark(#1e2329, #eaecef);
   --soft: light-dark(#474d57, #b7bdc6);
   --muted: light-dark(#616a79, #929cab);
-  --accent-text: light-dark(#7a5c00, #f0b90b);
+  --accent-text: light-dark(#9c4600, #55af53);
   --rise-text: light-dark(#027a52, #0ecb81);
   --on-accent: #202630;
 
-  --accent: #fcd535;
-  --accent-deep: #f0b90b;
-  --accent-tint: light-dark(#fdf4d8, #36301d);
+  --accent: light-dark(#ff7c01, #55af53);
+  --accent-deep: light-dark(#eb6c00, #4ba349);
+  --accent-tint: light-dark(#ffecd9, #1d3320);
   --rise-tint: light-dark(#d8f7eb, #163630);
 
   /* One hue for each AI provider, as on every page of the service. */
@@ -72,7 +72,7 @@
   --violet: light-dark(#6a4ce2, #9887ef);
   --pink: light-dark(#e0608f, #e24d8b);
 
-  --focus: light-dark(#1e2329, #f0b90b);
+  --focus: light-dark(#1e2329, #55af53);
 
   --text: "IBM Plex Sans", "Segoe UI", system-ui, -apple-system, Roboto, Arial, sans-serif;
   --code: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -321,7 +321,7 @@ pre {
 .brand svg {
   width: 1.625rem;
   height: 1.625rem;
-  fill: var(--accent-deep);
+  fill: var(--accent);
 }
 
 .top ul {
@@ -409,7 +409,7 @@ pre {
 }
 
 /* One cycle, as the page of an agent draws it: a lamp for each step, and a
- * yellow wire from one step to the next. */
+ * wire in the accent from one step to the next. */
 .replay {
   margin-top: clamp(2.25rem, 5vw, 3.5rem);
   padding: 1.25rem;
@@ -1198,23 +1198,23 @@ html:not(.js) #replay {
       </div>
       <figure class="screen shown" role="tabpanel" id="screen-agent" aria-labelledby="tab-agent">
         <figcaption><strong>The page of an agent.</strong> The order book, the candle chart with the entry, stop-loss and take-profit of the open position, the steps of the last decision cycle, the order that it placed, and the position.</figcaption>
-        <a href="docs/screenshots/agent.webp" title="Open the image at full size"><img src="docs/screenshots/agent.webp" width="2160" height="2376" alt="The page of an agent: the order book, the candle chart with the entry, stop-loss and take-profit of the open position, the steps of the last decision cycle, the order that it placed, and the position"></a>
+        <a href="docs/screenshots/agent-light.webp" title="Open the image at full size"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/agent-dark.webp"><img src="docs/screenshots/agent-light.webp" width="2160" height="2358" alt="The page of an agent: the order book, the candle chart with the entry, stop-loss and take-profit of the open position, the steps of the last decision cycle, the order that it placed, and the position"></picture></a>
       </figure>
       <figure class="screen" role="tabpanel" id="screen-dashboard" aria-labelledby="tab-dashboard">
         <figcaption><strong>The Dashboard.</strong> Equity across agents, each agent with its position, result, equity line and AI cost, the AI cost by provider, and the latest decisions.</figcaption>
-        <a href="docs/screenshots/dashboard.webp" title="Open the image at full size"><img src="docs/screenshots/dashboard.webp" width="2160" height="2249" loading="lazy" alt="The Dashboard: equity across agents, each agent with its position, result, equity line and AI cost, the AI cost by provider, and the latest decisions"></a>
+        <a href="docs/screenshots/dashboard-light.webp" title="Open the image at full size"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dashboard-dark.webp"><img src="docs/screenshots/dashboard-light.webp" width="2160" height="2261" loading="lazy" alt="The Dashboard: equity across agents, each agent with its position, result, equity line and AI cost, the AI cost by provider, and the latest decisions"></picture></a>
       </figure>
       <figure class="screen" role="tabpanel" id="screen-decision" aria-labelledby="tab-decision">
         <figcaption><strong>A decision, role by role.</strong> The stance, the confidence and the reasoning of each of the four roles, with the prompt as it was sent.</figcaption>
-        <a href="docs/screenshots/decision.webp" title="Open the image at full size"><img src="docs/screenshots/decision.webp" width="2160" height="2196" loading="lazy" alt="A decision: the stance, the confidence and the reasoning of the Market Analyst, the Sentiment &amp; News Analyst, the Strategist and the Risk Reviewer"></a>
+        <a href="docs/screenshots/decision-light.webp" title="Open the image at full size"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/decision-dark.webp"><img src="docs/screenshots/decision-light.webp" width="2160" height="2196" loading="lazy" alt="A decision: the stance, the confidence and the reasoning of the Market Analyst, the Sentiment &amp; News Analyst, the Strategist and the Risk Reviewer"></picture></a>
       </figure>
       <figure class="screen" role="tabpanel" id="screen-providers" aria-labelledby="tab-providers">
         <figcaption><strong>Provider experience.</strong> How often each model was correct in a role, how sure it was, and what a decision cost. Every stance is scored against the price move that followed, whether an agent traded on it or not.</figcaption>
-        <a href="docs/screenshots/providers.webp" title="Open the image at full size"><img src="docs/screenshots/providers.webp" width="2160" height="2135" loading="lazy" alt="Provider experience: how often each model was correct in a role, how sure it was, and what a decision cost"></a>
+        <a href="docs/screenshots/providers-light.webp" title="Open the image at full size"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/providers-dark.webp"><img src="docs/screenshots/providers-light.webp" width="2160" height="2135" loading="lazy" alt="Provider experience: how often each model was correct in a role, how sure it was, and what a decision cost"></picture></a>
       </figure>
       <figure class="screen" role="tabpanel" id="screen-home" aria-labelledby="tab-home">
-        <figcaption><strong>The home page, in the light theme.</strong> The number of decisions made so far, prices on Binance Spot, the suggested roles, how to start, and what the service is and is not.</figcaption>
-        <a href="docs/screenshots/home.webp" title="Open the image at full size"><img src="docs/screenshots/home.webp" width="2160" height="1961" loading="lazy" alt="The home page: the number of decisions made so far, prices on Binance Spot, the suggested roles, how to start, and what the service is and is not"></a>
+        <figcaption><strong>The home page.</strong> The number of decisions made so far, prices on Binance Spot, the suggested roles, how to start, and what the service is and is not.</figcaption>
+        <a href="docs/screenshots/home-light.webp" title="Open the image at full size"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/home-dark.webp"><img src="docs/screenshots/home-light.webp" width="2160" height="1961" loading="lazy" alt="The home page: the number of decisions made so far, prices on Binance Spot, the suggested roles, how to start, and what the service is and is not"></picture></a>
       </figure>
     </section>
 
@@ -1381,6 +1381,17 @@ chmod 600 config.toml</code></pre>
   }
 
   tabs(document.querySelector(".tabs"));
+
+  /* A screenshot is shown in the color scheme of the reader, and opens at
+   * full size in the same one. */
+  const dark = matchMedia("(prefers-color-scheme: dark)");
+  const scheme = () => {
+    for (const link of document.querySelectorAll(".screen a")) {
+      link.href = link.href.replace(/-(?:light|dark)\.webp$/, dark.matches ? "-dark.webp" : "-light.webp");
+    }
+  };
+  scheme();
+  dark.addEventListener("change", scheme);
 
   /* The cycle, replayed: each step waits, is asked, then tells its result.
    * A reader who selects a step ends the replay. */

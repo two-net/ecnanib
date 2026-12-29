@@ -7,8 +7,9 @@
     <color name="ink">#eaecef</color>
     <color name="soft">#b7bdc6</color>
     <color name="muted">#929cab</color>
-    <color name="accent_text">#f0b90b</color>
-    <color name="accent_tint">#36301d</color>
+    <color name="accent">#55af53</color>
+    <color name="accent_text">#55af53</color>
+    <color name="accent_tint">#1d3320</color>
     <color name="rise_text">#0ecb81</color>
     <color name="fall_text">#fa7082</color>
     <color name="fall_tint">#3c212a</color>

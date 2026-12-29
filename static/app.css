@@ -1,8 +1,9 @@
 /* The styles of every page.
  *
- * Panels on a quieter page, one yellow for what is done and what is chosen,
- * and green and red for the direction of a price and for what went well or
- * wrong. Each AI provider has a hue of its own, kept clear of all three.
+ * Panels on a quieter page, one accent for what is done and what is chosen,
+ * orange in Light and green in Dark, and green and red for the direction of
+ * a price and for what went well or wrong. Each AI provider has a hue of its
+ * own.
  *
  * Every color is a pair, one for Light and one for Dark (THM-004), and is
  * named here once. The tests of `src/web.rs` measure the pairs: whoever
@@ -51,17 +52,17 @@
   --ink: light-dark(#1e2329, #eaecef);
   --soft: light-dark(#474d57, #b7bdc6);
   --muted: light-dark(#616a79, #929cab);
-  --accent-text: light-dark(#7a5c00, #f0b90b);
+  --accent-text: light-dark(#9c4600, #55af53);
   --rise-text: light-dark(#027a52, #0ecb81);
   --fall-text: light-dark(#c62a43, #fa7082);
   --on-accent: light-dark(#202630, #202630);
   --on-fill: light-dark(#0b0e11, #0b0e11);
-  --large: light-dark(#a87e00, #f0b90b);
+  --large: light-dark(#d66300, #55af53);
 
   /* What is filled, and what text is written on. */
-  --accent: light-dark(#fcd535, #fcd535);
-  --accent-deep: light-dark(#f0b90b, #f0b90b);
-  --accent-tint: light-dark(#fdf4d8, #36301d);
+  --accent: light-dark(#ff7c01, #55af53);
+  --accent-deep: light-dark(#eb6c00, #4ba349);
+  --accent-tint: light-dark(#ffecd9, #1d3320);
   --rise-fill: light-dark(#0ecb81, #0ecb81);
   --fall-fill: light-dark(#f6465d, #f6465d);
   --rise-tint: light-dark(#d8f7eb, #163630);
@@ -78,7 +79,7 @@
   --pink: light-dark(#e0608f, #e24d8b);
 
   /* What lies over a page. */
-  --focus: light-dark(#1e2329, #f0b90b);
+  --focus: light-dark(#1e2329, #55af53);
   --tip: light-dark(#1e2329, #474d57);
   --on-tip: light-dark(#ffffff, #eaecef);
   --shadow: light-dark(rgb(30 35 41 / 12%), rgb(0 0 0 / 50%));
@@ -289,7 +290,7 @@ ol {
   flex: none;
   width: 1.625rem;
   height: 1.625rem;
-  fill: var(--accent-deep);
+  fill: var(--accent);
 }
 
 .top nav {

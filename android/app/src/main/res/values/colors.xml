@@ -9,15 +9,16 @@
     <color name="ink">#1e2329</color>
     <color name="soft">#474d57</color>
     <color name="muted">#616a79</color>
-    <color name="accent">#fcd535</color>
-    <color name="accent_text">#7a5c00</color>
-    <color name="accent_tint">#fdf4d8</color>
+    <color name="accent">#ff7c01</color>
+    <color name="accent_text">#9c4600</color>
+    <color name="accent_tint">#ffecd9</color>
     <color name="on_accent">#202630</color>
     <color name="rise_text">#027a52</color>
     <color name="fall_text">#c62a43</color>
     <color name="fall_tint">#fee5e8</color>
 
-    <!-- The icon is the same in both themes. -->
+    <!-- The icon on the home screen is the same in both themes: a launcher keeps what it
+         drew. The logo inside the app takes the accent of the theme. -->
     <color name="icon_background">#181a20</color>
-    <color name="icon_bars">#f0b90b</color>
+    <color name="icon_bars">#ff7c01</color>
 </resources>
