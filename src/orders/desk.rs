@@ -39,6 +39,12 @@ use crate::{
 /// know an order a moment after it took it.
 const PENDING_GRACE: TimeDelta = TimeDelta::seconds(30);
 
+/// How long after the exchange took an order, or last told of it, its word
+/// that it knows no such order is not taken: where it is asked for an
+/// order, it may not know yet what it took a moment ago. An order that was
+/// ended there is known as ended, so nothing is missed meanwhile.
+const TAKEN_GRACE: TimeDelta = TimeDelta::seconds(30);
+
 /// How many 1-minute candles one call reads, and how many calls one pass
 /// makes for one agent: a week of candles. What is left of a longer
 /// absence is read in the passes after it.
@@ -453,6 +459,20 @@ impl Desk<'_> {
                     self.tell();
                     return Ok((true, true));
                 }
+                Ok((false, true))
+            }
+            // It took the order a moment ago, and may not know it yet where
+            // it is asked. Taken at its word, the service's own order would
+            // be recorded as cancelled outside it (EXC-008), and placed a
+            // second time. Nothing is concluded: it is asked again.
+            None if now - order.updated_at <= TAKEN_GRACE => {
+                let (user, agent, order) = (order.user_id, order.agent_id, order.id);
+                tracing::warn!(
+                    user,
+                    agent,
+                    order,
+                    "the exchange does not know an order that it took a moment ago, and is asked again"
+                );
                 Ok((false, true))
             }
             // It rested, and is gone.

@@ -17,6 +17,10 @@
 //! written to the audit trail, its user is notified, and the agent is
 //! paused until its user resumes it.
 //!
+//! An order that the exchange took less than half a minute ago, and of
+//! which it says that it knows none, is no difference either: it may not
+//! know the order yet where it is asked, and is asked again.
+//!
 //! The other way round is no difference of that kind: an order that the
 //! records hold as ended and that rests on the exchange all the same is the
 //! service's own, ended on a wrong answer of the exchange. It is cancelled

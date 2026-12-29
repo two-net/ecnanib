@@ -54,6 +54,13 @@
 //!   (EXC-007, EXC-008). A position on the pair that its orders do not
 //!   explain cannot be brought in line from here: while it stands, the
 //!   agent opens nothing.
+//! - **Not gone on the first word.** Where it is asked for an order, the
+//!   exchange may not know yet what it took a moment ago. For half a minute
+//!   after it took an order, its word that it knows none is not taken, and
+//!   the order is asked after again (EXC-007): or a stop-loss that the
+//!   service has just moved would be recorded as cancelled outside it
+//!   (EXC-008), and placed a second time. An order that was ended on the
+//!   exchange is known there as ended, and is told at once.
 //! - **Nothing rests against the records.** The exchange may say of an
 //!   order that rests that it knows none. An order that the records hold as
 //!   ended and that rests all the same is cancelled, at every
@@ -1715,7 +1722,7 @@ mod tests {
         // at the next reconciliation.
         let profit = floor.orders().await.pop().unwrap();
         floor.fakes.exchange.forget(&profit.client_order_id);
-        floor.follow(start + seconds(15)).await;
+        floor.follow(start + seconds(60)).await;
         let gone = floor.orders().await.pop().unwrap();
         assert_eq!((gone.state, gone.external), (State::Canceled, true));
         assert_eq!(floor.agent_state().await, agent::State::Paused);
@@ -2144,12 +2151,95 @@ mod tests {
         assert_eq!(floor.events().await, [notification::Event::PositionOpened]);
     }
 
+    /// EXC-007, EXC-008: where it is asked for an order, the exchange may
+    /// not know yet what it took a moment ago. A stop-loss that the service
+    /// has just moved is no order that was cancelled outside it: nothing is
+    /// recorded of it, no second one is placed, and the agent runs on. The
+    /// order is asked after again. One that the exchange still does not
+    /// know half a minute after it took it is gone.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn an_order_that_was_just_taken_is_not_held_as_cancelled() {
+        let _turn = testing::TURN.lock().await;
+        let floor = floor(MarketType::Futures, agent::Mode::Live).await;
+        let exchange = &floor.fakes.exchange;
+        let start = floor.start;
+        let quantity = decimal("0.02");
+        let long = open(Direction::Long, None, ("49000", "52000"), "0.02");
+        assert_eq!(floor.carry_out(&long, start).await, Outcome::Done);
+
+        // A cycle moves the stop-loss, and the follow loop asks for the new
+        // order within the same second: the exchange knows none.
+        let moved_at = start + seconds(60);
+        let trail = plan(Action::Adjust, Some("49500"), None);
+        assert_eq!(floor.carry_out(&trail, moved_at).await, Outcome::Done);
+        let orders = floor.orders().await;
+        let moved = orders.last().unwrap();
+        assert_eq!((moved.kind, moved.state), (Kind::StopLoss, State::New));
+        let placed = floor.called("protect");
+        let asked_for_it = format!("order {}", moved.client_order_id);
+        assert_eq!(floor.called(&asked_for_it), 0);
+        exchange.overlook(&moved.client_order_id);
+        floor.follow(moved_at + TimeDelta::milliseconds(431)).await;
+        assert_eq!(floor.called(&asked_for_it), 1);
+
+        // Nothing is made of it: the order rests in the records as it does
+        // on the exchange, alone, and nobody is told of a difference.
+        let nothing_changed = async || {
+            assert_eq!(floor.orders().await, orders);
+            assert_eq!(floor.called("protect"), placed);
+            let stop = (Kind::StopLoss, Some(decimal("49500")), quantity);
+            let profit = (Kind::TakeProfit, Some(decimal("52000")), quantity);
+            assert_eq!(floor.resting(), [profit, stop]);
+            assert_eq!(floor.agent_state().await, agent::State::Running);
+            assert!(floor.audited("reconciliation_difference").await.is_empty());
+            assert_eq!(floor.events().await, [notification::Event::PositionOpened]);
+        };
+        nothing_changed().await;
+        // Nor at a reconciliation, nor before the next cycle decides.
+        exchange.overlook(&moved.client_order_id);
+        floor.reconcile(moved_at + seconds(1)).await;
+        nothing_changed().await;
+        exchange.overlook(&moved.client_order_id);
+        let (state, agent, listing) = (&floor.state, &floor.agent, &floor.listing);
+        let before = before_cycle(state, agent, listing, moved_at + seconds(2)).await;
+        assert!(before.is_ok(), "{before:?}");
+        nothing_changed().await;
+        // The next pass finds it where it rests.
+        floor.follow(moved_at + seconds(5)).await;
+        nothing_changed().await;
+
+        // An order that is cancelled on the exchange is known there as
+        // cancelled, and is told at once, however new it is: see
+        // `a_change_on_the_exchange_is_recorded_as_external`. One that the
+        // exchange does not know at all is given half a minute, and no
+        // longer.
+        exchange.forget(&moved.client_order_id);
+        floor.follow(moved_at + seconds(30)).await;
+        assert_eq!(floor.orders().await, orders);
+        assert_eq!(floor.agent_state().await, agent::State::Running);
+        floor.follow(moved_at + seconds(35)).await;
+        let orders = floor.orders().await;
+        let (gone, again) = (&orders[orders.len() - 2], &orders[orders.len() - 1]);
+        assert_eq!(gone.id, moved.id);
+        assert_eq!((gone.state, gone.external), (State::Canceled, true));
+        assert_eq!((again.kind, again.state), (Kind::StopLoss, State::New));
+        assert_eq!(again.stop_price, Some(decimal("49500")));
+        assert_eq!(floor.agent_state().await, agent::State::Paused);
+        let audited = floor.audited("reconciliation_difference").await;
+        assert_eq!(audited.len(), 1);
+        assert_eq!(
+            audited[0].details.as_ref().unwrap()["differences"],
+            json!(["stop_loss_cancelled"])
+        );
+    }
+
     /// EXC-007: the exchange may say of an order that rests that it knows
-    /// none. The records then hold as ended what rests on with nobody
-    /// watching it, and what would close a later position at a level that
-    /// is not its own. It is cancelled at the next reconciliation, and
-    /// before any entry. An order that the service did not place is left
-    /// alone.
+    /// none, also long after it took it. The records then hold as ended
+    /// what rests on with nobody watching it, and what would close a later
+    /// position at a level that is not its own. It is cancelled at the next
+    /// reconciliation, and before any entry. An order that the service did
+    /// not place is left alone.
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
     async fn an_order_that_rests_against_the_records_is_cancelled() {
@@ -2166,13 +2256,13 @@ mod tests {
             Outcome::Done
         );
 
-        // The exchange says that it knows no such stop-loss, a moment after
+        // The exchange says that it knows no such stop-loss, a minute after
         // it took it. On its word the order is recorded as cancelled
         // there, and another is placed: now two rest.
         let moved = floor.orders().await.pop().unwrap();
         assert_eq!((moved.kind, moved.state), (Kind::StopLoss, State::New));
         exchange.overlook(&moved.client_order_id);
-        floor.follow(start + seconds(61)).await;
+        floor.follow(start + seconds(120)).await;
         let orders = floor.orders().await;
         let (overlooked, again) = (&orders[3], &orders[4]);
         assert_eq!(overlooked.id, moved.id);
