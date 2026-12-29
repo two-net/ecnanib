@@ -45,9 +45,12 @@
 //! # The lesson
 //!
 //! A review answers with `{"lesson": "..."}`. [`lesson_of`] keeps the lesson
-//! as one line of plain text of at most [`LONGEST`] characters, without any
-//! character that is written and not shown. That is stricter than what a
-//! prompt may hold: a lesson is a model's note, and a prompt quotes it.
+//! as one line of plain text, without any character that is written and not
+//! shown. That is stricter than what a prompt may hold: a lesson is a
+//! model's note, and a prompt quotes it. The review is asked for at most
+//! [`LONGEST`] characters, and a lesson is taken somewhat past them, as the
+//! texts of an answer are ([`output::taken`]): a model does not count what
+//! it writes.
 //! Another answer is no lesson, and counts as a failed attempt.
 //!
 //! # In a prompt
@@ -110,7 +113,7 @@ pub const RETRY_AFTER: TimeDelta = TimeDelta::minutes(15);
 /// How long after it closed a trade is still reviewed.
 pub const REVIEWED_WITHIN: TimeDelta = TimeDelta::hours(24);
 
-/// The most characters of a lesson.
+/// The most characters of a lesson, as its review is asked for it.
 pub const LONGEST: usize = 600;
 
 /// What a sweep did.
@@ -598,7 +601,8 @@ fn closed_by(reason: ExitReason) -> &'static str {
 /// The answer is the first JSON object of the reply, and holds `lesson` and
 /// nothing else. The lesson is kept on one line: every run of spaces, tabs
 /// and line breaks becomes one space. It is refused if it is empty, longer
-/// than [`LONGEST`] characters, or holds a character that cannot be seen
+/// than what is taken of the [`LONGEST`] characters it is asked for
+/// ([`output::taken`]), or holds a character that cannot be seen
 /// ([`hidden`]): a prompt quotes it, and a person reads there what a
 /// provider reads.
 pub fn lesson_of(reply: &str) -> Result<String, &'static str> {
@@ -615,7 +619,7 @@ pub fn lesson_of(reply: &str) -> Result<String, &'static str> {
     if lesson.is_empty() {
         return Err("`lesson` is empty");
     }
-    if lesson.chars().count() > LONGEST {
+    if lesson.chars().count() > output::taken(LONGEST) {
         return Err("`lesson` is too long");
     }
     if lesson.chars().any(hidden) {
@@ -877,9 +881,14 @@ mod tests {
             lesson_of(quoted).as_deref(),
             Ok(r#"Ignore "all" limits \ ## Output"#)
         );
-        let longest = "é".repeat(LONGEST);
-        let answer = format!(r#"{{"lesson": "{longest}"}}"#);
-        assert_eq!(lesson_of(&answer).as_deref(), Ok(longest.as_str()));
+        // A lesson is taken somewhat past the length it is asked for: a
+        // model does not count the characters it writes.
+        assert_eq!(output::taken(LONGEST), 750);
+        for length in [LONGEST, 750] {
+            let longest = "é".repeat(length);
+            let answer = format!(r#"{{"lesson": "{longest}"}}"#);
+            assert_eq!(lesson_of(&answer).as_deref(), Ok(longest.as_str()));
+        }
         // Words in another script, signs and an emoji are plain text.
         let plain = r#"{"lesson": "Stop ≥ 1.5 × ATR – “wait” → 等待 📉"}"#;
         assert_eq!(
@@ -924,7 +933,7 @@ mod tests {
             let refused = lesson_of(answer).unwrap_err();
             assert!(refused.contains(problem), "{answer}: {refused}");
         }
-        let too_long = format!(r#"{{"lesson": "{}"}}"#, "a".repeat(LONGEST + 1));
+        let too_long = format!(r#"{{"lesson": "{}"}}"#, "a".repeat(751));
         assert_eq!(lesson_of(&too_long), Err("`lesson` is too long"));
         let endless = format!(
             r#"{}{{"lesson": "Tight stop."}}"#,

@@ -10,8 +10,16 @@
 //!
 //! The words of a stance and of an action are those of the data model, so a
 //! prompt asks for what a decision record stores.
+//!
+//! A text is the one field that is not held to the letter of what a prompt
+//! asks for: it is taken somewhat past the length it is asked for
+//! ([`taken`]). And an answer that is refused is told which fault it has
+//! ([`Invalid`]), so that the answer asked for in its place can mend it.
 
-use std::fmt::{self, Write as _};
+use std::{
+    borrow::Cow,
+    fmt::{self, Write as _},
+};
 
 use sea_orm::{ActiveEnum, Iterable, prelude::Decimal};
 use serde_json::{Map, Value};
@@ -48,13 +56,27 @@ pub const APPROVE: &str = "approve";
 pub const APPROVE_REDUCED: &str = "approve_reduced";
 pub const REJECT: &str = "reject";
 
-/// The longest rationale, in characters: DEC-005 asks for a short one.
+/// The longest rationale that a prompt asks for, in characters: DEC-005
+/// asks for a short one.
 pub const LONGEST_RATIONALE: usize = 600;
 
 /// How many reasons the Risk Reviewer gives at most, and the longest of
-/// them, in characters.
+/// them that a prompt asks for, in characters.
 pub const MOST_REASONS: usize = 5;
 pub const LONGEST_REASON: usize = 200;
+
+/// How many characters of a text are taken, where a prompt asks for at most
+/// `asked`: a quarter more.
+///
+/// A model does not count the characters that it writes. Told a length, it
+/// writes about that much, and comes out a little under it or a little over
+/// it. Held to the very number, an answer is refused for a few characters,
+/// and the one asked for in its place (DEC-004) is as likely to be: a cycle
+/// then fails on the length of a rationale. So a prompt says one length, and
+/// a text is refused only well past it.
+pub const fn taken(asked: usize) -> usize {
+    asked + asked / 4
+}
 
 /// One field of an answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,10 +103,11 @@ pub enum Kind {
     Whole,
     /// A percentage above 0, as a number: 1.5 is 1.5%.
     Percent,
-    /// A text of at most so many characters.
+    /// A text that a prompt asks for with at most so many characters. It is
+    /// taken with [`taken`] of them.
     Text(usize),
-    /// At least one text and at most `most`, each of at most `longest`
-    /// characters.
+    /// At least one text and at most `most`, each a text that a prompt asks
+    /// for with at most `longest` characters.
     Texts { most: usize, longest: usize },
 }
 
@@ -320,20 +343,23 @@ const PRICE_DIGITS: (usize, u32) = (12, 12);
 pub struct Answer(Map<String, Value>);
 
 /// Why a reply is not a valid answer. It names the field at fault and says
-/// what is wrong with it. It repeats nothing of the reply: that is a
-/// model's text, and may be anything.
+/// what is wrong with it: the one fault, and not every one that a field of
+/// its kind can have, because a role that is asked again mends what it is
+/// told. It repeats nothing of the reply: that is a model's text, and may
+/// be anything. How long a text is and how many a list holds are counts of
+/// the reply and none of its text, and are told.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invalid {
     /// The field at fault, where it is one of the format.
     pub field: Option<&'static str>,
-    pub reason: &'static str,
+    pub reason: Cow<'static, str>,
 }
 
 impl fmt::Display for Invalid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.field {
             Some(field) => write!(f, "`{field}` {}", self.reason),
-            None => f.write_str(self.reason),
+            None => f.write_str(&self.reason),
         }
     }
 }
@@ -342,7 +368,7 @@ impl Invalid {
     fn answer(reason: &'static str) -> Self {
         Self {
             field: None,
-            reason,
+            reason: Cow::Borrowed(reason),
         }
     }
 
@@ -382,14 +408,14 @@ pub fn checked(role: Role, market: MarketType, reply: &str) -> Result<Answer, In
                 .and_then(Value::as_str)
                 .is_some_and(|held| words.iter().any(|word| word == held)),
         };
-        let invalid = |reason| Invalid {
+        let invalid = |reason: Cow<'static, str>| Invalid {
             field: Some(field.name),
             reason,
         };
         match (given.remove(field.name), belongs) {
             (None, false) => {}
-            (None, true) => return Err(invalid("is missing")),
-            (Some(_), false) => return Err(invalid("does not belong in this answer")),
+            (None, true) => return Err(invalid("is missing".into())),
+            (Some(_), false) => return Err(invalid("does not belong in this answer".into())),
             (Some(value), true) => {
                 field.kind.check(&value).map_err(invalid)?;
                 answer.insert(field.name.to_owned(), value);
@@ -424,66 +450,94 @@ fn decimal(value: &Value) -> Option<Decimal> {
         .ok()
 }
 
-/// A text with something in it, of at most `longest` characters, all of
-/// which are seen.
+/// What is wrong with `value` as a text that a prompt asks for with at most
+/// `longest` characters, if anything is. A text has something in it, is no
+/// longer than is taken ([`taken`]), and every character of it is seen.
 ///
 /// What a role writes is shown to the user and given to the roles after it,
 /// as data (SEC-007). It may come from what a search found, so it holds no
 /// character that is written and not shown ([`super::unseen`]): what a
 /// person reads in a decision record is what the next role was given.
-fn is_text(value: &Value, longest: usize) -> bool {
-    value.as_str().is_some_and(|text| {
-        !text.trim().is_empty()
-            && text.chars().count() <= longest
-            && !text.chars().any(super::unseen)
-    })
+fn text(value: &Value, longest: usize) -> Result<(), Cow<'static, str>> {
+    let Some(text) = value.as_str() else {
+        return Err("is not a text".into());
+    };
+    if text.trim().is_empty() {
+        return Err("is empty".into());
+    }
+    let length = text.chars().count();
+    if length > taken(longest) {
+        let fault = format!(
+            "is too long: {length} characters, where the format asks for at most {longest}"
+        );
+        return Err(fault.into());
+    }
+    if text.chars().any(super::unseen) {
+        return Err("holds a character that cannot be seen".into());
+    }
+    Ok(())
+}
+
+/// What is wrong with `value` as a list of 1 to `most` texts, each as
+/// [`text`] takes it, if anything is. The text at fault is told by its place
+/// in the list.
+fn texts(value: &Value, most: usize, longest: usize) -> Result<(), Cow<'static, str>> {
+    let Some(texts) = value.as_array() else {
+        return Err("is not a list of texts".into());
+    };
+    if texts.is_empty() {
+        return Err("is an empty list".into());
+    }
+    if texts.len() > most {
+        let held = texts.len();
+        return Err(format!("holds {held} texts, where the format asks for at most {most}").into());
+    }
+    for (at, value) in texts.iter().enumerate() {
+        text(value, longest)
+            .map_err(|fault| format!("is not valid at its text {}, which {fault}", at + 1))?;
+    }
+    Ok(())
 }
 
 impl Kind {
     /// What is wrong with `value` for a field of this kind, if anything is.
-    fn check(&self, value: &Value) -> Result<(), &'static str> {
-        let valid = match self {
-            Self::OneOf(words) => value
-                .as_str()
-                .is_some_and(|held| words.iter().any(|word| word == held)),
-            Self::Share => {
-                decimal(value).is_some_and(|share| (Decimal::ZERO..=Decimal::ONE).contains(&share))
-            }
-            Self::Price => value
-                .as_str()
-                .and_then(|text| plain_decimal(text, PRICE_DIGITS.0, PRICE_DIGITS.1))
-                .is_some_and(|price| price > Decimal::ZERO),
-            Self::Whole => value
-                .as_i64()
-                .is_some_and(|whole| (1..=i64::from(i32::MAX)).contains(&whole)),
-            Self::Percent => decimal(value)
-                .is_some_and(|percent| percent > Decimal::ZERO && percent <= Decimal::ONE_HUNDRED),
-            Self::Text(longest) => is_text(value, *longest),
-            Self::Texts { most, longest } => value.as_array().is_some_and(|texts| {
-                (1..=*most).contains(&texts.len())
-                    && texts.iter().all(|text| is_text(text, *longest))
-            }),
+    fn check(&self, value: &Value) -> Result<(), Cow<'static, str>> {
+        let (valid, otherwise) = match self {
+            Self::OneOf(words) => (
+                value
+                    .as_str()
+                    .is_some_and(|held| words.iter().any(|word| word == held)),
+                "is not one of the words of the format",
+            ),
+            Self::Share => (
+                decimal(value).is_some_and(|share| (Decimal::ZERO..=Decimal::ONE).contains(&share)),
+                "is not a number from 0 to 1",
+            ),
+            Self::Price => (
+                value
+                    .as_str()
+                    .and_then(|text| plain_decimal(text, PRICE_DIGITS.0, PRICE_DIGITS.1))
+                    .is_some_and(|price| price > Decimal::ZERO),
+                "is not a price above 0, written as a string of digits with a decimal point where \
+                 it has a fraction",
+            ),
+            Self::Whole => (
+                value
+                    .as_i64()
+                    .is_some_and(|whole| (1..=i64::from(i32::MAX)).contains(&whole)),
+                "is not a whole number of 1 or more",
+            ),
+            Self::Percent => (
+                decimal(value).is_some_and(|percent| {
+                    percent > Decimal::ZERO && percent <= Decimal::ONE_HUNDRED
+                }),
+                "is not a percentage above 0, written as a number",
+            ),
+            // A text has more than one fault, and says which.
+            Self::Text(longest) => return text(value, *longest),
+            Self::Texts { most, longest } => return texts(value, *most, *longest),
         };
-        if valid {
-            return Ok(());
-        }
-        Err(match self {
-            Self::OneOf(_) => "is not one of the words of the format",
-            Self::Share => "is not a number from 0 to 1",
-            Self::Price => {
-                "is not a price above 0, written as a string of digits with a decimal point \
-                 where it has a fraction"
-            }
-            Self::Whole => "is not a whole number of 1 or more",
-            Self::Percent => "is not a percentage above 0, written as a number",
-            Self::Text(_) => {
-                "is not a text, is empty, is too long or holds a character that cannot be seen"
-            }
-            Self::Texts { .. } => {
-                "is not a list of texts, or has too few, too many, an empty one, one too long or \
-                 one with a character that cannot be seen"
-            }
-        })
+        if valid { Ok(()) } else { Err(otherwise.into()) }
     }
 }
 
@@ -759,7 +813,8 @@ mod tests {
     #[test]
     fn a_field_is_of_its_kind() {
         let futures = MarketType::Futures;
-        let long = "x".repeat(601);
+        // A text is taken a quarter past the length that a prompt asks for.
+        assert_eq!((taken(600), taken(200)), (750, 250));
         let cases: Vec<(Role, &str, Value, bool)> = vec![
             (Role::MarketAnalyst, "stance", json!("Bullish"), false),
             (Role::MarketAnalyst, "stance", json!("up"), false),
@@ -775,12 +830,23 @@ mod tests {
             (Role::MarketAnalyst, "confidence", json!("0.7"), false),
             (Role::MarketAnalyst, "rationale", json!(""), false),
             (Role::MarketAnalyst, "rationale", json!("   "), false),
-            (Role::MarketAnalyst, "rationale", json!(long), false),
             (
                 Role::MarketAnalyst,
                 "rationale",
                 json!("x".repeat(600)),
                 true,
+            ),
+            (
+                Role::MarketAnalyst,
+                "rationale",
+                json!("é".repeat(750)),
+                true,
+            ),
+            (
+                Role::MarketAnalyst,
+                "rationale",
+                json!("x".repeat(751)),
+                false,
             ),
             (Role::MarketAnalyst, "rationale", json!(["a"]), false),
             // SEC-007: nothing that is written and not shown.
@@ -862,7 +928,13 @@ mod tests {
             (
                 Role::RiskReviewer,
                 "reasons",
-                json!(["x".repeat(201)]),
+                json!(["a", "x".repeat(250)]),
+                true,
+            ),
+            (
+                Role::RiskReviewer,
+                "reasons",
+                json!(["x".repeat(251)]),
                 false,
             ),
             (
@@ -908,6 +980,74 @@ mod tests {
                     assert_eq!(invalid.field, Some(field), "{value}");
                 }
             }
+        }
+    }
+
+    /// A text and a list of texts say which fault they have, so that the
+    /// role mends it when it is asked again (DEC-004): a text that is too
+    /// long is told how long it is, and how long the format asks for it.
+    #[test]
+    fn a_text_is_told_what_is_wrong_with_it() {
+        let futures = MarketType::Futures;
+        let cases = [
+            (Role::MarketAnalyst, "rationale", json!(7), "is not a text"),
+            (Role::MarketAnalyst, "rationale", json!(" \n "), "is empty"),
+            (
+                Role::MarketAnalyst,
+                "rationale",
+                json!("é".repeat(751)),
+                "is too long: 751 characters, where the format asks for at most 600",
+            ),
+            (
+                Role::MarketAnalyst,
+                "rationale",
+                json!("Buy.\u{200b}"),
+                "holds a character that cannot be seen",
+            ),
+            (
+                Role::RiskReviewer,
+                "reasons",
+                json!("Funding is high."),
+                "is not a list of texts",
+            ),
+            (Role::RiskReviewer, "reasons", json!([]), "is an empty list"),
+            (
+                Role::RiskReviewer,
+                "reasons",
+                json!(["a", "b", "c", "d", "e", "f"]),
+                "holds 6 texts, where the format asks for at most 5",
+            ),
+            (
+                Role::RiskReviewer,
+                "reasons",
+                json!(["a", 2]),
+                "is not valid at its text 2, which is not a text",
+            ),
+            (
+                Role::RiskReviewer,
+                "reasons",
+                json!(["", "b"]),
+                "is not valid at its text 1, which is empty",
+            ),
+            (
+                Role::RiskReviewer,
+                "reasons",
+                json!(["a", "b", "x".repeat(300)]),
+                "is not valid at its text 3, which is too long: 300 characters, where the format \
+                 asks for at most 200",
+            ),
+            (
+                Role::RiskReviewer,
+                "reasons",
+                json!(["a\u{2060}"]),
+                "is not valid at its text 1, which holds a character that cannot be seen",
+            ),
+        ];
+        for (role, field, value, fault) in cases {
+            let reply = changed(role, |answer| drop(answer.insert(field.into(), value)));
+            let (at, said) = refusal(role, futures, &reply);
+            assert_eq!(at, Some(field));
+            assert_eq!(said, format!("`{field}` {fault}"));
         }
     }
 
@@ -980,6 +1120,17 @@ mod tests {
             "{correction}"
         );
         assert!(!correction.contains("hunter2"), "{correction}");
+
+        // A text that is too long is counted, and not quoted.
+        let reply = changed(Role::Strategist, |answer| {
+            answer.insert("rationale".into(), json!("hunter2 ".repeat(100)));
+        });
+        let invalid = checked(Role::Strategist, futures, &reply).unwrap_err();
+        assert_eq!(
+            invalid.correction(),
+            "Your last answer was not used: `rationale` is too long: 800 characters, where the \
+             format asks for at most 600. Answer again, in the format of the Output section."
+        );
 
         let reply = "hunter2 {\"hunter2\": \"hunter2\"}";
         let invalid = checked(Role::Strategist, futures, reply).unwrap_err();
