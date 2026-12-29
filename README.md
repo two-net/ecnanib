@@ -217,6 +217,12 @@ location / {
 }
 ```
 
+A proxy or a content delivery network before the service may keep its static
+files, and so may a browser: a page names them under an address that changes
+with them, `/static/<stamp>/app.js`, and the service says that such a file
+may be kept for a year. Nothing may keep a page. So a new release is drawn by
+its own scripts and styles at once, whatever was kept of the one before.
+
 `GET /health` needs no session. It answers 200 when the service runs and its
 database answers.
 

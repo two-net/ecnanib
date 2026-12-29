@@ -14,21 +14,21 @@
   font-family: "IBM Plex Sans";
   font-weight: 400;
   font-display: swap;
-  src: url("/static/fonts/plex-sans-400.woff2") format("woff2");
+  src: url("fonts/plex-sans-400.woff2") format("woff2");
 }
 
 @font-face {
   font-family: "IBM Plex Sans";
   font-weight: 500;
   font-display: swap;
-  src: url("/static/fonts/plex-sans-500.woff2") format("woff2");
+  src: url("fonts/plex-sans-500.woff2") format("woff2");
 }
 
 @font-face {
   font-family: "IBM Plex Sans";
   font-weight: 600;
   font-display: swap;
-  src: url("/static/fonts/plex-sans-600.woff2") format("woff2");
+  src: url("fonts/plex-sans-600.woff2") format("woff2");
 }
 
 /* THM-001 to THM-003: System follows the device. A page of a user who chose

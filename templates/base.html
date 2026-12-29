@@ -6,9 +6,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="{% if let Some(account) = account %}{% if let Some(theme) = account.theme %}{{ theme }}{% else %}light dark{% endif %}{% else %}light dark{% endif %}">
   <title>{% block title %}Ecnanib{% endblock %}</title>
-  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/static/app.css">
-  <script src="/static/app.js" defer></script>
+  <link rel="icon" href="/static/{{ crate::web::stamp() }}/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/{{ crate::web::stamp() }}/app.css">
+  <script src="/static/{{ crate::web::stamp() }}/app.js" defer></script>
 </head>
 <body{% block stream %}{% if account.is_some() %} data-stream="/stream"{% endif %}{% endblock %}>
   <a class="skip" href="#content">Skip to the content</a>

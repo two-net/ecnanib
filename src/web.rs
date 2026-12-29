@@ -35,7 +35,7 @@
 //! `templates/base.html` then writes `data-motion="off"` on the page. A
 //! movement shows a change that the page also tells without it.
 
-use std::time::Duration;
+use std::{sync::LazyLock, time::Duration};
 
 use askama::Template;
 use axum::{
@@ -96,6 +96,51 @@ pub const ANSWER_WITHIN: Duration = Duration::from_secs(1);
 #[derive(Embed)]
 #[folder = "static/"]
 struct Assets;
+
+/// What the static files are addressed under: sixteen hexadecimal digits
+/// that are others when any of the files is another.
+///
+/// A page names its files under it, as `/static/<stamp>/app.js`, and the
+/// files name each other from where they are. So no file changes under an
+/// address, and whatever keeps one, a browser or a proxy on the way, may
+/// keep it for good ([`KEPT_FOR_GOOD`]): the pages of a new release name
+/// new addresses, and nothing that was kept answers under them. No cache
+/// keeps a page ([`page`]), so a page is always the one of the release
+/// that runs.
+pub(crate) fn stamp() -> &'static str {
+    static STAMP: LazyLock<String> = LazyLock::new(|| {
+        let mut names: Vec<_> = Assets::iter().collect();
+        names.sort();
+        let mut all = Sha256::new();
+        for name in names {
+            if let Some(file) = Assets::get(&name) {
+                all.update(name.as_bytes());
+                all.update(file.metadata.sha256_hash());
+            }
+        }
+        all.finalize()[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    });
+    &STAMP
+}
+
+/// Whether a part of an address has the shape of a [`stamp`]. No folder of
+/// `static/` has it.
+fn is_stamp(part: &str) -> bool {
+    part.len() == 16 && part.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// What is told about a file under the [`stamp`] of this binary: anything
+/// may keep it for a year without asking again. It is never another file.
+const KEPT_FOR_GOOD: &str = "public, max-age=31536000, immutable";
+
+/// What is told about a file under any other address: whatever keeps it
+/// asks again before it uses it. Without this, a proxy decides for itself
+/// how long a browser keeps a file, and a new release is drawn by the script
+/// of the one before.
+const ASKED_AGAIN: &str = "no-cache";
 
 /// The home page states the service model to a visitor (SVC-001 to SVC-004),
 /// and what the service is not: an adviser, a promise of profit, or a part
@@ -532,10 +577,21 @@ async fn health(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
     }
 }
 
+/// A file that is compiled in. The stamp is no part of its name: a page of
+/// the release before, still open in a browser, asks under the stamp of that
+/// release, and is given the file of this one, which nothing keeps.
 async fn asset(Path(path): Path<String>) -> Response {
-    match Assets::get(&path) {
+    let (name, kept) = match path.split_once('/') {
+        Some((first, name)) if first == stamp() => (name, KEPT_FOR_GOOD),
+        Some((first, name)) if is_stamp(first) => (name, ASKED_AGAIN),
+        _ => (path.as_str(), ASKED_AGAIN),
+    };
+    match Assets::get(name) {
         Some(file) => (
-            [(header::CONTENT_TYPE, file.metadata.mimetype())],
+            [
+                (header::CONTENT_TYPE, file.metadata.mimetype()),
+                (header::CACHE_CONTROL, kept),
+            ],
             file.data,
         )
             .into_response(),
@@ -1237,7 +1293,11 @@ pub mod tests {
         // The one script, in the page that every other is written from.
         assert_eq!(scripts, 1);
         let base = include_str!("../templates/base.html");
-        assert!(base.contains(r#"<script src="/static/app.js" defer></script>"#));
+        assert!(
+            base.contains(
+                r#"<script src="/static/{{ crate::web::stamp() }}/app.js" defer></script>"#
+            )
+        );
     }
 
     /// A browser that finds nothing is told so in a page of the service,
@@ -1364,6 +1424,64 @@ pub mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
+    /// No file changes under the address that a page names it by: the
+    /// address holds a stamp that is another when a file is. So what keeps
+    /// a file may keep it for good, and a page of a new release is drawn by
+    /// the files of that release, whatever a browser or a proxy kept of the
+    /// one before.
+    #[tokio::test]
+    async fn a_file_is_kept_only_under_an_address_that_changes_with_it() {
+        let stamp = stamp();
+        assert!(is_stamp(stamp), "{stamp}");
+        for part in ["fonts", "app.css", "0123456789abcdeg", "0123456789abcde"] {
+            assert!(!is_stamp(part), "{part}");
+        }
+
+        // A page names its files under the stamp, and nowhere else. The
+        // files name each other from where they are, so under it too.
+        let (_, _, page) = get("/sign-in").await;
+        for name in ["icon.svg", "app.css", "app.js"] {
+            let address = format!(r#""/static/{stamp}/{name}""#);
+            assert_eq!(page.matches(&address).count(), 1, "{name}: {page}");
+        }
+        assert_eq!(page.matches("/static/").count(), 3, "{page}");
+        let styles = include_str!("../static/app.css");
+        assert_eq!(styles.matches(r#"url("fonts/plex-sans-"#).count(), 3);
+        assert_eq!(styles.matches("url(").count(), 3, "{styles}");
+        for file in [styles, include_str!("../static/app.js")] {
+            assert!(!file.contains("/static/"), "{file}");
+        }
+
+        for name in ["app.css", "app.js", "terminal.js", "icon.svg"] {
+            let under_the_stamp = format!("/static/{stamp}/{name}");
+            let (status, headers, kept) = answered(asking(&under_the_stamp, None)).await;
+            assert_eq!(status, StatusCode::OK, "{name}");
+            assert_eq!(headers[header::CACHE_CONTROL], KEPT_FOR_GOOD, "{name}");
+            // The same file under no stamp, and under the stamp of another
+            // release: nothing keeps it without asking again.
+            for address in [
+                format!("/static/{name}"),
+                format!("/static/0123456789abcdef/{name}"),
+            ] {
+                let (status, headers, body) = answered(asking(&address, None)).await;
+                assert_eq!(status, StatusCode::OK, "{address}");
+                assert_eq!(headers[header::CACHE_CONTROL], ASKED_AGAIN, "{address}");
+                assert_eq!(body, kept, "{address}");
+            }
+        }
+        // A font, which is no text.
+        let font = format!("/static/{stamp}/fonts/plex-sans-400.woff2");
+        let request = Request::get(font).body(Body::empty()).unwrap();
+        let response = router(testutil::state()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], KEPT_FOR_GOOD);
+
+        let missing = format!("/static/{stamp}/missing.css");
+        let (status, headers, _) = answered(asking(&missing, None)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!headers.contains_key(header::CACHE_CONTROL), "{headers:?}");
+    }
+
     /// UI-001, UI-002, UI-003: what a page does in the browser is in files
     /// of the service's own. Every page loads one, and holds no script
     /// itself. The page of an agent has it load the other, which draws the
@@ -1377,7 +1495,7 @@ pub mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(content_type.contains("javascript"), "{content_type}");
         assert_eq!(script.matches("import(").count(), 1, "{script}");
-        assert!(script.contains("import('/static/terminal.js')"), "{script}");
+        assert!(script.contains("import('./terminal.js')"), "{script}");
         // They write text and elements that the server rendered, never
         // markup from text, and ask no other host for anything.
         for part in [
@@ -1395,15 +1513,14 @@ pub mod tests {
         assert_eq!(terminal.matches("://").count(), 1, "{terminal}");
         assert!(terminal.contains("const SVG = 'http://www.w3.org/2000/svg';"));
 
+        let the_script = format!(
+            r#"<script src="/static/{}/app.js" defer></script>"#,
+            stamp()
+        );
         for path in VISITOR_PAGES {
             let (status, _, page) = get(path).await;
             assert_eq!(status, StatusCode::OK, "{path}");
-            assert_eq!(
-                page.matches(r#"<script src="/static/app.js" defer></script>"#)
-                    .count(),
-                1,
-                "{path}: {page}"
-            );
+            assert_eq!(page.matches(&the_script).count(), 1, "{path}: {page}");
             assert_eq!(page.matches("<script").count(), 1, "{path}: {page}");
             // UI-001: the product name, and a page that fits a phone.
             assert!(under_the_product_name(&page, "/"), "{path}: {page}");
@@ -2426,6 +2543,10 @@ pub mod tests {
             ("/settings".to_owned(), "Settings", false),
             ("/administration".to_owned(), "Administration", true),
         ];
+        let the_script = format!(
+            r#"<script src="/static/{}/app.js" defer></script>"#,
+            stamp()
+        );
         let header_of_every_page = [
             r#"<nav aria-label="Screens">"#,
             r#"<a href="/agents">Dashboard</a>"#,
@@ -2438,7 +2559,7 @@ pub mod tests {
             r#"<a href="/credentials">API keys</a>"#,
             r#"<a href="/settings">Settings</a>"#,
             r#"<p class="who">admin@example.com</p>"#,
-            r#"<script src="/static/app.js" defer></script>"#,
+            the_script.as_str(),
             r#"<meta name="viewport" content="width=device-width, initial-scale=1">"#,
             // What the script says below the page, and where it says it.
             r#"<span id="zone">Times are in UTC.</span>"#,

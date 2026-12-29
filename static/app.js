@@ -1270,7 +1270,7 @@
 
   // The terminal first: it says what is done with what its stream brings.
   if (document.querySelector('[data-terminal]')) {
-    import('/static/terminal.js').then((terminal) => terminal.start({
+    import('./terminal.js').then((terminal) => terminal.start({
       compact, count_down, follow, grouped, local_time, places, say, scale_of, signed, told, tone,
     })).finally(open_streams);
   } else {
