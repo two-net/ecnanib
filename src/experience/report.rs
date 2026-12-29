@@ -78,8 +78,8 @@ pub struct Filter {
     /// The cycles that decided at a candle close from this time on. Of
     /// trades, those that closed from this time on.
     pub since: Option<DateTime<Utc>>,
-    /// Of entries, those in this direction (ENX-010). The other reports
-    /// pass over it.
+    /// Of entries and of stop-losses, those in this direction (ENX-010,
+    /// SLX-010). The other reports pass over it.
     pub direction: Option<Direction>,
     /// Of entries, those of this entry type (ENX-010). The other reports
     /// pass over it.
@@ -183,6 +183,36 @@ impl Filter {
             proposed = proposed.filter(Proposal::EntryType.eq(entry));
         }
         proposed
+    }
+
+    /// The proposals to open a position of the user `user_id` that are
+    /// counted, each once and whatever role is asked for (SLX-010): by the
+    /// candle close that their cycle decided at, as [`Self::proposed`] counts
+    /// them. The entry type is passed over.
+    pub(super) fn proposals(&self, user_id: i64) -> Select<entry_proposal::Entity> {
+        use entry_proposal::Column as Proposal;
+
+        let mut proposals =
+            entry_proposal::Entity::owned_by(user_id).filter(Proposal::Mode.eq(self.mode));
+        if let Some(agent) = self.agent {
+            proposals = proposals.filter(Proposal::AgentId.eq(agent));
+        }
+        if let Some(market) = self.market {
+            proposals = proposals.filter(Proposal::MarketType.eq(market));
+        }
+        if let Some(timeframe) = self.timeframe {
+            proposals = proposals.filter(Proposal::Timeframe.eq(timeframe));
+        }
+        if let Some(pair) = &self.pair {
+            proposals = proposals.filter(Proposal::Pair.eq(pair.as_str()));
+        }
+        if let Some(since) = self.since {
+            proposals = proposals.filter(Proposal::DecidedAt.gte(since));
+        }
+        if let Some(direction) = self.direction {
+            proposals = proposals.filter(Proposal::Direction.eq(direction));
+        }
+        proposals
     }
 
     /// The stances of the cycles that opened those trades, each once.
@@ -768,6 +798,7 @@ pub mod tests {
             risk_reviewer_model_id: Set(reviewer.id),
             decided_at: Set(cycle.candle_close_at),
             decision_price: Set(decimal("100")),
+            volatility: Set(None),
             proposed_entry: Set(None),
             proposed_stop_loss: Set(decimal(stop_loss)),
             proposed_take_profit: Set(decimal(take_profit)),
@@ -778,6 +809,7 @@ pub mod tests {
             fill_price: Set(None),
             filled_at: Set(None),
             cause: Set(None),
+            stop_loss_refused: Set(None),
             settled_at: Set(None),
             first_reached: Set(None),
             ambiguous: Set(None),

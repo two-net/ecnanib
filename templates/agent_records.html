@@ -261,7 +261,7 @@
           </form>
 {% endif %}
           <p class="hint">What each model did in its role for this agent, in {{ mode }} mode. Paper and Live experience are kept and counted apart. Strength is the share of a model's scored stances and closed trades in the role that turned out well, in your own {{ mode }} experience with all your agents. A model is measured once {{ team.min_scored }} of its decisions in the role are scored. Automatic role assignment is {% if team.automatic %}on: a recommended team is applied without your confirmation{% else %}off: a recommended team is applied only when you confirm it{% endif %}.</p>
-          <p><a href="/agents/{{ id }}/experience">Provider experience of this agent</a>, with what its <a href="/agents/{{ id }}/experience/trading">trades</a> came to for each model, what became of its <a href="/agents/{{ id }}/experience/entries">entries</a> and a <a href="/agents/{{ id }}/experience/comparison">comparison</a> of the providers.</p>
+          <p><a href="/agents/{{ id }}/experience">Provider experience of this agent</a>, with what its <a href="/agents/{{ id }}/experience/trading">trades</a> came to for each model, what became of its <a href="/agents/{{ id }}/experience/entries">entries</a>, what came of its <a href="/agents/{{ id }}/experience/stop-losses">stop-losses</a> and a <a href="/agents/{{ id }}/experience/comparison">comparison</a> of the providers.</p>
 {% when Records::Prompts with (prompts) %}
           <p class="hint">What each role of this agent is told before it decides, as a provider reads it: the prompts for {{ market }} {{ timeframe }}, with the agent's own settings. <a href="/agents/{{ id }}/prompts">Read them on a page of their own</a></p>
 {% if prompts.is_empty() %}

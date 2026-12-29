@@ -1,0 +1,121 @@
+{% extends "base.html" %}
+
+{% block title %}{% if let Some(agent) = head.agent %}Stop-loss experience of {{ agent.1 }}{% else %}Stop-loss experience{% endif %} · Ecnanib{% endblock %}
+
+{% block content %}
+{% include "experience_head.html" %}
+{% if let Some(agent) = head.agent %}
+      <p class="hint">How far from the entry the stop-losses of this agent stood, whether they closed their positions, and what the price did afterwards, for each model that set or approved them. <a href="/experience/stop-losses">The stop-losses of all your agents</a></p>
+{% else %}
+      <p class="hint">How far from the entry the stop-losses of your agents stood, whether they closed their positions, and what the price did afterwards, for each model that set or approved them. The page of an agent leads to a report of that agent alone.</p>
+{% endif %}
+{% include "experience_filters.html" %}
+    <div class="sheet">
+{% if sections.is_empty() %}
+{% if head.narrowed %}
+      <section><p>No stop-loss is recorded in {{ head.mode }} mode for this choice. <a href="{{ head.address }}?mode={{ head.mode.slug() }}">Show everything</a></p></section>
+{% else %}
+      <section><p>No stop-loss is recorded in {{ head.mode }} mode yet. A decision cycle records one when its Strategist proposes to open a position, and what came of it is measured once the position has closed and its follow-up window has passed.</p></section>
+{% endif %}
+{% endif %}
+{% for section in sections %}
+
+      <section aria-labelledby="{{ section.role.slug() }}">
+        <h2 id="{{ section.role.slug() }}">{{ section.role }}</h2>
+        <p class="hint">{{ section.hint }}</p>
+{% for table in section.tables %}
+{% if let Some(heading) = table.heading %}
+        <h3 id="{{ section.role.slug() }}-{{ heading.0 }}">{{ heading.1 }}</h3>
+{% endif %}
+{% if table.hypothetical %}
+        <p class="hint"><strong>Hypothetical.</strong> The unmoved result did not occur. It is what the stop-loss and the take-profit that each position was opened with would have come to, computed from the prices that followed, had neither been moved.</p>
+{% endif %}
+        <div class="scroll" role="region" aria-label="{{ section.role }}{% if let Some(heading) = table.heading %}: {{ heading.1 }}{% endif %}" tabindex="0">
+          <table class="experience cards">
+            <thead>
+              <tr>
+                <th scope="col">Model</th>
+                <th scope="col" class="number">{{ table.counts }}</th>
+{% for column in table.columns %}
+                <th scope="col" class="number">{{ column }}</th>
+{% endfor %}
+              </tr>
+            </thead>
+            <tbody>
+{% for row in table.rows %}
+              <tr>
+                <th scope="row"><span class="holder"><span class="key {{ row.provider.hue() }}"></span>{{ row.model }}</span> <small>{{ row.provider }}</small></th>
+                <td class="number" data-label="{{ table.counts }}">{{ row.counted }}</td>
+{% for cell in row.cells %}{% let named = table.columns[loop.index0] %}
+                {% include "experience_cell.html" %}
+{% endfor %}
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+{% endfor %}
+      </section>
+{% endfor %}
+{% if let Some(execution) = execution %}
+
+      <section aria-labelledby="execution">
+        <h2 id="execution">Execution</h2>
+        <p class="hint">How the stop-loss orders of these positions were carried out. This is no record of a provider: it counts for no model, and in no figure above.</p>
+        <div class="scroll" role="region" aria-label="Execution" tabindex="0">
+          <table class="experience cards">
+            <thead>
+              <tr>
+{% for column in execution.columns %}
+                <th scope="col" class="number">{{ column }}</th>
+{% endfor %}
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+{% for cell in execution.cells %}{% let named = execution.columns[loop.index0] %}
+                {% include "experience_cell.html" %}
+{% endfor %}
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+{% endif %}
+
+      <section aria-labelledby="measured">
+        <h2 id="measured">How this is measured</h2>
+        <p>The system records every stop-loss from its proposal to the close of its position, and measures what came of it itself, from exchange candles that are shorter than the agent's timeframe: {{ measured_from }}. No model measures its own stop-losses. This is version {{ rule_version }} of the rule, and a measurement names the version that made it.</p>
+        <p>A position has one stop-loss. It counts for the Strategist that proposed it and for the Risk Reviewer that approved the proposal. Once a decision of the agent moves it, it counts for the Strategist and the Risk Reviewer of the decision that moved it last. A position counts by the candle close at which its opening was decided, as in the Entries report.</p>
+        <dl>
+          <dt>Stop-losses set</dt>
+          <dd>The positions that were opened. Each was opened with a stop-loss.</dd>
+          <dt>R</dt>
+          <dd>The distance from the average fill price of the entry to the stop-loss that the position was opened with, whatever the stop-loss was moved to later. A result in R is the result after fees and funding, by what the position stood to lose at that stop-loss.</dd>
+          <dt>Median distance</dt>
+          <dd>How far from the entry the first stop-loss stood: half of them stood within it. In percent of the fill price, and as a multiple of the ATR of the agent's timeframe that the decision cycle was given.</dd>
+          <dt>Stop-loss refused</dt>
+          <dd>The proposals to open a position that the Risk Guard refused for a rule on the stop-loss: one that is missing or on the wrong side, one that would lose more than the agent's risk per trade, or one too close to the liquidation price. Of the proposals whose outcome is known.</dd>
+          <dt>Moved</dt>
+          <dd>The positions whose stop-loss a decision of the agent moved at least once.</dd>
+          <dt>Stopped out, never moved and moved</dt>
+          <dd>The positions that their stop-loss closed. Apart for those whose stop-loss stood at its first price to the end, and for those whose stop-loss had been moved, each of the positions of its kind that the stop-loss, the take-profit or a decision closed.</dd>
+          <dt>Result, never moved and moved</dt>
+          <dd>What the positions that their stop-loss closed came to on average, in R: apart for those two kinds. A stop-loss that was moved past the entry closes its position in profit.</dd>
+          <dt>Room used before take-profit</dt>
+          <dd>The furthest that the price went against a position that its take-profit closed, in percent of R: half of them stayed within it. At 100% the price came back from the stop-loss itself.</dd>
+          <dt>Too tight, protected, neither</dt>
+          <dd>What the price did first in the {{ follow_up }} candles of the agent's timeframe after a stop-loss closed a position. Too tight: it reached the take-profit that was in force. Protected: it went a further 1R against the position. Where one candle reached both, the further move counts as first, and the position is counted as ambiguous.</dd>
+          <dt>Closed at a loss by a decision</dt>
+          <dd>The positions that a decision of the agent closed at a loss after fees and funding, before their stop-loss was reached. Stop-loss first, take-profit first and neither first say which of the two that were in force the price reached first in the {{ follow_up }} candles after the close. Where one candle reached both, the stop-loss counts as first.</dd>
+          <dt>Actual result and hypothetical unmoved result</dt>
+          <dd>Of the positions whose stop-loss was moved: what they came to on average, beside what the stop-loss and the take-profit that they were opened with would have come to, left as they were, until {{ follow_up }} candles after the position closed. The second is hypothetical: it is computed from the entry as it was filled, with the fees, the slippage and the funding that Paper mode assumes, and a position that reached neither price is valued at the price at the end of the window.</dd>
+          <dt>Left out of the rates</dt>
+          <dd>The positions that you closed, that were closed outside Ecnanib, or that the system closed because no stop-loss could be placed. They tell nothing of the stop-loss that a model set, so they are counted here and in no rate or average. No position is closed at a loss limit: a limit pauses or stops the agent, and its position stays under its stop-loss.</dd>
+          <dt>Stop-out slippage</dt>
+          <dd>How much worse than its trigger price a stop-loss order was filled, on average: in percent of that price, and in R. Below 0, it was filled at a better price.</dd>
+        </dl>
+        <p class="hint">Under a rate, an average or a median is the sample that it is taken from. One from fewer than {{ min_sample }} is marked as not yet reliable. What follows the close of a position is measured once its follow-up window has passed. A move of a stop-loss, the ATR, the rule that the Risk Guard refused for and what follows a close are recorded since this report exists: an older position counts in the figures that do not need them.</p>
+      </section>
+    </div>
+{% endblock %}

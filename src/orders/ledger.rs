@@ -12,6 +12,11 @@
 //! - **What is filled is what the executions say.** An order that the
 //!   exchange reports as filled further than its executions tell stays open
 //!   in the records until they do, so that no fee is missed.
+//! - **A level is moved with its change** ([`levels`]). The stop-loss and
+//!   the take-profit in force are on the trade. A move of one is written
+//!   there and as a protective order change in one transaction, with the
+//!   old and the new price, the time and the models that proposed and
+//!   approved it (SLX-001, SLX-002, TPX-001).
 
 use std::collections::HashSet;
 
@@ -28,6 +33,7 @@ use crate::{
         agent, ai_call, notification, order,
         order::{Kind, Side, State},
         order_fill,
+        protective_order_change::{self, Cause, Level},
         trade::{self, Direction, ExitReason},
     },
     exchange::{Listing, MarketType},
@@ -431,6 +437,24 @@ pub async fn settle(
     Ok(events)
 }
 
+/// The model that answered as `role` in the cycle `decision_id`: that of its
+/// call that succeeded. None where no such call is on record.
+async fn model_of(
+    db: &impl ConnectionTrait,
+    decision_id: i64,
+    role: Role,
+) -> Result<Option<i64>, DbErr> {
+    let call = ai_call::Entity::find()
+        .filter(ai_call::Column::DecisionId.eq(decision_id))
+        .filter(ai_call::Column::Purpose.eq(ai_call::Purpose::Decision))
+        .filter(ai_call::Column::Role.eq(role))
+        .filter(ai_call::Column::Outcome.eq(ai_call::Outcome::Succeeded))
+        .order_by_desc(ai_call::Column::Id)
+        .one(db)
+        .await?;
+    Ok(call.and_then(|call| call.provider_model_id))
+}
+
 /// Opens the position that the entry `entry` bought or sold.
 async fn open(
     db: &impl ConnectionTrait,
@@ -462,18 +486,10 @@ async fn open(
     let fees: Decimal = fills.iter().filter_map(|fill| fill.fee_in_quote).sum();
     let entry_price = entry.average_price.unwrap_or_default();
     let model_of = async |role: Role| -> Result<Option<i64>, DbErr> {
-        let Some(decision) = entry.decision_id else {
-            return Ok(None);
-        };
-        let call = ai_call::Entity::find()
-            .filter(ai_call::Column::DecisionId.eq(decision))
-            .filter(ai_call::Column::Purpose.eq(ai_call::Purpose::Decision))
-            .filter(ai_call::Column::Role.eq(role))
-            .filter(ai_call::Column::Outcome.eq(ai_call::Outcome::Succeeded))
-            .order_by_desc(ai_call::Column::Id)
-            .one(db)
-            .await?;
-        Ok(call.and_then(|call| call.provider_model_id))
+        match entry.decision_id {
+            Some(decision) => model_of(db, decision, role).await,
+            None => Ok(None),
+        }
     };
     let opened = trade::ActiveModel {
         user_id: Set(agent.user_id),
@@ -650,17 +666,81 @@ pub async fn closing(
     row.update(db).await
 }
 
-/// Records the levels of the protective orders of `position` (RSK-004).
+/// Records the levels that the cycle `decision_id` moves the protective
+/// orders of `position` to (RSK-004), and each level that it moves as a
+/// protective order change (SLX-001, TPX-001): the price that the level
+/// stood at, which is the one of `position`, the new one, the time, and the
+/// Strategist and the Risk Reviewer models of the cycle (SLX-002). A level
+/// that stays where it stood is no change.
 pub async fn levels(
-    db: &impl ConnectionTrait,
+    db: &DatabaseConnection,
     position: &trade::Model,
-    stop_loss: Option<Decimal>,
-    take_profit: Option<Decimal>,
+    (stop_loss, take_profit): (Option<Decimal>, Option<Decimal>),
+    decision_id: i64,
+    now: DateTime<Utc>,
 ) -> Result<trade::Model, DbErr> {
+    let moved: Vec<(Level, Option<Decimal>, Decimal)> = [
+        (Level::StopLoss, position.stop_loss, stop_loss),
+        (Level::TakeProfit, position.take_profit, take_profit),
+    ]
+    .into_iter()
+    .filter_map(|(level, old, new)| Some((level, old, new.filter(|new| old != Some(*new))?)))
+    .collect();
+
+    let transaction = db.begin().await?;
+    if !moved.is_empty() {
+        let strategist = model_of(&transaction, decision_id, Role::Strategist).await?;
+        let risk_reviewer = model_of(&transaction, decision_id, Role::RiskReviewer).await?;
+        for (level, old_price, new_price) in moved {
+            protective_order_change::ActiveModel {
+                user_id: Set(position.user_id),
+                agent_id: Set(position.agent_id),
+                trade_id: Set(position.id),
+                level: Set(level),
+                old_price: Set(old_price),
+                new_price: Set(new_price),
+                cause: Set(Cause::Decision),
+                decision_id: Set(Some(decision_id)),
+                strategist_model_id: Set(strategist),
+                risk_reviewer_model_id: Set(risk_reviewer),
+                changed_at: Set(now),
+                ..Default::default()
+            }
+            .insert(&transaction)
+            .await?;
+        }
+    }
     let mut row: trade::ActiveModel = position.clone().into();
     row.stop_loss = Set(stop_loss);
     row.take_profit = Set(take_profit);
-    row.update(db).await
+    let written = row.update(&transaction).await?;
+    transaction.commit().await?;
+    Ok(written)
+}
+
+/// Records that the protective orders of `position` rest where they did
+/// before the cycle `decision_id` moved them, because the exchange did not
+/// take the new ones: the levels go back to `stop_loss` and `take_profit`,
+/// and the changes that the cycle recorded go with them. A level that did
+/// not come to rest was not moved.
+pub async fn levels_back(
+    db: &DatabaseConnection,
+    position: &trade::Model,
+    (stop_loss, take_profit): (Option<Decimal>, Option<Decimal>),
+    decision_id: i64,
+) -> Result<trade::Model, DbErr> {
+    let transaction = db.begin().await?;
+    protective_order_change::Entity::delete_many()
+        .filter(protective_order_change::Column::TradeId.eq(position.id))
+        .filter(protective_order_change::Column::DecisionId.eq(decision_id))
+        .exec(&transaction)
+        .await?;
+    let mut row: trade::ActiveModel = position.clone().into();
+    row.stop_loss = Set(stop_loss);
+    row.take_profit = Set(take_profit);
+    let written = row.update(&transaction).await?;
+    transaction.commit().await?;
+    Ok(written)
 }
 
 /// Records what the exchange holds of `position` (EXC-007, EXC-010): its

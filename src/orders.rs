@@ -28,6 +28,12 @@
 //!   placed again at every pass, and after
 //!   `risk.stop_loss_deadline_seconds` without one the position is closed.
 //!   If it cannot be closed either, the agent enters Error.
+//! - **Every move is on record.** A cycle that adjusts the protective
+//!   orders moves the level on the trade and records the move as a
+//!   protective order change, in one transaction: the old and the new
+//!   price, the time, and the models that proposed and approved it
+//!   (SLX-001, SLX-002, TPX-001). A move that the exchange declines is no
+//!   change. An order that is placed again rests at the price it had.
 //! - **An entry lasts one candle.** A limit entry belongs to the candle
 //!   that it was decided at. The cycle of the next candle cancels it, and
 //!   so does the follow loop where no such cycle came: the agent was
@@ -888,6 +894,7 @@ mod tests {
                 decision::{self, Action},
                 notification,
                 order::{Kind, Side, State},
+                protective_order_change::{self, Level},
                 trade::{Direction, ExitReason},
                 user,
             },
@@ -1148,6 +1155,25 @@ mod tests {
                 .all(self.db())
                 .await
                 .unwrap()
+        }
+
+        /// The moves of a protective order that are on record, oldest
+        /// first (SLX-001).
+        async fn moves(&self) -> Vec<protective_order_change::Model> {
+            protective_order_change::Entity::find()
+                .order_by_asc(protective_order_change::Column::Id)
+                .all(self.db())
+                .await
+                .unwrap()
+        }
+
+        /// The moves on record as the level, the price that it stood at
+        /// and the one that it was moved to.
+        async fn moved(&self) -> Vec<(Level, Option<Decimal>, Decimal)> {
+            let moves = self.moves().await.into_iter();
+            moves
+                .map(|moved| (moved.level, moved.old_price, moved.new_price))
+                .collect()
         }
 
         /// How often the exchange was called for `call` with keys.
@@ -2083,7 +2109,9 @@ mod tests {
 
     /// DEC-007, EXC-004: to adjust moves the protective orders. On Futures
     /// the new one rests before the old one is cancelled, and an order that
-    /// the exchange declines leaves the level as it was.
+    /// the exchange declines leaves the level as it was. SLX-001: each
+    /// level that is moved is on record as a change, and one that stays is
+    /// not.
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
     async fn the_protective_orders_are_moved() {
@@ -2123,6 +2151,33 @@ mod tests {
             (Kind::StopLoss, State::Canceled)
         );
         assert!(orders[1].cancel_requested_at.is_some());
+        // SLX-001: the move is on record, with the cycle that decided it
+        // and its time. The take-profit stayed, and is no change.
+        let moves = floor.moves().await;
+        assert_eq!(moves.len(), 1, "{moves:?}");
+        let trailed = &moves[0];
+        assert_eq!(
+            (trailed.user_id, trailed.agent_id, trailed.trade_id),
+            (floor.user.id, floor.agent.id, position.id)
+        );
+        assert_eq!(
+            (trailed.level, trailed.old_price, trailed.new_price),
+            (Level::StopLoss, Some(decimal("49000")), decimal("49500"))
+        );
+        assert_eq!(trailed.cause, protective_order_change::Cause::Decision);
+        assert_eq!(trailed.changed_at, start + seconds(60));
+        let cycles = decision::Entity::find()
+            .order_by_asc(decision::Column::Id)
+            .all(floor.db())
+            .await
+            .unwrap();
+        assert_eq!(trailed.decision_id, Some(cycles[1].id));
+        // No model answered in the cycles of this test: see
+        // `a_cycle_moves_the_orders_of_a_position_within_the_rules`.
+        assert_eq!(
+            (trailed.strategist_model_id, trailed.risk_reviewer_model_id),
+            (None, None)
+        );
 
         // Declined: the levels and the orders stay.
         exchange.fail(
@@ -2145,10 +2200,97 @@ mod tests {
                 (Kind::StopLoss, Some(decimal("49500")), quantity),
             ]
         );
+        // A level whose order did not come to rest was not moved.
+        assert_eq!(floor.moves().await, moves);
         // Nothing of it reads as a change that somebody else made.
         floor.reconcile(start + seconds(300)).await;
         assert_eq!(floor.agent_state().await, agent::State::Running);
         assert_eq!(floor.events().await, [notification::Event::PositionOpened]);
+
+        // Both levels move: each is a change of its own, from where it
+        // stood.
+        let outcome = floor.carry_out(&wider, start + seconds(360)).await;
+        assert_eq!(outcome, Outcome::Done);
+        let all = [
+            (Level::StopLoss, Some(decimal("49000")), decimal("49500")),
+            (Level::StopLoss, Some(decimal("49500")), decimal("49800")),
+            (Level::TakeProfit, Some(decimal("52000")), decimal("53000")),
+        ];
+        assert_eq!(floor.moved().await, all);
+        // A plan that names the levels as they are moves nothing.
+        let outcome = floor.carry_out(&wider, start + seconds(420)).await;
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(floor.moved().await, all);
+    }
+
+    /// DEC-007, SLX-001: on Spot the two protective orders lock what the
+    /// position sells, so they are cancelled before the new ones are
+    /// placed. A move that the exchange declines leaves the levels as they
+    /// were, with their orders resting again, and no change on record. One
+    /// that it takes is recorded level by level.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_move_on_spot_is_on_record_once_the_exchange_took_it() {
+        let _turn = testing::TURN.lock().await;
+        let floor = floor(MarketType::Spot, agent::Mode::Live).await;
+        let exchange = &floor.fakes.exchange;
+        let start = floor.start;
+        let quantity = decimal("0.02");
+        let long = open(Direction::Long, None, ("49000", "52000"), "0.02");
+        assert_eq!(floor.carry_out(&long, start).await, Outcome::Done);
+        // To open a position moves nothing.
+        assert!(floor.moves().await.is_empty());
+        let first = [
+            (Kind::StopLoss, Some(decimal("49000")), quantity),
+            (Kind::TakeProfit, Some(decimal("52000")), quantity),
+        ];
+        assert_eq!(floor.resting(), first);
+
+        // Declined: the two as one list, and then the stop-loss by itself.
+        let declined = || ExchangeError::Refused("the order would trigger at once".to_owned());
+        exchange.fail("protect", declined());
+        exchange.fail("protect", declined());
+        let wider = plan(Action::Adjust, Some("49500"), Some("53000"));
+        let outcome = floor.carry_out(&wider, start + seconds(60)).await;
+        let why = "the exchange did not take the new protective orders";
+        assert_eq!(outcome, Outcome::Refused(why.to_owned()));
+        let position = floor.position().await.unwrap();
+        assert_eq!(
+            (position.stop_loss, position.take_profit),
+            (Some(decimal("49000")), Some(decimal("52000")))
+        );
+        assert_eq!(floor.resting(), first);
+        assert!(floor.moves().await.is_empty());
+
+        // Taken.
+        let outcome = floor.carry_out(&wider, start + seconds(120)).await;
+        assert_eq!(outcome, Outcome::Done);
+        let position = floor.position().await.unwrap();
+        assert_eq!(
+            (position.stop_loss, position.take_profit),
+            (Some(decimal("49500")), Some(decimal("53000")))
+        );
+        assert_eq!(
+            floor.resting(),
+            [
+                (Kind::StopLoss, Some(decimal("49500")), quantity),
+                (Kind::TakeProfit, Some(decimal("53000")), quantity),
+            ]
+        );
+        assert_eq!(
+            floor.moved().await,
+            [
+                (Level::StopLoss, Some(decimal("49000")), decimal("49500")),
+                (Level::TakeProfit, Some(decimal("52000")), decimal("53000")),
+            ]
+        );
+        let moves = floor.moves().await;
+        let at = start + seconds(120);
+        assert!(moves.iter().all(|moved| moved.changed_at == at));
+        assert!(moves.iter().all(|moved| moved.trade_id == position.id));
+        // One cycle moved the two.
+        assert!(moves[0].decision_id.is_some());
+        assert_eq!(moves[0].decision_id, moves[1].decision_id);
     }
 
     /// EXC-007, EXC-008: where it is asked for an order, the exchange may

@@ -35,6 +35,7 @@ pub mod notification;
 pub mod order;
 pub mod order_fill;
 pub mod prompt_version;
+pub mod protective_order_change;
 pub mod provider_model;
 pub mod provider_output;
 pub mod role_assignment;
@@ -90,6 +91,7 @@ owned!(
     notification,
     order,
     order_fill,
+    protective_order_change,
     provider_output,
     role_assignment,
     session,
@@ -139,6 +141,7 @@ mod tests {
             experience_score,
             entry_proposal,
             trade_measurement,
+            protective_order_change,
             lesson,
             notification,
             audit_event,
@@ -185,7 +188,7 @@ mod tests {
     #[test]
     fn no_table_relates_one_user_to_another() {
         let tables = defined_tables();
-        assert_eq!(tables.len(), 26);
+        assert_eq!(tables.len(), 27);
         for table in &tables {
             let users = references(table).iter().filter(|to| *to == "users").count();
             assert!(users <= 1, "{} refers to {users} users", name_of(table));
@@ -236,7 +239,7 @@ mod tests {
     #[test]
     fn every_owned_table_has_an_owner_column() {
         let owned = owned_tables();
-        assert_eq!(owned.len(), 18);
+        assert_eq!(owned.len(), 19);
         for table in defined_tables() {
             let has_owner = table
                 .get_columns()
@@ -325,6 +328,7 @@ mod tests {
             .register(experience_score::Entity)
             .register(entry_proposal::Entity)
             .register(trade_measurement::Entity)
+            .register(protective_order_change::Entity)
             .register(lesson::Entity)
             .register(notification::Entity)
             .register(audit_event::Entity)
@@ -392,6 +396,7 @@ mod tests {
             experience_score,
             entry_proposal,
             trade_measurement,
+            protective_order_change,
             lesson,
             notification,
             audit_event,
@@ -538,7 +543,7 @@ mod tests {
              WHERE table_schema = current_schema() AND column_name = 'user_id'",
         )
         .await;
-        assert_eq!(owned.len(), 18, "{owned:?}");
+        assert_eq!(owned.len(), 19, "{owned:?}");
         for table in owned {
             let owners = lines(
                 &db,

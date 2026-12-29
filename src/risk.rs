@@ -144,6 +144,18 @@ impl Verdict {
             .collect();
         json!({ "passed": self.passed, "refusals": refusals })
     }
+
+    /// Whether `stored`, a verdict as a decision record holds it, names a
+    /// rule that is checked on the stop-loss of the plan: see
+    /// [`rule::ON_THE_STOP_LOSS`] (SLX-008).
+    pub fn refused_the_stop_loss(stored: &Value) -> bool {
+        let named = |refusal: &Value| {
+            let rule = refusal.get("rule").and_then(Value::as_str);
+            rule.is_some_and(|rule| rule::ON_THE_STOP_LOSS.contains(&rule))
+        };
+        let refusals = stored.get("refusals").and_then(Value::as_array);
+        refusals.is_some_and(|refusals| refusals.iter().any(named))
+    }
 }
 
 /// The rules of the Risk Guard, by the names that a refusal carries and a
@@ -184,6 +196,14 @@ pub mod rule {
     pub const TRADING_RULES: &str = "trading_rules";
     /// The plan lacks what the rules are checked on.
     pub const PLAN: &str = "plan";
+
+    /// The rules that are checked on the stop-loss of a plan: one that is
+    /// missing, on the wrong side or beyond the price, one that would lose
+    /// more than the agent's risk per trade, and one too close to the
+    /// liquidation price (RSK-002, RSK-005). A plan that breaks one of them
+    /// counts as a stop-loss that the Risk Guard refused (SLX-008). Every
+    /// other rule refuses a plan whatever its stop-loss is.
+    pub const ON_THE_STOP_LOSS: [&str; 3] = [STOP_LOSS, RISK_PER_TRADE, LIQUIDATION];
 }
 
 /// What the Risk Guard is told beside the plan. The system read all of it
@@ -2275,5 +2295,60 @@ mod tests {
             assert_eq!(name, kept);
             assert_eq!(constant.to_lowercase(), kept);
         }
+    }
+
+    /// SLX-008: a verdict, as a decision record holds it, refused the
+    /// stop-loss where it names a rule that is checked on the stop-loss of
+    /// the plan: that there is one on its side of the price, what the
+    /// position loses at it, and how far it is from the liquidation price.
+    /// A plan that breaks another rule was refused whatever its stop-loss.
+    #[test]
+    fn a_verdict_tells_whether_it_refused_the_stop_loss() {
+        let stored = |rules: &[&str]| {
+            let refusals: Vec<Value> = rules
+                .iter()
+                .map(|rule| json!({ "rule": rule, "detail": "Why." }))
+                .collect();
+            json!({ "passed": refusals.is_empty(), "refusals": refusals })
+        };
+        let refused = |rules: &[&str]| Verdict::refused_the_stop_loss(&stored(rules));
+        assert!(!refused(&[]));
+        let on_it = [rule::STOP_LOSS, rule::RISK_PER_TRADE, rule::LIQUIDATION];
+        assert_eq!(rule::ON_THE_STOP_LOSS, on_it);
+        for rule in on_it {
+            assert!(refused(&[rule]), "{rule}");
+            // Also beside a rule that is checked on something else.
+            assert!(refused(&[rule::HALTED, rule, rule::PLAN]), "{rule}");
+        }
+        let declared = declared();
+        let others: Vec<&str> = declared
+            .iter()
+            .map(|(_, name)| name.as_str())
+            .filter(|name| !on_it.contains(name))
+            .collect();
+        assert_eq!(others.len(), declared.len() - 3);
+        for rule in &others {
+            assert!(!refused(&[rule]), "{rule}");
+        }
+        assert!(!refused(&others));
+        // A record that holds no verdict of this form says nothing of it.
+        assert!(!Verdict::refused_the_stop_loss(&Value::Null));
+        assert!(!Verdict::refused_the_stop_loss(&json!({ "passed": false })));
+
+        // As the Risk Guard writes it.
+        let case = Case::futures();
+        let said = |plan: &Plan| guard(&case.facts(), plan).to_json();
+        let sound = case.open(Direction::Long, "49500", "51500");
+        assert!(!Verdict::refused_the_stop_loss(&said(&sound)));
+        let mut unprotected = sound.clone();
+        unprotected.stop_loss = None;
+        assert!(Verdict::refused_the_stop_loss(&said(&unprotected)));
+        // Refused for the direction that it lacks, and for nothing of its
+        // stop-loss.
+        let mut undirected = sound;
+        undirected.direction = None;
+        let written = said(&undirected);
+        assert_eq!(written["passed"], false);
+        assert!(!Verdict::refused_the_stop_loss(&written));
     }
 }

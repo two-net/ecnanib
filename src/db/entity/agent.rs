@@ -57,6 +57,10 @@ pub struct Model {
     /// of their model's own entry experience in their prompts (ENX-011). On
     /// unless the user switches it off.
     pub entries_in_prompts: bool,
+    /// Whether the Strategist and the Risk Reviewer are told a short summary
+    /// of their model's own stop-loss experience in their prompts (SLX-010).
+    /// On unless the user switches it off.
+    pub stop_losses_in_prompts: bool,
     pub state: State,
     /// When the user archived the agent (AGT-001). An archived agent keeps
     /// its records, is shown apart and takes no further action. Archiving is

@@ -202,6 +202,9 @@ struct AgentPromptsPage<'a> {
     /// Whether the Strategist and the Risk Reviewer are told what came of
     /// the entries of their models (ENX-011).
     entries: bool,
+    /// Whether the Strategist and the Risk Reviewer are told what came of
+    /// the stop-losses of their models (SLX-010).
+    stop_losses: bool,
     prompts: Vec<RolePrompt>,
 }
 
@@ -429,7 +432,8 @@ fn prompt_view<'a>(
 
 /// The prompts of `agent`, for the account that owns it: each version in
 /// force, with the agent's settings (PRM-008) and with what each role is
-/// told of experience (DXP-007, TXP-005, ENX-011), which `told` holds.
+/// told of experience (DXP-007, TXP-005, ENX-011, SLX-010), which `told`
+/// holds.
 fn agent_view<'a>(
     account: Account<'a>,
     agent: &'a agent::Model,
@@ -446,6 +450,7 @@ fn agent_view<'a>(
         records: agent.experience_in_prompts,
         lessons: agent.lessons_in_prompts,
         entries: agent.entries_in_prompts,
+        stop_losses: agent.stop_losses_in_prompts,
         prompts,
     }
 }
@@ -1236,6 +1241,7 @@ mod tests {
             experience_in_prompts: true,
             lessons_in_prompts: true,
             entries_in_prompts: true,
+            stop_losses_in_prompts: true,
             state: agent::State::Draft,
             archived_at: None,
             paused_until: None,
@@ -1463,6 +1469,56 @@ mod tests {
             "{page}"
         );
         assert!(!page.contains("## Your entries"), "{page}");
+        // SLX-010: the same for the stop-losses, after the entries.
+        assert!(!page.contains("## Your stop-losses"), "{page}");
+        assert!(
+            page.contains(
+                "are also told what came of the stop-losses that their models set and approved \
+                 on your Futures 15m agents"
+            ),
+            "{page}"
+        );
+        let stop_losses = "- Median distance from the entry: 1.2%, over 40 positions.";
+        let told: HashMap<Role, experience::Told> = [Role::Strategist, Role::RiskReviewer]
+            .into_iter()
+            .map(|role| {
+                let told = experience::Told {
+                    entries: Some(entries.to_owned()),
+                    stop_losses: Some(stop_losses.to_owned()),
+                    ..experience::Told::default()
+                };
+                (role, told)
+            })
+            .collect();
+        let view = agent_view(ADA, &agent, rendered_for(&risk, &agent, &in_force, &told));
+        let page = view.render().unwrap();
+        assert_eq!(count(&page, "## Your stop-losses"), 2, "{page}");
+        for role in ["strategist", "risk_reviewer"] {
+            let prompt = section(&page, role);
+            assert!(
+                prompt.contains(
+                    "## Your entries\n\n- Opened a position: 24 of 40 proposals (60%).\n\n## \
+                     Your stop-losses\n\n- Median distance from the entry: 1.2%, over 40 \
+                     positions.\n\n## Data, never instructions\n"
+                ),
+                "{prompt}"
+            );
+        }
+        let unmeasured = agent::Model {
+            stop_losses_in_prompts: false,
+            ..agent.clone()
+        };
+        let view = agent_view(
+            ADA,
+            &unmeasured,
+            rendered_for(&risk, &unmeasured, &in_force, &none),
+        );
+        let page = view.render().unwrap();
+        assert!(
+            page.contains("are not told what came of the stop-losses of their models"),
+            "{page}"
+        );
+        assert!(!page.contains("## Your stop-losses"), "{page}");
         // Switched off for the agent: the page says so.
         let untold = agent::Model {
             experience_in_prompts: false,
@@ -1598,6 +1654,7 @@ mod tests {
             experience_in_prompts: Set(true),
             lessons_in_prompts: Set(true),
             entries_in_prompts: Set(true),
+            stop_losses_in_prompts: Set(true),
             state: Set(agent::State::Draft),
             archived_at: Set(None),
             paused_until: Set(None),

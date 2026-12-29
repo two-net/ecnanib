@@ -60,6 +60,14 @@
 //! [`entries`]. What a rejected proposal would have come to (DXP-004) is
 //! measured there, of its entry, and both reports count it from the same
 //! measurement (ENX-008).
+//!
+//! # Stop-loss experience (SLX-001 to SLX-010)
+//!
+//! A provider's record on stop-losses: how far from the entry a stop-loss
+//! stood, whether it closed its position, whether it was moved, and what
+//! the price did afterwards. It is in [`stop_losses`], and is counted from
+//! the entry proposals, the protective order changes and the measurements
+//! of closed positions.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -91,6 +99,7 @@ pub mod entries;
 pub mod lessons;
 pub mod report;
 pub mod scoring;
+pub mod stop_losses;
 pub mod summary;
 pub mod trading;
 
@@ -104,6 +113,9 @@ pub struct Told {
     /// What came of the entries that the model proposed or reviewed
     /// (ENX-011).
     pub entries: Option<String>,
+    /// What came of the stop-losses that the model set or approved
+    /// (SLX-010).
+    pub stop_losses: Option<String>,
 }
 
 impl Told {
@@ -113,6 +125,7 @@ impl Told {
             record: self.record.as_deref(),
             trades: self.trades.as_deref(),
             entries: self.entries.as_deref(),
+            stop_losses: self.stop_losses.as_deref(),
         }
     }
 }
@@ -120,8 +133,8 @@ impl Told {
 /// What the prompt of each role of `team`, the team of `agent`, tells of
 /// experience: the record of its model (DXP-007) and, for the Strategist and
 /// the Risk Reviewer, the latest trades of the agent with their lessons
-/// (TXP-005) and what came of the entries of its model (ENX-011). A role
-/// that is told nothing is not in it.
+/// (TXP-005) and what came of the entries (ENX-011) and of the stop-losses
+/// (SLX-010) of its model. A role that is told nothing is not in it.
 ///
 /// A decision cycle and the page of the agent's prompts both ask here, so
 /// that a person reads what a provider reads.
@@ -134,6 +147,7 @@ pub async fn told(
     let mut records = summary::of_team(db, agent, team, settings).await?;
     let trades = lessons::told(db, agent, settings).await?;
     let mut entries = entries::summary::of_team(db, agent, team, settings).await?;
+    let mut stop_losses = stop_losses::summary::of_team(db, agent, team, settings).await?;
     let mut told = HashMap::new();
     for role in Role::ALL {
         let of_role = Told {
@@ -142,6 +156,7 @@ pub async fn told(
                 .clone()
                 .filter(|_| matches!(role, Role::Strategist | Role::RiskReviewer)),
             entries: entries.remove(&role),
+            stop_losses: stop_losses.remove(&role),
         };
         if of_role != Told::default() {
             told.insert(role, of_role);

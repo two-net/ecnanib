@@ -277,7 +277,7 @@ struct Row {
 
 /// The value that half of `values` stay within: of an even number, the
 /// lower of the two in the middle. None of no value.
-fn median(mut values: Vec<Decimal>) -> Option<Measure> {
+pub(crate) fn median(mut values: Vec<Decimal>) -> Option<Measure> {
     values.sort();
     let middle = values.get(values.len().checked_sub(1)? / 2)?;
     Some(Measure {
@@ -287,7 +287,7 @@ fn median(mut values: Vec<Decimal>) -> Option<Measure> {
 }
 
 /// The average of `values`. None of no value.
-fn average(values: &[Decimal]) -> Option<Measure> {
+pub(crate) fn average(values: &[Decimal]) -> Option<Measure> {
     let of = values.len() as u64;
     let sum: Decimal = values.iter().sum();
     (of > 0).then(|| Measure {
@@ -297,11 +297,11 @@ fn average(values: &[Decimal]) -> Option<Measure> {
 }
 
 /// `part` in percent of `whole`. None of a whole that is not above 0.
-fn percent(part: Decimal, whole: Decimal) -> Option<Decimal> {
+pub(crate) fn percent(part: Decimal, whole: Decimal) -> Option<Decimal> {
     (whole > Decimal::ZERO).then(|| part * Decimal::ONE_HUNDRED / whole)
 }
 
-fn rate(part: u64, of: u64) -> Rate {
+pub(crate) fn rate(part: u64, of: u64) -> Rate {
     Rate { part, of }
 }
 

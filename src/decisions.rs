@@ -1196,6 +1196,9 @@ impl Cycle {
             Err(ending) => return Ok(ending),
         };
 
+        // SLX-001: the volatility measure that the roles are given, which the
+        // distance of a proposed stop-loss is told by.
+        let volatility = snapshot::volatility(&snapshot);
         // DEC-006: the two analysts, together.
         let mut data = json!({ "snapshot": snapshot });
         let given = data.to_string();
@@ -1224,8 +1227,9 @@ impl Cycle {
         if let Some(proposed) = experience::entries::Proposed::of(&proposal) {
             let models = (strategist.model.id, reviewer.model.id);
             let (agent, decision, now) = (&self.agent, &self.decision, self.limits.clock.now());
+            let measured = (market.price, volatility);
             let recorded = experience::entries::record;
-            recorded(db, agent, decision, &proposed, market.price, models, now).await?;
+            recorded(db, agent, decision, &proposed, measured, models, now).await?;
         }
         data[Role::Strategist.slug()] = proposal.to_json();
         let computed = computed(&planned);
@@ -3894,6 +3898,38 @@ pub mod tests {
             (order::Kind::TakeProfit, Some(decimal("52000"))),
         ];
         assert_eq!(resting().await, protected);
+        // SLX-001, SLX-002: the move is on record with the cycle that
+        // decided it and the models that proposed and approved it. The
+        // take-profit stays where it was, and is no change.
+        let moves = async || {
+            use crate::db::entity::protective_order_change as change;
+            let moves = change::Entity::find().order_by_asc(change::Column::Id);
+            moves.all(db).await.unwrap()
+        };
+        let on_record = moves().await;
+        assert_eq!(on_record.len(), 1, "{on_record:?}");
+        let trailed = &on_record[0];
+        assert_eq!(
+            (trailed.user_id, trailed.agent_id, trailed.trade_id),
+            (agent.user_id, agent.id, opened.id)
+        );
+        assert_eq!(
+            trailed.level,
+            crate::db::entity::protective_order_change::Level::StopLoss
+        );
+        assert_eq!(
+            (trailed.old_price, trailed.new_price),
+            (Some(decimal("49000")), decimal("49500"))
+        );
+        assert_eq!(trailed.decision_id, Some(decided[1].id));
+        let team = &desk.ready.team;
+        assert_eq!(
+            (trailed.strategist_model_id, trailed.risk_reviewer_model_id),
+            (Some(team[2].id), Some(team[3].id))
+        );
+        // While the cycle ran.
+        let (from, until) = (decided[1].started_at, decided[1].finished_at.unwrap());
+        assert!((from..=until).contains(&trailed.changed_at), "{trailed:?}");
 
         // At 49400 it is further from the entry than it rests now, and the
         // position would lose more than the agent risks on a trade.
@@ -3913,6 +3949,8 @@ pub mod tests {
         let position = orders::position(db, agent.id).await.unwrap().unwrap();
         assert_eq!(position.stop_loss, Some(decimal("49500")));
         assert_eq!(resting().await, protected);
+        // A move that the Risk Guard refused is none.
+        assert_eq!(moves().await, on_record);
     }
 
     /// MNT-001, EXC-012: the Risk Guard of a cycle is told what the

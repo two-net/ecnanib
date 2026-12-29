@@ -10,6 +10,11 @@
 //! once its follow-up window has passed, and kept here with the version of
 //! the rule that measured it (ENX-004, ENX-005). What is measured of a
 //! position is in [`trade_measurement`](super::trade_measurement).
+//!
+//! The stop-loss and the take-profit that a position was opened with are
+//! those that its proposal holds as placed (SLX-001, TPX-001). Every later
+//! move of one is a
+//! [`protective_order_change`](super::protective_order_change).
 
 use sea_orm::entity::prelude::*;
 
@@ -44,6 +49,12 @@ pub struct Model {
     pub decided_at: DateTimeUtc,
     /// The price at the decision.
     pub decision_price: Decimal,
+    /// The volatility measure in the snapshot of the cycle (DEC-002): the
+    /// average true range of the agent's timeframe, in the unit of the
+    /// price. The distance of a stop-loss from its entry is told as a
+    /// multiple of it (SLX-001). Null where the snapshot held none, and for
+    /// a proposal from before it was recorded.
+    pub volatility: Option<Decimal>,
     // As the Strategist wrote them. A market entry has no price of its own.
     pub proposed_entry: Option<Decimal>,
     pub proposed_stop_loss: Decimal,
@@ -62,6 +73,11 @@ pub struct Model {
     /// Why no position opened. Null where one did, and until the proposal
     /// is settled.
     pub cause: Option<Cause>,
+    /// Of a proposal that the Risk Guard refused: whether a rule that is
+    /// checked on its stop-loss was among those that it broke (SLX-008).
+    /// Null for every other proposal, and for one from before it was
+    /// recorded.
+    pub stop_loss_refused: Option<bool>,
     /// When the records told what became of the proposal. Null until then.
     pub settled_at: Option<DateTimeUtc>,
     // What a proposal that opened no position would have come to, had it

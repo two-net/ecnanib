@@ -2241,6 +2241,7 @@ mod tests {
             ("experience_in_prompts", &form.experience_in_prompts),
             ("lessons_in_prompts", &form.lessons_in_prompts),
             ("entries_in_prompts", &form.entries_in_prompts),
+            ("stop_losses_in_prompts", &form.stop_losses_in_prompts),
         ];
         let ticked = boxes
             .into_iter()
@@ -4042,6 +4043,7 @@ mod tests {
     const RECORD: &str = r#"<input type="checkbox" name="experience_in_prompts" value="yes""#;
     const LESSONS: &str = r#"<input type="checkbox" name="lessons_in_prompts" value="yes""#;
     const ENTRIES: &str = r#"<input type="checkbox" name="entries_in_prompts" value="yes""#;
+    const STOP_LOSSES: &str = r#"<input type="checkbox" name="stop_losses_in_prompts" value="yes""#;
 
     /// Whether the page holds the box that `input` begins, and has it
     /// ticked. None if the page holds no such box, or more than one.
@@ -4188,6 +4190,7 @@ mod tests {
         assert!(stored(db, id).await.experience_in_prompts);
         assert!(stored(db, id).await.lessons_in_prompts);
         assert!(stored(db, id).await.entries_in_prompts);
+        assert!(stored(db, id).await.stop_losses_in_prompts);
 
         // The page of the agent warns of it, and says what is switched on.
         let path = format!("/agents/{id}");
@@ -4325,6 +4328,38 @@ mod tests {
         let (_, _, page) = get(&state, &format!("{path}/prompts"), Some(&ada)).await;
         assert!(
             page.contains("are not told what came of the entries of their models"),
+            "{page}"
+        );
+        // The stop-losses are told still: that is another box.
+        assert!(stored(db, id).await.stop_losses_in_prompts);
+        assert!(
+            page.contains(
+                "are also told what came of the stop-losses that their models set and approved"
+            ),
+            "{page}"
+        );
+
+        // SLX-010: sent without its box, the Strategist and the Risk
+        // Reviewer are no longer told what came of their stop-losses.
+        let unmeasured = Submitted {
+            stop_losses_in_prompts: String::new(),
+            ..proposed.clone()
+        };
+        let (status, _, _) = post(&state, &path, Some(&ada), &fields(&unmeasured)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(!stored(db, id).await.stop_losses_in_prompts);
+        assert!(stored(db, id).await.entries_in_prompts);
+        let page = opened(&state, &path, Tab::Settings, &ada).await;
+        assert!(
+            page.contains("<dt>Stop-loss experience in prompts</dt><dd>Off</dd>"),
+            "{page}"
+        );
+        let (_, _, page) = get(&state, &format!("{path}/edit"), Some(&ada)).await;
+        assert_eq!(ticked(&page, STOP_LOSSES), Some(false), "{page}");
+        assert_eq!(ticked(&page, ENTRIES), Some(true), "{page}");
+        let (_, _, page) = get(&state, &format!("{path}/prompts"), Some(&ada)).await;
+        assert!(
+            page.contains("are not told what came of the stop-losses of their models"),
             "{page}"
         );
     }

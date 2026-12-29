@@ -358,5 +358,15 @@ fn shown_settings(agent: &agent::Model, assets: &Assets) -> Vec<(&'static str, S
             }
             .to_owned(),
         ),
+        // SLX-010.
+        (
+            "Stop-loss experience in prompts",
+            if agent.stop_losses_in_prompts {
+                "On"
+            } else {
+                "Off"
+            }
+            .to_owned(),
+        ),
     ]
 }

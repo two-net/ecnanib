@@ -1,5 +1,7 @@
 //! Trade measurement: how the price moved while a position was open, and in
-//! the follow-up window after it closed (ENX-002 to ENX-005).
+//! the follow-up window after it closed (ENX-002 to ENX-005), what the price
+//! reached first after its exit (SLX-004, SLX-007), and what its first
+//! levels would have come to, had they been left unchanged (SLX-006).
 //!
 //! A closed trade has one, written once its follow-up window has passed. It
 //! holds the measured values and the version of the rule that measured them,
@@ -43,6 +45,31 @@ pub struct Model {
     /// the exchange holds no candle of it.
     pub follow_up_low: Option<Decimal>,
     pub follow_up_high: Option<Decimal>,
+    /// What the price reached first in the follow-up window, of a position
+    /// that its stop-loss or a decision of the agent closed (SLX-004,
+    /// SLX-007). Null of any other position, of one without the levels that
+    /// it is judged by, and of one that version 1 of the rule measured.
+    pub after_exit: Option<AfterExit>,
+    /// Whether one candle reached both, so that the price less favorable to
+    /// the position was counted as first (ENX-003). Null where nothing is
+    /// judged.
+    pub after_exit_ambiguous: Option<bool>,
+    // What the stop-loss and the take-profit that the position was opened
+    // with would have come to, had neither been moved: hypothetical,
+    // wherever it is shown (SLX-006, ENX-004). Null of a position whose
+    // levels were not moved or do not stand on their sides of its entry, and
+    // of one that version 1 of the rule measured.
+    /// Which of the two the price reached first, from the entry to the end
+    /// of the follow-up window.
+    pub unmoved_first: Option<super::entry_proposal::Reached>,
+    /// Whether one candle reached both, so that the stop-loss was counted
+    /// as first (ENX-003).
+    pub unmoved_ambiguous: Option<bool>,
+    /// The result for each unit of the base asset, in the quote asset, after
+    /// the fees, the slippage and the funding that Paper mode assumes
+    /// (EXC-011). A position that neither level closed is valued at the last
+    /// price of the window.
+    pub unmoved_result: Option<Decimal>,
     /// The version of the rule that measured it.
     pub rule_version: i32,
     pub measured_at: DateTimeUtc,
@@ -53,6 +80,26 @@ pub struct Model {
 }
 
 impl ActiveModelBehavior for ActiveModel {}
+
+/// What the price reached first in the follow-up window after a position
+/// closed.
+///
+/// Of a position that its stop-loss closed (SLX-004): the take-profit then
+/// in force, a further 1R against the position, or neither. Of one that a
+/// decision of the agent closed before either level was reached (SLX-007):
+/// the stop-loss or the take-profit then in force, or neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
+#[sea_orm(rs_type = "String", db_type = "Text", rename_all = "snake_case")]
+pub enum AfterExit {
+    TakeProfit,
+    /// Of a position that a decision closed.
+    StopLoss,
+    /// Of a position that its stop-loss closed: the price went on against
+    /// it, by 1R beyond the stop-loss.
+    FurtherRisk,
+    /// The window passed before either.
+    Neither,
+}
 
 /// Which way the price moved by 1R first after an entry (ENX-007).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter, DeriveActiveEnum)]

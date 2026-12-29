@@ -11,8 +11,8 @@ use serde_json::json;
 use super::entity::{
     agent, ai_call, ai_call_summary, ai_call_token, audit_event, catalog_sync, credential,
     decision, entry_proposal, experience_score, halt, lesson, model_price, notification, order,
-    order_fill, prompt_version, provider_model, provider_output, role_assignment, service_run,
-    session, snapshot, trade, trade_measurement, user,
+    order_fill, prompt_version, protective_order_change, provider_model, provider_output,
+    role_assignment, service_run, session, snapshot, trade, trade_measurement, user,
 };
 use crate::{
     config::Settings,
@@ -105,6 +105,7 @@ pub struct Seed {
     pub experience_score: experience_score::Model,
     pub entry_proposal: entry_proposal::Model,
     pub trade_measurement: trade_measurement::Model,
+    pub protective_order_change: protective_order_change::Model,
     pub lesson: lesson::Model,
     pub notification: notification::Model,
     pub audit_event: audit_event::Model,
@@ -242,6 +243,7 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         experience_in_prompts: Set(true),
         lessons_in_prompts: Set(true),
         entries_in_prompts: Set(true),
+        stop_losses_in_prompts: Set(true),
         state: Set(agent::State::Draft),
         archived_at: Set(None),
         paused_until: Set(Some(at)),
@@ -474,6 +476,7 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         risk_reviewer_model_id: Set(provider_model.id),
         decided_at: Set(at),
         decision_price: Set(decimal("67123.4")),
+        volatility: Set(Some(decimal("412.75"))),
         proposed_entry: Set(None),
         proposed_stop_loss: Set(decimal("66000.5")),
         proposed_take_profit: Set(decimal("69000")),
@@ -484,6 +487,7 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         fill_price: Set(Some(decimal("67123.123456789012345"))),
         filled_at: Set(Some(at)),
         cause: Set(None),
+        stop_loss_refused: Set(None),
         settled_at: Set(Some(at)),
         first_reached: Set(None),
         ambiguous: Set(None),
@@ -510,8 +514,31 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         ambiguous: Set(false),
         follow_up_low: Set(Some(decimal("66890.1"))),
         follow_up_high: Set(Some(decimal("68810"))),
-        rule_version: Set(1),
+        after_exit: Set(Some(trade_measurement::AfterExit::FurtherRisk)),
+        after_exit_ambiguous: Set(Some(false)),
+        unmoved_first: Set(Some(entry_proposal::Reached::StopLoss)),
+        unmoved_ambiguous: Set(Some(false)),
+        unmoved_result: Set(Some(decimal("-1190.2468"))),
+        rule_version: Set(2),
         measured_at: Set(at),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap();
+
+    let protective_order_change = protective_order_change::ActiveModel {
+        user_id: Set(user.id),
+        agent_id: Set(agent.id),
+        trade_id: Set(trade.id),
+        level: Set(protective_order_change::Level::StopLoss),
+        old_price: Set(Some(decimal("66000.5"))),
+        new_price: Set(decimal("66500")),
+        cause: Set(protective_order_change::Cause::Decision),
+        decision_id: Set(Some(decision.id)),
+        strategist_model_id: Set(Some(provider_model.id)),
+        risk_reviewer_model_id: Set(Some(provider_model.id)),
+        changed_at: Set(at),
         ..Default::default()
     }
     .insert(db)
@@ -609,6 +636,7 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         experience_score,
         entry_proposal,
         trade_measurement,
+        protective_order_change,
         lesson,
         notification,
         audit_event,

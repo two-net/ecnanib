@@ -337,6 +337,20 @@ fn futures_of(agent: &agent::Model, funding: &Funding, position: Option<&trade::
     })
 }
 
+/// The volatility measure in `snapshot` (DEC-002): the average true range of
+/// the agent's own timeframe, in the unit of the price. None where the
+/// candles were too few for one.
+///
+/// The distance of a stop-loss from its entry is told as a multiple of it
+/// (SLX-001). A snapshot is removed after its retention period (DB-005), so
+/// the proposal of the cycle keeps the measure.
+pub fn volatility(snapshot: &Value) -> Option<Decimal> {
+    let timeframe = snapshot.get("timeframe")?.as_str()?;
+    let range = snapshot.get("indicators")?.get(timeframe)?.get("atr_14")?;
+    let range: Decimal = range.as_str()?.parse().ok()?;
+    Some(range).filter(|range| *range > Decimal::ZERO)
+}
+
 /// The snapshot of `agent` for the candle that closed at `close`, as the
 /// decision record holds it and as every role is given it.
 ///
@@ -493,6 +507,7 @@ pub mod tests {
             experience_in_prompts: true,
             lessons_in_prompts: true,
             entries_in_prompts: true,
+            stop_losses_in_prompts: true,
             state: State::Running,
             archived_at: None,
             paused_until: None,
@@ -708,6 +723,42 @@ pub mod tests {
         exchange.market(None);
         let error = read(&[]).await.unwrap_err();
         assert!(matches!(error, ExchangeError::Unavailable(_)), "{error}");
+    }
+
+    /// SLX-001: the volatility measure of a snapshot is the average true
+    /// range of the agent's own timeframe, and none where the candles were
+    /// too few for one.
+    #[tokio::test]
+    async fn the_volatility_measure_is_that_of_the_agents_timeframe() {
+        let of = |range: Value| {
+            volatility(&json!({
+                "timeframe": "1H",
+                "indicators": { "1H": { "atr_14": range }, "4H": { "atr_14": "910.5" } },
+            }))
+        };
+        assert_eq!(of(json!("123.45")), Some(decimal("123.45")));
+        // Too few candles for one, and a market that did not move.
+        assert_eq!(of(Value::Null), None);
+        assert_eq!(of(json!("0")), None);
+        assert_eq!(of(json!("many")), None);
+        assert_eq!(volatility(&json!({ "timeframe": "1H" })), None);
+        assert_eq!(volatility(&json!({ "indicators": {} })), None);
+
+        // Of a snapshot as a cycle assembles it.
+        let exchange = FakeExchange::new(testutil::exchange_time());
+        exchange.market(Some(market(Timeframe::M15, close())));
+        let data = read(&exchange, MarketType::Spot, Timeframe::M15).await;
+        let agent = agent(MarketType::Spot, Timeframe::M15);
+        let fees = testutil::settings()
+            .exchange
+            .binance
+            .fees
+            .get(MarketType::Spot);
+        let snapshot = assemble(&agent, &data, &nothing_held(), fees, close(), close());
+        let written = snapshot["indicators"]["15m"]["atr_14"].as_str();
+        let range: Decimal = written.expect("an average true range").parse().unwrap();
+        assert!(range > Decimal::ZERO, "{range}");
+        assert_eq!(volatility(&snapshot), Some(range));
     }
 
     /// DEC-002: what a snapshot holds on Spot, for an agent without a

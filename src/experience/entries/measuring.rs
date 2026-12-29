@@ -1,7 +1,10 @@
 //! The measuring rule (ENX-002 to ENX-005): how the price moved after an
-//! entry, and what a proposal that opened no position would have come to.
+//! entry, what a proposal that opened no position would have come to, and,
+//! for stop-loss experience (SLX-002), what the price reached first after an
+//! exit and what the first levels of a position would have come to, left
+//! unchanged.
 //!
-//! # Rule 1
+//! # Rule 2
 //!
 //! The price is read from candles shorter than those of the agent:
 //! `experience.measure_interval` names their length for each timeframe. On
@@ -33,6 +36,36 @@
 //! - The **follow-up** low and high are those of the candles that open at
 //!   the exit or after it, within the window.
 //!
+//! ## After the exit of a position
+//!
+//! The candles of the follow-up window are walked in their order: those
+//! that open at the exit or after it. What the first of them reaches
+//! decides, and if none reaches anything, neither was reached. Which prices
+//! are looked for depends on what closed the position ([`after_exit`]):
+//!
+//! - **Its stop-loss** (SLX-004): the take-profit that was in force when it
+//!   closed, or a further 1R against the position, which is 1R beyond the
+//!   stop-loss that closed it. The first says that the stop-loss was too
+//!   tight, the second that it protected. It is judged where the position
+//!   has an R and the take-profit lies on the winning side of that
+//!   stop-loss.
+//! - **A decision of the agent** (SLX-007): the stop-loss or the take-profit
+//!   that was in force when it closed. It is judged where the exit lies
+//!   between the two, so that neither had been reached.
+//!
+//! Of a position that anything else closed, nothing is judged after its
+//! exit.
+//!
+//! ## The first levels, left unchanged
+//!
+//! Of a position whose stop-loss or take-profit was moved, [`unmoved`] says
+//! what the levels that it was opened with would have come to (SLX-006). It
+//! is judged as a proposal that opened no position is, from its entry to
+//! the end of its follow-up window, with two differences: it is entered at
+//! the average fill price of its entry, which occurred, and that price is
+//! not made worse by the slippage. The rest did not occur: it is
+//! hypothetical wherever it is shown (ENX-004).
+//!
 //! ## A proposal that opened no position
 //!
 //! It is judged as if it had been entered as proposed when its cycle
@@ -61,26 +94,37 @@
 //!
 //! A candle does not tell which of two prices it reached first. Where one
 //! candle reaches both, the one less favorable to the position counts as
-//! first: 1R against it, or its stop-loss. The measurement is then flagged
-//! as ambiguous (ENX-003).
+//! first: 1R against it, its stop-loss, or after a stop-out the further 1R
+//! against it. The measurement is then flagged as ambiguous (ENX-003).
+//!
+//! # Versions
 //!
 //! Everything here is pure and exact, and nothing asks a provider (DEC-003).
-//! A rule that measures otherwise is a new version: a measurement names the
-//! version that made it, and keeps none of the candles (DB-005).
+//! A rule that measures otherwise, or more, is a new version: a measurement
+//! names the version that made it, and keeps none of the candles (DB-005).
+//!
+//! - **1** measured a position without what follows its exit and without its
+//!   first levels left unchanged. A measurement of it holds neither.
+//! - **2** measures both as well. What version 1 measured, it measures as
+//!   version 1 did.
 
 use chrono::{DateTime, TimeDelta, Utc};
 use sea_orm::prelude::Decimal;
 
 use crate::{
     config::FeeRates,
-    db::entity::{entry_proposal::Reached, trade::Direction, trade_measurement::FirstR},
+    db::entity::{
+        entry_proposal::Reached,
+        trade::{Direction, ExitReason},
+        trade_measurement::{AfterExit, FirstR},
+    },
     exchange::{Candle, Interval},
     orders::paper,
 };
 
 /// The version of the rule that this build measures by. A measurement names
 /// it.
-pub const RULE_VERSION: i32 = 1;
+pub const RULE_VERSION: i32 = 2;
 
 /// A closed position, as it is measured.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,6 +292,74 @@ pub fn of_position(
     }
 }
 
+/// What the price reached first in the follow-up window after `position`
+/// closed, and whether one candle reached both prices that were looked for
+/// (ENX-003). `closed_by` is what closed it, and `in_force` are the
+/// stop-loss and the take-profit that were in force then. `candles` are
+/// the oldest first, and the window is `window` long.
+///
+/// None where nothing is judged: the position was closed by neither its
+/// stop-loss nor a decision of the agent, the levels that it is judged by
+/// are missing or do not stand where the rule needs them, or no candle of
+/// the window is held.
+pub fn after_exit(
+    position: &Position,
+    closed_by: ExitReason,
+    in_force: (Option<Decimal>, Option<Decimal>),
+    candles: &[Candle],
+    window: TimeDelta,
+) -> Option<(AfterExit, bool)> {
+    let direction = position.direction;
+    let (stop_loss, take_profit) = (in_force.0?, in_force.1?);
+    // The price in favor of the position that is looked for, the one
+    // against it, what reaching that one says, and whether the levels stand
+    // where the rule needs them.
+    let (favorable, adverse, against, judged) = match closed_by {
+        ExitReason::StopLoss => {
+            let risk = risk(direction, position.entry, position.stop_loss?)?;
+            let further = match direction {
+                Direction::Long => stop_loss - risk,
+                Direction::Short => stop_loss + risk,
+            };
+            // From the stop-loss that closed it.
+            let ahead = in_favor(direction, stop_loss, take_profit) > Decimal::ZERO;
+            (take_profit, further, AfterExit::FurtherRisk, ahead)
+        }
+        ExitReason::Decision => {
+            // Neither had been reached: the exit lies between the two.
+            let between = in_favor(direction, position.exit, take_profit) > Decimal::ZERO
+                && in_favor(direction, position.exit, stop_loss) < Decimal::ZERO;
+            (take_profit, stop_loss, AfterExit::StopLoss, between)
+        }
+        ExitReason::TakeProfit
+        | ExitReason::User
+        | ExitReason::Safeguard
+        | ExitReason::External => return None,
+    };
+    if !judged {
+        return None;
+    }
+    let closed = position.closed_at;
+    let follows =
+        |candle: &&Candle| candle.open_time >= closed && candle.open_time < closed + window;
+    let mut any = false;
+    for candle in candles.iter().filter(follows) {
+        any = true;
+        let (in_favor_reached, against_reached) = match direction {
+            Direction::Long => (candle.high >= favorable, candle.low <= adverse),
+            Direction::Short => (candle.low <= favorable, candle.high >= adverse),
+        };
+        match (in_favor_reached, against_reached) {
+            // ENX-003: the candle does not tell which came first.
+            (true, true) => return Some((against, true)),
+            (true, false) => return Some((AfterExit::TakeProfit, false)),
+            (false, true) => return Some((against, false)),
+            (false, false) => {}
+        }
+    }
+    any.then_some((AfterExit::Neither, false))
+}
+
 impl Proposal {
     /// R of the proposal: the distance from its entry to its stop-loss.
     /// None where the stop-loss is not on the losing side of the entry.
@@ -280,12 +392,65 @@ pub fn of_proposal(
     window: TimeDelta,
     assumed: &Assumed,
 ) -> Option<Hypothetical> {
+    let enters = proposal.direction.entry_side();
+    let entered = if proposal.at_limit {
+        proposal.entry
+    } else {
+        paper::slipped(proposal.entry, enters, assumed.slippage_percent)
+    };
+    let end = proposal.decided_at + window;
+    held(proposal, entered, candles, interval, end, assumed)
+}
+
+/// What the levels that `position` was opened with would have come to, had
+/// neither been moved (SLX-006): its stop-loss and `take_profit`, by
+/// `candles` from its entry to the end of its follow-up window, which is
+/// `window` long. `at_limit` says whether it was entered at a limit, which
+/// decides the fee of its entry.
+///
+/// None where there is nothing to judge: the position was opened without one
+/// of the two, they do not stand on their sides of its entry, or no candle
+/// of the time is held.
+pub fn unmoved(
+    position: &Position,
+    take_profit: Option<Decimal>,
+    at_limit: bool,
+    (candles, interval, window): (&[Candle], Interval, TimeDelta),
+    assumed: &Assumed,
+) -> Option<Hypothetical> {
+    let opened_as = Proposal {
+        direction: position.direction,
+        at_limit,
+        entry: position.entry,
+        stop_loss: position.stop_loss?,
+        take_profit: take_profit?,
+        decided_at: position.opened_at,
+    };
+    // The entry occurred, at the average fill price.
+    let end = position.closed_at + window;
+    held(&opened_as, position.entry, candles, interval, end, assumed)
+}
+
+/// What a position with the levels of `proposal` comes to, entered at the
+/// price `entered` when its cycle decided and held until one of its levels
+/// closes it or until `end`. The candles of `interval` are walked from that
+/// decision on, the oldest first.
+///
+/// None where there is nothing to judge: the proposal is not sound, or no
+/// candle of the time is held.
+fn held(
+    proposal: &Proposal,
+    entered: Decimal,
+    candles: &[Candle],
+    interval: Interval,
+    end: DateTime<Utc>,
+    assumed: &Assumed,
+) -> Option<Hypothetical> {
     if !proposal.is_sound() {
         return None;
     }
     let direction = proposal.direction;
     let (stop_loss, take_profit) = (proposal.stop_loss, proposal.take_profit);
-    let end = proposal.decided_at + window;
     let counted =
         |candle: &&Candle| candle.open_time >= proposal.decided_at && candle.open_time < end;
     let enters = direction.entry_side();
@@ -325,10 +490,10 @@ pub fn of_proposal(
     }
     let last = last?;
 
-    let (entered, entry_rate) = if proposal.at_limit {
-        (proposal.entry, assumed.fees.maker)
+    let entry_rate = if proposal.at_limit {
+        assumed.fees.maker
     } else {
-        (slipped(proposal.entry, enters), assumed.fees.taker)
+        assumed.fees.taker
     };
     let entry_fee = fee(entered, entry_rate);
     Some(match closing {
@@ -692,6 +857,249 @@ pub mod tests {
         assert_eq!(judged.first_reached, Reached::Neither);
         // 100.6 less 100.1, less 0.05005 of fee.
         assert_eq!(judged.result, decimal("0.44995"));
+    }
+
+    const WINDOW: TimeDelta = TimeDelta::minutes(10);
+
+    /// SLX-004: after its stop-loss closed a position, the price reached
+    /// the take-profit that was in force first, went a further 1R against
+    /// the position first, or did neither in the follow-up window.
+    #[test]
+    fn after_a_stop_out_the_price_shows_whether_the_stop_loss_was_too_tight() {
+        // Closed at 12:05 by its stop-loss at 98, with its take-profit at
+        // 104. R is 2, so a further 1R is at 96.
+        let stopped = long("98");
+        let levels = (Some(decimal("98")), Some(decimal("104")));
+        let after = |candles: &[Candle]| {
+            after_exit(&stopped, ExitReason::StopLoss, levels, candles, WINDOW)
+        };
+        // What came before the exit is not looked at.
+        let before = || within(2, "90", "110");
+        let too_tight = [before(), within(5, "97", "99"), within(6, "98", "104")];
+        assert_eq!(after(&too_tight), Some((AfterExit::TakeProfit, false)));
+        let protected = [before(), within(5, "97", "99"), within(6, "96", "98")];
+        assert_eq!(after(&protected), Some((AfterExit::FurtherRisk, false)));
+        let neither = [before(), within(5, "96.5", "103.5"), within(14, "97", "99")];
+        assert_eq!(after(&neither), Some((AfterExit::Neither, false)));
+        // The window ends ten minutes after the exit.
+        let later = [within(5, "97", "99"), within(15, "90", "110")];
+        assert_eq!(after(&later), Some((AfterExit::Neither, false)));
+        // ENX-003: one candle that reaches both counts as the further move
+        // against the position, and is flagged.
+        let both = [within(5, "97", "99"), within(6, "95", "105")];
+        assert_eq!(after(&both), Some((AfterExit::FurtherRisk, true)));
+        // Decided before it: not ambiguous.
+        let decided = [within(5, "97", "104"), within(6, "95", "105")];
+        assert_eq!(after(&decided), Some((AfterExit::TakeProfit, false)));
+        // No candle of the window is held: nothing is judged.
+        assert_eq!(after(&[before()]), None);
+        assert_eq!(after(&[]), None);
+
+        // A stop-loss that had been moved to 101: a further 1R is 1R beyond
+        // where it stood, at 99, whatever R the move left.
+        let trailed = long("101");
+        let levels = (Some(decimal("101")), Some(decimal("104")));
+        let after = |candles: &[Candle]| {
+            after_exit(&trailed, ExitReason::StopLoss, levels, candles, WINDOW)
+        };
+        assert_eq!(
+            after(&[within(5, "99", "101")]),
+            Some((AfterExit::FurtherRisk, false))
+        );
+        assert_eq!(
+            after(&[within(5, "99.5", "104")]),
+            Some((AfterExit::TakeProfit, false))
+        );
+
+        // A short position, the other way: stopped at 102, with its
+        // take-profit at 96 and a further 1R at 104.
+        let short = Position {
+            direction: Direction::Short,
+            stop_loss: Some(decimal("102")),
+            ..long("102")
+        };
+        let levels = (Some(decimal("102")), Some(decimal("96")));
+        let after =
+            |candles: &[Candle]| after_exit(&short, ExitReason::StopLoss, levels, candles, WINDOW);
+        assert_eq!(
+            after(&[within(5, "96", "103")]),
+            Some((AfterExit::TakeProfit, false))
+        );
+        assert_eq!(
+            after(&[within(5, "97", "104")]),
+            Some((AfterExit::FurtherRisk, false))
+        );
+    }
+
+    /// SLX-007: after a decision closed a position before either level was
+    /// reached, the price reached the stop-loss or the take-profit that was
+    /// in force first, or neither.
+    #[test]
+    fn after_a_decision_closed_a_position_the_price_shows_what_it_would_have_reached() {
+        // Closed at 12:05 at 99, between its stop-loss at 98 and its
+        // take-profit at 104.
+        let cut = long("99");
+        let levels = (Some(decimal("98")), Some(decimal("104")));
+        let after =
+            |candles: &[Candle]| after_exit(&cut, ExitReason::Decision, levels, candles, WINDOW);
+        assert_eq!(
+            after(&[within(5, "98.5", "100"), within(6, "98", "100")]),
+            Some((AfterExit::StopLoss, false))
+        );
+        assert_eq!(
+            after(&[within(5, "98.5", "100"), within(6, "99", "104")]),
+            Some((AfterExit::TakeProfit, false))
+        );
+        assert_eq!(
+            after(&[within(5, "98.5", "103")]),
+            Some((AfterExit::Neither, false))
+        );
+        // ENX-003: with both in one candle, the stop-loss was first.
+        assert_eq!(
+            after(&[within(5, "97", "105")]),
+            Some((AfterExit::StopLoss, true))
+        );
+        // The levels that were in force count, wherever the position was
+        // opened: a stop-loss that had been moved to 98.8 is reached first.
+        let moved = (Some(decimal("98.8")), Some(decimal("104")));
+        let candles = [within(5, "98.7", "100")];
+        assert_eq!(
+            after_exit(&cut, ExitReason::Decision, moved, &candles, WINDOW),
+            Some((AfterExit::StopLoss, false))
+        );
+    }
+
+    /// Nothing is judged after an exit that tells nothing of the levels: one
+    /// by the take-profit, the user, the safeguard or outside the service,
+    /// one without both levels, and one whose levels do not stand where the
+    /// rule needs them.
+    #[test]
+    fn nothing_is_judged_after_an_exit_that_tells_nothing_of_the_levels() {
+        let candles = [within(5, "90", "110")];
+        let levels = (Some(decimal("98")), Some(decimal("104")));
+        for reason in [
+            ExitReason::TakeProfit,
+            ExitReason::User,
+            ExitReason::Safeguard,
+            ExitReason::External,
+        ] {
+            let judged = after_exit(&long("98"), reason, levels, &candles, WINDOW);
+            assert_eq!(judged, None, "{reason:?}");
+        }
+        for reason in [ExitReason::StopLoss, ExitReason::Decision] {
+            let after = |position: &Position, levels| {
+                after_exit(position, reason, levels, &candles, WINDOW)
+            };
+            assert!(after(&long("99"), levels).is_some(), "{reason:?}");
+            assert_eq!(after(&long("99"), (None, levels.1)), None);
+            assert_eq!(after(&long("99"), (levels.0, None)), None);
+        }
+        // A stop-out of a position without an R has no further 1R.
+        let without = Position {
+            stop_loss: None,
+            ..long("98")
+        };
+        let stopped = |position: &Position, levels| {
+            after_exit(position, ExitReason::StopLoss, levels, &candles, WINDOW)
+        };
+        assert_eq!(stopped(&without, levels), None);
+        // A take-profit that does not lie beyond the stop-loss is none.
+        let behind = (Some(decimal("98")), Some(decimal("97")));
+        assert_eq!(stopped(&long("98"), behind), None);
+        // A decision that closed beyond a level did not close before it.
+        let decided =
+            |exit: &str| after_exit(&long(exit), ExitReason::Decision, levels, &candles, WINDOW);
+        assert_eq!(decided("97.5"), None);
+        assert_eq!(decided("98"), None);
+        assert_eq!(decided("104"), None);
+        assert!(decided("98.1").is_some());
+    }
+
+    /// SLX-006: what the levels that a position was opened with would have
+    /// come to, left unchanged: from its entry, which occurred, to the end
+    /// of its follow-up window.
+    #[test]
+    fn the_first_levels_of_a_position_are_judged_from_its_entry() {
+        // Opened at 12:00 at 100 with its stop-loss at 98, and closed at
+        // 12:05 at 101. Its take-profit was at 104.
+        let position = long("101");
+        let take_profit = Some(decimal("104"));
+        let unmoved = |candles: &[Candle], assumed: &Assumed| {
+            let held = (candles, Interval::M1, WINDOW);
+            super::unmoved(&position, take_profit, false, held, assumed)
+        };
+        // The take-profit, after the position was closed.
+        let candles = [
+            within(0, "99", "101"),
+            within(5, "100", "102"),
+            within(8, "101", "104"),
+            within(9, "90", "101"),
+        ];
+        let came_to = unmoved(&candles, &FREE).unwrap();
+        assert_eq!(came_to.first_reached, Reached::TakeProfit);
+        assert!(!came_to.ambiguous);
+        assert_eq!(came_to.result, decimal("4"));
+        assert_eq!(came_to.held_until, at(9));
+        // The stop-loss, while it was open: the move saved the position.
+        let candles = [within(0, "99", "101"), within(3, "98", "100")];
+        let came_to = unmoved(&candles, &FREE).unwrap();
+        assert_eq!(came_to.first_reached, Reached::StopLoss);
+        assert_eq!(came_to.result, decimal("-2"));
+        // Neither by the end of the window, ten minutes after the close:
+        // valued at the price of that moment. What follows is not counted.
+        let candles = [
+            within(0, "99", "101"),
+            candle(14, ["100", "103", "99", "102.5"]),
+            within(15, "90", "120"),
+        ];
+        let came_to = unmoved(&candles, &FREE).unwrap();
+        assert_eq!(came_to.first_reached, Reached::Neither);
+        assert_eq!(came_to.result, decimal("2.5"));
+        assert_eq!(came_to.held_until, at(15));
+        // ENX-003: one candle that reaches both counts as the stop-loss.
+        let came_to = unmoved(&[within(1, "97", "105")], &FREE).unwrap();
+        assert_eq!(came_to.first_reached, Reached::StopLoss);
+        assert!(came_to.ambiguous);
+
+        // ENX-004: the entry occurred, so its price is not made worse. The
+        // exit and the fees are those that Paper mode assumes.
+        let assumed = Assumed {
+            slippage_percent: decimal("0.1"),
+            fees: FeeRates {
+                maker: decimal("0.02"),
+                taker: decimal("0.05"),
+            },
+        };
+        let taken = [within(1, "99", "104")];
+        // Sold at 103.896: 3.896, less 0.05 and 0.051948 of fees.
+        assert_eq!(
+            unmoved(&taken, &assumed).unwrap().result,
+            decimal("3.794052")
+        );
+        // Entered at a limit: the maker fee of 0.02.
+        let held = (taken.as_slice(), Interval::M1, WINDOW);
+        let at_limit = super::unmoved(&position, take_profit, true, held, &assumed).unwrap();
+        assert_eq!(at_limit.result, decimal("3.824052"));
+
+        // Nothing to judge: opened without one of the two, with levels that
+        // do not stand on their sides of the entry, or without a candle.
+        let judged = |position: &Position, take_profit: Option<&str>| {
+            let take_profit = take_profit.map(decimal);
+            super::unmoved(position, take_profit, false, held, &FREE)
+        };
+        assert!(judged(&position, Some("104")).is_some());
+        assert_eq!(judged(&position, None), None);
+        assert_eq!(judged(&position, Some("99")), None);
+        let without = Position {
+            stop_loss: None,
+            ..position.clone()
+        };
+        assert_eq!(judged(&without, Some("104")), None);
+        let none = (&[] as &[Candle], Interval::M1, WINDOW);
+        assert_eq!(
+            super::unmoved(&position, take_profit, false, none, &FREE),
+            None
+        );
     }
 
     /// A proposal whose levels do not stand on their sides of its entry is

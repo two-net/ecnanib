@@ -1301,7 +1301,9 @@ impl Desk<'_> {
     }
 
     /// Moves the protective orders of the position to the levels of `plan`
-    /// (DEC-007). A level that the plan does not name stays.
+    /// (DEC-007). A level that the plan does not name stays. A level that
+    /// is moved is recorded as a change, with the cycle that decided it
+    /// (SLX-001, TPX-001).
     ///
     /// On Futures the new order is placed before the one it replaces is
     /// cancelled, so that the position is never without. On Spot the two
@@ -1353,7 +1355,8 @@ impl Desk<'_> {
             let Some(position) = ledger::position(self.db(), self.agent.id).await? else {
                 return Ok(Outcome::NoPosition);
             };
-            let position = ledger::levels(self.db(), &position, wanted.0, wanted.1).await?;
+            // SLX-001: each level that moves, with its change.
+            let position = ledger::levels(self.db(), &position, wanted, decision_id, now).await?;
             self.protect(&position, left, wanted, decision, now, now)
                 .await?;
             if rests(Kind::StopLoss, wanted.0).await? {
@@ -1363,7 +1366,7 @@ impl Desk<'_> {
             for order in ledger::open_orders(self.db(), self.agent.id).await? {
                 self.cancel(&order, now).await?;
             }
-            let position = ledger::levels(self.db(), &position, before.0, before.1).await?;
+            let position = ledger::levels_back(self.db(), &position, before, decision_id).await?;
             self.protect_missing(&position, true, None, now, now)
                 .await?;
             let why = "the exchange did not take the new protective orders";
@@ -1382,7 +1385,8 @@ impl Desk<'_> {
             if placed.0 { wanted.0 } else { before.0 },
             if placed.1 { wanted.1 } else { before.1 },
         );
-        ledger::levels(self.db(), &position, kept.0, kept.1).await?;
+        // SLX-001: each level whose new order rests, with its change.
+        ledger::levels(self.db(), &position, kept, decision_id, now).await?;
         let old: Vec<i64> = old.iter().map(|order| order.id).collect();
         for order in ledger::open_orders(self.db(), self.agent.id).await? {
             let replaced = match order.kind {

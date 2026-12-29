@@ -432,6 +432,7 @@ mod tests {
                 "order_fills",
                 "orders",
                 "prompt_versions",
+                "protective_order_changes",
                 "provider_models",
                 "provider_outputs",
                 "role_assignments",
@@ -1040,8 +1041,8 @@ mod tests {
         // What is stored beside it stays as it is.
         let at = Utc.with_ymd_and_hms(2026, 12, 24, 9, 0, 0).unwrap();
         testing::seed(&db, "ada", at).await;
-        // The four after it are taken back first.
-        migration::Migrator::down(&db, Some(4)).await.unwrap();
+        // The five after it are taken back first.
+        migration::Migrator::down(&db, Some(5)).await.unwrap();
         assert_eq!(applied(&db).await.last(), Some(&last));
         assert_eq!(last_migration(&db).await.unwrap(), Some(last.clone()));
         let stored = "SELECT format('%s users, %s halts, %s orders', \
@@ -1055,8 +1056,9 @@ mod tests {
         migration::Migrator::down(&db, Some(1)).await.unwrap();
         let without = testing::tables(&db).await;
         assert!(!without.contains(&runs), "{without:?}");
-        // The two tables of entry experience went with the four after it.
-        assert_eq!(without.len(), before.len() - 3);
+        // The two tables of entry experience and that of the protective
+        // order changes went with the five after it.
+        assert_eq!(without.len(), before.len() - 4);
         assert!(!applied(&db).await.contains(&last));
         assert_eq!(testing::lines(&db, stored).await, rows);
 
@@ -1087,9 +1089,9 @@ mod tests {
         let added = ["computed jsonb YES", "made numeric YES"];
         assert_eq!(defined[defined.len() - 2..], added);
         let all = applied(&db).await;
-        // It is taken back with the three migrations that came after it.
+        // It is taken back with the four migrations that came after it.
         let last = "m20261225_000018_live_interface".to_owned();
-        assert_eq!(all.get(all.len() - 4), Some(&last));
+        assert_eq!(all.get(all.len() - 5), Some(&last));
 
         let at = Utc.with_ymd_and_hms(2026, 12, 25, 9, 0, 0).unwrap();
         testing::seed(&db, "ada", at).await;
@@ -1097,7 +1099,7 @@ mod tests {
         let rows = testing::lines(&db, stored).await;
         assert!(!rows.is_empty());
 
-        migration::Migrator::down(&db, Some(4)).await.unwrap();
+        migration::Migrator::down(&db, Some(5)).await.unwrap();
         let without = testing::lines(&db, columns).await;
         assert_eq!(without, defined[..defined.len() - 2]);
         assert!(!applied(&db).await.contains(&last));
@@ -1128,7 +1130,7 @@ mod tests {
         let all = applied(&db).await;
         // It is taken back with the two migrations that came after it.
         let last = "m20261225_000019_key_models".to_owned();
-        assert_eq!(all.get(all.len() - 3), Some(&last));
+        assert_eq!(all.get(all.len() - 4), Some(&last));
 
         let at = Utc.with_ymd_and_hms(2026, 12, 25, 9, 0, 0).unwrap();
         testing::seed(&db, "ada", at).await;
@@ -1136,7 +1138,7 @@ mod tests {
         let rows = testing::lines(&db, stored).await;
         assert!(!rows.is_empty());
 
-        migration::Migrator::down(&db, Some(3)).await.unwrap();
+        migration::Migrator::down(&db, Some(4)).await.unwrap();
         let without = testing::lines(&db, columns).await;
         assert_eq!(without, defined[..defined.len() - 1]);
         assert!(!applied(&db).await.contains(&last));
@@ -1166,9 +1168,9 @@ mod tests {
         let defined = testing::lines(&db, columns).await;
         assert_eq!(defined.last().unwrap(), "effort bool YES");
         let all = applied(&db).await;
-        // It is taken back with the migration that came after it.
+        // It is taken back with the two migrations that came after it.
         let last = "m20261229_000020_model_effort".to_owned();
-        assert_eq!(all.get(all.len() - 2), Some(&last));
+        assert_eq!(all.get(all.len() - 3), Some(&last));
 
         let at = Utc.with_ymd_and_hms(2026, 12, 29, 9, 0, 0).unwrap();
         testing::seed(&db, "ada", at).await;
@@ -1177,7 +1179,7 @@ mod tests {
         let rows = testing::lines(&db, stored).await;
         assert!(!rows.is_empty());
 
-        migration::Migrator::down(&db, Some(2)).await.unwrap();
+        migration::Migrator::down(&db, Some(3)).await.unwrap();
         let without = testing::lines(&db, columns).await;
         assert_eq!(without, defined[..defined.len() - 1]);
         assert!(!applied(&db).await.contains(&last));
@@ -1191,11 +1193,12 @@ mod tests {
         assert_eq!(testing::lines(&db, known).await, ["0"]);
     }
 
-    /// The migration of issue #29 is taken back whole, and applied again.
-    /// An agent that was there before it is told its entry experience
-    /// (ENX-011). The proposals and the measurements go with their tables,
-    /// and what a stance carried of a rejected proposal (DXP-004) comes back
-    /// empty: it is measured of the entry from now on (ENX-008).
+    /// The migration of issue #29 is taken back whole, with the one that
+    /// came after it, and applied again. An agent that was there before it
+    /// is told its entry experience (ENX-011). The proposals and the
+    /// measurements go with their tables, and what a stance carried of a
+    /// rejected proposal (DXP-004) comes back empty: it is measured of the
+    /// entry from now on (ENX-008).
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
     async fn the_entry_experience_migration_is_reverted_and_applied_again() {
@@ -1235,8 +1238,7 @@ mod tests {
         );
         let all = applied(&db).await;
         let last = "m20261230_000021_entry_experience".to_owned();
-        assert_eq!(all.last(), Some(&last));
-        assert_eq!(last_migration(&db).await.unwrap(), Some(last.clone()));
+        assert_eq!(all.get(all.len() - 2), Some(&last));
 
         // An agent whose Strategist and Risk Reviewer are not told their
         // entry experience, with a proposal and a measurement.
@@ -1251,9 +1253,10 @@ mod tests {
         let rows = ["1 trades, 1 stances"];
         assert_eq!(testing::lines(&db, stored).await, rows);
 
-        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        // The protective order changes of the migration after it go too.
+        migration::Migrator::down(&db, Some(2)).await.unwrap();
         let without = testing::tables(&db).await;
-        assert_eq!(without.len(), before.len() - 2, "{without:?}");
+        assert_eq!(without.len(), before.len() - 3, "{without:?}");
         assert!(!without.iter().any(|table| table == proposals));
         assert!(!without.iter().any(|table| table == measurements));
         assert_eq!(
@@ -1282,6 +1285,115 @@ mod tests {
         let counted = "SELECT ((SELECT count(*) FROM entry_proposals) \
                          + (SELECT count(*) FROM trade_measurements))::text";
         assert_eq!(testing::lines(&db, counted).await, ["0"]);
+        assert_eq!(testing::lines(&db, stored).await, rows);
+    }
+
+    /// The migration of issue #30 is taken back whole, and applied again.
+    /// An agent that was there before it is told its stop-loss experience
+    /// (SLX-010). The protective order changes go with their table. The
+    /// proposals and the measurements stay, without what the migration
+    /// added to them: nothing is filled in for the past.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_stop_loss_experience_migration_is_reverted_and_applied_again() {
+        let _turn = testing::TURN.lock().await;
+        let db = testing::migrated_schema(testing::SCHEMA).await;
+        let columns = "SELECT format('%s.%s %s %s', table_name, column_name, udt_name, is_nullable) \
+                       FROM information_schema.columns \
+                       WHERE table_schema = current_schema() \
+                         AND column_name IN ('stop_losses_in_prompts', 'volatility', \
+                           'stop_loss_refused', 'after_exit', 'after_exit_ambiguous', \
+                           'unmoved_first', 'unmoved_ambiguous', 'unmoved_result') \
+                       ORDER BY 1";
+        let added = [
+            "agents.stop_losses_in_prompts bool NO",
+            "entry_proposals.stop_loss_refused bool YES",
+            "entry_proposals.volatility numeric YES",
+            "trade_measurements.after_exit text YES",
+            "trade_measurements.after_exit_ambiguous bool YES",
+            "trade_measurements.unmoved_ambiguous bool YES",
+            "trade_measurements.unmoved_first text YES",
+            "trade_measurements.unmoved_result numeric YES",
+        ];
+        // DB-004: every foreign key of the new table has an index.
+        let indexes = "SELECT indexname::text FROM pg_indexes \
+                       WHERE schemaname = current_schema() \
+                         AND tablename = 'protective_order_changes' \
+                       ORDER BY 1";
+        let indexed = [
+            "idx_protective_order_changes_agent_id",
+            "idx_protective_order_changes_decision_id",
+            "idx_protective_order_changes_risk_reviewer_model_id",
+            "idx_protective_order_changes_strategist_model_id",
+            "idx_protective_order_changes_trade_id",
+            "idx_protective_order_changes_user_id",
+            "protective_order_changes_pkey",
+        ];
+        // The schema has no default: the service says what an agent is told.
+        let defaults = "SELECT count(*)::text FROM information_schema.columns \
+                        WHERE table_schema = current_schema() \
+                          AND column_name = 'stop_losses_in_prompts' \
+                          AND column_default IS NOT NULL";
+        let told = "SELECT stop_losses_in_prompts::text FROM agents";
+        let changes = "protective_order_changes";
+        let before = testing::tables(&db).await;
+        assert!(before.iter().any(|table| table == changes), "{before:?}");
+        assert_eq!(testing::lines(&db, columns).await, added);
+        assert_eq!(testing::lines(&db, indexes).await, indexed);
+        assert_eq!(testing::lines(&db, defaults).await, ["0"]);
+        let all = applied(&db).await;
+        let last = "m20261230_000022_stop_loss_experience".to_owned();
+        assert_eq!(all.last(), Some(&last));
+        assert_eq!(last_migration(&db).await.unwrap(), Some(last.clone()));
+
+        // An agent whose Strategist and Risk Reviewer are not told their
+        // stop-loss experience, with a proposal, a measurement and a move
+        // of its stop-loss.
+        let at = Utc.with_ymd_and_hms(2026, 12, 30, 9, 0, 0).unwrap();
+        let seed = testing::seed(&db, "ada", at).await;
+        let mut agent: agent::ActiveModel = seed.agent.into();
+        agent.stop_losses_in_prompts = Set(false);
+        agent.update(&db).await.unwrap();
+        assert_eq!(testing::lines(&db, told).await, ["false"]);
+        let moved = "SELECT count(*)::text FROM protective_order_changes";
+        assert_eq!(testing::lines(&db, moved).await, ["1"]);
+        // What was there before the migration, of the same rows.
+        let stored = "SELECT format('%s trades, proposal at %s for %s, measured %s by rule %s', \
+                        (SELECT count(*) FROM trades), \
+                        (SELECT decision_price FROM entry_proposals), \
+                        (SELECT cause FROM entry_proposals), \
+                        (SELECT adverse_excursion FROM trade_measurements), \
+                        (SELECT rule_version FROM trade_measurements))";
+        let rows = testing::lines(&db, stored).await;
+        assert_eq!(rows.len(), 1);
+        let recorded = "SELECT (count(e.volatility) + count(m.after_exit) \
+                          + count(m.unmoved_result))::text \
+                        FROM entry_proposals e, trade_measurements m";
+        assert_eq!(testing::lines(&db, recorded).await, ["3"]);
+
+        migration::Migrator::down(&db, Some(1)).await.unwrap();
+        let without = testing::tables(&db).await;
+        assert_eq!(without.len(), before.len() - 1, "{without:?}");
+        assert!(!without.iter().any(|table| table == changes));
+        assert!(testing::lines(&db, columns).await.is_empty());
+        assert!(testing::lines(&db, indexes).await.is_empty());
+        assert!(!applied(&db).await.contains(&last));
+        // The proposals and the measurements are as they were.
+        assert_eq!(testing::lines(&db, stored).await, rows);
+
+        // Applied again, the table is there and holds nothing, and the
+        // agent is told its stop-loss experience: what its user had switched
+        // off is not known any more. Nothing is filled in for what was
+        // recorded before.
+        migrate(&db).await.unwrap();
+        assert_eq!(testing::tables(&db).await, before);
+        assert_eq!(testing::lines(&db, columns).await, added);
+        assert_eq!(testing::lines(&db, indexes).await, indexed);
+        assert_eq!(testing::lines(&db, defaults).await, ["0"]);
+        assert_eq!(applied(&db).await, all);
+        assert_eq!(testing::lines(&db, told).await, ["true"]);
+        assert_eq!(testing::lines(&db, moved).await, ["0"]);
+        assert_eq!(testing::lines(&db, recorded).await, ["0"]);
         assert_eq!(testing::lines(&db, stored).await, rows);
     }
 

@@ -6,16 +6,23 @@
 //!   position writes an entry proposal ([`record`]): the proposal as the
 //!   Strategist wrote it, the price at the decision, and the models that
 //!   hold the Strategist and the Risk Reviewer roles (ENX-001, ENX-006). The
-//!   stances of the cycle link it to the analysts.
+//!   stances of the cycle link it to the analysts. It keeps the volatility
+//!   measure of the cycle too, which stop-loss experience tells the distance
+//!   of a stop-loss by (SLX-001).
 //! - **Settled.** [`settle`] says what became of the proposal, once the
 //!   records tell: the position that it opened, with the average fill price
 //!   and its time, or the cause for which it opened none. It reads the
 //!   records and decides nothing, so that it gives the same answer when it
-//!   is asked again, and after a restart.
+//!   is asked again, and after a restart. Of a proposal that the Risk Guard
+//!   refused it says whether a rule on the stop-loss was among those broken
+//!   (SLX-008).
 //! - **Measured.** [`sweep`] measures every entry whose follow-up window has
 //!   passed, by the rule of [`measuring`]: of a position how the price moved
 //!   while it was open and after it closed, and of a proposal that opened
-//!   none what it would have come to (ENX-002 to ENX-005).
+//!   none what it would have come to (ENX-002 to ENX-005). Of a position it
+//!   measures as well what the price reached first after its exit, and what
+//!   its first levels would have come to where one of them was moved: what
+//!   [stop-loss experience](super::stop_losses) reports (SLX-002).
 //! - **Reported.** [`report`] counts what is measured of each model in each
 //!   role (ENX-007 to ENX-010), and by provider for the comparison
 //!   (ENX-012).
@@ -77,8 +84,8 @@ use crate::{
         agent,
         decision::{self, Action, Status},
         entry_proposal::{self, Cause, EntryType},
-        order,
-        trade::{self, Direction},
+        order, protective_order_change,
+        trade::{self, Direction, ExitReason},
         trade_measurement,
     },
     decisions::Reason,
@@ -87,6 +94,7 @@ use crate::{
     logging,
     orders::paper,
     prompts::output::{Answer, name},
+    risk::Verdict,
     scheduler::{self, Timeframe},
 };
 
@@ -157,12 +165,14 @@ impl Proposed {
 /// Records that the cycle `decision` of `agent` proposed to open a position
 /// (ENX-001): `proposed`, at the price `price`, by the Strategist model
 /// `strategist`, for the Risk Reviewer model `risk_reviewer` to review.
+/// `volatility` is the volatility measure in the snapshot of the cycle,
+/// which the distance of the stop-loss is told by (SLX-001).
 pub async fn record(
     db: &impl ConnectionTrait,
     agent: &agent::Model,
     decision: &decision::Model,
     proposed: &Proposed,
-    price: Decimal,
+    (price, volatility): (Decimal, Option<Decimal>),
     (strategist, risk_reviewer): (i64, i64),
     now: DateTime<Utc>,
 ) -> Result<(), DbErr> {
@@ -180,6 +190,7 @@ pub async fn record(
         risk_reviewer_model_id: Set(risk_reviewer),
         decided_at: Set(decision.candle_close_at),
         decision_price: Set(price),
+        volatility: Set(volatility),
         proposed_entry: Set(proposed.entry),
         proposed_stop_loss: Set(proposed.stop_loss),
         proposed_take_profit: Set(proposed.take_profit),
@@ -190,6 +201,7 @@ pub async fn record(
         fill_price: Set(None),
         filled_at: Set(None),
         cause: Set(None),
+        stop_loss_refused: Set(None),
         settled_at: Set(None),
         first_reached: Set(None),
         ambiguous: Set(None),
@@ -303,8 +315,8 @@ async fn became(
         .order_by_asc(trade::Column::Id)
         .one(db)
         .await?;
-    let cause = match &opened {
-        Some(_) => None,
+    let (cause, stop_loss_refused) = match &opened {
+        Some(_) => (None, None),
         None => {
             // What is filled is a position: its trade is being written.
             let filled = |order: &order::Model| order.filled_quantity > Decimal::ZERO;
@@ -324,7 +336,13 @@ async fn became(
                 .and_then(|decided| decided.get("reason"))
                 .and_then(Value::as_str)
                 .and_then(Reason::named);
-            Some(cause(reason, entry.as_ref()))
+            let cause = cause(reason, entry.as_ref());
+            // SLX-008: whether the Risk Guard refused the stop-loss, or
+            // the plan for a rule that its stop-loss is not checked on.
+            let verdict = ended.risk_guard.as_ref();
+            let refused = (cause == Cause::RiskGuard)
+                .then(|| verdict.is_some_and(Verdict::refused_the_stop_loss));
+            (Some(cause), refused)
         }
     };
     let placed = entry.as_ref();
@@ -354,6 +372,7 @@ async fn became(
             Expr::value(opened.as_ref().map(|trade| trade.opened_at)),
         )
         .col_expr(Proposal::Cause, Expr::value(cause))
+        .col_expr(Proposal::StopLossRefused, Expr::value(stop_loss_refused))
         .col_expr(Proposal::SettledAt, Expr::value(Some(now)))
         .filter(Proposal::Id.eq(proposal.id))
         .filter(Proposal::SettledAt.is_null())
@@ -427,12 +446,19 @@ struct Position {
     market_type: MarketType,
     pair: String,
     direction: Direction,
+    entry_type: EntryType,
     entry_price: Decimal,
-    /// The stop-loss that its entry order carried.
+    /// The stop-loss and the take-profit that its entry order carried.
     placed_stop_loss: Option<Decimal>,
+    placed_take_profit: Option<Decimal>,
     opened_at: DateTime<Utc>,
     exit_price: Decimal,
     closed_at: DateTime<Utc>,
+    /// What closed it.
+    exit_reason: Option<ExitReason>,
+    /// The stop-loss and the take-profit that were in force when it closed.
+    stop_loss: Option<Decimal>,
+    take_profit: Option<Decimal>,
 }
 
 /// What is measured of an entry.
@@ -583,7 +609,8 @@ pub async fn sweep(
                 let window = window(entry.timeframe, settings);
                 let measured = match &entry.subject {
                     Subject::Position(position) => {
-                        measure_position(db, position, &candles, interval, window, now).await?
+                        let held = (candles.as_slice(), interval, window);
+                        measure_position(state, position, held, now).await?
                     }
                     Subject::Proposal(proposal) => {
                         let held = (candles.as_slice(), interval, window);
@@ -680,11 +707,16 @@ async fn positions(
         .column(Proposal::MarketType)
         .column(Proposal::Pair)
         .column(Proposal::Direction)
+        .column(Proposal::EntryType)
         .column_as(of_trade(Trade::EntryPrice), "entry_price")
         .column(Proposal::PlacedStopLoss)
+        .column(Proposal::PlacedTakeProfit)
         .column_as(of_trade(Trade::OpenedAt), "opened_at")
         .column_as(of_trade(Trade::ExitPrice), "exit_price")
         .column_as(of_trade(Trade::ClosedAt), "closed_at")
+        .column_as(of_trade(Trade::ExitReason), "exit_reason")
+        .column_as(of_trade(Trade::StopLoss), "stop_loss")
+        .column_as(of_trade(Trade::TakeProfit), "take_profit")
         .filter(Proposal::Timeframe.eq(timeframe))
         .filter(Trade::ExitPrice.is_not_null())
         .filter(Trade::ClosedAt.gte(from))
@@ -719,30 +751,53 @@ async fn proposals(
         .await
 }
 
-/// Measures `position` from `candles` and stores what is measured, with the
-/// version of the rule (ENX-005). Returns whether it did: a position that
-/// was measured meanwhile is left as it is.
+/// What a Futures position of one unit of the base asset in `direction` on
+/// `pair` pays in funding from `from` to `until`, less what it receives, as
+/// Paper mode assumes it (EXC-011): nothing on Spot, and nothing where Paper
+/// mode charges none. None where the funding cannot be read.
+async fn assumed_funding(
+    state: &AppState,
+    (market, pair): (MarketType, &str),
+    direction: Direction,
+    (from, until): (DateTime<Utc>, DateTime<Utc>),
+) -> Option<Decimal> {
+    if market != MarketType::Futures || !state.settings.paper.funding {
+        return Some(Decimal::ZERO);
+    }
+    match state.exchange.funding_history(pair, from, until).await {
+        Ok(events) => Some(paper::funding(direction, Decimal::ONE, &events)),
+        Err(error) => {
+            tracing::warn!(
+                pair,
+                %error,
+                "the funding to judge an entry by could not be read"
+            );
+            None
+        }
+    }
+}
+
+/// Measures `position` from the candles `held` and stores what is measured,
+/// with the version of the rule (ENX-005). Returns whether it did: a
+/// position that was measured meanwhile is left as it is, and one whose
+/// first levels are judged waits where the funding of a Futures position
+/// cannot be read.
 async fn measure_position(
-    db: &impl ConnectionTrait,
+    state: &AppState,
     position: &Position,
-    candles: &[Candle],
-    interval: Interval,
-    window: TimeDelta,
+    (candles, interval, window): (&[Candle], Interval, TimeDelta),
     now: DateTime<Utc>,
 ) -> Result<bool, DbErr> {
-    let measured = measuring::of_position(
-        &measuring::Position {
-            direction: position.direction,
-            entry: position.entry_price,
-            stop_loss: position.placed_stop_loss,
-            opened_at: position.opened_at,
-            exit: position.exit_price,
-            closed_at: position.closed_at,
-        },
-        candles,
-        interval,
-        window,
-    );
+    let db = &state.db;
+    let judged = measuring::Position {
+        direction: position.direction,
+        entry: position.entry_price,
+        stop_loss: position.placed_stop_loss,
+        opened_at: position.opened_at,
+        exit: position.exit_price,
+        closed_at: position.closed_at,
+    };
+    let measured = measuring::of_position(&judged, candles, interval, window);
     // No candle of its time is among those of the read: it waits.
     let (from, until) = (position.opened_at, position.closed_at + window);
     let of_its_time = |candle: &Candle| candle.open_time >= from && candle.open_time < until;
@@ -756,6 +811,45 @@ async fn measure_position(
     if already.is_some() {
         return Ok(false);
     }
+
+    // SLX-004, SLX-007: what the price reached first after the exit.
+    let in_force = (position.stop_loss, position.take_profit);
+    let after_exit = position
+        .exit_reason
+        .and_then(|reason| measuring::after_exit(&judged, reason, in_force, candles, window));
+
+    // SLX-006: what the levels that it was opened with would have come to,
+    // where one of them was moved.
+    let moved = protective_order_change::Entity::find()
+        .filter(protective_order_change::Column::TradeId.eq(position.trade_id))
+        .one(db)
+        .await?
+        .is_some();
+    let mut unmoved = None;
+    if moved {
+        let settings = &state.settings;
+        let assumed = measuring::Assumed {
+            slippage_percent: settings.paper.slippage_percent,
+            fees: settings.exchange.binance.fees.get(position.market_type),
+        };
+        let opened_with = position.placed_take_profit;
+        let at_limit = position.entry_type == EntryType::Limit;
+        let held = (candles, interval, window);
+        if let Some(came_to) = measuring::unmoved(&judged, opened_with, at_limit, held, &assumed) {
+            let market = (position.market_type, position.pair.as_str());
+            let held = (position.opened_at, came_to.held_until);
+            let Some(funding) = assumed_funding(state, market, position.direction, held).await
+            else {
+                return Ok(false);
+            };
+            unmoved = Some((
+                came_to.first_reached,
+                came_to.ambiguous,
+                came_to.result - funding,
+            ));
+        }
+    }
+
     trade_measurement::ActiveModel {
         user_id: Set(position.user_id),
         trade_id: Set(position.trade_id),
@@ -767,6 +861,11 @@ async fn measure_position(
         ambiguous: Set(measured.ambiguous),
         follow_up_low: Set(measured.follow_up.map(|(low, _)| low)),
         follow_up_high: Set(measured.follow_up.map(|(_, high)| high)),
+        after_exit: Set(after_exit.map(|(first, _)| first)),
+        after_exit_ambiguous: Set(after_exit.map(|(_, ambiguous)| ambiguous)),
+        unmoved_first: Set(unmoved.map(|(first, _, _)| first)),
+        unmoved_ambiguous: Set(unmoved.map(|(_, ambiguous, _)| ambiguous)),
+        unmoved_result: Set(unmoved.map(|(_, _, result)| result)),
         rule_version: Set(measuring::RULE_VERSION),
         measured_at: Set(now),
         ..Default::default()
@@ -851,24 +950,10 @@ async fn measure_proposal(
     };
     // EXC-011: a Futures position pays and receives funding while it is
     // held.
-    let funded = proposal.market_type == MarketType::Futures && settings.paper.funding;
-    let funding = if funded {
-        let (from, until) = (proposal.decided_at, came_to.held_until);
-        let read = state.exchange.funding_history(&proposal.pair, from, until);
-        match read.await {
-            Ok(events) => paper::funding(proposal.direction, Decimal::ONE, &events),
-            Err(error) => {
-                let pair = proposal.pair.as_str();
-                tracing::warn!(
-                    pair,
-                    %error,
-                    "the funding to judge a proposal by could not be read"
-                );
-                return Ok(false);
-            }
-        }
-    } else {
-        Decimal::ZERO
+    let market = (proposal.market_type, proposal.pair.as_str());
+    let held = (proposal.decided_at, came_to.held_until);
+    let Some(funding) = assumed_funding(state, market, proposal.direction, held).await else {
+        return Ok(false);
     };
     let written = entry_proposal::Entity::update_many()
         .col_expr(
@@ -1138,11 +1223,16 @@ pub mod tests {
                 market_type: MarketType::Spot,
                 pair: "BTCUSDT".to_owned(),
                 direction: Direction::Long,
+                entry_type: EntryType::Market,
                 entry_price: Decimal::ONE_HUNDRED,
                 placed_stop_loss: None,
+                placed_take_profit: None,
                 opened_at: close() + minutes(from),
                 exit_price: Decimal::ONE_HUNDRED,
                 closed_at: close() + minutes(until),
+                exit_reason: None,
+                stop_loss: None,
+                take_profit: None,
             }),
         };
         let grouped = |entries: Vec<Due>| -> Vec<Vec<i64>> {
@@ -1223,6 +1313,22 @@ pub mod tests {
         assert_eq!(stances, 4);
         assert_eq!(recorded.decided_at, close());
         assert_eq!(recorded.decision_price, decimal("50001.5"));
+        // SLX-001: the volatility measure that the roles were given, kept
+        // beyond the snapshot of the cycle.
+        let given = crate::db::entity::snapshot::Entity::find()
+            .filter(crate::db::entity::snapshot::Column::DecisionId.eq(decided[0].id))
+            .one(db)
+            .await
+            .unwrap()
+            .expect("the snapshot of the cycle");
+        let range = snapshot::volatility(&given.content);
+        assert!(
+            range.is_some_and(|range| range > Decimal::ZERO),
+            "{range:?}"
+        );
+        assert_eq!(recorded.volatility, range);
+        // SLX-008: the Risk Guard refused nothing of it.
+        assert_eq!(recorded.stop_loss_refused, None);
         // As the Strategist wrote it: a market entry has no price.
         assert_eq!(recorded.proposed_entry, None);
         assert_eq!(
@@ -1321,11 +1427,20 @@ pub mod tests {
                 (None, None)
             );
             assert_eq!(proposal.proposed_stop_loss, decimal("49000"));
+            // SLX-001: each keeps the volatility measure of its cycle.
+            assert!(proposal.volatility.is_some(), "{proposal:?}");
         }
         assert_eq!(
             orders::position(db, desk.ready.agent.id).await.unwrap(),
             None
         );
+        // SLX-008: a proposal that the Risk Guard refused says whether it
+        // was for its stop-loss. Here it was for the exchange, which does
+        // not trade the pair. Another cause says nothing of it.
+        let refused = |proposal: &entry_proposal::Model| proposal.stop_loss_refused;
+        let flags: Vec<_> = recorded.iter().map(refused).collect();
+        assert_eq!(flags, [None, Some(false), None]);
+        assert_eq!(decided[1].risk_guard.as_ref().unwrap()["passed"], false);
 
         // The cause is that of the reason that the cycle ended for: an
         // entry that was abandoned because the price had moved (RSK-007).
@@ -1346,6 +1461,34 @@ pub mod tests {
         assert_eq!(
             (abandoned.cause, abandoned.settled_at),
             (Some(Cause::PriceMoved), Some(at))
+        );
+        assert_eq!(abandoned.stop_loss_refused, None);
+
+        // SLX-008: the Risk Guard refuses a plan for what it would lose at
+        // its stop-loss, beside another rule: its stop-loss was refused.
+        let verdict = serde_json::json!({
+            "passed": false,
+            "refusals": [
+                { "rule": "settings", "detail": "The settings are outside the limits." },
+                { "rule": "risk_per_trade", "detail": "The position would lose too much." },
+            ],
+        });
+        let mut unsettled: entry_proposal::ActiveModel = recorded[1].clone().into();
+        unsettled.cause = Set(None);
+        unsettled.stop_loss_refused = Set(None);
+        unsettled.settled_at = Set(None);
+        unsettled.update(db).await.unwrap();
+        decision::Entity::update_many()
+            .col_expr(decision::Column::RiskGuard, Expr::value(Some(verdict)))
+            .filter(decision::Column::Id.eq(decided[1].id))
+            .exec(db)
+            .await
+            .unwrap();
+        assert!(settle(db, decided[1].id, at).await.unwrap());
+        let refused = &proposals(&desk).await[1];
+        assert_eq!(
+            (refused.cause, refused.stop_loss_refused),
+            (Some(Cause::RiskGuard), Some(true))
         );
     }
 
@@ -1538,6 +1681,17 @@ pub mod tests {
         // ENX-005.
         assert_eq!(stored.rule_version, measuring::RULE_VERSION);
         assert_eq!(stored.measured_at, due);
+        // SLX-004, SLX-006: its take-profit closed it, and neither level
+        // was moved. Nothing more is judged of it.
+        assert_eq!(
+            (stored.after_exit, stored.after_exit_ambiguous),
+            (None, None)
+        );
+        assert_eq!(
+            (stored.unmoved_first, stored.unmoved_ambiguous),
+            (None, None)
+        );
+        assert_eq!(stored.unmoved_result, None);
 
         // A position is measured once.
         let before = reads(&desk).len();
@@ -1547,6 +1701,99 @@ pub mod tests {
             trade_measurement::Entity::find().count(db).await.unwrap(),
             1
         );
+    }
+
+    /// SLX-004, SLX-006: a position whose stop-loss a cycle moved, and that
+    /// the moved stop-loss closed, is measured by what the price reached
+    /// first after the exit, and by what the stop-loss and the take-profit
+    /// that it was opened with would have come to, with the fees and the
+    /// slippage of Paper mode.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_stop_out_is_measured_by_what_followed_and_by_its_first_levels() {
+        use trade_measurement::AfterExit;
+
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        let db = &desk.state.db;
+        desk.agree();
+        // Long from 50026.50075, with the stop-loss at 49000 and the
+        // take-profit at 52000: R is 1026.50075.
+        desk.run(close(), TimeDelta::seconds(2)).await;
+        let opened = orders::position(db, desk.ready.agent.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(opened.entry_price, decimal("50026.50075"));
+        // The next cycle moves the stop-loss up to 49500.
+        let trail = r#"{"stance": "bullish", "confidence": 0.65, "rationale": "The trend holds.", "action": "adjust", "stop_loss": "49500", "take_profit": "52000"}"#;
+        desk.role(Role::Strategist).always(trail);
+        desk.candle(close() + hours(1));
+        desk.run(close() + hours(1), TimeDelta::seconds(2)).await;
+        let moved = orders::position(db, opened.agent_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.stop_loss, Some(decimal("49500")));
+        let changes = protective_order_change::Entity::find()
+            .filter(protective_order_change::Column::TradeId.eq(opened.id))
+            .count(db)
+            .await
+            .unwrap();
+        assert_eq!(changes, 1);
+
+        let candles = vec![
+            minute(1, ["50030", "50100", "49950", "50050"]),
+            // Reaches the stop-loss where it was moved to, and not where it
+            // was first: the position is closed when this candle closes.
+            minute(62, ["50000", "50050", "49400", "49450"]),
+            // After the exit: neither the take-profit nor a further 1R.
+            minute(63, ["49450", "49600", "49300", "49400"]),
+            // 1R below the stop-loss that closed it is 48473.49925. Here
+            // the first stop-loss at 49000 would have been reached too.
+            minute(70, ["49400", "49600", "48400", "48500"]),
+            minute(360, ["48500", "52500", "48450", "52400"]),
+        ];
+        hold(&desk, close() + hours(1), candles);
+        followed(&desk, close() + minutes(63) + TimeDelta::seconds(5)).await;
+        let closed = trade::Entity::find_by_id(opened.id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed.exit_reason, Some(ExitReason::StopLoss));
+        assert_eq!(closed.closed_at, Some(close() + minutes(63)));
+        // The level stays as it was when the position closed.
+        assert_eq!(closed.stop_loss, Some(decimal("49500")));
+
+        let due = close() + minutes(63) + hours(12) + minutes(1) + SETTLE;
+        let measured = Swept {
+            measured: 1,
+            ..Swept::default()
+        };
+        assert_eq!(swept(&desk, due).await, measured);
+        let stored = trade_measurement::Entity::find().all(db).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        let stored = &stored[0];
+        assert_eq!(stored.trade_id, opened.id);
+        // R is measured to the stop-loss that the position was opened with.
+        assert_eq!(stored.risk, Some(decimal("1026.50075")));
+        // SLX-004: the price went a further 1R against the position before
+        // it reached the take-profit.
+        assert_eq!(
+            (stored.after_exit, stored.after_exit_ambiguous),
+            (Some(AfterExit::FurtherRisk), Some(false))
+        );
+        // SLX-006: the first stop-loss would have closed it later, at
+        // 49000 worse by the slippage of 0.05%, which is 48975.5. Bought at
+        // 50026.50075, that is 1051.00075 lost on each unit, and the two
+        // fees of 0.1%: 50.02650075 and 48.9755.
+        assert_eq!(
+            (stored.unmoved_first, stored.unmoved_ambiguous),
+            (Some(Reached::StopLoss), Some(false))
+        );
+        assert_eq!(stored.unmoved_result, Some(decimal("-1150.00275075")));
+        assert_eq!(stored.rule_version, 2);
     }
 
     /// ENX-004, ENX-008, DXP-004: a proposal that the Risk Reviewer

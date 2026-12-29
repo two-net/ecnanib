@@ -136,6 +136,22 @@ first: rejections from before this was measured are not judged. A
 `config.toml` from 0.5.5 or earlier has none of the three settings: add them
 from the template, or the service names the setting and does not start.
 
+Every stop-loss is on record from its proposal to the close of its position:
+the price it was set at, each move of it with the decision that moved it, and
+what closed the position. A stop-loss counts for the Strategist that proposed
+it and the Risk Reviewer that approved it, and from a move on for the models
+of the decision that moved it last. Once the follow-up window of a position
+has passed, the service measures what the price did after a stop-loss or a
+decision closed it, with the same candles and the same settings as an entry.
+For a position whose stop-loss or take-profit was moved it also computes what
+the levels that the position was opened with would have come to, with the
+fees, the slippage and the funding of Paper mode: that is labeled
+hypothetical wherever it is shown. A position that its user closed, that was
+closed outside Ecnanib, or that the service closed because no stop-loss could
+be placed is counted and left out of every rate. No position is closed at a
+loss limit. Moves and these measurements are recorded from the release that
+adds them on: nothing is filled in for older positions.
+
 The model catalog of a provider is read with the key that an Administrator
 stores for it on the API keys page: `config.toml` holds no key of a provider.
 The catalog is synchronized at every start, every
