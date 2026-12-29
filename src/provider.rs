@@ -284,10 +284,44 @@ pub struct ModelInfo {
     pub deprecated: bool,
     pub structured_output: Option<bool>,
     pub live_search: Option<bool>,
+    /// Whether the model can be told how much effort to put into an answer
+    /// ([`Effort`]).
+    pub effort: Option<bool>,
     /// The context size, in tokens.
     pub context_tokens: Option<i64>,
     /// Empty where the provider's list tells no price (CAT-004).
     pub prices: Vec<TokenPrice>,
+}
+
+/// How much effort a model is told to put into an answer: how long it
+/// reasons before it answers, and so how long the answer takes and what it
+/// costs. A cycle that has little time tells its models (PRF-002,
+/// `decision.effort`).
+///
+/// These are the levels that every model has which can be told at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+}
+
+impl Effort {
+    pub const ALL: [Self; 3] = [Self::Low, Self::Medium, Self::High];
+
+    /// The effort that `slug` names, if it names one.
+    pub fn named(slug: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|effort| effort.slug() == slug)
+    }
+
+    /// The effort as the configuration file writes it.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -319,6 +353,10 @@ pub struct Question<'a> {
     pub data: &'a str,
     /// Whether the model may search the web with its provider's own tool.
     pub live_search: bool,
+    /// How much effort the model is told to put into the answer. `None`: it
+    /// is told nothing, and works as it does then. Only a model that the
+    /// catalog knows can be told is asked with one.
+    pub effort: Option<Effort>,
     /// The limit for the call (DEC-010).
     pub timeout: Duration,
 }
@@ -471,6 +509,7 @@ pub mod fake {
         pub prompt: String,
         pub data: String,
         pub live_search: bool,
+        pub effort: Option<Effort>,
         pub timeout: Duration,
     }
 
@@ -618,6 +657,7 @@ pub mod fake {
                 prompt: question.prompt.to_owned(),
                 data: question.data.to_owned(),
                 live_search: question.live_search,
+                effort: question.effort,
                 timeout: question.timeout,
             });
             // As an adapter does: it gives up at the limit of the call.

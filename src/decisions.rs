@@ -27,6 +27,11 @@
 //!   then the Risk Reviewer with everything before it (DEC-006). All four
 //!   are asked in every cycle, also when the Strategist proposes to hold, so
 //!   that each stance is recorded (DXP-001).
+//! - **In time.** The roles answer one after the other within one deadline.
+//!   A model that can be told is told how much effort to put into its
+//!   answer, as the configuration file has it for the agent's timeframe
+//!   (`decision.effort`), so that a model which reasons at length when it
+//!   is told nothing does not use up the cycle (PRF-002).
 //! - **Checked answers.** An answer is valid by the format of its prompt, or
 //!   the role is asked once more and told what was wrong (DEC-004). A call
 //!   that fails is made again as often as the configuration file says. A
@@ -125,7 +130,7 @@ use crate::{
         self,
         output::{self, Answer, name},
     },
-    provider::{ProviderError, Question, Reply, Role},
+    provider::{Effort, ProviderError, Question, Reply, Role},
     risk::{self, Facts, Plan, Verdict, limits::Standing},
     scheduler::Timeframe,
 };
@@ -1067,6 +1072,9 @@ struct Seat {
     /// The prompt as the provider reads it.
     prompt: String,
     live_search: bool,
+    /// How much effort the model is told to put into its answer, if it is
+    /// told (PRF-002).
+    effort: Option<Effort>,
 }
 
 /// What asking a role led to: its valid answer, or why there is none.
@@ -1308,6 +1316,7 @@ impl Cycle {
         let versions = prompts::in_force(db, agent.market_type, agent.timeframe).await?;
         let keys = credential::Entity::owned_by(agent.user_id).all(db).await?;
         let values = prompts::Values::of(agent);
+        let efforts = &self.state.settings.decision.effort;
         let mut seats = Vec::new();
         for (role, model) in team {
             let lacks = |what: &str| {
@@ -1336,6 +1345,12 @@ impl Cycle {
                 // The provider's own search, unless the catalog knows that
                 // the model has none.
                 live_search: role == Role::SentimentNewsAnalyst && model.live_search != Some(false),
+                // PRF-002: the effort that the time of the cycle allows, for
+                // a model that the catalog knows can be told. Any other
+                // model would refuse the question, or pass over it.
+                effort: efforts
+                    .get(agent.timeframe)
+                    .filter(|_| model.effort == Some(true)),
                 model,
                 version: version.clone(),
                 credential: credential.clone(),
@@ -1433,6 +1448,7 @@ impl Cycle {
                 prompt: &prompt,
                 data,
                 live_search: seat.live_search,
+                effort: seat.effort,
                 // DEC-010: the limit of a call, and never past the deadline.
                 timeout: settings.call_timeout.min(self.limits.time_left()),
             };
@@ -3411,6 +3427,8 @@ pub mod tests {
                 role == Role::SentimentNewsAnalyst,
                 "{role}"
             );
+            // The file names no effort for this timeframe.
+            assert_eq!(asked.effort, None, "{role}");
 
             // DEC-013: what the role was asked and what it answered.
             let consulted = &record.roles[at];
@@ -3529,6 +3547,65 @@ pub mod tests {
         refusals
             .map(|refusal| refusal["rule"].as_str().unwrap())
             .collect()
+    }
+
+    /// PRF-002: a cycle tells its models the effort that the configuration
+    /// file has for its timeframe, so that the roles answer within its
+    /// deadline. Only a model that the catalog knows can be told is told.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_cycle_tells_the_models_that_can_be_told_how_much_effort_to_take() {
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        let db = &desk.state.db;
+        desk.agree();
+        let efforts = &desk.state.settings.decision.effort;
+        assert_eq!(efforts.get(Timeframe::H1), None);
+        assert_eq!(efforts.get(Timeframe::M15), Some(Effort::Medium));
+        // The catalog knows it of three of the four models: the Sentiment &
+        // News Analyst's and the Risk Reviewer's can be told, the
+        // Strategist's cannot. The provider of the Market Analyst's did not
+        // say.
+        for (role, told) in [
+            (Role::SentimentNewsAnalyst, true),
+            (Role::Strategist, false),
+            (Role::RiskReviewer, true),
+        ] {
+            let at = Role::ALL.iter().position(|known| *known == role).unwrap();
+            let mut model: provider_model::ActiveModel = desk.ready.team[at].clone().into();
+            model.effort = Set(Some(told));
+            model.update(db).await.unwrap();
+        }
+        let asked = |cycle: usize| desk.roles().map(|fake| fake.questions()[cycle].effort);
+
+        // A cycle of one hour has the time: nobody is told anything.
+        desk.run(close(), seconds(1)).await;
+        assert_eq!(desk.asked(), [1; 4]);
+        assert_eq!(asked(0), [None; 4]);
+
+        // The same team on the 15m timeframe, which has the shortest
+        // deadline: who can be told is told.
+        let mut quick: agent::ActiveModel = desk.ready.agent.clone().into();
+        quick.timeframe = Set(Timeframe::M15);
+        quick.update(db).await.unwrap();
+        let next = close() + hours(1);
+        let market = snapshot::tests::market(Timeframe::M15, next);
+        desk.fakes.exchange.market(Some(market));
+        let shutdown = CancellationToken::new();
+        run_due(
+            &desk.state,
+            Timeframe::M15,
+            next,
+            next + seconds(1),
+            &shutdown,
+        )
+        .await;
+        assert_eq!(desk.asked(), [2; 4]);
+        let medium = Some(Effort::Medium);
+        assert_eq!(asked(1), [None, medium, None, medium]);
+        let decided = desk.decisions().await;
+        assert_eq!(decided.len(), 2);
+        assert_eq!(decided[1].status, Status::Completed);
     }
 
     /// MNT-002: a whole cycle of an agent that trades with real funds on

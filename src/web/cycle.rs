@@ -958,6 +958,7 @@ mod tests {
                 status: provider_model::Status::Active,
                 structured_output: None,
                 live_search: None,
+                effort: None,
                 context_tokens: None,
                 first_seen_at: self.agent.created_at,
                 last_seen_at: self.agent.created_at,

@@ -282,6 +282,7 @@ mod tests {
             prompt: "You are the Market Analyst.",
             data: "{\"price\": \"88000\"}",
             live_search,
+            effort: None,
             timeout: std::time::Duration::from_secs(5),
         }
     }

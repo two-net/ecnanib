@@ -149,6 +149,7 @@ mod tests {
             prompt: "You are the Sentiment & News Analyst.",
             data: "{\"pair\": \"BTCUSDT\"}",
             live_search,
+            effort: None,
             timeout: std::time::Duration::from_secs(5),
         }
     }

@@ -735,6 +735,7 @@ mod tests {
             status,
             structured_output: None,
             live_search: None,
+            effort: None,
             context_tokens: None,
             first_seen_at: december(1),
             last_seen_at: december(21),

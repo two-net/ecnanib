@@ -11,15 +11,18 @@ use anthropic::{
     error::{ConfigError, RequestError},
     transport::{AttemptOptions, Body, Bytes, HttpClient, TransportError, http, http_body},
     types::{
-        messages::{MessageCreateParams, MessageParam, StopReason, WebSearchTool20250305},
+        messages::{
+            EffortLevel, MessageCreateParams, MessageParam, OutputConfig, StopReason,
+            WebSearchTool20250305,
+        },
         models::{ModelInfoLifecycle, ModelListParams},
     },
 };
 use async_trait::async_trait;
 
 use super::{
-    Adapter, MAX_OUTPUT_TOKENS, ModelInfo, Provider, ProviderError, ProviderId, Question, Reply,
-    status_error, token_type, tokens_by_type,
+    Adapter, Effort, MAX_OUTPUT_TOKENS, ModelInfo, Provider, ProviderError, ProviderId, Question,
+    Reply, status_error, token_type, tokens_by_type,
 };
 use crate::config::{ProviderSettings, Secret};
 
@@ -190,6 +193,15 @@ impl Provider for Claude {
                 live_search: capabilities
                     .and_then(|told| told.server_tools.as_ref())
                     .map(|tools| tools.web_search.supported),
+                // Every level that a question may name: a model that lacks
+                // one of them refuses the request that names it.
+                effort: capabilities.map(|told| {
+                    let effort = &told.effort;
+                    effort.supported
+                        && effort.low.supported
+                        && effort.medium.supported
+                        && effort.high.supported
+                }),
                 context_tokens: model.max_input_tokens,
                 prices: Vec::new(),
                 id: model.id,
@@ -200,8 +212,11 @@ impl Provider for Claude {
     }
 
     /// With a search allowed, the model gets the basic web search tool,
-    /// which every model has. Nothing is said about thinking: each model
-    /// thinks as it does when it is not told.
+    /// which every model has. A question with an effort tells the model how
+    /// much to think before it answers, and so how long it takes: the levels
+    /// are the API's own. Without one nothing is said about thinking, and
+    /// each model thinks as it does when it is not told: not every model
+    /// does the same then.
     async fn ask(&self, key: &Secret, question: &Question<'_>) -> Result<Reply, ProviderError> {
         let client = self.client(key, question.timeout)?;
         let mut params = MessageCreateParams::new(
@@ -212,6 +227,14 @@ impl Provider for Claude {
         .system(question.prompt);
         if question.live_search {
             params = params.add_tool(WebSearchTool20250305::new().max_uses(MAX_SEARCHES));
+        }
+        if let Some(effort) = question.effort {
+            let level = match effort {
+                Effort::Low => EffortLevel::Low,
+                Effort::Medium => EffortLevel::Medium,
+                Effort::High => EffortLevel::High,
+            };
+            params = params.output_config(OutputConfig::new().effort(level));
         }
         // The limit is for the whole answer, however many requests a paused
         // turn takes.
@@ -371,6 +394,7 @@ mod tests {
             prompt: "You are the Risk Reviewer.",
             data: "{\"proposal\": {\"action\": \"open_long\"}}",
             live_search,
+            effort: None,
             timeout: Duration::from_secs(5),
         }
     }
@@ -422,9 +446,11 @@ mod tests {
             said(&sent["messages"][0]),
             "{\"proposal\": {\"action\": \"open_long\"}}"
         );
-        // Nothing the question does not ask for: no tool, no thinking set.
+        // Nothing the question does not ask for: no tool, no thinking set,
+        // no effort named.
         assert!(sent.get("tools").is_none(), "{sent}");
         assert!(sent.get("thinking").is_none(), "{sent}");
+        assert!(sent.get("output_config").is_none(), "{sent}");
 
         // TEAM-002: the model searches only where the question allows it.
         claude.ask(&testutil::key(), &question(true)).await.unwrap();
@@ -433,6 +459,31 @@ mod tests {
             sent["tools"],
             json!([{ "type": "web_search_20250305", "name": "web_search", "max_uses": 3 }])
         );
+    }
+
+    /// PRF-002: a question with an effort names it to the model, at the
+    /// level the API has for it. How the model thinks is still not set: the
+    /// effort is what steers it.
+    #[tokio::test]
+    async fn tells_a_model_how_much_effort_to_take() {
+        let answer = message(json!([text("{}")]), "end_turn", json!({}));
+        let (router, received) = messages(vec![answer]);
+        let claude = claude_at(router).await;
+
+        for (effort, level) in [
+            (Effort::Low, "low"),
+            (Effort::Medium, "medium"),
+            (Effort::High, "high"),
+        ] {
+            let told = Question {
+                effort: Some(effort),
+                ..question(false)
+            };
+            claude.ask(&testutil::key(), &told).await.unwrap();
+            let sent = received.lock().unwrap().last().unwrap().clone();
+            assert_eq!(sent["output_config"], json!({ "effort": level }), "{sent}");
+            assert!(sent.get("thinking").is_none(), "{sent}");
+        }
     }
 
     /// A long turn of searches is paused by the API and goes on when it is
@@ -625,7 +676,7 @@ mod tests {
         }
         let supported = |supported: bool| json!({ "supported": supported });
         // Every capability that the API tells of a model.
-        let capabilities = |structured_outputs: bool, web_search: bool| {
+        let capabilities = |structured_outputs: bool, web_search: bool, effort: bool| {
             json!({
                 "async_tools": supported(true),
                 "batch": supported(true),
@@ -638,12 +689,12 @@ mod tests {
                     "compact_20260112": supported(true)
                 },
                 "effort": {
-                    "supported": true,
-                    "low": supported(true),
-                    "medium": supported(true),
-                    "high": supported(true),
+                    "supported": effort,
+                    "low": supported(effort),
+                    "medium": supported(effort),
+                    "high": supported(effort),
                     "xhigh": supported(false),
-                    "max": supported(true)
+                    "max": supported(effort)
                 },
                 "image_input": supported(true),
                 "pdf_input": supported(true),
@@ -678,9 +729,9 @@ mod tests {
             })
         };
         let mut current = model("claude-test-2", "Claude Test 2", "active");
-        current["capabilities"] = capabilities(true, true);
+        current["capabilities"] = capabilities(true, true, true);
         let mut leaving = model("claude-test-1", "Claude Test 1", "deprecated");
-        leaving["capabilities"] = capabilities(false, false);
+        leaving["capabilities"] = capabilities(false, false, false);
         leaving["max_input_tokens"] = json!(200000);
         leaving["deprecated_at"] = json!("2026-11-01T00:00:00Z");
         leaving["retires_at"] = json!("2027-05-01T00:00:00Z");
@@ -720,6 +771,7 @@ mod tests {
                     deprecated: false,
                     structured_output: Some(true),
                     live_search: Some(true),
+                    effort: Some(true),
                     context_tokens: Some(1_000_000),
                     prices: vec![],
                 },
@@ -729,6 +781,7 @@ mod tests {
                     deprecated: true,
                     structured_output: Some(false),
                     live_search: Some(false),
+                    effort: Some(false),
                     context_tokens: Some(200_000),
                     prices: vec![],
                 },

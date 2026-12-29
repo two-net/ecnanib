@@ -347,6 +347,8 @@ async fn review(
         prompt: &prompt,
         data: &data,
         live_search: false,
+        // No candle waits for a review: the model thinks as it does untold.
+        effort: None,
         timeout: state.settings.decision.call_timeout,
     };
     let made = |outcome, took, tokens| MadeCall {

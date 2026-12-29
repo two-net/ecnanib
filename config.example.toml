@@ -215,6 +215,21 @@ key_calls_per_minute = 60
 4H = 300
 1D = 300
 
+# How much effort a model is told to put into an answer, by the agent's
+# timeframe: "low", "medium" or "high", or "" to tell it nothing. With more
+# effort a model reasons longer before it answers. The analysts, the
+# Strategist and the Risk Reviewer answer one after the other within one
+# deadline, so with too much effort a cycle misses it and ends as hold. Told
+# nothing, a model takes as much as its provider has it take, which differs
+# from model to model and may be its highest. Only a model whose provider
+# lists that it can be told is told: today the models of Claude that have the
+# setting. Every other model is asked as if this were "".
+[decision.effort]
+15m = "medium"
+1H = ""
+4H = ""
+1D = ""
+
 # The provider that holds each role until experience data exists: claude,
 # gemini, gpt or grok, each exactly once. A new agent is proposed this team,
 # with the default_model of each provider.

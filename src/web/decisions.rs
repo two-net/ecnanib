@@ -1486,6 +1486,7 @@ pub(super) mod tests {
             status: provider_model::Status::Active,
             structured_output: None,
             live_search: None,
+            effort: None,
             context_tokens: None,
             first_seen_at: close(),
             last_seen_at: close(),

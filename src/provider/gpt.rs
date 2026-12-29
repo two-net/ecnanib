@@ -158,6 +158,7 @@ mod tests {
             prompt: "You are the Strategist.",
             data: "{\"price\": \"88000\"}",
             live_search,
+            effort: None,
             timeout,
         }
     }

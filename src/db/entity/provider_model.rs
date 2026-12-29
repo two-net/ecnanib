@@ -23,6 +23,9 @@ pub struct Model {
     // What matters to a role. Null where the provider's list does not say.
     pub structured_output: Option<bool>,
     pub live_search: Option<bool>,
+    /// Whether the model can be told how much effort to put into an answer
+    /// ([`Effort`](crate::provider::Effort)).
+    pub effort: Option<bool>,
     /// The context size in tokens, where the provider tells it.
     pub context_tokens: Option<i64>,
     pub first_seen_at: DateTimeUtc,

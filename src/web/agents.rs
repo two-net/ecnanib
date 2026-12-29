@@ -2523,6 +2523,7 @@ mod tests {
             status,
             structured_output: None,
             live_search: None,
+            effort: None,
             context_tokens: None,
             first_seen_at: now(),
             last_seen_at: now(),

@@ -611,6 +611,7 @@ async fn apply(
                 status: Set(status),
                 structured_output: Set(model.structured_output),
                 live_search: Set(model.live_search),
+                effort: Set(model.effort),
                 context_tokens: Set(model.context_tokens),
                 first_seen_at: Set(now),
                 last_seen_at: Set(now),
@@ -622,6 +623,7 @@ async fn apply(
             && held.status == status
             && held.structured_output == model.structured_output
             && held.live_search == model.live_search
+            && held.effort == model.effort
             && held.context_tokens == model.context_tokens;
         if !as_held {
             let mut told: provider_model::ActiveModel = (*held).clone().into();
@@ -629,6 +631,7 @@ async fn apply(
             told.status = Set(status);
             told.structured_output = Set(model.structured_output);
             told.live_search = Set(model.live_search);
+            told.effort = Set(model.effort);
             told.context_tokens = Set(model.context_tokens);
             told.update(&transaction).await?;
         }
@@ -1486,6 +1489,7 @@ mod tests {
                 deprecated: false,
                 structured_output: Some(true),
                 live_search: Some(false),
+                effort: Some(true),
                 context_tokens: Some(1_000_000),
                 prices: vec![],
             },
@@ -1523,6 +1527,7 @@ mod tests {
         assert_eq!(new.status, Status::Active);
         assert_eq!(new.structured_output, Some(true));
         assert_eq!(new.live_search, Some(false));
+        assert_eq!(new.effort, Some(true));
         assert_eq!(new.context_tokens, Some(1_000_000));
         assert_eq!((new.first_seen_at, new.last_seen_at), (now(), now()));
         // What the list did not tell is unknown. A model without a name
@@ -1535,6 +1540,7 @@ mod tests {
         assert_eq!(old.status, Status::Deprecated);
         assert_eq!(old.structured_output, None);
         assert_eq!(old.live_search, None);
+        assert_eq!(old.effort, None);
         assert_eq!(old.context_tokens, None);
         assert!(old.status.is_usable());
         for provider in [Gemini, Gpt, Grok] {
@@ -1588,6 +1594,7 @@ mod tests {
             ModelInfo {
                 display_name: "Claude Newer".to_owned(),
                 live_search: Some(true),
+                effort: Some(false),
                 context_tokens: Some(2_000_000),
                 structured_output: Some(true),
                 ..listed("claude-new")
@@ -1598,6 +1605,7 @@ mod tests {
         let new = model(db, Claude, "claude-new").await;
         assert_eq!(new.display_name, "Claude Newer");
         assert_eq!(new.live_search, Some(true));
+        assert_eq!(new.effort, Some(false));
         assert_eq!(new.context_tokens, Some(2_000_000));
         assert_eq!((new.first_seen_at, new.last_seen_at), (now(), much_later()));
         // A model can stop being on its way out.

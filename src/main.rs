@@ -689,6 +689,7 @@ mod tests {
             prompt: "Decide.",
             data: "{}",
             live_search: false,
+            effort: None,
             timeout: Duration::from_secs(1),
         };
         for (id, provider) in state.providers.iter() {

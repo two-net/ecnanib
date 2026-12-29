@@ -1347,6 +1347,7 @@ mod tests {
             deprecated: false,
             structured_output: None,
             live_search: None,
+            effort: None,
             context_tokens: None,
             prices: Vec::new(),
         };

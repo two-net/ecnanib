@@ -31,7 +31,7 @@ use zeroize::Zeroize;
 
 use crate::{
     exchange::MarketType,
-    provider::{ProviderId, Role},
+    provider::{Effort, ProviderId, Role},
     scheduler::Timeframe,
 };
 
@@ -491,6 +491,7 @@ pub struct DecisionSettings {
     /// provider, evenly spaced (PRF-003).
     pub key_calls_per_minute: NonZeroU32,
     pub deadline_seconds: Deadlines,
+    pub effort: Efforts,
 }
 
 impl DecisionSettings {
@@ -522,6 +523,35 @@ pub struct Deadlines {
 
 impl Deadlines {
     pub fn get(&self, timeframe: Timeframe) -> Duration {
+        match timeframe {
+            Timeframe::M15 => self.m15,
+            Timeframe::H1 => self.h1,
+            Timeframe::H4 => self.h4,
+            Timeframe::D1 => self.d1,
+        }
+    }
+}
+
+/// How much effort a model is told to put into an answer, by the agent's
+/// timeframe, so that the four roles answer within the deadline of their
+/// cycle (PRF-002). `None`: a model is told nothing, and works as its
+/// provider has it work then. The keys are the timeframes as the interface
+/// shows them.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Efforts {
+    #[serde(rename = "15m", deserialize_with = "effort")]
+    m15: Option<Effort>,
+    #[serde(rename = "1H", deserialize_with = "effort")]
+    h1: Option<Effort>,
+    #[serde(rename = "4H", deserialize_with = "effort")]
+    h4: Option<Effort>,
+    #[serde(rename = "1D", deserialize_with = "effort")]
+    d1: Option<Effort>,
+}
+
+impl Efforts {
+    pub fn get(&self, timeframe: Timeframe) -> Option<Effort> {
         match timeframe {
             Timeframe::M15 => self.m15,
             Timeframe::H1 => self.h1,
@@ -1176,6 +1206,20 @@ fn seconds<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Er
     NonZeroU32::deserialize(deserializer).map(|seconds| Duration::from_secs(seconds.get().into()))
 }
 
+/// An effort by its name, or none where the file has an empty text.
+fn effort<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Effort>, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    match text.trim() {
+        "" => Ok(None),
+        name => match Effort::named(name) {
+            Some(effort) => Ok(Some(effort)),
+            None => Err(D::Error::custom(
+                "expected low, medium or high, or an empty text",
+            )),
+        },
+    }
+}
+
 /// Text that is compared without regard to case, such as an email address.
 fn lower_case<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
     let entries = Vec::<String>::deserialize(deserializer)?;
@@ -1328,6 +1372,55 @@ mod tests {
         let deadlines = testutil::settings().decision.deadline_seconds;
         let seconds = Timeframe::ALL.map(|timeframe| deadlines.get(timeframe).as_secs());
         assert_eq!(seconds, [90, 300, 300, 300]);
+    }
+
+    /// PRF-002: the cycle with the shortest deadline tells its models to
+    /// take medium effort. The others tell theirs nothing.
+    #[test]
+    fn template_holds_the_effort_of_each_timeframe() {
+        let efforts = |text: &str| {
+            let effort = Settings::parse(text).unwrap().decision.effort;
+            Timeframe::ALL.map(|timeframe| effort.get(timeframe))
+        };
+        let template = testutil::config_text();
+        assert_eq!(efforts(&template), [Some(Effort::Medium), None, None, None]);
+
+        // Each timeframe has its own, by name. An empty text is none.
+        let told = "15m = \"medium\"";
+        for (name, effort) in [
+            ("low", Some(Effort::Low)),
+            ("medium", Some(Effort::Medium)),
+            ("high", Some(Effort::High)),
+            (" high ", Some(Effort::High)),
+            ("", None),
+            ("  ", None),
+        ] {
+            let text = template.replace(told, &format!("15m = \"{name}\""));
+            assert_eq!(efforts(&text), [effort, None, None, None], "{name}");
+        }
+        let text = template.replace("1D = \"\"", "1D = \"low\"");
+        assert_eq!(
+            efforts(&text),
+            [Some(Effort::Medium), None, None, Some(Effort::Low)]
+        );
+
+        // No other level, and no other kind of value.
+        for wrong in ["\"xhigh\"", "\"Medium\"", "\"4242\"", "4242", "[\"4242\"]"] {
+            let error = error_after(told, &format!("15m = {wrong}"));
+            assert_names(
+                &error,
+                "decision.effort.15m",
+                wrong.trim_matches(['"', '[', ']']),
+            );
+        }
+        let error = error_after(told, "15m = \"xhigh\"");
+        assert!(error.contains("expected low, medium or high"), "{error}");
+        // Every timeframe says what it tells, also when that is nothing.
+        let error = error_after(told, "");
+        assert!(
+            error.contains("decision.effort") && error.contains("15m"),
+            "{error}"
+        );
     }
 
     /// DEC-010, DEC-011: one call has a limit of its own, below every

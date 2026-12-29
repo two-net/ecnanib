@@ -29,6 +29,7 @@ mod m20261224_000016_performance;
 mod m20261224_000017_reliability;
 mod m20261225_000018_live_interface;
 mod m20261225_000019_key_models;
+mod m20261229_000020_model_effort;
 
 pub struct Migrator;
 
@@ -55,6 +56,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261224_000017_reliability::Migration),
             Box::new(m20261225_000018_live_interface::Migration),
             Box::new(m20261225_000019_key_models::Migration),
+            Box::new(m20261229_000020_model_effort::Migration),
         ]
     }
 }
