@@ -4,8 +4,8 @@
 |---|---|
 | Product | Ecnanib, AI cryptocurrency trading agents |
 | Document | SRS.md |
-| Version | 0.1, draft for review |
-| Date | 2026-12-21 |
+| Version | 0.2, draft for review |
+| Date | 2026-12-29 |
 
 ## 1. Introduction
 
@@ -23,7 +23,7 @@ Ecnanib is a free, hosted web service in which a registered user creates AI trad
 - Each agent works on one timeframe: 15 minutes, 1 hour, 4 hours or 1 day.
 - Each agent's decisions are made by four AI providers (Claude, Gemini, GPT and Grok) working together, each in the role that suits its strengths.
 - Users bring their own exchange and AI provider keys, which the service stores encrypted.
-- The service measures what each provider costs, how well it decides and how well it trades.
+- The service measures what each provider costs, how well it decides and how well it trades, down to the entries, stop-losses and take-profits it sets.
 
 The service is used through its web interface. An Android app goes with it: a user signs in to it with the same account and sees their agents (4.4).
 
@@ -41,7 +41,10 @@ The service is used through its web interface. An Android app goes with it: a us
 | BYOK | Bring your own key: the user supplies their own exchange and provider keys. |
 | Paper, Live | Simulated orders, or real orders on the user's Binance account. |
 | Risk Guard | The system's own fixed checks on every order, independent of any AI output. |
-| Experience | A provider's accumulated, measured record of decisions and trades. |
+| Experience | A provider's accumulated, measured record of decisions and trades, and of the entries, stop-losses and take-profits of positions. |
+| R | The price distance between a position's entry and its initial stop-loss: the planned risk of the trade. Moves and results are stated as multiples of it. |
+| Excursion | The largest move of the price against an open position (adverse) or in its favor (favorable). |
+| Follow-up window | The time after a position closes, or after an entry proposal opens no position, in which the system keeps measuring the price. |
 
 ### 1.4 Conventions
 
@@ -91,6 +94,7 @@ One decision cycle runs as follows:
 6. An Administrator role exists for operating the service.
 7. The catalog is synchronized with the provider keys that Administrators store as their own. For the catalog they list models only.
 8. The interface is in English.
+9. "Entry experience", "stop-loss experience" and "take-profit experience" mean each provider's measured record on the three prices set for a position: where it was entered, where its stop-loss stood and where its take-profit stood. They are shown to the user and fed back into prompts in the same way as the experience of assumption 3 (3.12 to 3.14).
 
 ### 2.5 Dependencies
 
@@ -297,7 +301,60 @@ Trading experience is each provider's record on trades that were actually execut
 | TXP-005 | The system shall be able to include the agent's most recent lessons and trade results in the Strategist and Risk Reviewer prompts. The user shall be able to switch this off for an agent. |
 | TXP-006 | The interface shall offer a side-by-side comparison of the four providers on decision experience and trading experience. |
 
-### 3.12 AI cost tracking
+### 3.12 Provider entry experience
+
+Entry experience is each provider's measured record on entries: whether a proposed entry became a position, at what price, and how the price moved after it. All four roles gain it: the Strategist and the Risk Reviewer for the entries they proposed and reviewed, and the two analysts through their stances at entry.
+
+| ID | Requirement |
+|---|---|
+| ENX-001 | For every proposal to open a position the system shall record: the model in each role; market type, timeframe, pair and direction; the entry type; the price at the decision; the entry, stop-loss and take-profit as proposed and as placed; and either the average fill price and its time, or the cause for which no position opened: rejected by the Risk Reviewer, refused by the Risk Guard, abandoned under RSK-007, a limit entry that was not filled, or a cycle that failed or missed its deadline (DEC-010, DEC-011). |
+| ENX-002 | Moves shall be measured from the average fill price and stated in percent and in R. Results shall be net of fees and funding, as in TXP-002. For each trade the system shall measure the adverse and the favorable excursion from exchange candles shorter than the agent's timeframe (default 1-minute candles for 15m and 1H agents and 15-minute candles for 4H and 1D agents, TBC), read as public market data (EXC-002) within the limits of EXC-009. For Futures it shall use the price that triggers the agent's protective orders. |
+| ENX-003 | Where those candles cannot tell which of two prices was reached first, the system shall count the one less favorable to the position as first and shall flag the measurement as ambiguous. |
+| ENX-004 | After a position closes, and after an entry proposal that opened no position, the system shall keep measuring the price for a follow-up window of configurable length (default 12 candles of the agent's timeframe, TBC). A result that did not occur shall be computed with the fee, slippage and funding assumptions of Paper mode (EXC-011), shall value a position still open at the end of the window at the price of that moment, and shall be labeled hypothetical wherever it is shown. |
+| ENX-005 | Every measurement shall be made by the system under a documented and versioned rule, never by a provider (DEC-003). The system shall store the measured values with the rule version, not the candles they came from (DB-005). |
+| ENX-006 | Entry experience shall be attributed as TXP-001 attributes a trade: to the Strategist model that proposed the entry and to the Risk Reviewer model that reviewed it, linked to the analysts' stances at entry. |
+| ENX-007 | For each provider and model in the Strategist and Risk Reviewer roles the system shall report: the number of entry proposals; the share that opened a position, and the rest by cause; entry slippage, as the difference between the price at the decision and the average fill price; the shares of entries in which the price moved 1R in favor first, 1R against first, or neither; the median adverse excursion, for all entries and for those that ended in profit; and the share stopped out within a configurable number of candles after entry (default two, TBC). |
+| ENX-008 | For entry proposals that opened no position the system shall report, by cause, the share in which the proposed take-profit would have been reached before the proposed stop-loss within the follow-up window. For rejected proposals these figures shall agree with those of DXP-004. For limit entries that were not filled the system shall also report how far the price moved in the proposed direction without them. |
+| ENX-009 | For each provider and model in the two analyst roles the system shall report the figures of ENX-007 for filled entries, separately by whether the analyst's stance at entry agreed with the direction of the entry, opposed it or was neutral. |
+| ENX-010 | Reports shall be available for one agent and across all of a user's agents, and shall be filterable by role, market type, timeframe, pair, direction, entry type and period. DXP-006 and DXP-008 shall hold for them. |
+| ENX-011 | The system shall be able to include a short summary of a model's own entry experience in the prompt it receives as Strategist or Risk Reviewer, using only rates that are reliable under DXP-006. The user shall be able to switch this off for an agent. |
+| ENX-012 | The comparison of TXP-006 shall include entry experience. The strength score of TEAM-006 should take it into account (TBC). |
+
+### 3.13 Provider stop-loss experience
+
+Stop-loss experience is each provider's measured record on stop-losses: how far from the entry they stood, how often they were reached, and what the price did afterwards. A provider gains it only as Strategist or Risk Reviewer, the two roles that set and review a stop-loss.
+
+| ID | Requirement |
+|---|---|
+| SLX-001 | For every position the system shall record: its stop-loss as proposed and as placed (ENX-001); the distance of the stop-loss from the entry, in percent and as a multiple of the volatility measure in the snapshot (DEC-002); every later change of the stop-loss, with the old and the new price, the time, the cause and the model that proposed it; and the reason the position closed: its stop-loss, its take-profit, a decision of the agent, the user, a risk limit or an external change. |
+| SLX-002 | ENX-002 to ENX-005 shall hold for stop-loss experience. A stop-loss shall be attributed to the Strategist model that proposed it or last moved it, and to the Risk Reviewer model that approved that proposal. |
+| SLX-003 | For each provider and model in the Strategist and Risk Reviewer roles the system shall report: the number of stop-losses set; their median distance from the entry; the share of positions closed by their stop-loss, separately for a stop-loss at its initial price and for one that had been moved; the average result of each in R; and the number of positions whose stop-loss was moved. |
+| SLX-004 | For positions closed by their stop-loss the system shall report three shares, by what the price did first in the follow-up window: it reached the take-profit then in force (a stop-loss that was too tight); it moved a further 1R against the position (a stop-loss that protected); or it did neither. |
+| SLX-005 | For positions closed by their take-profit the system shall report the median adverse excursion as a share of the initial stop-loss distance, to show how much of the room the stop-loss gave was used. |
+| SLX-006 | For positions whose stop-loss was moved the system shall report the actual result beside the hypothetical result of the initial stop-loss and take-profit left unchanged. |
+| SLX-007 | A position that the agent closed at a loss by its own decision, before the stop-loss was reached, shall count in stop-loss experience. The system shall report the number of such closes, their average result in R, and three shares, by what the price would have reached first in the follow-up window: the stop-loss, the take-profit or neither. |
+| SLX-008 | The system shall report the share of proposed stop-losses that the Risk Guard refused (RSK-002, RSK-005). The difference between a stop-loss price and its fill price, and the positions closed under RSK-004, shall be reported separately as execution and shall not count in a provider's record. |
+| SLX-009 | Positions closed by the user, by a risk limit or by an external change (AGT-008, RSK-006, EXC-008) shall be counted and shown, and shall be left out of the rates of SLX-003 to SLX-007. |
+| SLX-010 | ENX-010 to ENX-012 shall hold for stop-loss experience, with the filter by entry type left out. |
+
+### 3.14 Provider take-profit experience
+
+Take-profit experience is each provider's measured record on take-profits: how far from the entry they stood, how often they were reached, and how much of the move they kept. A provider gains it in the same two roles as stop-loss experience.
+
+| ID | Requirement |
+|---|---|
+| TPX-001 | For every position the system shall record: its take-profit as proposed and as placed (ENX-001); the distance of the take-profit from the entry, in percent and in R, which is the planned reward-to-risk ratio; and every later change of the take-profit, as SLX-001 requires for the stop-loss. |
+| TPX-002 | ENX-002 to ENX-005 shall hold for take-profit experience. A take-profit shall be attributed as SLX-002 attributes a stop-loss. |
+| TPX-003 | For each provider and model in the Strategist and Risk Reviewer roles the system shall report: the number of take-profits set; the median planned reward-to-risk ratio; the share of positions closed by their take-profit; the average result of closed positions in R, beside the planned ratio; and the number of positions whose take-profit was moved. |
+| TPX-004 | For positions closed by their take-profit the system shall report the median further move in favor of the position within the follow-up window, in R, and the share in which the price went at least 1R beyond the take-profit (a take-profit that was too near). |
+| TPX-005 | For positions that closed without reaching their take-profit the system shall report the share in which the price covered at least a configurable part of the distance to it (default 80%, TBC) and the position then closed further from it (a take-profit that was too far). |
+| TPX-006 | For positions that ended in profit the system shall report the median result as a share of the favorable excursion, to show how much of the best move was kept. |
+| TPX-007 | For positions whose take-profit was moved the system shall report the actual result beside the hypothetical result of SLX-006. |
+| TPX-008 | A position that the agent closed at a profit by its own decision, before the take-profit was reached, shall count in take-profit experience. The system shall report the number of such closes, their average result in R, and three shares, by what the price would have reached first in the follow-up window: the take-profit, the stop-loss or neither. |
+| TPX-009 | SLX-009 shall hold for the rates of TPX-003 to TPX-008. |
+| TPX-010 | ENX-010 to ENX-012 shall hold for take-profit experience, with the filter by entry type left out. |
+
+### 3.15 AI cost tracking
 
 | ID | Requirement |
 |---|---|
@@ -310,14 +367,14 @@ Trading experience is each provider's record on trades that were actually execut
 | COST-007 | Costs shall be labeled as estimates. The provider's own invoice is authoritative. |
 | COST-008 | A user should be able to export cost records. |
 
-### 3.13 Notifications
+### 3.16 Notifications
 
 | ID | Requirement |
 |---|---|
 | NTF-001 | The system shall notify a user in the interface when: a position opens or closes; an agent is paused, stopped or enters Error; a credential becomes invalid; a model is deprecated or removed; a budget threshold is reached; a risk limit is hit; or reconciliation finds a difference. |
 | NTF-002 | Notifications shall be kept in a list with read and unread state. |
 
-### 3.14 Administration
+### 3.17 Administration
 
 | ID | Requirement |
 |---|---|
@@ -347,7 +404,7 @@ Trading experience is each provider's record on trades that were actually execut
 | Agent detail | Team at work, open position, decision timeline, trades, AI cost, experience. |
 | Credentials | Binance and provider keys, masked, with validation state. |
 | Models | The synchronized catalog with status and pricing. |
-| Provider experience | Decision experience, trading experience and the four-provider comparison. |
+| Provider experience | Decision experience, trading experience, entry, stop-loss and take-profit experience, and the four-provider comparison. |
 | Notifications | The notification list. |
 | Settings | Theme, motion and account. |
 | Administration | The functions of ADM-001. |
@@ -482,6 +539,9 @@ The system shall store at least the following logical entities.
 | Order | Exchange and client identifiers, state, fills and fees. |
 | Trade | A position from entry to exit: result, fees, funding and attribution. |
 | Experience score | A scored stance of one provider in one cycle. |
+| Entry proposal | The content of ENX-001. |
+| Protective order change | A change of a stop-loss or a take-profit: old and new price, time, cause and attribution (SLX-001, TPX-001). |
+| Trade measurement | A trade's excursions, its follow-up after exit and its hypothetical results, with the rule version (ENX-002 to ENX-005). |
 | Lesson | A post-trade review. |
 | Notification | Event and read state. |
 | Audit event | Actor, action and time. |
@@ -585,6 +645,9 @@ The system shall store at least the following logical entities.
 | Single config file, no environment variables, no vault | CFG-001 to CFG-006 |
 | Software as a service, free, no subscription, no tenant, users | SVC-001 to SVC-004, ACC-001 to ACC-008 |
 | Not in the brief, asked for after it: an Android app | APP-001 to APP-009, API-001 to API-005 |
+| Not in the brief, asked for after it: AI providers entry experience | ENX-001 to ENX-012 |
+| Not in the brief, asked for after it: AI providers stop-loss experience | SLX-001 to SLX-010 |
+| Not in the brief, asked for after it: AI providers take-profit experience | TPX-001 to TPX-010 |
 
 ## 11. Open questions
 
@@ -602,3 +665,9 @@ The system shall store at least the following logical entities.
 12. Does "single config file" exclude environment-specific override files entirely (CFG-001)?
 13. Who performs the legal review of LEG-006, and which regions will the service be offered in?
 14. Which further screens of Table 4 does the Android app get, and in which order (APP-005)? Answered for the first: the Agent detail, to read alone (APP-009).
+15. Is the reading of "entry experience", "stop-loss experience" and "take-profit experience" in 3.12 to 3.14 the intended one?
+16. Are the measurement values right: the candle length (ENX-002), the follow-up window (ENX-004), the early stop-out count (ENX-007) and the near-miss share (TPX-005)?
+17. How long does a limit entry rest before it counts as not filled (ENX-001)? Sections 3.7 and 3.9 do not say.
+18. May the Risk Reviewer change a stop-loss or a take-profit when it approves with reduced risk (DEC-008)? The attribution of SLX-002 assumes it approves or rejects them as proposed.
+19. Should entry, stop-loss and take-profit experience enter the strength score of TEAM-006 (ENX-012)?
+20. Does the Android app show them as part of the experience of the team (APP-009, API-005)?
