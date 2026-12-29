@@ -1352,7 +1352,7 @@ function drawChart(a) {
   const at = I => data.findIndex(c => ci(c) === I), tri = (cx, cy, up, cls) => `<path class="mk ${cls}" d="M${f(cx)} ${f(cy)}l5 ${up ? 8 : -8}h-10z"/>`;
   const marks = a.trades.slice(-14).map(t => ({t})).concat(p ? [{t: {openI: p.openI, side: p.side, ref: p}, live: true}] : []);
   for (const m of marks) { const t = m.t, j = at(t.openI), src = m.live ? t.ref : t;
-    if (j >= 0) { const c = data[j], up = t.side === 'long', pop = !src.seenIn && !src.seen; g += tri(x(j), up ? y(c.l) + 5 : y(c.h) - 5, up, pop ? 'pop' : ''); }
+    if (j >= 0) { const up = t.side === 'long', pop = !src.seenIn && !src.seen; g += tri(x(j), y(src.entry), up, pop ? 'pop' : ''); }
     if (m.live) { src.seen = true; continue; }
     const e = at(t.closeI); if (e >= 0) g += `<circle class="mk ${t.net >= 0 ? 'win' : 'loss'}${t.seen ? '' : ' pop'}" cx="${f(x(e))}" cy="${f(y(t.exit))}" r="4.5"/>`;
     t.seen = true; }

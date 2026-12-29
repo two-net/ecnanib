@@ -514,9 +514,9 @@ export function start(page) {
     for (const trade of traded) {
       const entry = nth_of(trade.opened);
       if (entry !== null) {
-        const tip = trade.long ? y(shown[entry].low) + 5 : y(shown[entry].high) - 5;
+        // The point of the triangle is on the price that the position opened at.
         mark(`${trade.id} in`, shape('path', {
-          class: 'entry', d: `M${x(entry).toFixed(1)} ${tip.toFixed(1)}l5 ${trade.long ? 8 : -8}h-10z`,
+          class: 'entry', d: `M${x(entry).toFixed(1)} ${y(trade.entry).toFixed(1)}l5 ${trade.long ? 8 : -8}h-10z`,
         }));
       }
       const exit = trade.closed ? nth_of(trade.closed) : null;
