@@ -57,7 +57,8 @@ use crate::{
         ai_call,
         credential::Service,
         decision::{self, Action, Status},
-        experience_score::{self, Outcome, WouldHave},
+        entry_proposal::{self, Cause, Reached},
+        experience_score::{self, Outcome},
         order, provider_model,
     },
     decisions::{self, Call, Consultation, PAGE, Seated},
@@ -535,12 +536,17 @@ struct Scored {
     /// The prices that it was judged on, and the rule.
     how: String,
     /// What the proposal that the role rejected would have come to
-    /// (DXP-004).
+    /// (DXP-004): hypothetical, and said to be (ENX-004).
     rejected: Option<&'static str>,
 }
 
 impl Scored {
-    fn of(score: &experience_score::Model) -> Option<Self> {
+    /// How `score` was scored. `proposal` is the proposal to open a
+    /// position of its cycle, if the cycle made one.
+    fn of(
+        score: &experience_score::Model,
+        proposal: Option<&entry_proposal::Model>,
+    ) -> Option<Self> {
         let outcome = match score.outcome? {
             Outcome::Correct => "Correct",
             Outcome::Incorrect => "Incorrect",
@@ -559,13 +565,23 @@ impl Scored {
                 price(score.horizon_price),
                 price(score.min_move),
             ),
-            rejected: score
-                .rejected_would_have
-                .map(|would_have| match would_have {
-                    WouldHave::Won => "The proposal that it rejected would have won.",
-                    WouldHave::Lost => "The proposal that it rejected would have lost.",
-                    WouldHave::Neither => {
-                        "The proposal that it rejected would neither have won nor lost."
+            // Measured of the entry, once its follow-up window has passed.
+            rejected: proposal
+                .filter(|proposal| proposal.cause == Some(Cause::Rejected))
+                .filter(|_| score.role == Role::RiskReviewer)
+                .and_then(|proposal| proposal.first_reached)
+                .map(|reached| match reached {
+                    Reached::TakeProfit => {
+                        "Hypothetical: the proposal that it rejected would have reached its \
+                         take-profit before its stop-loss."
+                    }
+                    Reached::StopLoss => {
+                        "Hypothetical: the proposal that it rejected would have reached its \
+                         stop-loss before its take-profit."
+                    }
+                    Reached::Neither => {
+                        "Hypothetical: the proposal that it rejected would have reached neither \
+                         its take-profit nor its stop-loss in the follow-up window."
                     }
                 }),
         })
@@ -692,7 +708,11 @@ fn outcome(outcome: ai_call::Outcome) -> (&'static str, &'static str) {
     }
 }
 
-fn role_view(consulted: &Consultation, assets: &Assets) -> RoleView {
+fn role_view(
+    consulted: &Consultation,
+    proposal: Option<&entry_proposal::Model>,
+    assets: &Assets,
+) -> RoleView {
     let Consultation {
         role,
         score,
@@ -740,7 +760,7 @@ fn role_view(consulted: &Consultation, assets: &Assets) -> RoleView {
         }),
         stance: stance.map(|stance| capitalized(&ActiveEnum::to_value(&stance))),
         confidence: confidence.map(written),
-        scored: score.as_ref().and_then(Scored::of),
+        scored: score.as_ref().and_then(|score| Scored::of(score, proposal)),
         rationale: answer.and_then(|answer| told(answer, output::name::RATIONALE)),
         said: answer
             .map(|answer| said(answer, assets))
@@ -1069,7 +1089,7 @@ async fn decision_page(
                 roles: record
                     .roles
                     .iter()
-                    .map(|consulted| role_view(consulted, &assets))
+                    .map(|consulted| role_view(consulted, record.proposal.as_ref(), &assets))
                     .collect(),
                 plan: decided
                     .final_decision
@@ -1375,8 +1395,52 @@ pub(super) mod tests {
         assert!(!guard(&json!({})).passed);
     }
 
+    /// The proposal of the cycle 3 to open a long position, which opened
+    /// none for `cause`, and what the price reached first afterwards.
+    fn unopened(cause: Cause, reached: Option<Reached>) -> entry_proposal::Model {
+        let decimal = |text: &str| text.parse::<Decimal>().unwrap();
+        let at = chrono::DateTime::UNIX_EPOCH;
+        entry_proposal::Model {
+            id: 1,
+            user_id: 7,
+            agent_id: 12,
+            decision_id: 3,
+            mode: Mode::Paper,
+            market_type: crate::exchange::MarketType::Spot,
+            timeframe: crate::scheduler::Timeframe::H1,
+            pair: "BTCUSDT".to_owned(),
+            direction: crate::db::entity::trade::Direction::Long,
+            entry_type: entry_proposal::EntryType::Market,
+            strategist_model_id: 3,
+            risk_reviewer_model_id: 4,
+            decided_at: at,
+            decision_price: decimal("50000"),
+            proposed_entry: None,
+            proposed_stop_loss: decimal("49000"),
+            proposed_take_profit: decimal("52000"),
+            placed_entry: None,
+            placed_stop_loss: None,
+            placed_take_profit: None,
+            trade_id: None,
+            fill_price: None,
+            filled_at: None,
+            cause: Some(cause),
+            settled_at: Some(at),
+            first_reached: reached,
+            ambiguous: reached.map(|_| false),
+            moved_in_favor: reached.map(|_| decimal("120")),
+            hypothetical_result: reached.map(|_| decimal("-80.5")),
+            interval: reached.map(|_| "1m".to_owned()),
+            rule_version: reached.map(|_| 1),
+            measured_at: reached.map(|_| at),
+            created_at: at,
+        }
+    }
+
     /// DXP-002: a score is told with what it was judged on. A stance that
-    /// is not scored has none.
+    /// is not scored has none. DXP-004, ENX-004: what the proposal that the
+    /// Risk Reviewer rejected would have reached is told with its score,
+    /// and said to be hypothetical.
     #[test]
     fn a_score_is_told_with_the_prices_it_was_judged_on() {
         use sea_orm::IntoActiveModel;
@@ -1403,9 +1467,11 @@ pub(super) mod tests {
             reference_price: None,
             horizon_price: None,
             min_move: None,
-            rejected_would_have: None,
         };
-        assert!(Scored::of(&recorded).is_none());
+        let rejected = |reached| unopened(Cause::Rejected, reached);
+        assert!(Scored::of(&recorded, None).is_none());
+        let neither = rejected(Some(Reached::Neither));
+        assert!(Scored::of(&recorded, Some(&neither)).is_none());
         // The stored values carry the zeros of their column.
         let scored = experience_score::Model {
             outcome: Some(Outcome::Correct),
@@ -1413,10 +1479,9 @@ pub(super) mod tests {
             reference_price: decimal("50000.00"),
             horizon_price: decimal("50049.50"),
             min_move: decimal("50.0"),
-            rejected_would_have: Some(WouldHave::Neither),
             ..recorded.clone()
         };
-        let told = Scored::of(&scored).unwrap();
+        let told = Scored::of(&scored, Some(&neither)).unwrap();
         assert_eq!(told.outcome, "Correct");
         assert_eq!(
             told.how,
@@ -1425,8 +1490,42 @@ pub(super) mod tests {
         );
         assert_eq!(
             told.rejected,
-            Some("The proposal that it rejected would neither have won nor lost.")
+            Some(
+                "Hypothetical: the proposal that it rejected would have reached neither its \
+                 take-profit nor its stop-loss in the follow-up window."
+            )
         );
+        let said = |proposal: Option<&entry_proposal::Model>| {
+            Scored::of(&scored, proposal).unwrap().rejected
+        };
+        assert_eq!(
+            said(Some(&rejected(Some(Reached::TakeProfit)))),
+            Some(
+                "Hypothetical: the proposal that it rejected would have reached its \
+                 take-profit before its stop-loss."
+            )
+        );
+        assert_eq!(
+            said(Some(&rejected(Some(Reached::StopLoss)))),
+            Some(
+                "Hypothetical: the proposal that it rejected would have reached its stop-loss \
+                 before its take-profit."
+            )
+        );
+        // Nothing is said until the proposal is measured, of a cycle that
+        // proposed no entry, or of a proposal that the Risk Reviewer did
+        // not reject.
+        assert_eq!(said(Some(&rejected(None))), None);
+        assert_eq!(said(None), None);
+        let refused = unopened(Cause::RiskGuard, Some(Reached::TakeProfit));
+        assert_eq!(said(Some(&refused)), None);
+        // It is said of the Risk Reviewer, and of no other role.
+        let strategist = experience_score::Model {
+            role: Role::Strategist,
+            ..scored.clone()
+        };
+        let told_of = Scored::of(&strategist, Some(&neither)).unwrap();
+        assert_eq!(told_of.rejected, None);
         let outcomes = [
             (Outcome::Correct, "Correct"),
             (Outcome::Incorrect, "Incorrect"),
@@ -1437,7 +1536,7 @@ pub(super) mod tests {
                 outcome: Some(outcome),
                 ..scored.clone()
             };
-            assert_eq!(Scored::of(&scored).unwrap().outcome, word);
+            assert_eq!(Scored::of(&scored, None).unwrap().outcome, word);
         }
         // The entity is the row: nothing of it is left out here.
         let _ = recorded.into_active_model();
@@ -1467,7 +1566,6 @@ pub(super) mod tests {
             reference_price: None,
             horizon_price: None,
             min_move: None,
-            rejected_would_have: None,
         }
     }
 
@@ -1821,7 +1919,10 @@ pub(super) mod tests {
     async fn the_record_says_how_each_stance_was_scored() {
         use crate::{
             decisions::tests::{ANALYSIS, PROPOSAL, SENTIMENT},
-            experience::tests::{REJECTION, due, hold_candles, swept},
+            experience::{
+                entries,
+                tests::{REJECTION, due, hold_candles, swept},
+            },
         };
 
         let _turn = testing::TURN.lock().await;
@@ -1864,7 +1965,28 @@ pub(super) mod tests {
             let scored = format!("<div><dt>Scored</dt><dd>{outcome}</dd></div>");
             assert_eq!(count(said, &scored), 1, "{role}: {said}");
             assert_eq!(count(said, how), 1, "{role}: {said}");
-            let rejected = "The proposal that it rejected would have lost.";
+        }
+        // DXP-004: what the rejected proposal would have reached is measured
+        // of the entry, once its follow-up window has passed.
+        assert!(!page.contains("Hypothetical"), "{page}");
+
+        // In its second minute the price went through the stop-loss of
+        // 49000, and never to the take-profit of 52000.
+        entries::tests::hold(
+            &desk,
+            close(),
+            vec![
+                entries::tests::minute(0, ["50000", "50020", "49990", "50010"]),
+                entries::tests::minute(1, ["50010", "50010", "48900", "49400"]),
+            ],
+        );
+        let measured = entries::tests::swept(&desk, close() + TimeDelta::hours(13)).await;
+        assert_eq!(measured.measured, 1);
+        let (_, _, page) = get(state, &address, Some(&ada)).await;
+        let rejected = "Hypothetical: the proposal that it rejected would have reached its \
+                        stop-loss before its take-profit.";
+        for role in Role::ALL {
+            let said = section(&page, role.slug());
             let judged = usize::from(role == Role::RiskReviewer);
             assert_eq!(count(said, rejected), judged, "{role}: {said}");
         }

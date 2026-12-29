@@ -812,6 +812,7 @@ pub async fn duplicate(
     row.monthly_ai_budget = Set(source.monthly_ai_budget);
     row.experience_in_prompts = Set(source.experience_in_prompts);
     row.lessons_in_prompts = Set(source.lessons_in_prompts);
+    row.entries_in_prompts = Set(source.entries_in_prompts);
     let copy = row.insert(&transaction).await?;
 
     // The team as it is. A model that was removed since is found when the
@@ -2385,6 +2386,7 @@ fn new_agent(user_id: i64, now: DateTime<Utc>) -> agent::ActiveModel {
         automatic_roles: Set(false),
         experience_in_prompts: Set(true),
         lessons_in_prompts: Set(true),
+        entries_in_prompts: Set(true),
         daily_budget_warned_at: Set(None),
         monthly_budget_warned_at: Set(None),
         state: Set(State::Draft),
@@ -3723,6 +3725,7 @@ pub mod tests {
             automatic_roles: false,
             experience_in_prompts: true,
             lessons_in_prompts: true,
+            entries_in_prompts: true,
             state: State::Running,
             archived_at: None,
             paused_until: None,
@@ -5204,6 +5207,42 @@ pub mod tests {
         assert!(saved.lessons_in_prompts);
         let copy = duplicate(&state, &user, agent.id, at(4)).await.unwrap();
         assert!(copy.lessons_in_prompts);
+    }
+
+    /// ENX-011: the Strategist and the Risk Reviewer of a new agent are told
+    /// their entry experience. The user switches that off and on for an
+    /// agent, apart from the two other boxes, and a copy has it as the agent
+    /// it is made from.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn the_entries_in_prompts_are_on_until_the_user_switches_them_off() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let Ready { user, team, agent } = ready(&state).await;
+        assert!(agent.entries_in_prompts);
+
+        let off = Submitted {
+            entries_in_prompts: String::new(),
+            ..form(&state, &team)
+        };
+        let saved = save(&state, &user, agent.id, &off, at(1)).await.unwrap();
+        assert!(!saved.entries_in_prompts);
+        // The other boxes are as they were.
+        assert!(saved.experience_in_prompts && saved.lessons_in_prompts);
+        let models: Vec<(Role, i64)> = Role::ALL
+            .into_iter()
+            .zip(&team)
+            .map(|(role, model)| (role, model.id))
+            .collect();
+        assert_eq!(Submitted::of(&saved, &models, false), off);
+        let copy = duplicate(&state, &user, agent.id, at(2)).await.unwrap();
+        assert!(!copy.entries_in_prompts && copy.lessons_in_prompts);
+
+        let on = form(&state, &team);
+        let saved = save(&state, &user, agent.id, &on, at(3)).await.unwrap();
+        assert!(saved.entries_in_prompts);
+        let copy = duplicate(&state, &user, agent.id, at(4)).await.unwrap();
+        assert!(copy.entries_in_prompts);
     }
 
     /// When the UTC day after [`now`] begins: twelve hours after it.

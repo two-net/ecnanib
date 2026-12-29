@@ -2240,6 +2240,7 @@ mod tests {
             ("automatic_roles", &form.automatic_roles),
             ("experience_in_prompts", &form.experience_in_prompts),
             ("lessons_in_prompts", &form.lessons_in_prompts),
+            ("entries_in_prompts", &form.entries_in_prompts),
         ];
         let ticked = boxes
             .into_iter()
@@ -4040,6 +4041,7 @@ mod tests {
     const AUTOMATIC_ROLES: &str = r#"<input type="checkbox" name="automatic_roles" value="yes""#;
     const RECORD: &str = r#"<input type="checkbox" name="experience_in_prompts" value="yes""#;
     const LESSONS: &str = r#"<input type="checkbox" name="lessons_in_prompts" value="yes""#;
+    const ENTRIES: &str = r#"<input type="checkbox" name="entries_in_prompts" value="yes""#;
 
     /// Whether the page holds the box that `input` begins, and has it
     /// ticked. None if the page holds no such box, or more than one.
@@ -4185,6 +4187,7 @@ mod tests {
         assert!(stored(db, id).await.automatic_roles);
         assert!(stored(db, id).await.experience_in_prompts);
         assert!(stored(db, id).await.lessons_in_prompts);
+        assert!(stored(db, id).await.entries_in_prompts);
 
         // The page of the agent warns of it, and says what is switched on.
         let path = format!("/agents/{id}");
@@ -4237,6 +4240,7 @@ mod tests {
         assert_eq!(ticked(&page, AUTOMATIC_ROLES), Some(false), "{page}");
         assert_eq!(ticked(&page, RECORD), Some(true), "{page}");
         assert_eq!(ticked(&page, LESSONS), Some(true), "{page}");
+        assert_eq!(ticked(&page, ENTRIES), Some(true), "{page}");
         assert_eq!(count(&page, &selected(claude)), 1, "{page}");
         assert!(!page.contains("No valid key"), "{page}");
         assert!(!page.contains("You hold no valid key"), "{page}");
@@ -4291,6 +4295,36 @@ mod tests {
         let (_, _, page) = get(&state, &format!("{path}/prompts"), Some(&ada)).await;
         assert!(
             page.contains("are not told the trades of this agent or their lessons"),
+            "{page}"
+        );
+        // The entries are told still: that is another box.
+        assert!(stored(db, id).await.entries_in_prompts);
+        assert!(
+            page.contains("are also told what came of the entries that their models proposed"),
+            "{page}"
+        );
+
+        // ENX-011: sent without its box, the Strategist and the Risk
+        // Reviewer are no longer told what came of their entries.
+        let unmeasured = Submitted {
+            entries_in_prompts: String::new(),
+            ..proposed.clone()
+        };
+        let (status, _, _) = post(&state, &path, Some(&ada), &fields(&unmeasured)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(!stored(db, id).await.entries_in_prompts);
+        assert!(stored(db, id).await.lessons_in_prompts);
+        let page = opened(&state, &path, Tab::Settings, &ada).await;
+        assert!(
+            page.contains("<dt>Entry experience in prompts</dt><dd>Off</dd>"),
+            "{page}"
+        );
+        let (_, _, page) = get(&state, &format!("{path}/edit"), Some(&ada)).await;
+        assert_eq!(ticked(&page, ENTRIES), Some(false), "{page}");
+        assert_eq!(ticked(&page, LESSONS), Some(true), "{page}");
+        let (_, _, page) = get(&state, &format!("{path}/prompts"), Some(&ada)).await;
+        assert!(
+            page.contains("are not told what came of the entries of their models"),
             "{page}"
         );
     }

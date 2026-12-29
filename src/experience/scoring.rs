@@ -26,11 +26,9 @@
 //! So a neutral stance says that the price does not move, and is wrong
 //! where it does.
 //!
-//! A proposal to open a position that the Risk Reviewer rejected is judged
-//! by the same move (DXP-004): a long position would have won where the
-//! price went up and lost where it went down, a short one the other way,
-//! and neither where the price is flat. A proposal to close or to adjust is
-//! not judged.
+//! What a proposal to open a position that the Risk Reviewer rejected would
+//! have come to (DXP-004) is not judged by this move: it is measured of the
+//! entry itself, by the rule of [`entries::measuring`](super::entries::measuring).
 //!
 //! Everything here is pure and exact. A rule that judges otherwise is a new
 //! version: a score names the version that gave it.
@@ -41,10 +39,7 @@ use sea_orm::prelude::Decimal;
 use crate::{
     agents::settings::written,
     config::ExperienceSettings,
-    db::entity::{
-        decision::Action,
-        experience_score::{Outcome, Stance, WouldHave},
-    },
+    db::entity::experience_score::{Outcome, Stance},
     decisions::indicators,
     exchange::{Candle, Interval},
 };
@@ -145,22 +140,6 @@ pub fn outcome(stance: Stance, direction: Direction) -> Outcome {
         (Stance::Neutral, Direction::Flat) => Outcome::Correct,
         (Stance::Neutral, Direction::Up | Direction::Down) => Outcome::Incorrect,
     }
-}
-
-/// What a rejected proposal of `action` would have come to, where the price
-/// went `direction` (DXP-004). None for an action that opens no position:
-/// it is not judged.
-pub fn would_have(action: Action, direction: Direction) -> Option<WouldHave> {
-    let with_it = match action {
-        Action::OpenLong => Direction::Up,
-        Action::OpenShort => Direction::Down,
-        Action::Close | Action::Adjust | Action::Hold => return None,
-    };
-    Some(match direction {
-        Direction::Flat => WouldHave::Neither,
-        direction if direction == with_it => WouldHave::Won,
-        _ => WouldHave::Lost,
-    })
 }
 
 /// The rule as the settings make it, in words: for a person who reads a
@@ -349,20 +328,6 @@ pub mod tests {
         assert_eq!(scored(Stance::Bearish), [Incorrect, Correct, Neutral]);
         assert_eq!(scored(Stance::Neutral), [Incorrect, Incorrect, Correct]);
         assert_eq!(RULE_VERSION, 1);
-    }
-
-    /// DXP-004: a rejected proposal to open a position would have won where
-    /// the price went its way.
-    #[test]
-    fn a_rejected_proposal_is_judged_by_the_same_move() {
-        use Direction::{Down, Flat, Up};
-        use WouldHave::{Lost, Neither, Won};
-        let judged = |action| [Up, Down, Flat].map(|direction| would_have(action, direction));
-        assert_eq!(judged(Action::OpenLong), [Won, Lost, Neither].map(Some));
-        assert_eq!(judged(Action::OpenShort), [Lost, Won, Neither].map(Some));
-        for action in [Action::Close, Action::Adjust, Action::Hold] {
-            assert_eq!(judged(action), [None; 3], "{action:?}");
-        }
     }
 
     /// The rule is told as the settings make it.

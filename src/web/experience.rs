@@ -1,15 +1,18 @@
 //! The provider experience pages (DXP-003 to DXP-006, DXP-008, TXP-002,
-//! TXP-003, TXP-006): how the models that decide for a user's agents have
-//! done in their roles.
+//! TXP-003, TXP-006, ENX-007 to ENX-010, ENX-012): how the models that
+//! decide for a user's agents have done in their roles.
 //!
-//! Three reports, each on a page of its own:
+//! Four reports, each on a page of its own:
 //!
 //! - **Decisions**: how the stances of each model were scored, whether or
 //!   not a trade followed (DXP-003, DXP-004).
 //! - **Trading**: what the trades came to that each model held a role for
 //!   when they were opened (TXP-002).
-//! - **Comparison**: the four providers side by side in each role, on both
-//!   (TXP-006).
+//! - **Entries**: what became of the entries that each model proposed,
+//!   reviewed or gave its stance on, and how the price moved after them
+//!   (ENX-007 to ENX-009).
+//! - **Comparison**: the four providers side by side in each role, on all
+//!   three (TXP-006, ENX-012).
 //!
 //! Each is there for every signed-in user, across all of their agents, and
 //! for the owner of an agent, of that agent alone. Another user's agent
@@ -18,9 +21,14 @@
 //! A report is of Paper or of Live, and never of both (DXP-008, TXP-003):
 //! the two are tabs, told apart by word and color (UI-004). The
 //! address narrows it by role, market type, timeframe, pair and period
-//! (DXP-005, TXP-003), and the three reports of one choice lead to each
-//! other. An address that names a report, a mode, a role, a market type, a
-//! timeframe, a pair or a period that there is none of does not exist.
+//! (DXP-005, TXP-003), and the four reports of one choice lead to each
+//! other. The report of the entries is narrowed by direction and entry type
+//! too (ENX-010). An address that names a report, a mode, a role, a market
+//! type, a timeframe, a pair, a period, a direction or an entry type that
+//! there is none of does not exist.
+//!
+//! What a proposal that opened no position would have come to did not
+//! occur: wherever it is shown, it is labeled hypothetical (ENX-004).
 //!
 //! Every rate is shown with the sample that it is taken from, and marked as
 //! not yet reliable below `experience.min_sample` (DXP-006). An average is
@@ -52,15 +60,21 @@ use super::{
 use crate::{
     AppState,
     agents::team,
-    amounts::{Shown, in_risk_units, places_of, to_places, usd},
+    amounts::{Shown, in_risk_units, places_of, signed_to, to_places, tone, usd},
     config::Settings,
     db::entity::{
         agent::{self, Mode},
         credential::Service,
+        entry_proposal::{Cause, EntryType},
+        trade::Direction,
     },
     exchange::MarketType,
     experience::{
         self,
+        entries::{
+            self,
+            report::{AnalystLine, Entered, Unopened},
+        },
         lessons::held_for,
         report::{self, By, Calibration, Cost, Filter, Line, Rate},
         trading::{self, Money, Unit},
@@ -83,16 +97,22 @@ pub fn routes() -> Router<AppState> {
 /// The periods that a report can be narrowed to, in days.
 const PERIODS: [u32; 3] = [7, 30, 90];
 
-/// The three reports of provider experience.
+/// The four reports of provider experience.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
     Decisions,
     Trading,
+    Entries,
     Comparison,
 }
 
 impl View {
-    const ALL: [Self; 3] = [Self::Decisions, Self::Trading, Self::Comparison];
+    const ALL: [Self; 4] = [
+        Self::Decisions,
+        Self::Trading,
+        Self::Entries,
+        Self::Comparison,
+    ];
 
     /// What the address of the report ends in. That of the decisions is the
     /// address of provider experience itself.
@@ -100,6 +120,7 @@ impl View {
         match self {
             Self::Decisions => "",
             Self::Trading => "/trading",
+            Self::Entries => "/entries",
             Self::Comparison => "/comparison",
         }
     }
@@ -108,6 +129,7 @@ impl View {
     fn named(name: &str) -> Option<Self> {
         match name {
             "trading" => Some(Self::Trading),
+            "entries" => Some(Self::Entries),
             "comparison" => Some(Self::Comparison),
             _ => None,
         }
@@ -117,8 +139,15 @@ impl View {
         match self {
             Self::Decisions => "Decisions",
             Self::Trading => "Trading",
+            Self::Entries => "Entries",
             Self::Comparison => "Comparison",
         }
+    }
+
+    /// Whether the report is narrowed by direction and entry type too
+    /// (ENX-010).
+    fn tells_entries_apart(self) -> bool {
+        self == Self::Entries
     }
 }
 
@@ -132,6 +161,8 @@ struct Asked {
     timeframe: String,
     pair: String,
     period: String,
+    direction: String,
+    entry: String,
 }
 
 /// What a report counts, as its address chose it. All of them where it
@@ -146,6 +177,10 @@ struct Chosen {
     /// The cycles that decided in the last so many days, and the trades
     /// that closed in them.
     days: Option<u32>,
+    /// Of the entries: those in this direction, and of this entry type
+    /// (ENX-010). The other reports are not narrowed by them.
+    direction: Option<Direction>,
+    entry: Option<EntryType>,
 }
 
 impl Chosen {
@@ -170,6 +205,16 @@ impl Chosen {
             shaped.then(|| text.to_owned())
         };
         let days = |text: &str| PERIODS.into_iter().find(|days| days.to_string() == text);
+        let direction = |text: &str| {
+            [Direction::Long, Direction::Short]
+                .into_iter()
+                .find(|direction| direction.word() == text)
+        };
+        let entry = |text: &str| {
+            EntryType::ALL
+                .into_iter()
+                .find(|entry| entry.slug() == text)
+        };
         Some(Self {
             mode: chosen(&asked.mode, mode)?,
             role: chosen(&asked.role, Role::named)?,
@@ -177,7 +222,20 @@ impl Chosen {
             timeframe: chosen(&asked.timeframe, Timeframe::named)?,
             pair: chosen(&asked.pair, pair)?,
             days: chosen(&asked.period, days)?,
+            direction: chosen(&asked.direction, direction)?,
+            entry: chosen(&asked.entry, entry)?,
         })
+    }
+
+    /// The choice as the report `view` takes it: only that of the entries
+    /// is narrowed by direction and entry type.
+    fn seen_by(&self, view: View) -> Self {
+        let apart = view.tells_entries_apart();
+        Self {
+            direction: self.direction.filter(|_| apart),
+            entry: self.entry.filter(|_| apart),
+            ..self.clone()
+        }
     }
 
     /// Whether the report is narrowed by anything but its mode.
@@ -189,12 +247,16 @@ impl Chosen {
             timeframe,
             pair,
             days,
+            direction,
+            entry,
         } = self;
         role.is_some()
             || market.is_some()
             || timeframe.is_some()
             || pair.is_some()
             || days.is_some()
+            || direction.is_some()
+            || entry.is_some()
     }
 
     /// What the report of `mode` counts at `now`: of the agent `agent`, or
@@ -207,6 +269,8 @@ impl Chosen {
             timeframe: self.timeframe,
             pair: self.pair.clone(),
             since: self.days.map(|days| now - TimeDelta::days(days.into())),
+            direction: self.direction,
+            entry: self.entry,
             ..Filter::of(mode)
         }
     }
@@ -228,11 +292,16 @@ impl Chosen {
         );
         add("pair", self.pair.clone());
         add("period", self.days.map(|days| days.to_string()));
+        add(
+            "direction",
+            self.direction.map(|direction| direction.word().to_owned()),
+        );
+        add("entry", self.entry.map(|entry| entry.slug().to_owned()));
         address
     }
 }
 
-/// What the pages of the three reports share: whose experience it is, which
+/// What the pages of the four reports share: whose experience it is, which
 /// report and which mode is shown, and the form that narrows it.
 struct Head<'a> {
     /// The agent that the report is of, where it is of one: its identifier
@@ -240,7 +309,7 @@ struct Head<'a> {
     agent: Option<(i64, &'a str)>,
     /// Where the form is sent.
     address: String,
-    /// The three reports of the same choice.
+    /// The four reports of the same choice.
     views: Vec<Link>,
     mode: Mode,
     tabs: Vec<Tab>,
@@ -249,7 +318,7 @@ struct Head<'a> {
     narrowed: bool,
 }
 
-/// One of the three reports, of the same choice.
+/// One of the four reports, of the same choice.
 struct Link {
     label: &'static str,
     address: String,
@@ -353,6 +422,57 @@ struct ComparisonPage<'a> {
     calls_days: u32,
 }
 
+#[derive(Template)]
+#[template(path = "experience_entries.html")]
+struct EntriesPage<'a> {
+    account: Option<Account<'a>>,
+    head: Head<'a>,
+    /// What is measured in each role that a proposal counts for.
+    sections: Vec<Section>,
+    min_sample: u32,
+    /// The follow-up window, in candles of the agent's timeframe.
+    follow_up: u32,
+    /// Within how many candles after its entry a stop-out is early.
+    early: u32,
+    /// The candles that an entry is measured from, in words.
+    measured_from: String,
+    rule_version: i32,
+}
+
+/// What is measured of the entries of the models in one role.
+struct Section {
+    role: Role,
+    /// What the role has to do with an entry.
+    hint: &'static str,
+    tables: Vec<Told>,
+}
+
+/// One table of a role in the report of the entries.
+struct Told {
+    /// The part of an identifier that names the table, and its heading.
+    /// None for the table that the heading of the role stands over.
+    heading: Option<(&'static str, &'static str)>,
+    /// Whether what it tells did not occur (ENX-004).
+    hypothetical: bool,
+    /// What the rows of one model are told apart by: the cause for which no
+    /// position opened, or the stance of the model at entry. Empty where a
+    /// model has one row.
+    by: &'static str,
+    /// What a row counts.
+    counts: &'static str,
+    columns: Vec<&'static str>,
+    rows: Vec<ToldRow>,
+}
+
+struct ToldRow {
+    model: String,
+    provider: Service,
+    /// The cause or the stance, where the table tells its rows apart.
+    of: &'static str,
+    counted: u64,
+    cells: Vec<Cell>,
+}
+
 /// What is measured of the models that held one role.
 struct Table {
     role: Role,
@@ -364,7 +484,7 @@ struct Table {
 struct Row {
     model: String,
     provider: Service,
-    /// The decisions, or the trades.
+    /// The decisions, the trades, or the proposals.
     counted: u64,
     cells: Vec<Cell>,
 }
@@ -374,7 +494,8 @@ struct Compared {
     role: Role,
     /// The providers, in the order of the columns.
     providers: Vec<Service>,
-    /// What they are measured by: on their decisions, and on their trades.
+    /// What they are measured by: on their decisions, on their trades and
+    /// on their entries.
     groups: Vec<Group>,
 }
 
@@ -943,10 +1064,317 @@ fn trading_tables(lines: &[trading::Line], min_sample: NonZeroU32) -> Vec<Table>
         .collect()
 }
 
+/// What a model is measured by on the entries that opened a position
+/// (ENX-007).
+const ENTERED: [&str; 7] = [
+    "Entry slippage",
+    "1R in favor first",
+    "1R against first",
+    "Neither first",
+    "Median adverse excursion",
+    "Median adverse, ended in profit",
+    "Stopped out early",
+];
+
+/// What the Strategist and the Risk Reviewer are measured by on their
+/// proposals before that.
+const OPENED: &str = "Opened";
+
+/// What the proposals that opened no position for a cause are measured by
+/// (ENX-008). All but the first did not occur, and says so (ENX-004).
+const UNOPENED: [&str; 6] = [
+    "Of the proposals",
+    "Would reach take-profit first",
+    "Would reach stop-loss first",
+    "Would reach neither",
+    "Hypothetical result",
+    "Hypothetical move in favor",
+];
+
+/// What the comparison tells of an analyst on entries, for each way that
+/// its stance stood to them (ENX-009, ENX-012).
+const BY_STANCE: [&str; 9] = [
+    "Agreed: entries",
+    "Agreed: 1R in favor first",
+    "Agreed: 1R against first",
+    "Opposed: entries",
+    "Opposed: 1R in favor first",
+    "Opposed: 1R against first",
+    "Neutral: entries",
+    "Neutral: 1R in favor first",
+    "Neutral: 1R against first",
+];
+
+/// "1 entry", "5 entries".
+fn entries_counted(count: u64) -> String {
+    match count {
+        1 => "1 entry".to_owned(),
+        count => format!("{count} entries"),
+    }
+}
+
+/// A distance in percent, with the same in R under it (ENX-002) and its
+/// sample. `signed` for one that may lie either way. `sample` says what
+/// `count` of them are.
+fn distance(
+    percent: Option<entries::report::Measure>,
+    in_r: Option<entries::report::Measure>,
+    signed: bool,
+    sample: impl Fn(u64) -> String,
+    min_sample: NonZeroU32,
+) -> Cell {
+    let Some(percent) = percent else {
+        return Cell::none();
+    };
+    let written = |value: Decimal| match signed {
+        true => signed_to(value, 2),
+        false => to_places(value, 2),
+    };
+    let in_r = in_r.map(|in_r| {
+        let told = format!("{}R", written(in_r.value));
+        // Fewer have an R than have a price.
+        match in_r.of == percent.of {
+            true => told,
+            false => format!("{told} ({})", sample(in_r.of)),
+        }
+    });
+    Cell {
+        others: in_r.into_iter().map(Shown::from).collect(),
+        sample: Some(sample(percent.of)),
+        unreliable: !percent.is_reliable(min_sample),
+        ..Cell::of(format!("{}%", written(percent.value)))
+    }
+}
+
+/// A rate of which `ambiguous` are counted so because one candle reached
+/// two prices (ENX-003).
+fn rate_of_two(counted: Rate, ambiguous: u64, min_sample: NonZeroU32) -> Cell {
+    Cell {
+        note: (ambiguous > 0).then(|| format!("{ambiguous} ambiguous")),
+        ..rate(counted, min_sample)
+    }
+}
+
+/// What is told of the entries that opened a position, under [`ENTERED`].
+fn entered(figures: &Entered, min_sample: NonZeroU32) -> Vec<Cell> {
+    let slippage = (figures.slippage_percent, figures.slippage_r);
+    let adverse = (figures.adverse_percent, figures.adverse_r);
+    let of_won = (figures.adverse_of_won_percent, figures.adverse_of_won_r);
+    let measured =
+        |(percent, in_r), signed| distance(percent, in_r, signed, entries_counted, min_sample);
+    vec![
+        measured(slippage, true),
+        rate(figures.favor_first, min_sample),
+        rate_of_two(figures.against_first, figures.ambiguous, min_sample),
+        rate(figures.neither_first, min_sample),
+        measured(adverse, false),
+        measured(of_won, false),
+        rate(figures.stopped_early, min_sample),
+    ]
+}
+
+/// What is told of the proposals that opened no position for one cause,
+/// under [`UNOPENED`].
+fn unopened(figures: &Unopened, min_sample: NonZeroU32) -> Vec<Cell> {
+    let proposals = |count: u64| counted(count, "proposal");
+    let result = match figures.result_r {
+        Some(result) => Cell {
+            sample: Some(proposals(result.of)),
+            unreliable: !result.is_reliable(min_sample),
+            ..Cell::of(Shown {
+                text: in_risk_units(result.value),
+                tone: tone(result.value.round_dp(2)),
+            })
+        },
+        None => Cell::none(),
+    };
+    vec![
+        rate(figures.share, min_sample),
+        rate(figures.take_profit_first, min_sample),
+        rate_of_two(figures.stop_loss_first, figures.ambiguous, min_sample),
+        rate(figures.neither_first, min_sample),
+        result,
+        distance(
+            figures.moved_percent,
+            figures.moved_r,
+            false,
+            proposals,
+            min_sample,
+        ),
+    ]
+}
+
+/// What the comparison tells of the proposals that opened no position for
+/// one cause: their share, and under it how many of those that are judged
+/// would have reached their take-profit first. That did not occur, and
+/// says so (ENX-004).
+fn missed(figures: &Unopened, min_sample: NonZeroU32) -> Cell {
+    let would = figures.take_profit_first;
+    Cell {
+        note: (would.of > 0).then(|| {
+            format!(
+                "Hypothetical: take-profit first in {} of {}",
+                would.part, would.of
+            )
+        }),
+        ..rate(figures.share, min_sample)
+    }
+}
+
+/// What a line of the entries tells of the Strategist or the Risk Reviewer:
+/// under [`OPENED`] and [`ENTERED`].
+fn proposed_cells(line: &entries::report::Line, min_sample: NonZeroU32) -> Vec<Cell> {
+    let mut cells = vec![drawn(line.opened, line.subject.provider(), min_sample)];
+    cells.extend(entered(&line.entered, min_sample));
+    cells
+}
+
+/// What the Strategist and the Risk Reviewer have to do with an entry, and
+/// the analysts.
+fn part_in_entries(role: Role) -> &'static str {
+    match role {
+        Role::Strategist => {
+            "The proposals to open a position that the model made as Strategist, and what \
+             became of them."
+        }
+        Role::RiskReviewer => {
+            "The proposals to open a position that the model was asked to review as Risk \
+             Reviewer, whether it approved them or not."
+        }
+        _ => {
+            "The entries that opened a position after the model gave its stance in this role, \
+             apart by how that stance stood to the direction of the entry."
+        }
+    }
+}
+
+/// The tables of the Strategist or of the Risk Reviewer in the report of
+/// the entries (ENX-007, ENX-008): what became of the proposals of each
+/// model, and those that opened no position by cause.
+fn proposed_tables(lines: &[&entries::report::Line], min_sample: NonZeroU32) -> Vec<Told> {
+    let rows: Vec<ToldRow> = lines
+        .iter()
+        .map(|line| {
+            let (model, provider) = named(&line.subject);
+            ToldRow {
+                model,
+                provider,
+                of: "",
+                counted: line.proposals,
+                cells: proposed_cells(line, min_sample),
+            }
+        })
+        .collect();
+    let missed: Vec<ToldRow> = lines
+        .iter()
+        .flat_map(|line| {
+            line.unopened.iter().map(|unopened| {
+                let (model, provider) = named(&line.subject);
+                ToldRow {
+                    model,
+                    provider,
+                    of: unopened.cause.name(),
+                    counted: unopened.share.part,
+                    cells: self::unopened(unopened, min_sample),
+                }
+            })
+        })
+        .collect();
+    let mut columns = vec![OPENED];
+    columns.extend(ENTERED);
+    let mut tables = vec![Told {
+        heading: None,
+        hypothetical: false,
+        by: "",
+        counts: "Proposals",
+        columns,
+        rows,
+    }];
+    if !missed.is_empty() {
+        tables.push(Told {
+            heading: Some(("unopened", "Proposals that opened no position")),
+            hypothetical: true,
+            by: "Cause",
+            counts: "Proposals",
+            columns: UNOPENED.to_vec(),
+            rows: missed,
+        });
+    }
+    tables
+}
+
+/// The table of an analyst role in the report of the entries (ENX-009): a
+/// row for each way that the stance of a model stood to the entries that it
+/// has any of. None where there is no such entry.
+fn analyst_table(lines: &[&AnalystLine], min_sample: NonZeroU32) -> Option<Told> {
+    let rows: Vec<ToldRow> = lines
+        .iter()
+        .flat_map(|line| {
+            let stood = line.by_stance.iter();
+            stood
+                .filter(|(_, figures)| figures.entries > 0)
+                .map(|(agreement, figures)| {
+                    let (model, provider) = named(&line.subject);
+                    ToldRow {
+                        model,
+                        provider,
+                        of: agreement.name(),
+                        counted: figures.entries,
+                        cells: entered(figures, min_sample),
+                    }
+                })
+        })
+        .collect();
+    (!rows.is_empty()).then(|| Told {
+        heading: None,
+        hypothetical: false,
+        by: "Stance at entry",
+        counts: "Entries",
+        columns: ENTERED.to_vec(),
+        rows,
+    })
+}
+
+/// The report of the entries, role by role in the order a decision consults
+/// them: each role that there is anything to tell of.
+fn entry_sections(report: &entries::report::Report, min_sample: NonZeroU32) -> Vec<Section> {
+    Role::ALL
+        .into_iter()
+        .filter_map(|role| {
+            let lines: Vec<_> = report
+                .lines
+                .iter()
+                .filter(|line| line.role == role)
+                .collect();
+            let analysts: Vec<_> = report
+                .analysts
+                .iter()
+                .filter(|line| line.role == role)
+                .collect();
+            let mut tables = Vec::new();
+            if !lines.is_empty() {
+                tables.extend(proposed_tables(&lines, min_sample));
+            }
+            tables.extend(analyst_table(&analysts, min_sample));
+            (!tables.is_empty()).then(|| Section {
+                role,
+                hint: part_in_entries(role),
+                tables,
+            })
+        })
+        .collect()
+}
+
 /// The four providers side by side in each role that one of them held
-/// (TXP-006): on their decisions, and on their trades. `decisions` and
-/// `trades` are the lines of the two reports by provider.
-fn compared(decisions: &[Line], trades: &[trading::Line], min_sample: NonZeroU32) -> Vec<Compared> {
+/// (TXP-006, ENX-012): on their decisions, on their trades and on their
+/// entries. `decisions`, `trades` and `entered` are the three reports by
+/// provider.
+fn compared(
+    decisions: &[Line],
+    trades: &[trading::Line],
+    entered: &entries::report::Report,
+    min_sample: NonZeroU32,
+) -> Vec<Compared> {
     Role::ALL
         .into_iter()
         .filter_map(|role| {
@@ -960,8 +1388,22 @@ fn compared(decisions: &[Line], trades: &[trading::Line], min_sample: NonZeroU32
                     .iter()
                     .find(|line| line.role == role && line.subject.provider() == provider)
             };
+            let proposed_by = |provider: ProviderId| {
+                let of_it = |line: &&entries::report::Line| {
+                    line.role == role && line.subject.provider() == provider
+                };
+                entered.lines.iter().find(of_it)
+            };
+            let stood_by = |provider: ProviderId| {
+                let of_it =
+                    |line: &&AnalystLine| line.role == role && line.subject.provider() == provider;
+                entered.analysts.iter().find(of_it)
+            };
             let held = |provider: &ProviderId| {
-                decided(*provider).is_some() || traded_by(*provider).is_some()
+                decided(*provider).is_some()
+                    || traded_by(*provider).is_some()
+                    || proposed_by(*provider).is_some()
+                    || stood_by(*provider).is_some()
             };
             if !ProviderId::ALL.iter().any(held) {
                 return None;
@@ -974,6 +1416,30 @@ fn compared(decisions: &[Line], trades: &[trading::Line], min_sample: NonZeroU32
             }
             let mut trading_names = vec!["Trades"];
             trading_names.extend(TRADED);
+            // ENX-012: the Strategist and the Risk Reviewer by what became
+            // of their proposals, the analysts by how their stance stood to
+            // the entries.
+            let proposes = entries::summary::ROLES.contains(&role);
+            // The causes for which a proposal of any of them opened no
+            // position (ENX-008).
+            let causes: Vec<Cause> = Cause::ALL
+                .into_iter()
+                .filter(|cause| {
+                    let of_role = entered.lines.iter().filter(|line| line.role == role);
+                    of_role
+                        .into_iter()
+                        .any(|line| line.unopened_for(*cause).is_some())
+                })
+                .collect();
+            let entry_names = match proposes {
+                true => {
+                    let mut names = vec!["Proposals", OPENED];
+                    names.extend(ENTERED);
+                    names.extend(causes.iter().map(|cause| cause.name()));
+                    names
+                }
+                false => BY_STANCE.to_vec(),
+            };
             let of_decisions = |provider: ProviderId| match decided(provider) {
                 Some(line) => {
                     let mut told = vec![Cell::of(line.decisions.to_string())];
@@ -989,6 +1455,32 @@ fn compared(decisions: &[Line], trades: &[trading::Line], min_sample: NonZeroU32
                     told
                 }
                 None => trading_names.iter().map(|_| Cell::none()).collect(),
+            };
+            let of_entries = |provider: ProviderId| {
+                let told = match (proposed_by(provider), stood_by(provider)) {
+                    (Some(line), _) if proposes => {
+                        let mut told = vec![Cell::of(line.proposals.to_string())];
+                        told.extend(proposed_cells(line, min_sample));
+                        told.extend(causes.iter().map(|cause| {
+                            line.unopened_for(*cause)
+                                .map_or_else(Cell::none, |unopened| missed(unopened, min_sample))
+                        }));
+                        Some(told)
+                    }
+                    (_, Some(line)) if !proposes => {
+                        let stood = line.by_stance.iter();
+                        let told = stood.flat_map(|(_, figures)| {
+                            [
+                                Cell::of(figures.entries.to_string()),
+                                rate(figures.favor_first, min_sample),
+                                rate_of_two(figures.against_first, figures.ambiguous, min_sample),
+                            ]
+                        });
+                        Some(told.collect())
+                    }
+                    _ => None,
+                };
+                told.unwrap_or_else(|| entry_names.iter().map(|_| Cell::none()).collect())
             };
             let group = |title, slug, names: &[&'static str], columns: Vec<Vec<Cell>>| {
                 // A column for each provider is turned into a row for each
@@ -1023,15 +1515,21 @@ fn compared(decisions: &[Line], trades: &[trading::Line], min_sample: NonZeroU32
                         &trading_names,
                         ProviderId::ALL.map(of_trades).into(),
                     ),
+                    group(
+                        "Entry experience",
+                        "entries",
+                        &entry_names,
+                        ProviderId::ALL.map(of_entries).into(),
+                    ),
                 ],
             })
         })
         .collect()
 }
 
-/// What the form narrows a report by, with what `chosen` holds selected.
-/// `pairs` are the pairs that there is experience of.
-fn selects(chosen: &Chosen, pairs: &[String]) -> Vec<Select> {
+/// What the form narrows the report `view` by, with what `chosen` holds
+/// selected. `pairs` are the pairs that there is experience of.
+fn selects(chosen: &Chosen, pairs: &[String], view: View) -> Vec<Select> {
     fn select<T: PartialEq>(
         name: &'static str,
         label: &'static str,
@@ -1064,7 +1562,11 @@ fn selects(chosen: &Chosen, pairs: &[String]) -> Vec<Select> {
         .iter()
         .map(|pair| (pair.clone(), pair.clone(), pair.clone()));
     let periods = PERIODS.map(|days| (days, days.to_string(), format!("Last {days} days")));
-    vec![
+    let directions = [(Direction::Long, "Long"), (Direction::Short, "Short")]
+        .map(|(direction, name)| (direction, direction.word().to_owned(), name.to_owned()));
+    let entry_types =
+        EntryType::ALL.map(|entry| (entry, entry.slug().to_owned(), entry.name().to_owned()));
+    let mut selects = vec![
         select("role", "Role", "All roles", chosen.role.as_ref(), roles),
         select(
             "market",
@@ -1088,7 +1590,25 @@ fn selects(chosen: &Chosen, pairs: &[String]) -> Vec<Select> {
             chosen.days.as_ref(),
             periods,
         ),
-    ]
+    ];
+    // ENX-010.
+    if view.tells_entries_apart() {
+        selects.push(select(
+            "direction",
+            "Direction",
+            "Long and short",
+            chosen.direction.as_ref(),
+            directions,
+        ));
+        selects.push(select(
+            "entry",
+            "Entry type",
+            "Market and limit",
+            chosen.entry.as_ref(),
+            entry_types,
+        ));
+    }
+    selects
 }
 
 /// What the page of the report `view` in `mode` holds before its figures.
@@ -1106,10 +1626,13 @@ fn head<'a>(
     let address = format!("{base}{}", view.path());
     let views = View::ALL
         .into_iter()
-        .map(|other| Link {
-            label: other.label(),
-            address: chosen.address(&format!("{base}{}", other.path()), mode),
-            current: other == view,
+        .map(|other| {
+            let base = format!("{base}{}", other.path());
+            Link {
+                label: other.label(),
+                address: chosen.seen_by(other).address(&base, mode),
+                current: other == view,
+            }
         })
         .collect();
     let tabs = [Mode::Paper, Mode::Live]
@@ -1126,7 +1649,7 @@ fn head<'a>(
         views,
         mode,
         tabs,
-        selects: selects(chosen, pairs),
+        selects: selects(chosen, pairs, view),
         narrowed: chosen.narrows(),
     }
 }
@@ -1144,8 +1667,9 @@ pub(super) fn dollars_in_words(settings: &Settings) -> String {
 enum Report {
     Decisions(Vec<Line>),
     Trading(Vec<trading::Line>),
-    /// Both, by provider.
-    Comparison(Vec<Line>, Vec<trading::Line>),
+    Entries(entries::report::Report),
+    /// All three, by provider.
+    Comparison(Vec<Line>, Vec<trading::Line>, entries::report::Report),
 }
 
 /// The page of the decisions.
@@ -1188,20 +1712,70 @@ fn trading_page<'a>(
     }
 }
 
-/// The page that sets the four providers side by side. `decisions` and
-/// `trades` are the lines of the two reports by provider.
+/// The candles that an entry is measured from, in words: "1m candles for
+/// 15m and 1H agents, and 15m candles for 4H and 1D agents".
+fn measured_from(settings: &Settings) -> String {
+    let measured = &settings.experience.measure_interval;
+    // The timeframes that are measured from candles of one length, in the
+    // order of the timeframes.
+    let mut by_length: Vec<(String, Vec<String>)> = Vec::new();
+    for timeframe in Timeframe::ALL {
+        let length = measured.get(timeframe).to_string();
+        match by_length.iter_mut().find(|(known, _)| *known == length) {
+            Some((_, timeframes)) => timeframes.push(timeframe.to_string()),
+            None => by_length.push((length, vec![timeframe.to_string()])),
+        }
+    }
+    let listed = |words: &[String]| match words {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    };
+    let told: Vec<String> = by_length
+        .iter()
+        .map(|(length, timeframes)| format!("{length} candles for {} agents", listed(timeframes)))
+        .collect();
+    match told.as_slice() {
+        [first @ .., last] if !first.is_empty() => format!("{}, and {last}", first.join(", ")),
+        told => told.join(""),
+    }
+}
+
+/// The page of the entries.
+fn entries_page<'a>(
+    settings: &Settings,
+    account: Account<'a>,
+    head: Head<'a>,
+    report: &entries::report::Report,
+) -> EntriesPage<'a> {
+    let min_sample = settings.experience.min_sample;
+    EntriesPage {
+        account: Some(account),
+        head,
+        sections: entry_sections(report, min_sample),
+        min_sample: min_sample.get(),
+        follow_up: settings.experience.follow_up_candles.get(),
+        early: settings.experience.early_stop_candles.get(),
+        measured_from: measured_from(settings),
+        rule_version: entries::measuring::RULE_VERSION,
+    }
+}
+
+/// The page that sets the four providers side by side. `decisions`,
+/// `trades` and `entered` are the three reports by provider.
 fn comparison_page<'a>(
     settings: &Settings,
     account: Account<'a>,
     head: Head<'a>,
     decisions: &[Line],
     trades: &[trading::Line],
+    entered: &entries::report::Report,
 ) -> ComparisonPage<'a> {
     let min_sample = settings.experience.min_sample;
     ComparisonPage {
         account: Some(account),
         head,
-        tables: compared(decisions, trades, min_sample),
+        tables: compared(decisions, trades, entered, min_sample),
         rule: experience::scoring::in_words(&settings.experience),
         min_sample: min_sample.get(),
         dollars: dollars_in_words(settings),
@@ -1265,6 +1839,7 @@ async fn show(
     let Some(chosen) = Chosen::of(asked) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let chosen = chosen.seen_by(view_asked);
     let now = Utc::now();
     let user = current.user.id;
     let db = &state.db;
@@ -1293,9 +1868,14 @@ async fn show(
                 let lines = trading::report(db, user, &filter, By::Model, settings).await?;
                 Report::Trading(lines)
             }
+            View::Entries => {
+                let report = entries::report::report(db, user, &filter, By::Model, settings);
+                Report::Entries(report.await?)
+            }
             View::Comparison => Report::Comparison(
                 report::report(db, user, &filter, By::Provider).await?,
                 trading::report(db, user, &filter, By::Provider, settings).await?,
+                entries::report::report(db, user, &filter, By::Provider, settings).await?,
             ),
         };
         // What the filters narrow is a report. A recommendation is by all
@@ -1327,8 +1907,9 @@ async fn show(
                     &decisions_page(settings, account, head, lines, recommended),
                 ),
                 Report::Trading(lines) => page(ok, &trading_page(settings, account, head, lines)),
-                Report::Comparison(decisions, trades) => {
-                    let view = comparison_page(settings, account, head, decisions, trades);
+                Report::Entries(report) => page(ok, &entries_page(settings, account, head, report)),
+                Report::Comparison(decisions, trades, entered) => {
+                    let view = comparison_page(settings, account, head, decisions, trades, entered);
                     page(ok, &view)
                 }
             }
@@ -1352,6 +1933,7 @@ mod tests {
         agents::tests::service,
         db::{entity::user, testing},
         experience::{
+            entries::report::tests::seed_entries,
             report::{
                 Subject,
                 tests::{Seeded, seeded_for},
@@ -1392,6 +1974,8 @@ mod tests {
                 "timeframe" => &mut asked.timeframe,
                 "pair" => &mut asked.pair,
                 "period" => &mut asked.period,
+                "direction" => &mut asked.direction,
+                "entry" => &mut asked.entry,
                 other => panic!("no field `{other}`"),
             };
             *field = (*value).to_owned();
@@ -1452,8 +2036,9 @@ mod tests {
         }
     }
 
-    /// DXP-005: the address of a report narrows it by role, market type,
-    /// timeframe, pair and period, in one mode. What names nothing does not
+    /// DXP-005, ENX-010: the address of a report narrows it by role, market
+    /// type, timeframe, pair and period, in one mode, and that of the
+    /// entries by direction and entry type too. What names nothing does not
     /// exist.
     #[test]
     fn an_address_narrows_a_report_by_what_it_names() {
@@ -1476,6 +2061,8 @@ mod tests {
             ("timeframe", "4H"),
             ("pair", "ETHUSDT"),
             ("period", "30"),
+            ("direction", "short"),
+            ("entry", "limit"),
         ];
         let chosen = Chosen::of(&asked(&all)).unwrap();
         assert_eq!(
@@ -1487,6 +2074,8 @@ mod tests {
                 timeframe: Some(Timeframe::H4),
                 pair: Some("ETHUSDT".to_owned()),
                 days: Some(30),
+                direction: Some(Direction::Short),
+                entry: Some(EntryType::Limit),
             }
         );
         assert!(chosen.narrows());
@@ -1494,7 +2083,7 @@ mod tests {
         assert_eq!(
             chosen.address("/agents/12/experience", Mode::Live),
             "/agents/12/experience?mode=live&role=risk_reviewer&market=futures&timeframe=4H\
-             &pair=ETHUSDT&period=30"
+             &pair=ETHUSDT&period=30&direction=short&entry=limit"
         );
         // A period counts back from now, by the candle close of a cycle.
         let now = Utc.with_ymd_and_hms(2026, 12, 23, 9, 0, 0).unwrap();
@@ -1509,9 +2098,30 @@ mod tests {
                 timeframe: Some(Timeframe::H4),
                 pair: Some("ETHUSDT".to_owned()),
                 since: Some(Utc.with_ymd_and_hms(2026, 11, 23, 9, 0, 0).unwrap()),
+                direction: Some(Direction::Short),
+                entry: Some(EntryType::Limit),
             }
         );
         assert_eq!(open.filter(None, Mode::Paper, now), Filter::of(Mode::Paper));
+        // ENX-010: the report of the entries alone tells the directions
+        // and the entry types apart. Another report takes the rest of the
+        // choice.
+        assert_eq!(chosen.seen_by(View::Entries), chosen);
+        for view in [View::Decisions, View::Trading, View::Comparison] {
+            let seen = chosen.seen_by(view);
+            assert_eq!((seen.direction, seen.entry), (None, None), "{view:?}");
+            assert_eq!(
+                seen.address("/experience", Mode::Paper),
+                "/experience?mode=paper&role=risk_reviewer&market=futures&timeframe=4H\
+                 &pair=ETHUSDT&period=30"
+            );
+        }
+        let only_long = Chosen::of(&asked(&[("direction", "long")])).unwrap();
+        assert_eq!(only_long.direction, Some(Direction::Long));
+        assert!(only_long.narrows());
+        let only_market = Chosen::of(&asked(&[("entry", "market")])).unwrap();
+        assert_eq!(only_market.entry, Some(EntryType::Market));
+        assert!(only_market.narrows());
         for days in ["7", "30", "90"] {
             assert!(Chosen::of(&asked(&[("period", days)])).is_some(), "{days}");
         }
@@ -1530,6 +2140,11 @@ mod tests {
             ("period", "0"),
             ("period", "all"),
             ("period", "-7"),
+            ("direction", "up"),
+            ("direction", "Long"),
+            ("direction", "open_long"),
+            ("entry", "stop"),
+            ("entry", "Market"),
         ] {
             assert_eq!(
                 Chosen::of(&asked(&[named_nothing])),
@@ -1723,13 +2338,14 @@ mod tests {
         assert!(page.contains(r#"<option value="BTCUSDT">BTCUSDT</option>"#));
     }
 
-    /// The three reports of one choice lead to each other, in the same mode
+    /// The four reports of one choice lead to each other, in the same mode
     /// and narrowed alike. An address names a report, or nothing.
     #[test]
-    fn the_three_reports_of_one_choice_lead_to_each_other() {
+    fn the_four_reports_of_one_choice_lead_to_each_other() {
         assert_eq!(View::named("trading"), Some(View::Trading));
+        assert_eq!(View::named("entries"), Some(View::Entries));
         assert_eq!(View::named("comparison"), Some(View::Comparison));
-        for nothing in ["", "decisions", "Trading", "trades", "trading/"] {
+        for nothing in ["", "decisions", "Trading", "trades", "trading/", "entry"] {
             assert_eq!(View::named(nothing), None, "{nothing}");
         }
 
@@ -1759,11 +2375,74 @@ mod tests {
                     true
                 ),
                 (
+                    "Entries",
+                    "/experience/entries?mode=live&role=strategist&period=7",
+                    false
+                ),
+                (
                     "Comparison",
                     "/experience/comparison?mode=live&role=strategist&period=7",
                     false
                 ),
             ]
+        );
+        // ENX-010: the form of the entries narrows by direction and entry
+        // type too, and no other form does.
+        let names = |head: &Head<'_>| -> Vec<&str> {
+            head.selects.iter().map(|select| select.name).collect()
+        };
+        let shared = ["role", "market", "timeframe", "pair", "period"];
+        assert_eq!(names(&head), shared);
+        let long = Chosen {
+            direction: Some(Direction::Long),
+            entry: Some(EntryType::Limit),
+            ..chosen.clone()
+        };
+        let of_entries = super::head(None, View::Entries, Mode::Live, &long, &[]);
+        assert_eq!(of_entries.address, "/experience/entries");
+        let mut with_two = shared.to_vec();
+        with_two.extend(["direction", "entry"]);
+        assert_eq!(names(&of_entries), with_two);
+        let options = |select: &Select| -> Vec<(String, String, bool)> {
+            let told =
+                |choice: &Choice| (choice.value.clone(), choice.label.clone(), choice.selected);
+            select.options.iter().map(told).collect()
+        };
+        let owned = |options: &[(&str, &str, bool)]| -> Vec<(String, String, bool)> {
+            let own = |(value, label, selected): &(&str, &str, bool)| {
+                ((*value).to_owned(), (*label).to_owned(), *selected)
+            };
+            options.iter().map(own).collect()
+        };
+        assert_eq!(
+            options(&of_entries.selects[5]),
+            owned(&[
+                ("", "Long and short", false),
+                ("long", "Long", true),
+                ("short", "Short", false),
+            ])
+        );
+        assert_eq!(
+            options(&of_entries.selects[6]),
+            owned(&[
+                ("", "Market and limit", false),
+                ("market", "Market", false),
+                ("limit", "Limit", true),
+            ])
+        );
+        // The other mode keeps them, and the other reports leave them out.
+        assert_eq!(
+            of_entries.tabs[0].address,
+            "/experience/entries?mode=paper&role=strategist&period=7&direction=long&entry=limit"
+        );
+        assert_eq!(
+            of_entries.views[2].address,
+            "/experience/entries?mode=live&role=strategist&period=7&direction=long&entry=limit"
+        );
+        assert!(of_entries.views[2].current);
+        assert_eq!(
+            of_entries.views[1].address,
+            "/experience/trading?mode=live&role=strategist&period=7"
         );
         // The other mode is the same report.
         let tabs: Vec<_> = head
@@ -1801,6 +2480,10 @@ mod tests {
         assert_eq!(
             of_agent.views[1].address,
             "/agents/12/experience/trading?mode=paper"
+        );
+        assert_eq!(
+            of_agent.views[2].address,
+            "/agents/12/experience/entries?mode=paper"
         );
     }
 
@@ -2075,9 +2758,352 @@ mod tests {
         assert!(page.contains(r#"<span class="unreliable">Not yet reliable</span>"#));
     }
 
-    /// TXP-006: the four providers stand side by side in each role, on
-    /// their decisions and on their trades. Where a provider has nothing to
-    /// measure, the page says nothing of it.
+    /// What is measured of the entries of a model: `of` of them, of which
+    /// 20 are measured.
+    fn entries_of(of: u64) -> Entered {
+        let measure = |value: &str, of| {
+            Some(entries::report::Measure {
+                value: decimal(value),
+                of,
+            })
+        };
+        Entered {
+            entries: of,
+            slippage_percent: measure("0.0512", of),
+            slippage_r: measure("0.031", of - 2),
+            favor_first: Rate { part: 12, of: 20 },
+            against_first: Rate { part: 6, of: 20 },
+            neither_first: Rate { part: 2, of: 20 },
+            ambiguous: 1,
+            adverse_percent: measure("0.8", 20),
+            adverse_r: measure("0.45", 20),
+            adverse_of_won_percent: measure("0.3", 9),
+            adverse_of_won_r: measure("0.2", 9),
+            stopped_early: Rate { part: 3, of: 21 },
+        }
+    }
+
+    /// The entry experience of GPT as Strategist: 40 proposals, of which 38
+    /// are settled. 24 opened a position, the Risk Reviewer rejected 10 and
+    /// the limit entry of 4 was not filled.
+    fn proposed_line() -> entries::report::Line {
+        let none = Rate::default();
+        entries::report::Line {
+            role: Role::Strategist,
+            subject: Subject::Provider(ProviderId::Gpt),
+            proposals: 40,
+            opened: Rate { part: 24, of: 38 },
+            entered: entries_of(24),
+            unopened: vec![
+                Unopened {
+                    cause: Cause::Rejected,
+                    share: Rate { part: 10, of: 38 },
+                    take_profit_first: Rate { part: 3, of: 8 },
+                    stop_loss_first: Rate { part: 4, of: 8 },
+                    neither_first: Rate { part: 1, of: 8 },
+                    ambiguous: 1,
+                    result_r: Some(entries::report::Measure {
+                        value: decimal("-0.25"),
+                        of: 8,
+                    }),
+                    moved_percent: Some(entries::report::Measure {
+                        value: decimal("1.2"),
+                        of: 8,
+                    }),
+                    moved_r: Some(entries::report::Measure {
+                        value: decimal("0.6"),
+                        of: 8,
+                    }),
+                },
+                // None of them is judged yet.
+                Unopened {
+                    cause: Cause::NotFilled,
+                    share: Rate { part: 4, of: 38 },
+                    take_profit_first: none,
+                    stop_loss_first: none,
+                    neither_first: none,
+                    ambiguous: 0,
+                    result_r: None,
+                    moved_percent: None,
+                    moved_r: None,
+                },
+            ],
+        }
+    }
+
+    /// ENX-007 to ENX-009, DXP-006: what became of the proposals of each
+    /// model and how the price moved after its entries, role by role, each
+    /// figure with its sample. What did not occur is labeled hypothetical
+    /// (ENX-004). The form narrows by direction and entry type (ENX-010).
+    #[test]
+    fn the_entries_of_each_model_are_told_role_by_role() {
+        use entries::report::Agreement::{Agreed, Neutral, Opposed};
+
+        let settings = testutil::settings();
+        let line = proposed_line();
+        // The figures of the entries, under their names.
+        let unreliable = true;
+        let told = proposed_cells(&line, min_sample());
+        let also = |cell: Cell, others: &[&str]| Cell {
+            others: others
+                .iter()
+                .map(|other| Shown::from((*other).to_owned()))
+                .collect(),
+            ..cell
+        };
+        assert_eq!(
+            told,
+            [
+                Cell {
+                    bar: Some(Share {
+                        share: decimal("63"),
+                        hue: ProviderId::Gpt.hue(),
+                    }),
+                    ..cell("63%", Some("24 of 38"), None, false)
+                },
+                // Fewer entries have an R than have a price.
+                also(
+                    cell("+0.05%", Some("24 entries"), None, unreliable).plain(),
+                    &["+0.03R (22 entries)"]
+                ),
+                cell("60%", Some("12 of 20"), None, unreliable),
+                // ENX-003.
+                cell("30%", Some("6 of 20"), Some("1 ambiguous"), unreliable),
+                cell("10%", Some("2 of 20"), None, unreliable),
+                also(
+                    cell("0.80%", Some("20 entries"), None, unreliable),
+                    &["0.45R"]
+                ),
+                also(
+                    cell("0.30%", Some("9 entries"), None, unreliable),
+                    &["0.20R"]
+                ),
+                cell("14%", Some("3 of 21"), None, unreliable),
+            ]
+        );
+        assert_eq!(told.len(), 1 + ENTERED.len());
+        // ENX-008: the proposals that the Risk Reviewer rejected.
+        assert_eq!(
+            unopened(&line.unopened[0], min_sample()),
+            [
+                cell("26%", Some("10 of 38"), None, false),
+                cell("38%", Some("3 of 8"), None, unreliable),
+                cell("50%", Some("4 of 8"), Some("1 ambiguous"), unreliable),
+                cell("13%", Some("1 of 8"), None, unreliable),
+                cell("\u{2212}0.25R", Some("8 proposals"), None, unreliable),
+                also(
+                    cell("1.20%", Some("8 proposals"), None, unreliable),
+                    &["0.60R"]
+                ),
+            ]
+        );
+        // Nothing is said of what is not judged yet.
+        let waiting = unopened(&line.unopened[1], min_sample());
+        assert_eq!(waiting[0], cell("11%", Some("4 of 38"), None, false));
+        assert!(waiting[1..].iter().all(|cell| *cell == Cell::none()));
+        assert_eq!(waiting.len(), UNOPENED.len());
+
+        // ENX-009: an analyst, by how its stance stood to the entries. A
+        // way that it never stood has no line.
+        let analyst = AnalystLine {
+            role: Role::MarketAnalyst,
+            subject: Subject::Provider(ProviderId::Gemini),
+            by_stance: [
+                (Agreed, entries_of(20)),
+                (Opposed, Entered::default()),
+                (Neutral, entries_of(4)),
+            ],
+        };
+        let report = entries::report::Report {
+            lines: vec![line],
+            analysts: vec![analyst],
+        };
+        let sections = entry_sections(&report, min_sample());
+        let roles: Vec<Role> = sections.iter().map(|section| section.role).collect();
+        assert_eq!(roles, [Role::MarketAnalyst, Role::Strategist]);
+        let stood: Vec<_> = sections[0].tables[0]
+            .rows
+            .iter()
+            .map(|row| (row.of, row.counted, row.cells.len()))
+            .collect();
+        assert_eq!(stood, [("Agreed", 20, 7), ("Neutral", 4, 7)]);
+        let tables: Vec<_> = sections[1]
+            .tables
+            .iter()
+            .map(|table| {
+                (
+                    table.heading,
+                    table.hypothetical,
+                    table.by,
+                    table.rows.len(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            tables,
+            [
+                (None, false, "", 1),
+                (
+                    Some(("unopened", "Proposals that opened no position")),
+                    true,
+                    "Cause",
+                    2
+                ),
+            ]
+        );
+
+        let chosen = Chosen {
+            direction: Some(Direction::Short),
+            ..Chosen::default()
+        };
+        let head = head(
+            Some((12, "Scalper")),
+            View::Entries,
+            Mode::Paper,
+            &chosen,
+            &[],
+        );
+        let view = entries_page(&settings, ADA, head, &report);
+        let page = view.render().unwrap();
+        assert!(page.contains("<title>Entry experience of Scalper · Ecnanib</title>"));
+        assert!(page.contains("<h1>Provider experience of Scalper</h1>"));
+        let current = "<a href=\"/agents/12/experience/entries?mode=paper&#38;direction=short\" \
+                       aria-current=\"page\">Entries</a>";
+        assert!(page.contains(current), "{page}");
+        // The other reports are not narrowed by a direction.
+        assert!(page.contains(r#"<a href="/agents/12/experience/trading?mode=paper">Trading</a>"#));
+        assert!(page.contains(r#"<option value="short" selected>Short</option>"#));
+        assert!(page.contains(r#"<option value="" selected>Market and limit</option>"#));
+        assert_eq!(
+            count(&page, r#"<table class="experience cards">"#),
+            3,
+            "{page}"
+        );
+        let at = |part: &str| page.find(part).unwrap_or_else(|| panic!("{part}: {page}"));
+        assert!(at(r#"<h2 id="market_analyst">"#) < at(r#"<h2 id="strategist">"#));
+        assert!(
+            at(r#"<h2 id="strategist">"#)
+                < at(r#"<h3 id="strategist-unopened">Proposals that opened no position</h3>"#)
+        );
+        // ENX-004: what did not occur is said to be hypothetical, over its
+        // table and in the name of each of its figures.
+        assert_eq!(count(&page, "<strong>Hypothetical.</strong>"), 1, "{page}");
+        for column in [
+            "Would reach take-profit first",
+            "Would reach stop-loss first",
+            "Would reach neither",
+            "Hypothetical result",
+            "Hypothetical move in favor",
+        ] {
+            let header = format!(r#"<th scope="col" class="number">{column}</th>"#);
+            assert_eq!(count(&page, &header), 1, "{column}: {page}");
+        }
+        // In a narrow window each cell tells what it is of.
+        assert!(
+            page.contains(
+                r#"<td class="number" data-label="Hypothetical result"><span class="fall">−0.25R</span><span class="measured">8 proposals</span><span class="unreliable">Not yet reliable</span></td>"#
+            ),
+            "{page}"
+        );
+        assert!(page.contains(r#"<td data-label="Cause">Rejected by the Risk Reviewer</td>"#));
+        assert!(page.contains(r#"<td data-label="Cause">Limit entry not filled</td>"#));
+        assert!(page.contains(r#"<td data-label="Stance at entry">Agreed</td>"#));
+        assert!(page.contains(r#"<td class="number" data-label="Proposals">40</td>"#));
+        assert!(page.contains(r#"<td class="number" data-label="Entries">4</td>"#));
+        assert!(
+            page.contains(
+                r#"<td class="number" data-label="Entry slippage">+0.05%<span class="also ">+0.03R (22 entries)</span><span class="measured">24 entries</span><span class="unreliable">Not yet reliable</span></td>"#
+            ),
+            "{page}"
+        );
+        assert!(
+            page.contains(
+                r#"<td class="number" data-label="1R against first">30%<span class="measured">6 of 20</span><span class="measured">1 ambiguous</span><span class="unreliable">Not yet reliable</span></td>"#
+            ),
+            "{page}"
+        );
+        // The rule, with the settings that make it (ENX-005).
+        assert!(
+            page.contains(
+                "shorter than the agent's timeframe: 1m candles for 15m and 1H agents, and 15m \
+                 candles for 4H and 1D agents."
+            ),
+            "{page}"
+        );
+        assert!(page.contains("This is version 1 of the rule"), "{page}");
+        assert!(
+            page.contains("until 12 candles of the agent's timeframe after the position closed")
+        );
+        assert!(page.contains("within 2 candles of the agent's timeframe after the entry"));
+        assert!(page.contains("One from fewer than 30 is marked as not yet reliable."));
+
+        // ENX-012: the comparison tells an analyst by its stance.
+        let compared = compared(&[], &[], &report, min_sample());
+        let roles: Vec<Role> = compared.iter().map(|table| table.role).collect();
+        assert_eq!(roles, [Role::MarketAnalyst, Role::Strategist]);
+        let by_stance = &compared[0].groups[2];
+        assert_eq!(by_stance.title, "Entry experience");
+        let names: Vec<&str> = by_stance
+            .measures
+            .iter()
+            .map(|measure| measure.name)
+            .collect();
+        assert_eq!(names, BY_STANCE);
+        // Gemini stands second.
+        let of_gemini: Vec<&Cell> = by_stance
+            .measures
+            .iter()
+            .map(|measure| &measure.cells[1])
+            .collect();
+        assert_eq!(*of_gemini[0], Cell::of("20".to_owned()));
+        assert_eq!(
+            *of_gemini[1],
+            cell("60%", Some("12 of 20"), None, unreliable)
+        );
+        assert_eq!(
+            *of_gemini[2],
+            cell("30%", Some("6 of 20"), Some("1 ambiguous"), unreliable)
+        );
+        assert_eq!(*of_gemini[3], Cell::of("0".to_owned()));
+        assert_eq!((of_gemini[4], of_gemini[5]), (&Cell::none(), &Cell::none()));
+        assert_eq!(*of_gemini[6], Cell::of("4".to_owned()));
+        assert!(
+            by_stance
+                .measures
+                .iter()
+                .all(|measure| { measure.cells.len() == 4 && measure.cells[0] == Cell::none() })
+        );
+
+        // Without a proposal the page says so, in the mode that it is of.
+        let nothing = entries::report::Report::default();
+        let open = Chosen::default();
+        let head = super::head(None, View::Entries, Mode::Live, &open, &[]);
+        let page = entries_page(&settings, ADA, head, &nothing)
+            .render()
+            .unwrap();
+        assert!(page.contains("<title>Entry experience · Ecnanib</title>"));
+        assert!(
+            page.contains("No proposal to open a position is recorded in Live mode yet."),
+            "{page}"
+        );
+        assert_eq!(count(&page, "<table"), 0, "{page}");
+        assert_eq!(count(&page, " selected>"), 7, "{page}");
+        let head = super::head(None, View::Entries, Mode::Paper, &chosen, &[]);
+        let page = entries_page(&settings, ADA, head, &nothing)
+            .render()
+            .unwrap();
+        assert!(
+            page.contains(
+                "No proposal to open a position is recorded in Paper mode for this choice."
+            ),
+            "{page}"
+        );
+    }
+
+    /// TXP-006, ENX-012: the four providers stand side by side in each
+    /// role, on their decisions, on their trades and on their entries.
+    /// Where a provider has nothing to measure, the page says nothing of
+    /// it.
     #[test]
     fn the_four_providers_stand_side_by_side_in_each_role() {
         let settings = testutil::settings();
@@ -2108,7 +3134,11 @@ mod tests {
         };
         let trades = [closed(&usdt(), "28.5", 120), closed(&usdt(), "-11", 60)];
         let traded = traded_line(&trades, Some(("17.5", 2)), Some("9.12"), 0);
-        let tables = compared(&[decided, reviewed], &[traded], min_sample());
+        let entered = entries::report::Report {
+            lines: vec![proposed_line()],
+            analysts: Vec::new(),
+        };
+        let tables = compared(&[decided, reviewed], &[traded], &entered, min_sample());
         let roles: Vec<Role> = tables.iter().map(|table| table.role).collect();
         assert_eq!(roles, [Role::Strategist, Role::RiskReviewer]);
 
@@ -2119,8 +3149,8 @@ mod tests {
             .map(Service::to_string)
             .collect();
         assert_eq!(providers, ["Claude", "Gemini", "GPT", "Grok"]);
-        let [decisions, trading] = strategist.groups.as_slice() else {
-            panic!("two groups");
+        let [decisions, trading, entries] = strategist.groups.as_slice() else {
+            panic!("three groups");
         };
         let names = |group: &Group| -> Vec<&str> {
             group.measures.iter().map(|measure| measure.name).collect()
@@ -2192,8 +3222,45 @@ mod tests {
         assert!(traded.iter().all(|measure| {
             measure.cells.len() == 4 && measure.cells.iter().all(|cell| *cell == Cell::none())
         }));
+        // ENX-012: the Strategist by what became of its proposals, with
+        // each cause for which a proposal of a provider opened no position.
+        assert_eq!(entries.title, "Entry experience");
+        let mut named = vec!["Proposals", "Opened"];
+        named.extend(ENTERED);
+        named.extend(["Rejected by the Risk Reviewer", "Limit entry not filled"]);
+        assert_eq!(names(entries), named);
+        assert_eq!(entries.measures[0].cells[2], Cell::of("40".to_owned()));
+        assert_eq!(entries.measures[1].cells[2].figure.text, "63%");
+        // ENX-004: what a rejected proposal would have reached is labeled
+        // hypothetical.
+        assert_eq!(
+            entries.measures[9].cells[2],
+            cell(
+                "26%",
+                Some("10 of 38"),
+                Some("Hypothetical: take-profit first in 3 of 8"),
+                false
+            )
+        );
+        assert_eq!(
+            entries.measures[10].cells[2],
+            cell("11%", Some("4 of 38"), None, false)
+        );
+        assert!(
+            entries
+                .measures
+                .iter()
+                .all(|measure| { measure.cells.len() == 4 && measure.cells[0] == Cell::none() })
+        );
+        // No proposal counts for a provider as Risk Reviewer here.
+        let reviewed = &reviewer.groups[2].measures;
+        assert_eq!(reviewed.len(), 2 + ENTERED.len());
+        assert!(reviewed.iter().all(|measure| {
+            measure.cells.len() == 4 && measure.cells.iter().all(|cell| *cell == Cell::none())
+        }));
         // A role that nobody held has no table.
-        assert!(compared(&[], &[], min_sample()).is_empty());
+        let nothing = entries::report::Report::default();
+        assert!(compared(&[], &[], &nothing, min_sample()).is_empty());
 
         let head = head(
             Some((12, "Scalper")),
@@ -2233,7 +3300,12 @@ mod tests {
             assert_eq!(count(&page, &column), 2, "{provider}: {page}");
             // In a narrow window each cell tells whose it is.
             let cells = format!(r#"<td class="number" data-label="{}">"#, provider.name());
-            assert_eq!(count(&page, &cells), 8 + 10 + 10 + 10, "{provider}: {page}");
+            let (strategist, reviewer) = (8 + 10 + 11, 10 + 10 + 9);
+            assert_eq!(
+                count(&page, &cells),
+                strategist + reviewer,
+                "{provider}: {page}"
+            );
         }
         let page = testutil::unlabelled(&page);
         for (id, title) in [
@@ -2241,6 +3313,8 @@ mod tests {
             ("strategist-trading", "Trading experience"),
             ("risk_reviewer-decisions", "Decision experience"),
             ("risk_reviewer-trading", "Trading experience"),
+            ("strategist-entries", "Entry experience"),
+            ("risk_reviewer-entries", "Entry experience"),
         ] {
             let group = format!(r#"<th scope="rowgroup" colspan="5" id="{id}">{title}</th>"#);
             assert_eq!(count(&page, &group), 1, "{id}: {page}");
@@ -2255,12 +3329,23 @@ mod tests {
         assert!(
             page.contains(r#"<a href="/agents/12/experience?mode=paper">Decisions</a> report"#)
         );
+        assert!(
+            page.contains(
+                r#"<a href="/agents/12/experience/entries?mode=paper">Entries</a> report"#
+            ),
+            "{page}"
+        );
+        assert!(
+            page.contains("Hypothetical: take-profit first in 3 of 8"),
+            "{page}"
+        );
         let empty = comparison_page(
             &settings,
             ADA,
             super::head(None, View::Comparison, Mode::Live, &Chosen::default(), &[]),
             &[],
             &[],
+            &nothing,
         );
         let page = empty.render().unwrap();
         assert!(
@@ -2834,7 +3919,7 @@ mod tests {
             measure(analyst, "Won")[1],
             figure("100%", &["1 of 1"], true)
         );
-        assert!(!strategist.contains("Rejected"), "{strategist}");
+        assert!(!strategist.contains("Rejected, would have"), "{strategist}");
         // Across all agents Claude was Strategist once, beside GPT.
         let (status, _, page) = get(&state, "/experience/comparison", Some(&ada)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
@@ -2886,6 +3971,260 @@ mod tests {
             "{page}"
         );
         let (status, _, _) = get(&state, &trading, Some(&grace)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// ENX-007 to ENX-010, ENX-012: a user reads what became of the entries
+    /// of all their agents and of one, in Paper and in Live, narrowed as the
+    /// address says, and beside the other experience in the comparison.
+    /// Another user's entries are not theirs (ACC-004).
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_user_reads_the_entries_of_their_own_agents() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let (ada, account) = signed_up(&state, "ada@example.com").await;
+        let (grace, other) = signed_up(&state, "grace@example.com").await;
+        let seeded = seeded_for(state, account, other).await;
+        seed_trades(&seeded).await;
+        seed_entries(&seeded).await;
+        let Seeded {
+            state,
+            agent,
+            graces,
+            team,
+            ..
+        } = seeded;
+        let [gemini, _, gpt, claude] = &team;
+        let of_agent = format!("/agents/{}/experience/entries", agent.id);
+
+        // Nobody reads them without a session.
+        for path in ["/experience/entries", of_agent.as_str()] {
+            let (status, headers, _) = get(&state, path, None).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(headers[header::LOCATION], "/sign-in");
+        }
+
+        // The entries of all of Ada's agents, on paper.
+        let (status, headers, page) = get(&state, "/experience/entries", Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert!(page.contains("<h1>Provider experience</h1>"), "{page}");
+        let current = r#"<a href="/experience/entries?mode=paper" aria-current="page">Entries</a>"#;
+        assert!(page.contains(current), "{page}");
+        assert!(page.contains(r#"<a href="/experience/trading?mode=paper">Trading</a>"#));
+        assert!(
+            page.contains(r#"<span class="mode paper">Paper</span>"#),
+            "{page}"
+        );
+        // A table for the analyst, and two each for the Strategist and the
+        // Risk Reviewer: their proposals, and those that opened no position.
+        let at = |id: &str| page.find(&format!(r#"<h2 id="{id}">"#));
+        assert!(at("market_analyst") < at("strategist"));
+        assert!(at("strategist") < at("risk_reviewer"));
+        assert_eq!(at("sentiment_news_analyst"), None);
+        assert_eq!(
+            count(&page, r#"<table class="experience cards">"#),
+            5,
+            "{page}"
+        );
+        // ENX-007: six proposals of the Strategist, of which five are
+        // settled and two opened a position.
+        let strategist = section(&page, "strategist");
+        let measured = row(strategist, &gpt.display_name);
+        let slipped = r#"<td class="number">+0.25%<span class="also ">+0.10R</span><span class="measured">2 entries</span><span class="unreliable">Not yet reliable</span></td>"#;
+        let adverse = r#"<td class="number">0.50%<span class="also ">0.25R</span><span class="measured">2 entries</span><span class="unreliable">Not yet reliable</span></td>"#;
+        let of_won = r#"<td class="number">0.50%<span class="also ">0.25R</span><span class="measured">1 entry</span><span class="unreliable">Not yet reliable</span></td>"#;
+        for cell in [
+            r#"<td class="number">6</td>"#.to_owned(),
+            figure("40%", &["2 of 5"], true),
+            slipped.to_owned(),
+            figure("50%", &["1 of 2"], true),
+            // ENX-003.
+            figure("50%", &["1 of 2", "1 ambiguous"], true),
+            figure("0%", &["0 of 2"], true),
+            adverse.to_owned(),
+            of_won.to_owned(),
+        ] {
+            assert!(measured.contains(&cell), "{cell}: {measured}");
+        }
+        // ENX-008, ENX-004: the three that the Risk Reviewer rejected, and
+        // what they would have come to, which is said to be hypothetical.
+        assert!(
+            strategist
+                .contains(r#"<h3 id="strategist-unopened">Proposals that opened no position</h3>"#),
+            "{strategist}"
+        );
+        assert!(
+            strategist.contains("<strong>Hypothetical.</strong>"),
+            "{strategist}"
+        );
+        let (_, unopened) = strategist
+            .split_once(r#"<h3 id="strategist-unopened">"#)
+            .unwrap();
+        let rejected = row(unopened, &gpt.display_name);
+        for cell in [
+            "<td>Rejected by the Risk Reviewer</td>".to_owned(),
+            r#"<td class="number">3</td>"#.to_owned(),
+            figure("60%", &["3 of 5"], true),
+            figure("33%", &["1 of 3"], true),
+            figure("+0.30R", &["3 proposals"], true),
+            r#"<td class="number">1.00%<span class="also ">0.50R</span><span class="measured">3 proposals</span><span class="unreliable">Not yet reliable</span></td>"#.to_owned(),
+        ] {
+            assert!(rejected.contains(&cell), "{cell}: {rejected}");
+        }
+        // The Risk Reviewer was asked about five of them.
+        let reviewed = row(section(&page, "risk_reviewer"), &claude.display_name);
+        assert!(
+            reviewed.contains(r#"<td class="number">5</td>"#),
+            "{reviewed}"
+        );
+        // ENX-009: the analyst agreed with the one entry that it gave a
+        // stance on.
+        let analyst = row(section(&page, "market_analyst"), &gemini.display_name);
+        assert!(analyst.contains("<td>Agreed</td>"), "{analyst}");
+        assert!(
+            analyst.contains(&figure("100%", &["1 of 1"], true)),
+            "{analyst}"
+        );
+        assert!(!section(&page, "market_analyst").contains("<td>Opposed</td>"));
+
+        // DXP-008: with real funds, one proposal that opened a position.
+        let (status, _, page) = get(&state, "/experience/entries?mode=live", Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(
+            page.contains("traded with real funds.") && !page.contains(r#"<span class="mode "#),
+            "{page}"
+        );
+        assert_eq!(
+            count(&page, r#"<table class="experience cards">"#),
+            1,
+            "{page}"
+        );
+        let measured = row(section(&page, "strategist"), &gpt.display_name);
+        assert!(
+            measured.contains(&figure("100%", &["1 of 1"], true)),
+            "{measured}"
+        );
+
+        // Of one agent: the five proposals of the first.
+        let (status, _, page) = get(&state, &of_agent, Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(
+            page.contains("<h1>Provider experience of Scalper</h1>"),
+            "{page}"
+        );
+        let current = format!(r#"<a href="{of_agent}?mode=paper" aria-current="page">Entries</a>"#);
+        assert!(page.contains(&current), "{page}");
+        assert!(
+            page.contains(r#"<a href="/experience/entries">The entries of all your agents</a>"#)
+        );
+        let measured = row(section(&page, "strategist"), &gpt.display_name);
+        assert!(
+            measured.contains(r#"<td class="number">5</td>"#),
+            "{measured}"
+        );
+
+        // ENX-010: narrowed by direction and by entry type.
+        let short = "/experience/entries?mode=paper&direction=short";
+        let (status, _, page) = get(&state, short, Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(page.contains(r#"<option value="short" selected>Short</option>"#));
+        assert!(page.contains(r#"<option value="" selected>Market and limit</option>"#));
+        let measured = row(section(&page, "strategist"), &gpt.display_name);
+        assert!(
+            measured.contains(r#"<td class="number">2</td>"#),
+            "{measured}"
+        );
+        assert!(
+            measured.contains(&figure("50%", &["1 of 2"], true)),
+            "{measured}"
+        );
+        // The other tab is the same choice in the other mode.
+        let other_tab = "<a href=\"/experience/entries?mode=live&#38;direction=short\">Live</a>";
+        assert!(page.contains(other_tab), "{page}");
+        let (status, _, page) = get(&state, "/experience/entries?entry=limit", Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(page.contains(r#"<option value="limit" selected>Limit</option>"#));
+        assert!(
+            page.contains(
+                "No proposal to open a position is recorded in Paper mode for this choice."
+            ),
+            "{page}"
+        );
+        assert_eq!(count(&page, "<table"), 0, "{page}");
+        // The other reports are not narrowed by them, and offer neither.
+        let (status, _, page) =
+            get(&state, "/experience/trading?direction=short", Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(!page.contains(r#"name="direction""#), "{page}");
+        assert!(page.contains(r#"<a href="/experience/entries?mode=paper">Entries</a>"#));
+
+        // ENX-012: the comparison sets the providers side by side on their
+        // entries too.
+        let (status, _, page) = get(&state, "/experience/comparison", Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let group =
+            r#"<th scope="rowgroup" colspan="5" id="strategist-entries">Entry experience</th>"#;
+        assert!(page.contains(group), "{page}");
+        let strategist = section(&page, "strategist");
+        assert!(
+            strategist.contains(r#"<th scope="row">Proposals</th>"#),
+            "{strategist}"
+        );
+        assert!(
+            strategist.contains(r#"<th scope="row">Rejected by the Risk Reviewer</th>"#),
+            "{strategist}"
+        );
+        assert!(
+            strategist.contains("Hypothetical: take-profit first in 1 of 3"),
+            "{strategist}"
+        );
+        let analyst = section(&page, "market_analyst");
+        assert!(
+            analyst.contains(r#"<th scope="row">Agreed: entries</th>"#),
+            "{analyst}"
+        );
+
+        // What names nothing does not exist: a value that is none, and an
+        // agent that is not theirs.
+        let hers = format!("/agents/{}/experience/entries", graces.id);
+        for path in [
+            "/experience/entries?direction=up",
+            "/experience/entries?entry=stop",
+            "/experience/entries?mode=both",
+            "/experience/entries?pair=SOLUSDT",
+            "/experience/trading?direction=up",
+            hers.as_str(),
+            "/agents/0/experience/entries",
+        ] {
+            let (status, _, page) = get(&state, path, Some(&ada)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {page}");
+        }
+
+        // Grace reads her own, and nothing of Ada's: the one proposal that
+        // the Risk Guard refused.
+        let (status, _, page) = get(&state, &hers, Some(&grace)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let strategist = section(&page, "strategist");
+        let measured = row(strategist, &gpt.display_name);
+        assert!(
+            measured.contains(r#"<td class="number">1</td>"#),
+            "{measured}"
+        );
+        assert!(
+            measured.contains(&figure("0%", &["0 of 1"], true)),
+            "{measured}"
+        );
+        assert!(
+            strategist.contains("<td>Refused by the Risk Guard</td>"),
+            "{strategist}"
+        );
+        assert!(
+            !page.contains("Rejected by the Risk Reviewer</td>"),
+            "{page}"
+        );
+        let (status, _, _) = get(&state, &of_agent, Some(&grace)).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }

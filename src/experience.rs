@@ -52,6 +52,14 @@
 //!   prompt tells of experience.
 //! - **Compared.** Both reports count by model or by provider, so that the
 //!   four providers stand side by side in each role (TXP-006).
+//!
+//! # Entry experience (ENX-001 to ENX-012)
+//!
+//! A provider's record on entries: whether a proposed entry became a
+//! position, at what price, and how the price moved after it. It is in
+//! [`entries`]. What a rejected proposal would have come to (DXP-004) is
+//! measured there, of its entry, and both reports count it from the same
+//! measurement (ENX-008).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -60,7 +68,6 @@ use sea_orm::{
     ColumnTrait, DatabaseConnection, DbErr, EntityTrait, ExprTrait, QueryFilter, QueryOrder,
     QuerySelect, TransactionTrait, prelude::Expr,
 };
-use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
@@ -72,7 +79,7 @@ use crate::{
         experience_score::{self, Stance},
         provider_model,
     },
-    decisions::{self, snapshot},
+    decisions::snapshot,
     exchange::MarketType,
     health::Job,
     logging, prompts,
@@ -80,6 +87,7 @@ use crate::{
     scheduler::{self, Timeframe},
 };
 
+pub mod entries;
 pub mod lessons;
 pub mod report;
 pub mod scoring;
@@ -93,6 +101,9 @@ pub struct Told {
     pub record: Option<String>,
     /// The latest trades of the agent and their lessons (TXP-005).
     pub trades: Option<String>,
+    /// What came of the entries that the model proposed or reviewed
+    /// (ENX-011).
+    pub entries: Option<String>,
 }
 
 impl Told {
@@ -101,6 +112,7 @@ impl Told {
         prompts::Told {
             record: self.record.as_deref(),
             trades: self.trades.as_deref(),
+            entries: self.entries.as_deref(),
         }
     }
 }
@@ -108,7 +120,8 @@ impl Told {
 /// What the prompt of each role of `team`, the team of `agent`, tells of
 /// experience: the record of its model (DXP-007) and, for the Strategist and
 /// the Risk Reviewer, the latest trades of the agent with their lessons
-/// (TXP-005). A role that is told nothing is not in it.
+/// (TXP-005) and what came of the entries of its model (ENX-011). A role
+/// that is told nothing is not in it.
 ///
 /// A decision cycle and the page of the agent's prompts both ask here, so
 /// that a person reads what a provider reads.
@@ -120,6 +133,7 @@ pub async fn told(
 ) -> Result<HashMap<Role, Told>, DbErr> {
     let mut records = summary::of_team(db, agent, team, settings).await?;
     let trades = lessons::told(db, agent, settings).await?;
+    let mut entries = entries::summary::of_team(db, agent, team, settings).await?;
     let mut told = HashMap::new();
     for role in Role::ALL {
         let of_role = Told {
@@ -127,6 +141,7 @@ pub async fn told(
             trades: trades
                 .clone()
                 .filter(|_| matches!(role, Role::Strategist | Role::RiskReviewer)),
+            entries: entries.remove(&role),
         };
         if of_role != Told::default() {
             told.insert(role, of_role);
@@ -161,10 +176,7 @@ pub struct Swept {
 /// A stance whose evaluation horizon has passed.
 struct Due {
     id: i64,
-    role: Role,
     stance: Stance,
-    /// The final decision of its cycle, as the decision record holds it.
-    final_decision: Option<Value>,
 }
 
 /// The stances that are scored from one read of the candles: those of one
@@ -336,24 +348,14 @@ async fn due(
 ) -> Result<(Together, Option<Mark>), DbErr> {
     use experience_score::Column as Score;
 
-    type Row = (
-        i64,
-        Role,
-        Stance,
-        MarketType,
-        String,
-        DateTime<Utc>,
-        Option<Value>,
-    );
+    type Row = (i64, Stance, MarketType, String, DateTime<Utc>);
     let mut unscored = experience_score::Entity::find()
         .select_only()
         .column(Score::Id)
-        .column(Score::Role)
         .column(Score::Stance)
         .column(Score::MarketType)
         .column(Score::Pair)
         .column(decision::Column::CandleCloseAt)
-        .column(decision::Column::FinalDecision)
         .inner_join(decision::Entity)
         .filter(Score::Outcome.is_null())
         .filter(Score::Stance.is_not_null())
@@ -373,19 +375,14 @@ async fn due(
         .all(db)
         .await?;
     let full = rows.len() as u64 == batch;
-    let ended = rows.last().filter(|_| full).map(|row| (row.5, row.0));
+    let ended = rows.last().filter(|_| full).map(|row| (row.4, row.0));
 
     let mut together = Together::new();
-    for (id, role, stance, market, pair, close, final_decision) in rows {
+    for (id, stance, market, pair, close) in rows {
         let (_, stances) = together
             .entry((market.slug(), pair, close))
             .or_insert_with(|| (market, Vec::new()));
-        stances.push(Due {
-            id,
-            role,
-            stance,
-            final_decision,
-        });
+        stances.push(Due { id, stance });
     }
     Ok((together, ended))
 }
@@ -406,14 +403,6 @@ async fn score(
     let mut scored = 0;
     for due in stances {
         let outcome = scoring::outcome(due.stance, direction);
-        // DXP-004: what the proposal that the Risk Reviewer rejected would
-        // have come to.
-        let rejected = due
-            .final_decision
-            .as_ref()
-            .filter(|_| due.role == Role::RiskReviewer)
-            .and_then(decisions::rejected_proposal)
-            .and_then(|proposed| scoring::would_have(proposed, direction));
         let written = experience_score::Entity::update_many()
             .col_expr(Score::Outcome, Expr::value(Some(outcome)))
             .col_expr(Score::RuleVersion, Expr::value(Some(scoring::RULE_VERSION)))
@@ -421,7 +410,6 @@ async fn score(
             .col_expr(Score::ReferencePrice, Expr::value(Some(measured.reference)))
             .col_expr(Score::HorizonPrice, Expr::value(Some(measured.horizon)))
             .col_expr(Score::MinMove, Expr::value(Some(measured.min_move)))
-            .col_expr(Score::RejectedWouldHave, Expr::value(rejected))
             .filter(Score::Id.eq(due.id))
             .filter(Score::Outcome.is_null())
             .exec(&transaction)
@@ -448,7 +436,8 @@ pub mod tests {
             entity::{
                 agent,
                 decision::{Action, Status},
-                experience_score::{Outcome, WouldHave},
+                entry_proposal,
+                experience_score::Outcome,
                 provider_output,
             },
             testing,
@@ -584,8 +573,6 @@ pub mod tests {
             assert_eq!(score.reference_price, Some(decimal("50000")));
             assert_eq!(score.horizon_price, Some(decimal("50600")));
             assert_eq!(score.min_move, Some(decimal("50")));
-            // The proposal was approved: there is no rejection to judge.
-            assert_eq!(score.rejected_would_have, None);
         }
 
         // A stance is scored once.
@@ -706,11 +693,13 @@ pub mod tests {
         assert_eq!(by_three(at).await, Swept::default());
     }
 
-    /// DXP-004: a proposal to open a position that the Risk Reviewer
-    /// rejected is judged by the same move, on the Risk Reviewer's score.
+    /// The stances of a cycle whose Risk Reviewer rejected the proposal are
+    /// scored by the move that followed, as any other are. What the
+    /// proposal would have come to is no part of a score: the measure of
+    /// the entry judges it (DXP-004, ENX-008), in [`entries`].
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
-    async fn a_rejected_proposal_is_judged_by_the_move_that_followed() {
+    async fn the_stances_of_a_rejected_proposal_are_scored_by_the_move_that_followed() {
         let _turn = testing::TURN.lock().await;
         let desk = desk().await;
         for (role, said) in Role::ALL
@@ -727,9 +716,10 @@ pub mod tests {
             (Status::Completed, Some(Action::Hold))
         );
         let ending = decided[0].final_decision.as_ref().unwrap();
-        assert_eq!(decisions::rejected_proposal(ending), Some(Action::OpenLong));
+        assert_eq!(ending["proposed"], "open_long");
+        assert_eq!(ending["verdict"], "reject");
 
-        // The price went down: the long position would have lost.
+        // The price went down: the Risk Reviewer was right to be bearish.
         hold_candles(&desk, close(), &["50010", "49990", "50020", "49400"]);
         let done = Swept {
             scored: 4,
@@ -739,21 +729,15 @@ pub mod tests {
         let judged: Vec<_> = scores(&desk)
             .await
             .into_iter()
-            .map(|score| {
-                (
-                    score.role,
-                    score.outcome.unwrap(),
-                    score.rejected_would_have,
-                )
-            })
+            .map(|score| (score.role, score.outcome.unwrap()))
             .collect();
         assert_eq!(
             judged,
             [
-                (Role::MarketAnalyst, Outcome::Incorrect, None),
-                (Role::SentimentNewsAnalyst, Outcome::Incorrect, None),
-                (Role::Strategist, Outcome::Incorrect, None),
-                (Role::RiskReviewer, Outcome::Correct, Some(WouldHave::Lost)),
+                (Role::MarketAnalyst, Outcome::Incorrect),
+                (Role::SentimentNewsAnalyst, Outcome::Incorrect),
+                (Role::Strategist, Outcome::Incorrect),
+                (Role::RiskReviewer, Outcome::Correct),
             ]
         );
     }
@@ -784,10 +768,9 @@ pub mod tests {
                 (Role::Strategist, None),
             ]
         );
-        // A proposal that was never made was not rejected.
-        let decided = desk.decisions().await;
-        let ending = decided[0].final_decision.as_ref().unwrap();
-        assert_eq!(decisions::rejected_proposal(ending), None);
+        // A proposal that was never made is not recorded as one (ENX-001).
+        let proposed = entry_proposal::Entity::find().all(&desk.state.db).await;
+        assert!(proposed.unwrap().is_empty());
 
         // The price ended 49 higher: less than counts as a move.
         hold_candles(&desk, close(), &["50010", "49990", "50020", "50049"]);

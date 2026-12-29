@@ -114,7 +114,7 @@ mod desk;
 pub mod forming;
 mod ledger;
 pub mod outage;
-mod paper;
+pub mod paper;
 mod reconcile;
 
 pub use desk::{Closing, Outcome};

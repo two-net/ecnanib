@@ -50,10 +50,6 @@ pub struct Model {
     /// The least difference of the two that counts as a move, in the unit
     /// of the price.
     pub min_move: Option<Decimal>,
-    /// What the proposal that the role rejected would have come to
-    /// (DXP-004). Null unless the Risk Reviewer rejected a proposal to open
-    /// a position, and until the stance is scored.
-    pub rejected_would_have: Option<WouldHave>,
     #[sea_orm(belongs_to, from = "user_id", to = "id", on_delete = "Cascade")]
     pub user: BelongsTo<super::user::Entity>,
     #[sea_orm(belongs_to, from = "agent_id", to = "id")]
@@ -84,15 +80,4 @@ pub enum Outcome {
     Correct,
     Incorrect,
     Neutral,
-}
-
-/// DXP-004: what a rejected proposal to open a position would have come to,
-/// by the price move that followed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
-#[sea_orm(rs_type = "String", db_type = "Text", rename_all = "snake_case")]
-pub enum WouldHave {
-    Won,
-    Lost,
-    /// The price did not move enough to tell.
-    Neither,
 }

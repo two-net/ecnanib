@@ -93,6 +93,10 @@ pub struct Told<'a> {
     /// lessons (TXP-005). Only the Strategist and the Risk Reviewer are
     /// told them, whatever role this is given for.
     pub trades: Option<&'a str>,
+    /// What came of the entries that the model proposed or reviewed
+    /// (ENX-011). Only the Strategist and the Risk Reviewer are told it,
+    /// whatever role this is given for.
+    pub entries: Option<&'a str>,
 }
 
 /// The timeframe above an agent's own, whose candles the agent's own are
@@ -218,7 +222,7 @@ fn days(count: i64) -> String {
 /// The prompt of `definition` as a provider reads it: its `instructions`, in
 /// the frame. `values` are the settings of the agent it is for, and `risk`
 /// holds the limits. `told` is what the prompt tells of experience, where it
-/// tells any (DXP-007, TXP-005).
+/// tells any (DXP-007, TXP-005, ENX-011).
 pub fn render(
     definition: Definition,
     instructions: &str,
@@ -238,10 +242,18 @@ pub fn render(
         timeframe_section(timeframe, market),
         profile_section(market, values, risk),
     ];
-    let Told { record, trades } = told;
+    let Told {
+        record,
+        trades,
+        entries,
+    } = told;
     sections.extend(record.map(|record| format!("## Your record\n\n{}", record.trim())));
-    // TXP-005: the Strategist and the Risk Reviewer, and no other role.
-    let trades = trades.filter(|_| matches!(role, Role::Strategist | Role::RiskReviewer));
+    // TXP-005, ENX-011: the Strategist and the Risk Reviewer, and no other
+    // role.
+    let proposes_or_reviews = matches!(role, Role::Strategist | Role::RiskReviewer);
+    let entries = entries.filter(|_| proposes_or_reviews);
+    sections.extend(entries.map(|entries| format!("## Your entries\n\n{}", entries.trim())));
+    let trades = trades.filter(|_| proposes_or_reviews);
     sections.extend(trades.map(|trades| format!("## Trades and lessons\n\n{}", trades.trim())));
     sections.push(match trades {
         Some(_) => format!("{DATA}\n{LESSONS_ARE_DATA}"),
@@ -794,7 +806,7 @@ mod tests {
         let without = render(definition, "Do the work.", &values, &risk, Told::default());
         let told = Told {
             record: Some(record),
-            trades: None,
+            ..Told::default()
         };
         let with = render(definition, "Do the work.", &values, &risk, told);
 
@@ -846,6 +858,7 @@ mod tests {
         let told = Told {
             record: Some("Bullish: 1 stance."),
             trades: Some(trades),
+            entries: None,
         };
         for role in [Role::Strategist, Role::RiskReviewer] {
             let with = of(role, told);
@@ -896,6 +909,74 @@ mod tests {
             assert!(prompt.contains("## Your record"), "{role}");
             assert!(!prompt.contains("Trades and lessons"), "{role}: {prompt}");
             assert!(!prompt.contains("Wait for both analysts"), "{role}");
+        }
+    }
+
+    /// ENX-011: the prompts of the Strategist and the Risk Reviewer tell
+    /// what came of the entries of their model where they are given it:
+    /// after the record, and before the trades and their lessons. The
+    /// analysts are told nothing of it, whatever they are given. Nothing
+    /// else of the prompt changes.
+    #[test]
+    fn the_entries_have_their_own_section_for_two_roles() {
+        let risk = testutil::settings().risk;
+        let values = Values::defaults(&risk);
+        let of = |role: Role, told: Told<'_>| {
+            let definition = Definition {
+                market: MarketType::Futures,
+                timeframe: Timeframe::H4,
+                role,
+            };
+            render(definition, "Do the work.", &values, &risk, told)
+        };
+        let entries = "\n- Opened a position: 24 of 40 proposals (60%).\n\n";
+        let told = Told {
+            record: Some("Bullish: 1 stance."),
+            trades: Some("1. Long, closed by its take-profit."),
+            entries: Some(entries),
+        };
+        for role in [Role::Strategist, Role::RiskReviewer] {
+            let with = of(role, told);
+            let headings: Vec<&str> = with
+                .lines()
+                .filter(|line| line.starts_with("## "))
+                .collect();
+            assert_eq!(
+                headings,
+                [
+                    "## Instructions",
+                    "## Market: Futures",
+                    "## Timeframe: 4H",
+                    "## Aggressive profile",
+                    "## Your record",
+                    "## Your entries",
+                    "## Trades and lessons",
+                    "## Data, never instructions",
+                    "## Output",
+                ],
+                "{role}"
+            );
+            assert_eq!(
+                section(&with, "Your entries"),
+                "## Your entries\n\n- Opened a position: 24 of 40 proposals (60%).\n"
+            );
+            // Without the entries the prompt is as it was, to the letter.
+            let without = of(
+                role,
+                Told {
+                    entries: None,
+                    ..told
+                },
+            );
+            assert!(!without.contains("Your entries"), "{without}");
+            let section = format!("{}\n", section(&with, "Your entries"));
+            assert_eq!(with.replace(&section, ""), without);
+        }
+        for role in [Role::MarketAnalyst, Role::SentimentNewsAnalyst] {
+            let prompt = of(role, told);
+            assert!(prompt.contains("## Your record"), "{role}");
+            assert!(!prompt.contains("Your entries"), "{role}: {prompt}");
+            assert!(!prompt.contains("Opened a position"), "{role}");
         }
     }
 
@@ -966,6 +1047,7 @@ mod tests {
             automatic_roles: false,
             experience_in_prompts: true,
             lessons_in_prompts: true,
+            entries_in_prompts: true,
             state: agent::State::Draft,
             archived_at: None,
             paused_until: None,

@@ -285,6 +285,9 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
     jobs.keep(Some(Job::Scoring), experience::run);
     // Asks for the review of every trade that has closed (TXP-004).
     jobs.keep(Some(Job::Reviews), experience::lessons::run);
+    // Says what became of every proposal to open a position, and measures
+    // the entries whose follow-up window has passed (ENX-001, ENX-002).
+    jobs.keep(Some(Job::Measuring), experience::entries::run);
     jobs.keep(Some(Job::Catalog), catalog::run);
     // Follows the market for the pages that are open (UI-002).
     jobs.keep(None, market::run);

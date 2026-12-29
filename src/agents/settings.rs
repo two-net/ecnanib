@@ -148,7 +148,7 @@ pub struct Submitted {
     pub sentiment_news_analyst: String,
     pub strategist: String,
     pub risk_reviewer: String,
-    // Four boxes. One that is not ticked sends nothing.
+    // Five boxes. One that is not ticked sends nothing.
     /// The explicit choice to let one provider hold more than one role
     /// (TEAM-008).
     pub same_provider: String,
@@ -159,6 +159,9 @@ pub struct Submitted {
     /// The Strategist and the Risk Reviewer are told the latest trades of
     /// the agent and their lessons (TXP-005).
     pub lessons_in_prompts: String,
+    /// The Strategist and the Risk Reviewer are told what came of the
+    /// entries of their model (ENX-011).
+    pub entries_in_prompts: String,
 }
 
 /// What a ticked box sends.
@@ -168,11 +171,12 @@ impl Submitted {
     /// What the form of a new agent holds before anything is typed: a pair,
     /// a capital and a daily AI budget to begin with, and the defaults of the
     /// Aggressive profile (RSK-003). The name is the user's to give, and the
-    /// models are those of the team that it is proposed. Two boxes are ticked:
-    /// the roles are told their record (DXP-007), and the Strategist and the
-    /// Risk Reviewer the latest trades and lessons (TXP-005), unless the
-    /// user switches that off. Automatic role assignment is off unless the
-    /// user switches it on (TEAM-007).
+    /// models are those of the team that it is proposed. Three boxes are
+    /// ticked: the roles are told their record (DXP-007), and the Strategist
+    /// and the Risk Reviewer the latest trades and lessons (TXP-005) and
+    /// their entry experience (ENX-011), unless the user switches that off.
+    /// Automatic role assignment is off unless the user switches it on
+    /// (TEAM-007).
     pub fn new(risk: &RiskSettings) -> Self {
         Self {
             market_type: MarketType::Spot.slug().to_owned(),
@@ -188,6 +192,7 @@ impl Submitted {
             min_confidence: risk.min_confidence.default.to_string(),
             experience_in_prompts: TICKED.to_owned(),
             lessons_in_prompts: TICKED.to_owned(),
+            entries_in_prompts: TICKED.to_owned(),
             ..Default::default()
         }
     }
@@ -217,6 +222,7 @@ impl Submitted {
             automatic_roles: ticked(agent.automatic_roles),
             experience_in_prompts: ticked(agent.experience_in_prompts),
             lessons_in_prompts: ticked(agent.lessons_in_prompts),
+            entries_in_prompts: ticked(agent.entries_in_prompts),
             ..Default::default()
         };
         for (role, model) in models {
@@ -237,6 +243,7 @@ impl Submitted {
                 &form.automatic_roles,
                 &form.experience_in_prompts,
                 &form.lessons_in_prompts,
+                &form.entries_in_prompts,
             ]
             .map(|typed| typed.trim().to_owned())
         };
@@ -308,6 +315,9 @@ pub struct Settings {
     /// Whether the prompts of the Strategist and the Risk Reviewer tell the
     /// latest trades of the agent and their lessons (TXP-005).
     pub lessons_in_prompts: bool,
+    /// Whether the prompts of the Strategist and the Risk Reviewer tell
+    /// what came of the entries of their model (ENX-011).
+    pub entries_in_prompts: bool,
 }
 
 impl Settings {
@@ -330,6 +340,7 @@ impl Settings {
         row.automatic_roles = Set(self.automatic_roles);
         row.experience_in_prompts = Set(self.experience_in_prompts);
         row.lessons_in_prompts = Set(self.lessons_in_prompts);
+        row.entries_in_prompts = Set(self.entries_in_prompts);
     }
 }
 
@@ -405,6 +416,7 @@ pub fn validate(submitted: &Submitted, risk: &RiskSettings) -> Result<Settings, 
         automatic_roles: is_ticked(&submitted.automatic_roles),
         experience_in_prompts: is_ticked(&submitted.experience_in_prompts),
         lessons_in_prompts: is_ticked(&submitted.lessons_in_prompts),
+        entries_in_prompts: is_ticked(&submitted.entries_in_prompts),
     })
 }
 
@@ -551,9 +563,11 @@ pub mod tests {
             assert_eq!(empty, "");
         }
         // DXP-007: the roles are told their record unless the user switches
-        // that off. TXP-005: so are the latest trades and lessons.
+        // that off. TXP-005: so are the latest trades and lessons. ENX-011:
+        // and the entry experience.
         assert_eq!(proposed.experience_in_prompts, "yes");
         assert_eq!(proposed.lessons_in_prompts, "yes");
+        assert_eq!(proposed.entries_in_prompts, "yes");
 
         // What most leave as it is proposed differs once any of it does, and
         // not by the settings that everybody sees.
@@ -571,6 +585,7 @@ pub mod tests {
             |form| form.automatic_roles = TICKED.to_owned(),
             |form| form.experience_in_prompts = String::new(),
             |form| form.lessons_in_prompts = String::new(),
+            |form| form.entries_in_prompts = String::new(),
         ] {
             let mut typed = proposed.clone();
             change(&mut typed);
@@ -613,6 +628,7 @@ pub mod tests {
             automatic_roles: String::new(),
             experience_in_prompts: String::new(),
             lessons_in_prompts: String::new(),
+            entries_in_prompts: String::new(),
         };
         // AGT-006: what it is meant to trade in is no setting of it.
         assert!(submitted.wants_live());
@@ -670,6 +686,15 @@ pub mod tests {
         };
         let settings = validate(&lessons, &risk).unwrap();
         assert!(settings.lessons_in_prompts && !settings.experience_in_prompts);
+        // ENX-011: and for the entry experience, apart from both.
+        assert!(proposed.entries_in_prompts);
+        assert!(!settings.entries_in_prompts);
+        let entries = Submitted {
+            entries_in_prompts: "yes".to_owned(),
+            ..submitted.clone()
+        };
+        let settings = validate(&entries, &risk).unwrap();
+        assert!(settings.entries_in_prompts && !settings.lessons_in_prompts);
 
         // Every timeframe is selectable (AGT-003).
         for timeframe in Timeframe::ALL {

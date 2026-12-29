@@ -121,6 +121,21 @@ trades that followed. An Administrator publishes prompts, synchronizes the
 model catalog, sets prices a provider does not tell, suspends accounts and
 can halt the opening of new positions.
 
+The service also records every proposal to open a position with what became
+of it: the position that it opened, or the cause for which it opened none. It
+measures how the price moved after each entry from Binance candles shorter
+than the agent's own, which `[experience.measure_interval]` names for each
+timeframe. An entry is measured once its position has closed and
+`experience.follow_up_candles` candles of the agent's timeframe have passed. A
+stop-out within `experience.early_stop_candles` candles of the entry counts as
+early. What a proposal that opened no position would have come to is computed
+with the fees and the slippage of Paper mode, and is labeled hypothetical
+wherever it is shown. A proposal that the Risk Reviewer rejected is judged the
+same way, by which of its take-profit and its stop-loss the price reached
+first: rejections from before this was measured are not judged. A
+`config.toml` from 0.5.5 or earlier has none of the three settings: add them
+from the template, or the service names the setting and does not start.
+
 The model catalog of a provider is read with the key that an Administrator
 stores for it on the API keys page: `config.toml` holds no key of a provider.
 The catalog is synchronized at every start, every

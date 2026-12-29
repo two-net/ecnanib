@@ -224,8 +224,17 @@ pub enum News {
 }
 
 impl Interval {
+    pub const ALL: [Self; 6] = [Self::M1, Self::M15, Self::H1, Self::H4, Self::D1, Self::W1];
+
     /// Those that a chart is drawn in: the timeframes of the agents.
     pub const CHARTED: [Self; 4] = [Self::M15, Self::H1, Self::H4, Self::D1];
+
+    /// The candle length that `text` writes, as it is displayed.
+    pub fn named(text: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|interval| interval.to_string() == text)
+    }
 
     pub const fn seconds(self) -> i64 {
         match self {

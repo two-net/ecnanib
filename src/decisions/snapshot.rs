@@ -492,6 +492,7 @@ pub mod tests {
             automatic_roles: false,
             experience_in_prompts: true,
             lessons_in_prompts: true,
+            entries_in_prompts: true,
             state: State::Running,
             archived_at: None,
             paused_until: None,

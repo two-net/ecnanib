@@ -26,6 +26,7 @@ pub mod audit_event;
 pub mod catalog_sync;
 pub mod credential;
 pub mod decision;
+pub mod entry_proposal;
 pub mod experience_score;
 pub mod halt;
 pub mod lesson;
@@ -41,6 +42,7 @@ pub mod service_run;
 pub mod session;
 pub mod snapshot;
 pub mod trade;
+pub mod trade_measurement;
 pub mod user;
 
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Select};
@@ -82,6 +84,7 @@ owned!(
     ai_call_token,
     credential,
     decision,
+    entry_proposal,
     experience_score,
     lesson,
     notification,
@@ -92,6 +95,7 @@ owned!(
     session,
     snapshot,
     trade,
+    trade_measurement,
 );
 
 #[cfg(test)]
@@ -133,6 +137,8 @@ mod tests {
             order,
             order_fill,
             experience_score,
+            entry_proposal,
+            trade_measurement,
             lesson,
             notification,
             audit_event,
@@ -179,7 +185,7 @@ mod tests {
     #[test]
     fn no_table_relates_one_user_to_another() {
         let tables = defined_tables();
-        assert_eq!(tables.len(), 24);
+        assert_eq!(tables.len(), 26);
         for table in &tables {
             let users = references(table).iter().filter(|to| *to == "users").count();
             assert!(users <= 1, "{} refers to {users} users", name_of(table));
@@ -230,7 +236,7 @@ mod tests {
     #[test]
     fn every_owned_table_has_an_owner_column() {
         let owned = owned_tables();
-        assert_eq!(owned.len(), 16);
+        assert_eq!(owned.len(), 18);
         for table in defined_tables() {
             let has_owner = table
                 .get_columns()
@@ -317,6 +323,8 @@ mod tests {
             .register(order::Entity)
             .register(order_fill::Entity)
             .register(experience_score::Entity)
+            .register(entry_proposal::Entity)
+            .register(trade_measurement::Entity)
             .register(lesson::Entity)
             .register(notification::Entity)
             .register(audit_event::Entity)
@@ -382,6 +390,8 @@ mod tests {
             order,
             order_fill,
             experience_score,
+            entry_proposal,
+            trade_measurement,
             lesson,
             notification,
             audit_event,
@@ -528,7 +538,7 @@ mod tests {
              WHERE table_schema = current_schema() AND column_name = 'user_id'",
         )
         .await;
-        assert_eq!(owned.len(), 16, "{owned:?}");
+        assert_eq!(owned.len(), 18, "{owned:?}");
         for table in owned {
             let owners = lines(
                 &db,

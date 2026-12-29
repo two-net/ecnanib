@@ -30,7 +30,7 @@ use serde::{
 use zeroize::Zeroize;
 
 use crate::{
-    exchange::MarketType,
+    exchange::{Interval, MarketType},
     provider::{Effort, ProviderId, Role},
     scheduler::Timeframe,
 };
@@ -594,7 +594,9 @@ pub struct TeamSettings {
 /// Provider experience. Decision experience (DXP-002, DXP-006, DXP-007): how
 /// a stance is scored against the price move that followed, and how the
 /// record is told. Trading experience (TXP-002, TXP-005): what a prompt tells
-/// of the latest trades, and which results are set against AI cost.
+/// of the latest trades, and which results are set against AI cost. Entry
+/// experience (ENX-002, ENX-004, ENX-007): what the price after an entry is
+/// measured from, for how long, and when a stop-out counts as early.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExperienceSettings {
@@ -618,6 +620,15 @@ pub struct ExperienceSettings {
     /// `USDT`. Only a result in one of them is set against AI cost, which is
     /// in US dollars (TXP-002).
     pub usd_quote_assets: Vec<String>,
+    /// The follow-up window: for how many candles of the agent's timeframe
+    /// the price is measured after a position has closed, and after a
+    /// proposal to open one that opened none (ENX-004).
+    pub follow_up_candles: NonZeroU32,
+    /// Within how many candles of the agent's timeframe after its entry a
+    /// position that its stop-loss closed counts as stopped out early
+    /// (ENX-007).
+    pub early_stop_candles: NonZeroU32,
+    pub measure_interval: MeasureIntervals,
 }
 
 impl ExperienceSettings {
@@ -628,9 +639,41 @@ impl ExperienceSettings {
     /// The most trades that a prompt tells. A prompt is read at every cycle.
     pub const MOST_PROMPT_TRADES: u32 = 20;
 
+    /// The longest follow-up window, and the longest time after an entry in
+    /// which a stop-out counts as early, in candles.
+    pub const LONGEST_FOLLOW_UP: u32 = 100;
+
     /// Whether an amount of `asset` is taken as that many US dollars.
     pub fn counts_as_dollars(&self, asset: &str) -> bool {
         self.usd_quote_assets.iter().any(|listed| listed == asset)
+    }
+}
+
+/// The candles that the price after an entry is measured from, by the
+/// agent's timeframe (ENX-002): shorter than the timeframe, so that they tell
+/// which of two prices was reached first more often than its own candles
+/// would. The keys are the timeframes as the interface shows them.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeasureIntervals {
+    #[serde(rename = "15m", deserialize_with = "interval")]
+    m15: Interval,
+    #[serde(rename = "1H", deserialize_with = "interval")]
+    h1: Interval,
+    #[serde(rename = "4H", deserialize_with = "interval")]
+    h4: Interval,
+    #[serde(rename = "1D", deserialize_with = "interval")]
+    d1: Interval,
+}
+
+impl MeasureIntervals {
+    pub fn get(&self, timeframe: Timeframe) -> Interval {
+        match timeframe {
+            Timeframe::M15 => self.m15,
+            Timeframe::H1 => self.h1,
+            Timeframe::H4 => self.h4,
+            Timeframe::D1 => self.d1,
+        }
     }
 }
 
@@ -985,6 +1028,31 @@ impl Settings {
                 &format!("must be at most {}", ExperienceSettings::MOST_PROMPT_TRADES),
             ));
         }
+        for (setting, candles) in [
+            ("experience.follow_up_candles", experience.follow_up_candles),
+            (
+                "experience.early_stop_candles",
+                experience.early_stop_candles,
+            ),
+        ] {
+            if candles.get() > ExperienceSettings::LONGEST_FOLLOW_UP {
+                return Err(invalid(
+                    setting,
+                    &format!("must be at most {}", ExperienceSettings::LONGEST_FOLLOW_UP),
+                ));
+            }
+        }
+        for timeframe in Timeframe::ALL {
+            // ENX-002: candles shorter than the agent's, a whole number of
+            // which make one of the agent's.
+            let measured = experience.measure_interval.get(timeframe).seconds();
+            if measured >= timeframe.seconds() || timeframe.seconds() % measured != 0 {
+                return Err(invalid(
+                    format_args!("experience.measure_interval.{timeframe}"),
+                    "must be a candle length shorter than the timeframe",
+                ));
+            }
+        }
         let dollars = &experience.usd_quote_assets;
         filled_and_distinct("experience.usd_quote_assets", dollars)?;
         // An asset as the exchange writes it.
@@ -1220,6 +1288,13 @@ fn effort<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Effort>, 
     }
 }
 
+/// A candle length by its name, as the interface writes a timeframe.
+fn interval<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Interval, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    Interval::named(text.trim())
+        .ok_or_else(|| D::Error::custom("expected a candle length: 1m, 15m, 1H, 4H, 1D or 1W"))
+}
+
 /// Text that is compared without regard to case, such as an email address.
 fn lower_case<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
     let entries = Vec::<String>::deserialize(deserializer)?;
@@ -1352,6 +1427,13 @@ mod tests {
             settings.experience.usd_quote_assets,
             ["USDT", "USDC", "FDUSD"]
         );
+        assert_eq!(settings.experience.follow_up_candles.get(), 12);
+        assert_eq!(settings.experience.early_stop_candles.get(), 2);
+        let measured = Timeframe::ALL.map(|timeframe| {
+            let interval = settings.experience.measure_interval.get(timeframe);
+            interval.to_string()
+        });
+        assert_eq!(measured, ["1m", "1m", "15m", "15m"]);
         assert_eq!(settings.limits.agents_per_user.get(), 10);
         assert_eq!(settings.limits.running_agents_per_user.get(), 5);
         assert_eq!(settings.limits.running_agents.get(), 250);
@@ -2625,6 +2707,73 @@ mod tests {
         assert!(!experience.counts_as_dollars("usd1"));
         assert!(testutil::settings().experience.counts_as_dollars("FDUSD"));
         assert!(!testutil::settings().experience.counts_as_dollars("BTC"));
+    }
+
+    /// ENX-004, ENX-007: the follow-up window and the time of an early
+    /// stop-out are bounded numbers of candles. ENX-002: an entry is
+    /// measured from candles shorter than those of its agent.
+    #[test]
+    fn the_measuring_of_an_entry_stays_within_its_range() {
+        for (key, set, setting) in [
+            (
+                "follow_up_candles",
+                "follow_up_candles = 12",
+                "experience.follow_up_candles",
+            ),
+            (
+                "early_stop_candles",
+                "early_stop_candles = 2",
+                "experience.early_stop_candles",
+            ),
+        ] {
+            let error = error_after(set, &format!("{key} = 101"));
+            assert_names(&error, setting, "101");
+            for wrong in ["0", "-4242", "42.42", "\"4242\""] {
+                let error = error_after(set, &format!("{key} = {wrong}"));
+                assert_names(&error, setting, "42");
+            }
+            let text = testutil::config_text().replace(set, &format!("{key} = 100"));
+            Settings::parse(&text).unwrap();
+        }
+
+        // The candles of the agent itself, longer ones, and a length that
+        // the exchange has none of.
+        for (line, to, setting) in [
+            (
+                "15m = \"1m\"",
+                "15m = \"15m\"",
+                "experience.measure_interval.15m",
+            ),
+            (
+                "1H = \"1m\"",
+                "1H = \"4H\"",
+                "experience.measure_interval.1H",
+            ),
+            (
+                "4H = \"15m\"",
+                "4H = \"1W\"",
+                "experience.measure_interval.4H",
+            ),
+            (
+                "1D = \"15m\"",
+                "1D = \"5m\"",
+                "experience.measure_interval.1D",
+            ),
+            ("1D = \"15m\"", "1D = 15", "experience.measure_interval.1D"),
+        ] {
+            let error = error_after(line, to);
+            assert!(error.contains(setting), "{error}");
+        }
+
+        // Any shorter candle that the exchange has will do.
+        let text = testutil::config_text()
+            .replace("1H = \"1m\"", "1H = \"15m\"")
+            .replace("1D = \"15m\"", "1D = \"4H\"");
+        let measured = Settings::parse(&text).unwrap().experience.measure_interval;
+        assert_eq!(measured.get(Timeframe::M15), Interval::M1);
+        assert_eq!(measured.get(Timeframe::H1), Interval::M15);
+        assert_eq!(measured.get(Timeframe::H4), Interval::M15);
+        assert_eq!(measured.get(Timeframe::D1), Interval::H4);
     }
 
     #[test]

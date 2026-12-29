@@ -348,5 +348,15 @@ fn shown_settings(agent: &agent::Model, assets: &Assets) -> Vec<(&'static str, S
             }
             .to_owned(),
         ),
+        // ENX-011.
+        (
+            "Entry experience in prompts",
+            if agent.entries_in_prompts {
+                "On"
+            } else {
+                "Off"
+            }
+            .to_owned(),
+        ),
     ]
 }

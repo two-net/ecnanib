@@ -10,9 +10,9 @@ use serde_json::json;
 
 use super::entity::{
     agent, ai_call, ai_call_summary, ai_call_token, audit_event, catalog_sync, credential,
-    decision, experience_score, halt, lesson, model_price, notification, order, order_fill,
-    prompt_version, provider_model, provider_output, role_assignment, service_run, session,
-    snapshot, trade, user,
+    decision, entry_proposal, experience_score, halt, lesson, model_price, notification, order,
+    order_fill, prompt_version, provider_model, provider_output, role_assignment, service_run,
+    session, snapshot, trade, trade_measurement, user,
 };
 use crate::{
     config::Settings,
@@ -103,6 +103,8 @@ pub struct Seed {
     pub order: order::Model,
     pub order_fill: order_fill::Model,
     pub experience_score: experience_score::Model,
+    pub entry_proposal: entry_proposal::Model,
+    pub trade_measurement: trade_measurement::Model,
     pub lesson: lesson::Model,
     pub notification: notification::Model,
     pub audit_event: audit_event::Model,
@@ -239,6 +241,7 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         automatic_roles: Set(false),
         experience_in_prompts: Set(true),
         lessons_in_prompts: Set(true),
+        entries_in_prompts: Set(true),
         state: Set(agent::State::Draft),
         archived_at: Set(None),
         paused_until: Set(Some(at)),
@@ -451,7 +454,64 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         reference_price: Set(None),
         horizon_price: Set(None),
         min_move: Set(None),
-        rejected_would_have: Set(None),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap();
+
+    let entry_proposal = entry_proposal::ActiveModel {
+        user_id: Set(user.id),
+        agent_id: Set(agent.id),
+        decision_id: Set(decision.id),
+        mode: Set(agent::Mode::Paper),
+        market_type: Set(MarketType::Futures),
+        timeframe: Set(Timeframe::M15),
+        pair: Set("BTCUSDT".to_owned()),
+        direction: Set(trade::Direction::Long),
+        entry_type: Set(entry_proposal::EntryType::Market),
+        strategist_model_id: Set(provider_model.id),
+        risk_reviewer_model_id: Set(provider_model.id),
+        decided_at: Set(at),
+        decision_price: Set(decimal("67123.4")),
+        proposed_entry: Set(None),
+        proposed_stop_loss: Set(decimal("66000.5")),
+        proposed_take_profit: Set(decimal("69000")),
+        placed_entry: Set(None),
+        placed_stop_loss: Set(Some(decimal("66000.5"))),
+        placed_take_profit: Set(Some(decimal("69000"))),
+        trade_id: Set(Some(trade.id)),
+        fill_price: Set(Some(decimal("67123.123456789012345"))),
+        filled_at: Set(Some(at)),
+        cause: Set(None),
+        settled_at: Set(Some(at)),
+        first_reached: Set(None),
+        ambiguous: Set(None),
+        moved_in_favor: Set(None),
+        hypothetical_result: Set(None),
+        interval: Set(None),
+        rule_version: Set(None),
+        measured_at: Set(None),
+        created_at: Set(at),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap();
+
+    let trade_measurement = trade_measurement::ActiveModel {
+        user_id: Set(user.id),
+        trade_id: Set(trade.id),
+        interval: Set("1m".to_owned()),
+        risk: Set(Some(decimal("1122.623456789012345"))),
+        adverse_excursion: Set(decimal("310.5")),
+        favorable_excursion: Set(decimal("1420")),
+        first_r: Set(Some(trade_measurement::FirstR::Favor)),
+        ambiguous: Set(false),
+        follow_up_low: Set(Some(decimal("66890.1"))),
+        follow_up_high: Set(Some(decimal("68810"))),
+        rule_version: Set(1),
+        measured_at: Set(at),
         ..Default::default()
     }
     .insert(db)
@@ -547,6 +607,8 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         order,
         order_fill,
         experience_score,
+        entry_proposal,
+        trade_measurement,
         lesson,
         notification,
         audit_event,

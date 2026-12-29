@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+
+{% block title %}{% if let Some(agent) = head.agent %}Entry experience of {{ agent.1 }}{% else %}Entry experience{% endif %} · Ecnanib{% endblock %}
+
+{% block content %}
+{% include "experience_head.html" %}
+{% if let Some(agent) = head.agent %}
+      <p class="hint">What became of every proposal to open a position for this agent, and how the price moved after each entry, for each model that held a role in the decision cycle. A proposal is counted whether a position opened or not. <a href="/experience/entries">The entries of all your agents</a></p>
+{% else %}
+      <p class="hint">What became of every proposal to open a position for your agents, and how the price moved after each entry, for each model that held a role in the decision cycle. A proposal is counted whether a position opened or not. The page of an agent leads to a report of that agent alone.</p>
+{% endif %}
+{% include "experience_filters.html" %}
+    <div class="sheet">
+{% if sections.is_empty() %}
+{% if head.narrowed %}
+      <section><p>No proposal to open a position is recorded in {{ head.mode }} mode for this choice. <a href="{{ head.address }}?mode={{ head.mode.slug() }}">Show everything</a></p></section>
+{% else %}
+      <section><p>No proposal to open a position is recorded in {{ head.mode }} mode yet. A decision cycle records one when its Strategist proposes to open a position, and the entry is measured once its follow-up window has passed.</p></section>
+{% endif %}
+{% endif %}
+{% for section in sections %}
+
+      <section aria-labelledby="{{ section.role.slug() }}">
+        <h2 id="{{ section.role.slug() }}">{{ section.role }}</h2>
+        <p class="hint">{{ section.hint }}</p>
+{% for table in section.tables %}
+{% if let Some(heading) = table.heading %}
+        <h3 id="{{ section.role.slug() }}-{{ heading.0 }}">{{ heading.1 }}</h3>
+{% endif %}
+{% if table.hypothetical %}
+        <p class="hint"><strong>Hypothetical.</strong> None of these proposals opened a position. What each would have reached and come to did not occur: it is computed from the prices that followed, as if the proposal had been entered when its cycle decided.</p>
+{% endif %}
+        <div class="scroll" role="region" aria-label="{{ section.role }}{% if let Some(heading) = table.heading %}: {{ heading.1 }}{% endif %}" tabindex="0">
+          <table class="experience cards">
+            <thead>
+              <tr>
+                <th scope="col">Model</th>
+{% if !table.by.is_empty() %}
+                <th scope="col">{{ table.by }}</th>
+{% endif %}
+                <th scope="col" class="number">{{ table.counts }}</th>
+{% for column in table.columns %}
+                <th scope="col" class="number">{{ column }}</th>
+{% endfor %}
+              </tr>
+            </thead>
+            <tbody>
+{% for row in table.rows %}
+              <tr>
+                <th scope="row"><span class="holder"><span class="key {{ row.provider.hue() }}"></span>{{ row.model }}</span> <small>{{ row.provider }}</small></th>
+{% if !table.by.is_empty() %}
+                <td data-label="{{ table.by }}">{{ row.of }}</td>
+{% endif %}
+                <td class="number" data-label="{{ table.counts }}">{{ row.counted }}</td>
+{% for cell in row.cells %}{% let named = table.columns[loop.index0] %}
+                {% include "experience_cell.html" %}
+{% endfor %}
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+{% endfor %}
+      </section>
+{% endfor %}
+
+      <section aria-labelledby="measured">
+        <h2 id="measured">How this is measured</h2>
+        <p>The system measures every entry itself, from exchange candles that are shorter than the agent's timeframe: {{ measured_from }}. No model measures its own entries. A proposal counts for the Strategist that made it, for the Risk Reviewer that was asked to review it and for the two analysts whose stances it was made on, by the candle close that its cycle decided at. This is version {{ rule_version }} of the rule, and a measurement names the version that made it.</p>
+        <dl>
+          <dt>Proposals</dt>
+          <dd>The decision cycles in which the Strategist proposed to open a position.</dd>
+          <dt>Opened</dt>
+          <dd>The proposals that opened a position, of those whose outcome is known. The others are counted under the cause for which none opened.</dd>
+          <dt>R</dt>
+          <dd>The distance from the entry to the stop-loss that the position was opened with, or that the proposal named. A move of 1R in favor is as far as the stop-loss is away, on the other side of the entry.</dd>
+          <dt>Entry slippage</dt>
+          <dd>How much worse than the price at the decision the entry was filled, on average: in percent of that price, and in R. Below 0, the entry was filled at a better price.</dd>
+          <dt>1R in favor first, 1R against first, neither first</dt>
+          <dd>What the price did first after the entry, until {{ follow_up }} candles of the agent's timeframe after the position closed. Where one candle reached both, the move against the position counts as first, and the entry is counted as ambiguous.</dd>
+          <dt>Median adverse excursion</dt>
+          <dd>The furthest that the price went against the position while it was open: half of the entries stayed within it. For all entries, and for those whose position ended in profit after fees and funding.</dd>
+          <dt>Stopped out early</dt>
+          <dd>The positions that their stop-loss closed within {{ early }} candles of the agent's timeframe after the entry, of those that have closed.</dd>
+          <dt>Would reach take-profit first, stop-loss first, neither</dt>
+          <dd>Hypothetical. What a proposal that opened no position would have reached first in the {{ follow_up }} candles after its cycle decided, as if it had been entered then: from the price at the decision for a market entry, and at its own price for a limit entry. Where one candle reached both, the stop-loss counts as first, and the proposal is counted as ambiguous. For the proposals that the Risk Reviewer rejected, these are the figures of the Decisions report.</dd>
+          <dt>Hypothetical result</dt>
+          <dd>What such a proposal would have come to on average, in R, with the fees, the slippage and the funding that Paper mode assumes. One that reached neither price is valued at the price at the end of the window.</dd>
+          <dt>Hypothetical move in favor</dt>
+          <dd>How far the price went in the proposed direction from the proposed entry in that window: half of the proposals stayed within it. For a limit entry that was not filled, it is the move that went on without it.</dd>
+          <dt>Stance at entry</dt>
+          <dd>Agreed: the analyst was bullish and the entry long, or bearish and the entry short. Opposed: the other way round. Neutral: the analyst took no side.</dd>
+        </dl>
+        <p class="hint">Under a rate, an average or a median is the sample that it is taken from. One from fewer than {{ min_sample }} is marked as not yet reliable. An entry is measured once its position has closed and the follow-up window has passed, and a proposal that opened no position once its window has passed. Until then it counts as a proposal, and in no figure of the price.</p>
+      </section>
+    </div>
+{% endblock %}

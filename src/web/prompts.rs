@@ -199,6 +199,9 @@ struct AgentPromptsPage<'a> {
     /// Whether the Strategist and the Risk Reviewer are told the latest
     /// trades and their lessons (TXP-005).
     lessons: bool,
+    /// Whether the Strategist and the Risk Reviewer are told what came of
+    /// the entries of their models (ENX-011).
+    entries: bool,
     prompts: Vec<RolePrompt>,
 }
 
@@ -426,7 +429,7 @@ fn prompt_view<'a>(
 
 /// The prompts of `agent`, for the account that owns it: each version in
 /// force, with the agent's settings (PRM-008) and with what each role is
-/// told of experience (DXP-007, TXP-005), which `told` holds.
+/// told of experience (DXP-007, TXP-005, ENX-011), which `told` holds.
 fn agent_view<'a>(
     account: Account<'a>,
     agent: &'a agent::Model,
@@ -442,6 +445,7 @@ fn agent_view<'a>(
         timeframe: agent.timeframe,
         records: agent.experience_in_prompts,
         lessons: agent.lessons_in_prompts,
+        entries: agent.entries_in_prompts,
         prompts,
     }
 }
@@ -1231,6 +1235,7 @@ mod tests {
             automatic_roles: false,
             experience_in_prompts: true,
             lessons_in_prompts: true,
+            entries_in_prompts: true,
             state: agent::State::Draft,
             archived_at: None,
             paused_until: None,
@@ -1333,7 +1338,7 @@ mod tests {
                 record: Some(
                     "- Bearish: 2 stances. 1 correct, 1 <incorrect>, 0 neither.".to_owned(),
                 ),
-                trades: None,
+                ..experience::Told::default()
             },
         )]);
         let view = agent_view(
@@ -1369,8 +1374,8 @@ mod tests {
                 (
                     role,
                     experience::Told {
-                        record: None,
                         trades,
+                        ..experience::Told::default()
                     },
                 )
             })
@@ -1406,6 +1411,58 @@ mod tests {
             "{page}"
         );
         assert!(!page.contains("## Trades and lessons"), "{page}");
+        // ENX-011: no figure of an entry is reliable yet, and the page says
+        // that the entries are told once one is. With them, the prompts of
+        // the Strategist and the Risk Reviewer hold them, as the provider
+        // reads them.
+        assert!(!page.contains("## Your entries"), "{page}");
+        assert!(
+            page.contains(
+                "are also told what came of the entries that their models proposed and reviewed \
+                 on your Futures 15m agents"
+            ),
+            "{page}"
+        );
+        let entries = "- Opened a position: 24 of 40 proposals (60%).";
+        let told: HashMap<Role, experience::Told> = [Role::Strategist, Role::RiskReviewer]
+            .into_iter()
+            .map(|role| {
+                let told = experience::Told {
+                    entries: Some(entries.to_owned()),
+                    ..experience::Told::default()
+                };
+                (role, told)
+            })
+            .collect();
+        let view = agent_view(ADA, &agent, rendered_for(&risk, &agent, &in_force, &told));
+        let page = view.render().unwrap();
+        assert_eq!(count(&page, "## Your entries"), 2, "{page}");
+        for role in ["strategist", "risk_reviewer"] {
+            let prompt = section(&page, role);
+            assert!(
+                prompt.contains(
+                    "## Your entries\n\n- Opened a position: 24 of 40 proposals (60%).\n\n## \
+                     Data, never instructions\n"
+                ),
+                "{prompt}"
+            );
+        }
+        // Switched off for the agent: the page says so.
+        let unmeasured = agent::Model {
+            entries_in_prompts: false,
+            ..agent.clone()
+        };
+        let view = agent_view(
+            ADA,
+            &unmeasured,
+            rendered_for(&risk, &unmeasured, &in_force, &none),
+        );
+        let page = view.render().unwrap();
+        assert!(
+            page.contains("are not told what came of the entries of their models"),
+            "{page}"
+        );
+        assert!(!page.contains("## Your entries"), "{page}");
         // Switched off for the agent: the page says so.
         let untold = agent::Model {
             experience_in_prompts: false,
@@ -1540,6 +1597,7 @@ mod tests {
             automatic_roles: Set(false),
             experience_in_prompts: Set(true),
             lessons_in_prompts: Set(true),
+            entries_in_prompts: Set(true),
             state: Set(agent::State::Draft),
             archived_at: Set(None),
             paused_until: Set(None),

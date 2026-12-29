@@ -23,6 +23,11 @@
 {% else %}
       <p>The Strategist and the Risk Reviewer are not told the trades of this agent or their lessons.{% if !archived %} You switch that on in the <a href="/agents/{{ id }}/edit">editor</a>.{% endif %}</p>
 {% endif %}
+{% if entries %}
+      <p>The Strategist and the Risk Reviewer are also told what came of the entries that their models proposed and reviewed on your {{ market }} {{ timeframe }} agents, under "Your entries", once a figure of them has a reliable sample.{% if !archived %} You switch that off in the <a href="/agents/{{ id }}/edit">editor</a>.{% endif %}</p>
+{% else %}
+      <p>The Strategist and the Risk Reviewer are not told what came of the entries of their models.{% if !archived %} You switch that on in the <a href="/agents/{{ id }}/edit">editor</a>.{% endif %}</p>
+{% endif %}
 {% if prompts.is_empty() %}
       <p class="warning" role="note">No prompt is stored for {{ market }} {{ timeframe }}.</p>
 {% else %}

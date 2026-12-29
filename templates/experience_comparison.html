@@ -5,9 +5,9 @@
 {% block content %}
 {% include "experience_head.html" %}
 {% if let Some(agent) = head.agent %}
-      <p class="hint">The four providers side by side in each role that they held for this agent: on their decisions, and on the trades that followed. Each column counts every model of the provider that held the role. <a href="/experience/comparison">The comparison across all your agents</a></p>
+      <p class="hint">The four providers side by side in each role that they held for this agent: on their decisions, on the trades that followed and on their entries. Each column counts every model of the provider that held the role. <a href="/experience/comparison">The comparison across all your agents</a></p>
 {% else %}
-      <p class="hint">The four providers side by side in each role that they held for your agents: on their decisions, and on the trades that followed. Each column counts every model of the provider that held the role. The Decisions and the Trading reports tell the models apart.</p>
+      <p class="hint">The four providers side by side in each role that they held for your agents: on their decisions, on the trades that followed and on their entries. Each column counts every model of the provider that held the role. The Decisions, the Trading and the Entries reports tell the models apart.</p>
 {% endif %}
 {% include "experience_filters.html" %}
     <div class="sheet">
@@ -58,6 +58,7 @@
         <p>A provider is measured in a role by every model of its own that held the role. A dash means that there is nothing to measure: the provider did not hold the role, or none of its trades has closed.</p>
         <p><strong>Decision experience.</strong> {{ rule }} The <a href="{{ head.views[0].address }}">Decisions</a> report says what each line means, model by model.</p>
         <p><strong>Trading experience.</strong> A closed trade counts for the models that held the four roles in the decision cycle that opened it. A net result is after fees and funding. The <a href="{{ head.views[1].address }}">Trading</a> report says what each line means, model by model.</p>
+        <p><strong>Entry experience.</strong> A proposal to open a position counts for the Strategist that made it and for the Risk Reviewer that was asked to review it, whether a position opened or not, and an entry for the analysts by how their stance stood to its direction. Under a cause for which no position opened is the share of the proposals, and what is marked hypothetical there did not occur. The <a href="{{ head.views[2].address }}">Entries</a> report says what each line means, model by model.</p>
         <p class="hint">A result is an amount of the quote asset of its pair, and amounts of different assets are never added up. These assets count as US dollars, one for one: {{ dollars }}. AI cost is taken off where every trade counted is in one of them. Where a trade is in another asset, the results add up to no amount of US dollars: the AI cost is then shown and not taken off, and a report of one pair takes it off. Under a rate or an average is the sample that it is taken from. One from fewer than {{ min_sample }} is marked as not yet reliable. What is said of calls and of AI cost covers the calls that are still kept: {{ calls_days }} days.</p>
       </section>
     </div>

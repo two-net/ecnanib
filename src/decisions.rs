@@ -118,7 +118,7 @@ use crate::{
         Owned, agent, ai_call, ai_call_token,
         credential::{self, Service, ValidationState},
         decision::{self, Action, Status},
-        experience_score, order, prompt_version, provider_model, provider_output,
+        entry_proposal, experience_score, order, prompt_version, provider_model, provider_output,
         snapshot as snapshot_row,
         trade::{self, Direction},
     },
@@ -380,19 +380,6 @@ fn in_words(action: Action) -> &'static str {
 
 fn action_named(slug: &str) -> Option<Action> {
     Action::try_from_value(&slug.to_owned()).ok()
-}
-
-/// The action that the Strategist proposed and the Risk Reviewer rejected,
-/// if the cycle ended on that rejection (DXP-004). `final_decision` is what
-/// [`Ending::to_json`] stored.
-///
-/// A proposal to hold, and one that does not apply, are not the Risk
-/// Reviewer's to approve: [`settle`] ends the cycle before its verdict
-/// counts, and this says none.
-pub fn rejected_proposal(final_decision: &Value) -> Option<Action> {
-    let word = |name: &str| final_decision.get(name).and_then(Value::as_str);
-    let rejected = word("reason").and_then(Reason::named) == Some(Reason::Rejected);
-    word("proposed").filter(|_| rejected).and_then(action_named)
 }
 
 /// How a cycle ended: what the decision record says of it (DEC-013).
@@ -1142,6 +1129,13 @@ impl Cycle {
             Ok(false) => tracing::warn!(reason, "the decision was ended before its cycle was"),
             Err(error) => tracing::error!(%error, reason, "the decision could not be recorded"),
         }
+        // ENX-001: what became of a proposal to open a position, where the
+        // records tell already. The sweep of the entries says it of the
+        // others, such as a limit entry that rests.
+        let settled = experience::entries::settle(&self.state.db, self.decision.id, now);
+        if let Err(error) = settled.await {
+            tracing::warn!(%error, "the entry proposal of the cycle could not be settled");
+        }
         self.tell();
         // PRF-002: how the cycle stood with its deadline, now that its
         // record is written.
@@ -1225,6 +1219,14 @@ impl Cycle {
         let position = holdings.position.as_ref();
         let rules = &market.listing.rules;
         let planned = plan_of(&self.agent, &proposal, position, market.price, rules);
+        // ENX-001: a proposal to open a position is recorded as the
+        // Strategist wrote it, whatever becomes of it.
+        if let Some(proposed) = experience::entries::Proposed::of(&proposal) {
+            let models = (strategist.model.id, reviewer.model.id);
+            let (agent, decision, now) = (&self.agent, &self.decision, self.limits.clock.now());
+            let recorded = experience::entries::record;
+            recorded(db, agent, decision, &proposed, market.price, models, now).await?;
+        }
         data[Role::Strategist.slug()] = proposal.to_json();
         let computed = computed(&planned);
         // Stored now, so that the user sees what is under review.
@@ -1408,7 +1410,6 @@ impl Cycle {
             reference_price: Set(None),
             horizon_price: Set(None),
             min_move: Set(None),
-            rejected_would_have: Set(None),
             ..Default::default()
         }
         .insert(&transaction)
@@ -2098,6 +2099,9 @@ pub struct Record {
     pub roles: Vec<Consultation>,
     /// The orders that the decision led to.
     pub orders: Vec<order::Model>,
+    /// The proposal to open a position that the cycle made, with what
+    /// became of it (ENX-001). None where it made none.
+    pub proposal: Option<entry_proposal::Model>,
 }
 
 /// What a role of a cycle has come to so far.
@@ -2227,6 +2231,10 @@ pub async fn record(
         .order_by_asc(order::Column::Id)
         .all(db)
         .await?;
+    let proposal = entry_proposal::Entity::find()
+        .filter(entry_proposal::Column::DecisionId.eq(decision.id))
+        .one(db)
+        .await?;
 
     let roles = Role::ALL
         .into_iter()
@@ -2261,6 +2269,7 @@ pub async fn record(
         snapshot,
         roles,
         orders,
+        proposal,
     })
 }
 

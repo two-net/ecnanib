@@ -18,7 +18,7 @@
 //! | Timeouts | The calls that the provider did not answer in time | the calls |
 //! | Median response | The response time that half of the calls stayed within | the calls |
 //! | Cost per decision | What the calls cost, for each cycle that they were made in | those cycles |
-//! | Would have lost, would have won | The proposals to open a position that the Risk Reviewer rejected, by what the price did then (DXP-004) | those that are judged |
+//! | Would have lost, would have won | The proposals to open a position that the Risk Reviewer rejected, by which of their stop-loss and their take-profit the price reached first in the follow-up window (DXP-004) | those that are judged |
 //!
 //! Every rate is a [`Rate`]: it comes with the size of its sample, and says
 //! whether that reaches `experience.min_sample` (DXP-006).
@@ -29,6 +29,11 @@
 //! The figures of the calls are of the calls that are still kept: after
 //! `retention.ai_calls_days` a call is summarized by day and removed
 //! (DB-005), and the summary keeps neither how it ended nor how long it took.
+//!
+//! What a rejected proposal would have come to is measured of its entry, by
+//! the rule of [`entries::measuring`](super::entries::measuring): it did not
+//! occur, and is hypothetical. The entry report counts the same measurements
+//! by cause, so that the two agree (ENX-008).
 //!
 //! Paper and Live are never counted together (DXP-008): a filter names one
 //! mode. What is counted is the user's own (ACC-004).
@@ -49,8 +54,10 @@ use crate::{
         agent::Mode,
         ai_call,
         decision::{self, Action, Status},
-        experience_score::{self, Outcome, Stance, WouldHave},
-        provider_model, trade,
+        entry_proposal::{self, Cause, EntryType, Reached},
+        experience_score::{self, Outcome, Stance},
+        provider_model,
+        trade::{self, Direction},
     },
     exchange::MarketType,
     provider::{ProviderId, Role},
@@ -71,6 +78,12 @@ pub struct Filter {
     /// The cycles that decided at a candle close from this time on. Of
     /// trades, those that closed from this time on.
     pub since: Option<DateTime<Utc>>,
+    /// Of entries, those in this direction (ENX-010). The other reports
+    /// pass over it.
+    pub direction: Option<Direction>,
+    /// Of entries, those of this entry type (ENX-010). The other reports
+    /// pass over it.
+    pub entry: Option<EntryType>,
 }
 
 impl Filter {
@@ -84,6 +97,8 @@ impl Filter {
             timeframe: None,
             pair: None,
             since: None,
+            direction: None,
+            entry: None,
         }
     }
 
@@ -141,6 +156,33 @@ impl Filter {
             entries = entries.filter(trade::Column::ClosedAt.gte(since));
         }
         entries
+    }
+
+    /// The stances of the cycles of the user `user_id` that proposed to open
+    /// a position and are counted, each with the proposal of its cycle
+    /// (ENX-006): a proposal counts for each role of its cycle, and by the
+    /// candle close that the cycle decided at.
+    pub(super) fn proposed(&self, user_id: i64) -> Select<experience_score::Entity> {
+        use entry_proposal::Column as Proposal;
+
+        let proposed_in: RelationDef = experience_score::Entity::belongs_to(entry_proposal::Entity)
+            .from(experience_score::Column::DecisionId)
+            .to(Proposal::DecisionId)
+            .into();
+        let mut proposed = self
+            .of_any_time(user_id)
+            .join(JoinType::InnerJoin, proposed_in)
+            .filter(Proposal::UserId.eq(user_id));
+        if let Some(since) = self.since {
+            proposed = proposed.filter(Proposal::DecidedAt.gte(since));
+        }
+        if let Some(direction) = self.direction {
+            proposed = proposed.filter(Proposal::Direction.eq(direction));
+        }
+        if let Some(entry) = self.entry {
+            proposed = proposed.filter(Proposal::EntryType.eq(entry));
+        }
+        proposed
     }
 
     /// The stances of the cycles that opened those trades, each once.
@@ -481,8 +523,25 @@ pub async fn report(
     let agreed = went_with(Stance::Bullish, Action::OpenLong)
         .or(went_with(Stance::Bearish, Action::OpenShort))
         .or(went_with(Stance::Neutral, Action::Hold));
+    // DXP-004: what the proposal that the Risk Reviewer rejected would have
+    // reached first, as its entry is measured (ENX-008). A cycle has one
+    // proposal at most, so the stances stay one row each.
+    let rejected_in: RelationDef = experience_score::Entity::belongs_to(entry_proposal::Entity)
+        .from(Score::DecisionId)
+        .to(entry_proposal::Column::DecisionId)
+        .into();
+    let reached = |reached: Option<Reached>| {
+        let rejected = Score::Role
+            .eq(Role::RiskReviewer)
+            .and(entry_proposal::Column::Cause.eq(Cause::Rejected));
+        match reached {
+            Some(reached) => rejected.and(entry_proposal::Column::FirstReached.eq(reached)),
+            None => rejected.and(entry_proposal::Column::FirstReached.is_not_null()),
+        }
+    };
     let counted = filter
         .stances(user_id)
+        .join(JoinType::LeftJoin, rejected_in)
         .select_only()
         .column_as(Score::Id.count(), "decisions")
         // Counting a column counts the rows in which it is not null.
@@ -492,15 +551,9 @@ pub async fn report(
         .column_as(Expr::expr(stated).sum(), "stated")
         .column_as(count_where(comparable.clone()), "comparable")
         .column_as(count_where(comparable.and(agreed)), "agreed")
-        .column_as(Score::RejectedWouldHave.count(), "judged")
-        .column_as(
-            count_where(Score::RejectedWouldHave.eq(WouldHave::Lost)),
-            "lost",
-        )
-        .column_as(
-            count_where(Score::RejectedWouldHave.eq(WouldHave::Won)),
-            "won",
-        );
+        .column_as(count_where(reached(None)), "judged")
+        .column_as(count_where(reached(Some(Reached::StopLoss))), "lost")
+        .column_as(count_where(reached(Some(Reached::TakeProfit))), "won");
     let stances: Vec<StanceGroup> = by.grouped(counted).into_model().all(db).await?;
     let key = |group: &StanceGroup| (group.role, group.provider, group.provider_model_id);
 
@@ -669,7 +722,7 @@ pub mod tests {
 
     /// What a seeded cycle traded on: the agent's own Spot BTCUSDT 1H,
     /// unless a test says otherwise.
-    const TRADED: (MarketType, Timeframe, &str) = (MarketType::Spot, Timeframe::H1, "BTCUSDT");
+    pub const TRADED: (MarketType, Timeframe, &str) = (MarketType::Spot, Timeframe::H1, "BTCUSDT");
 
     /// A service with the experience of two users. See [`seeded`].
     pub struct Seeded {
@@ -686,17 +739,92 @@ pub mod tests {
         pub team: [provider_model::Model; 4],
     }
 
+    /// A proposal to open a position in `direction` at the market, made in
+    /// `cycle` by the Strategist model and reviewed by the Risk Reviewer
+    /// model of `models`: from a price of 100, with its stop-loss 2 away
+    /// and its take-profit 4 away. Nothing is known of what became of it: a
+    /// test says that, and stores it.
+    pub fn proposed(
+        cycle: &decision::Model,
+        (strategist, reviewer): (&provider_model::Model, &provider_model::Model),
+        direction: Direction,
+        (market, timeframe, pair): (MarketType, Timeframe, &str),
+    ) -> entry_proposal::ActiveModel {
+        let (stop_loss, take_profit) = match direction {
+            Direction::Long => ("98", "104"),
+            Direction::Short => ("102", "96"),
+        };
+        entry_proposal::ActiveModel {
+            user_id: Set(cycle.user_id),
+            agent_id: Set(cycle.agent_id),
+            decision_id: Set(cycle.id),
+            mode: Set(cycle.mode),
+            market_type: Set(market),
+            timeframe: Set(timeframe),
+            pair: Set(pair.to_owned()),
+            direction: Set(direction),
+            entry_type: Set(EntryType::Market),
+            strategist_model_id: Set(strategist.id),
+            risk_reviewer_model_id: Set(reviewer.id),
+            decided_at: Set(cycle.candle_close_at),
+            decision_price: Set(decimal("100")),
+            proposed_entry: Set(None),
+            proposed_stop_loss: Set(decimal(stop_loss)),
+            proposed_take_profit: Set(decimal(take_profit)),
+            placed_entry: Set(None),
+            placed_stop_loss: Set(None),
+            placed_take_profit: Set(None),
+            trade_id: Set(None),
+            fill_price: Set(None),
+            filled_at: Set(None),
+            cause: Set(None),
+            settled_at: Set(None),
+            first_reached: Set(None),
+            ambiguous: Set(None),
+            moved_in_favor: Set(None),
+            hypothetical_result: Set(None),
+            interval: Set(None),
+            rule_version: Set(None),
+            measured_at: Set(None),
+            created_at: Set(cycle.candle_close_at),
+            ..Default::default()
+        }
+    }
+
+    /// `proposal` opened no position for `cause`, and is judged: the price
+    /// reached `reached` first in its follow-up window, after it had gone
+    /// `moved` in the proposed direction, and the proposal would have come
+    /// to `result`.
+    pub fn judged(
+        mut proposal: entry_proposal::ActiveModel,
+        cause: Cause,
+        reached: Reached,
+        (moved, result): (&str, &str),
+    ) -> entry_proposal::ActiveModel {
+        let at = proposal.decided_at.clone().unwrap();
+        proposal.cause = Set(Some(cause));
+        proposal.settled_at = Set(Some(at));
+        proposal.first_reached = Set(Some(reached));
+        proposal.ambiguous = Set(Some(false));
+        proposal.moved_in_favor = Set(Some(decimal(moved)));
+        proposal.hypothetical_result = Set(Some(decimal(result)));
+        proposal.interval = Set(Some("1m".to_owned()));
+        proposal.rule_version = Set(Some(1));
+        proposal.measured_at = Set(Some(at + TimeDelta::hours(12)));
+        proposal
+    }
+
     /// Writes the records of cycles as a test tells them.
-    struct Book<'a> {
-        db: &'a DatabaseConnection,
+    pub struct Book<'a> {
+        pub db: &'a DatabaseConnection,
         /// A prompt version, which every stance names.
-        version: i64,
+        pub version: i64,
     }
 
     impl Book<'_> {
         /// A cycle of `agent` in `mode` that decided `hour` hours after
         /// [`now`], and how it ended.
-        async fn cycle(
+        pub async fn cycle(
             &self,
             agent: &agent::Model,
             mode: Mode,
@@ -727,17 +855,14 @@ pub mod tests {
         }
 
         /// The stance of `model` in `role` in `cycle`: what it said and how
-        /// sure, how that was scored, and what a rejected proposal would
-        /// have come to.
-        #[allow(clippy::too_many_arguments)]
-        async fn stance(
+        /// sure, and how that was scored.
+        pub async fn stance(
             &self,
             cycle: &decision::Model,
             role: Role,
             model: &provider_model::Model,
             said: Option<(Stance, &str)>,
             outcome: Option<Outcome>,
-            rejected: Option<WouldHave>,
             (market, timeframe, pair): (MarketType, Timeframe, &str),
         ) {
             experience_score::ActiveModel {
@@ -760,12 +885,34 @@ pub mod tests {
                 reference_price: Set(None),
                 horizon_price: Set(None),
                 min_move: Set(None),
-                rejected_would_have: Set(rejected),
                 ..Default::default()
             }
             .insert(self.db)
             .await
             .unwrap();
+        }
+
+        /// The proposal of `cycle` to open a position in `direction`, which
+        /// the Risk Reviewer rejected, and which of its take-profit and its
+        /// stop-loss the price reached first afterwards (DXP-004). `models`
+        /// are those of the Strategist and of the Risk Reviewer.
+        async fn rejected(
+            &self,
+            cycle: &decision::Model,
+            models: (&provider_model::Model, &provider_model::Model),
+            direction: Direction,
+            reached: Reached,
+        ) {
+            let came_to = match reached {
+                Reached::TakeProfit => ("4", "3.8"),
+                Reached::StopLoss => ("0.5", "-2.2"),
+                Reached::Neither => ("1", "0.2"),
+            };
+            let proposal = proposed(cycle, models, direction, TRADED);
+            judged(proposal, Cause::Rejected, reached, came_to)
+                .insert(self.db)
+                .await
+                .unwrap();
         }
 
         /// A call to `model` for `role` in `cycle`: how it ended, how long
@@ -866,10 +1013,10 @@ pub mod tests {
             .cycle(&agent, paper, 0, done, Some(Action::OpenLong))
             .await;
         let said = Some((bullish, "0.7"));
-        book.stance(&cycle, analyst, gemini, said, correct, None, TRADED)
+        book.stance(&cycle, analyst, gemini, said, correct, TRADED)
             .await;
         let said = Some((bullish, "0.8"));
-        book.stance(&cycle, strategist, gpt, said, correct, None, TRADED)
+        book.stance(&cycle, strategist, gpt, said, correct, TRADED)
             .await;
         book.call(&cycle, strategist, gpt, answered, 1000, Some("0.01"))
             .await;
@@ -878,7 +1025,7 @@ pub mod tests {
         book.call(&cycle, strategist, gpt, review, 99_999, Some("9"))
             .await;
         let said = Some((bullish, "0.6"));
-        book.stance(&cycle, reviewer, claude, said, correct, None, TRADED)
+        book.stance(&cycle, reviewer, claude, said, correct, TRADED)
             .await;
         book.call(&cycle, reviewer, claude, answered, 800, Some("0.005"))
             .await;
@@ -886,15 +1033,17 @@ pub mod tests {
         // Hour 1: a rejection that would have lost.
         let cycle = book.cycle(&agent, paper, 1, done, hold).await;
         let said = Some((bullish, "0.9"));
-        book.stance(&cycle, strategist, gpt, said, incorrect, None, TRADED)
+        book.stance(&cycle, strategist, gpt, said, incorrect, TRADED)
             .await;
         let invalid = (Decision, InvalidOutput);
         book.call(&cycle, strategist, gpt, invalid, 500, Some("0.02"))
             .await;
         book.call(&cycle, strategist, gpt, answered, 3000, Some("0.03"))
             .await;
-        let (said, lost) = (Some((bearish, "0.8")), Some(WouldHave::Lost));
-        book.stance(&cycle, reviewer, claude, said, correct, lost, TRADED)
+        let said = Some((bearish, "0.8"));
+        book.stance(&cycle, reviewer, claude, said, correct, TRADED)
+            .await;
+        book.rejected(&cycle, (gpt, claude), Direction::Long, Reached::StopLoss)
             .await;
         book.call(&cycle, reviewer, claude, answered, 800, Some("0.005"))
             .await;
@@ -902,22 +1051,24 @@ pub mod tests {
         // Hour 2: a rejection that would have won.
         let cycle = book.cycle(&agent, paper, 2, done, hold).await;
         let said = Some((bullish, "0.7"));
-        book.stance(&cycle, strategist, gpt, said, correct, None, TRADED)
+        book.stance(&cycle, strategist, gpt, said, correct, TRADED)
             .await;
         let timed_out = (Decision, TimedOut);
         book.call(&cycle, strategist, gpt, timed_out, 60_000, None)
             .await;
         book.call(&cycle, strategist, gpt, answered, 2000, Some("0.01"))
             .await;
-        let (said, won) = (Some((bearish, "0.7")), Some(WouldHave::Won));
-        book.stance(&cycle, reviewer, claude, said, incorrect, won, TRADED)
+        let said = Some((bearish, "0.7"));
+        book.stance(&cycle, reviewer, claude, said, incorrect, TRADED)
+            .await;
+        book.rejected(&cycle, (gpt, claude), Direction::Long, Reached::TakeProfit)
             .await;
         book.call(&cycle, reviewer, claude, answered, 800, Some("0.005"))
             .await;
 
         // Hour 3: the Strategist gives no answer, and the cycle fails.
         let cycle = book.cycle(&agent, paper, 3, Status::Failed, None).await;
-        book.stance(&cycle, strategist, gpt, None, None, None, TRADED)
+        book.stance(&cycle, strategist, gpt, None, None, TRADED)
             .await;
         for response_ms in [100, 200] {
             let failed = (Decision, Failed);
@@ -930,12 +1081,12 @@ pub mod tests {
             .cycle(&agent, paper, 4, done, Some(Action::OpenShort))
             .await;
         let said = Some((bearish, "0.7"));
-        book.stance(&cycle, strategist, gpt, said, None, None, TRADED)
+        book.stance(&cycle, strategist, gpt, said, None, TRADED)
             .await;
         book.call(&cycle, strategist, gpt, answered, 1500, Some("0.04"))
             .await;
         let said = Some((bearish, "0.5"));
-        book.stance(&cycle, reviewer, claude, said, None, None, TRADED)
+        book.stance(&cycle, reviewer, claude, said, None, TRADED)
             .await;
         book.call(&cycle, reviewer, claude, answered, 800, Some("0.005"))
             .await;
@@ -943,12 +1094,14 @@ pub mod tests {
         // Hour 5: a rejection, after which the price did not move.
         let cycle = book.cycle(&agent, paper, 5, done, hold).await;
         let (said, neither) = (Some((bearish, "0.6")), Some(Outcome::Neutral));
-        book.stance(&cycle, strategist, gpt, said, neither, None, TRADED)
+        book.stance(&cycle, strategist, gpt, said, neither, TRADED)
             .await;
         book.call(&cycle, strategist, gpt, answered, 2500, Some("0.01"))
             .await;
-        let (said, neither) = (Some((neutral, "0.5")), Some(WouldHave::Neither));
-        book.stance(&cycle, reviewer, claude, said, correct, neither, TRADED)
+        let said = Some((neutral, "0.5"));
+        book.stance(&cycle, reviewer, claude, said, correct, TRADED)
+            .await;
+        book.rejected(&cycle, (gpt, claude), Direction::Short, Reached::Neither)
             .await;
         book.call(&cycle, reviewer, claude, answered, 800, Some("0.005"))
             .await;
@@ -958,7 +1111,7 @@ pub mod tests {
             .cycle(&agent, live, 6, done, Some(Action::OpenLong))
             .await;
         let said = Some((bullish, "0.9"));
-        book.stance(&cycle, strategist, gpt, said, correct, None, TRADED)
+        book.stance(&cycle, strategist, gpt, said, correct, TRADED)
             .await;
         book.call(&cycle, strategist, gpt, answered, 4000, Some("0.5"))
             .await;
@@ -970,7 +1123,7 @@ pub mod tests {
             .await;
         let elsewhere = (MarketType::Futures, Timeframe::H4, "ETHUSDT");
         let said = Some((bullish, "0.5"));
-        book.stance(&cycle, strategist, gpt, said, None, None, elsewhere)
+        book.stance(&cycle, strategist, gpt, said, None, elsewhere)
             .await;
 
         // Ada's second agent, the second time with Claude as Strategist.
@@ -978,13 +1131,13 @@ pub mod tests {
             .cycle(&second, paper, 8, done, Some(Action::OpenLong))
             .await;
         let said = Some((bullish, "0.5"));
-        book.stance(&cycle, strategist, gpt, said, correct, None, TRADED)
+        book.stance(&cycle, strategist, gpt, said, correct, TRADED)
             .await;
         book.call(&cycle, strategist, gpt, answered, 700, Some("0.02"))
             .await;
         let cycle = book.cycle(&second, paper, 9, done, hold).await;
         let said = Some((bearish, "0.9"));
-        book.stance(&cycle, strategist, claude, said, incorrect, None, TRADED)
+        book.stance(&cycle, strategist, claude, said, incorrect, TRADED)
             .await;
 
         // Grace's agent: none of it is Ada's.
@@ -993,7 +1146,7 @@ pub mod tests {
             .await;
         let hers = (MarketType::Spot, Timeframe::H1, "SOLUSDT");
         let said = Some((bullish, "0.9"));
-        book.stance(&cycle, strategist, gpt, said, incorrect, None, hers)
+        book.stance(&cycle, strategist, gpt, said, incorrect, hers)
             .await;
         book.call(&cycle, strategist, gpt, answered, 5000, Some("1"))
             .await;
@@ -1124,7 +1277,8 @@ pub mod tests {
         assert_eq!(reviewer.cost.per_decision(), Some(decimal("0.005")));
         assert_eq!(reviewer.cost.unpriced_calls, 0);
         // DXP-004: of the three rejections that are judged, one would have
-        // lost, one would have won and one neither.
+        // reached its stop-loss first and lost, one its take-profit and
+        // won, and one neither.
         assert_eq!(reviewer.rejected_lost, rate(1, 3));
         assert_eq!(reviewer.rejected_won, rate(1, 3));
     }
