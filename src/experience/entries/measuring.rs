@@ -1,10 +1,11 @@
 //! The measuring rule (ENX-002 to ENX-005): how the price moved after an
-//! entry, what a proposal that opened no position would have come to, and,
-//! for stop-loss experience (SLX-002), what the price reached first after an
-//! exit and what the first levels of a position would have come to, left
-//! unchanged.
+//! entry, what a proposal that opened no position would have come to, for
+//! stop-loss experience (SLX-002) what the price reached first after an exit
+//! and what the first levels of a position would have come to, left
+//! unchanged, and for take-profit experience (TPX-002) how far the price
+//! went in favor of a position since its take-profit was moved last.
 //!
-//! # Rule 2
+//! # Rule 3
 //!
 //! The price is read from candles shorter than those of the agent:
 //! `experience.measure_interval` names their length for each timeframe. On
@@ -66,6 +67,17 @@
 //! not made worse by the slippage. The rest did not occur: it is
 //! hypothetical wherever it is shown (ENX-004).
 //!
+//! ## Since the take-profit was moved
+//!
+//! Of a position whose take-profit was moved, [`favorable_since`] says how
+//! far the price went in its favor while the take-profit stood that was in
+//! force at its close (TPX-005): the furthest in the candles that open at
+//! the last move of the take-profit or after it and close by the exit. The
+//! candle that the move falls in is left out, as the one of the entry is:
+//! part of it lies before the move. The exit price counts as a price that
+//! was reached. Of a position whose take-profit was never moved, the
+//! favorable excursion says the same.
+//!
 //! ## A proposal that opened no position
 //!
 //! It is judged as if it had been entered as proposed when its cycle
@@ -107,6 +119,9 @@
 //!   first levels left unchanged. A measurement of it holds neither.
 //! - **2** measures both as well. What version 1 measured, it measures as
 //!   version 1 did.
+//! - **3** measures as well how far the price went in favor of a position
+//!   since its take-profit was moved last. What version 2 measured, it
+//!   measures as version 2 did.
 
 use chrono::{DateTime, TimeDelta, Utc};
 use sea_orm::prelude::Decimal;
@@ -124,7 +139,7 @@ use crate::{
 
 /// The version of the rule that this build measures by. A measurement names
 /// it.
-pub const RULE_VERSION: i32 = 2;
+pub const RULE_VERSION: i32 = 3;
 
 /// A closed position, as it is measured.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,7 +208,7 @@ pub struct Hypothetical {
 
 /// How far `price` lies from `entry` in favor of a position in `direction`.
 /// Below zero where it lies against it.
-fn in_favor(direction: Direction, entry: Decimal, price: Decimal) -> Decimal {
+pub(crate) fn in_favor(direction: Direction, entry: Decimal, price: Decimal) -> Decimal {
     match direction {
         Direction::Long => price - entry,
         Direction::Short => entry - price,
@@ -290,6 +305,32 @@ pub fn of_position(
         ambiguous: first.is_some_and(|(_, ambiguous)| ambiguous),
         follow_up,
     }
+}
+
+/// The furthest that the price went in favor of `position` while it was
+/// open, from `since` on: the time at which the take-profit that was in
+/// force at its close was set (TPX-005). `candles` are those of `interval`,
+/// the oldest first. One counts where it opens at `since` or after it and
+/// has closed by the exit: the candle that `since` falls in is left out, as
+/// part of it lies before the move. The exit price counts as a price that
+/// was reached. 0 if the price never went in favor of the position.
+pub fn favorable_since(
+    position: &Position,
+    since: DateTime<Utc>,
+    candles: &[Candle],
+    interval: Interval,
+) -> Decimal {
+    let (direction, entry) = (position.direction, position.entry);
+    let from = since.max(position.opened_at);
+    let counted = |candle: &&Candle| {
+        candle.open_time >= from && candle.open_time + interval.length() <= position.closed_at
+    };
+    let at_exit = in_favor(direction, entry, position.exit);
+    candles
+        .iter()
+        .filter(counted)
+        .map(|candle| reach(direction, entry, candle).0)
+        .fold(at_exit.max(Decimal::ZERO), Decimal::max)
 }
 
 /// What the price reached first in the follow-up window after `position`
@@ -1100,6 +1141,57 @@ pub mod tests {
             super::unmoved(&position, take_profit, false, none, &FREE),
             None
         );
+    }
+
+    /// TPX-005: how far the price went in favor of a position since its
+    /// take-profit was moved last is the furthest of the candles from that
+    /// move to the exit, and of the exit itself. What the price did before
+    /// the move, and in the candle that the move falls in, is left out.
+    #[test]
+    fn the_move_in_favor_since_a_take_profit_was_moved_leaves_out_what_came_before() {
+        let candles = [
+            // Before the move: higher than anything after it.
+            within(0, "99.5", "100.5"),
+            within(1, "100", "103.5"),
+            // The move falls in it.
+            within(2, "101", "109"),
+            within(3, "100.2", "101.4"),
+            within(4, "100.1", "101.2"),
+            // After the exit.
+            within(5, "97", "110"),
+        ];
+        let position = long("100.6");
+        let since = |moved_at| favorable_since(&position, moved_at, &candles, Interval::M1);
+        // The whole of it is the favorable excursion.
+        let whole = measured(&position, &candles).favorable_excursion;
+        assert_eq!(whole, decimal("9"));
+        assert_eq!(since(at(0)), whole);
+        // A move before the entry is of the whole position too.
+        assert_eq!(since(at(-30)), whole);
+        assert_eq!(since(at(2) + TimeDelta::seconds(30)), decimal("1.4"));
+        // At the open of a candle, that candle is after the move.
+        assert_eq!(since(at(3)), decimal("1.4"));
+        assert_eq!(since(at(4)), decimal("1.2"));
+        // No whole candle after the move: the exit is all that is known.
+        assert_eq!(since(at(4) + TimeDelta::seconds(1)), decimal("0.6"));
+        assert_eq!(since(at(5)), decimal("0.6"));
+
+        // An exit against the position is no move in its favor.
+        let lost = long("99");
+        let moved_at = at(4) + TimeDelta::seconds(1);
+        let furthest = favorable_since(&lost, moved_at, &candles, Interval::M1);
+        assert_eq!(furthest, Decimal::ZERO);
+        // A short position sees the same prices the other way.
+        let short = Position {
+            direction: Direction::Short,
+            stop_loss: Some(decimal("103")),
+            ..long("100.6")
+        };
+        let furthest = favorable_since(&short, at(3), &candles, Interval::M1);
+        assert_eq!(furthest, Decimal::ZERO);
+        let lower = [within(3, "98.5", "100.4"), within(4, "99", "100")];
+        let furthest = favorable_since(&short, at(3), &lower, Interval::M1);
+        assert_eq!(furthest, decimal("1.5"));
     }
 
     /// A proposal whose levels do not stand on their sides of its entry is

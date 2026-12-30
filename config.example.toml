@@ -249,7 +249,8 @@ min_scored_decisions = 30
 # decision cycle is scored against the price move that followed, and how the
 # record is told. Trading experience: what a prompt tells of the latest
 # trades, and which results are set against AI cost. Entry experience: how
-# the price is measured after an entry.
+# the price is measured after an entry. Take-profit experience: when a
+# take-profit that was not reached counts as a near miss.
 [experience]
 # How many candles of the agent's timeframe after a decision its stances are
 # scored: against the close of that candle. 1 to 100.
@@ -283,6 +284,11 @@ follow_up_candles = 12
 # Within how many candles of the agent's timeframe after its entry a position
 # that its stop-loss closed counts as stopped out early. 1 to 100.
 early_stop_candles = 2
+# How much of the distance from its entry to its take-profit the price must
+# have covered for a position that closed without reaching it to count as a
+# near miss: its take-profit stood too far. In percent: 80 is 80%. Above 0,
+# at most 100.
+near_miss_percent = 80
 
 # The candles that the price after an entry is measured from, by the agent's
 # timeframe: "1m", "15m", "1H" or "4H", shorter than the timeframe. Shorter

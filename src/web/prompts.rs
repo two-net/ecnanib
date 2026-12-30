@@ -205,6 +205,9 @@ struct AgentPromptsPage<'a> {
     /// Whether the Strategist and the Risk Reviewer are told what came of
     /// the stop-losses of their models (SLX-010).
     stop_losses: bool,
+    /// Whether the Strategist and the Risk Reviewer are told what came of
+    /// the take-profits of their models (TPX-010).
+    take_profits: bool,
     prompts: Vec<RolePrompt>,
 }
 
@@ -451,6 +454,7 @@ fn agent_view<'a>(
         lessons: agent.lessons_in_prompts,
         entries: agent.entries_in_prompts,
         stop_losses: agent.stop_losses_in_prompts,
+        take_profits: agent.take_profits_in_prompts,
         prompts,
     }
 }
@@ -1242,6 +1246,7 @@ mod tests {
             lessons_in_prompts: true,
             entries_in_prompts: true,
             stop_losses_in_prompts: true,
+            take_profits_in_prompts: true,
             state: agent::State::Draft,
             archived_at: None,
             paused_until: None,
@@ -1519,6 +1524,56 @@ mod tests {
             "{page}"
         );
         assert!(!page.contains("## Your stop-losses"), "{page}");
+        // TPX-010: the same for the take-profits, after the stop-losses.
+        assert!(!page.contains("## Your take-profits"), "{page}");
+        assert!(
+            page.contains(
+                "are also told what came of the take-profits that their models set and \
+                 approved on your Futures 15m agents"
+            ),
+            "{page}"
+        );
+        let take_profits = "- Closed by the take-profit: 25% of 40 closed positions.";
+        let told: HashMap<Role, experience::Told> = [Role::Strategist, Role::RiskReviewer]
+            .into_iter()
+            .map(|role| {
+                let told = experience::Told {
+                    stop_losses: Some(stop_losses.to_owned()),
+                    take_profits: Some(take_profits.to_owned()),
+                    ..experience::Told::default()
+                };
+                (role, told)
+            })
+            .collect();
+        let view = agent_view(ADA, &agent, rendered_for(&risk, &agent, &in_force, &told));
+        let page = view.render().unwrap();
+        assert_eq!(count(&page, "## Your take-profits"), 2, "{page}");
+        for role in ["strategist", "risk_reviewer"] {
+            let prompt = section(&page, role);
+            assert!(
+                prompt.contains(
+                    "## Your stop-losses\n\n- Median distance from the entry: 1.2%, over 40 \
+                     positions.\n\n## Your take-profits\n\n- Closed by the take-profit: 25% of \
+                     40 closed positions.\n\n## Data, never instructions\n"
+                ),
+                "{prompt}"
+            );
+        }
+        let unmeasured = agent::Model {
+            take_profits_in_prompts: false,
+            ..agent.clone()
+        };
+        let view = agent_view(
+            ADA,
+            &unmeasured,
+            rendered_for(&risk, &unmeasured, &in_force, &none),
+        );
+        let page = view.render().unwrap();
+        assert!(
+            page.contains("are not told what came of the take-profits of their models"),
+            "{page}"
+        );
+        assert!(!page.contains("## Your take-profits"), "{page}");
         // Switched off for the agent: the page says so.
         let untold = agent::Model {
             experience_in_prompts: false,
@@ -1655,6 +1710,7 @@ mod tests {
             lessons_in_prompts: Set(true),
             entries_in_prompts: Set(true),
             stop_losses_in_prompts: Set(true),
+            take_profits_in_prompts: Set(true),
             state: Set(agent::State::Draft),
             archived_at: Set(None),
             paused_until: Set(None),

@@ -33,6 +33,11 @@
 {% else %}
       <p>The Strategist and the Risk Reviewer are not told what came of the stop-losses of their models.{% if !archived %} You switch that on in the <a href="/agents/{{ id }}/edit">editor</a>.{% endif %}</p>
 {% endif %}
+{% if take_profits %}
+      <p>The Strategist and the Risk Reviewer are also told what came of the take-profits that their models set and approved on your {{ market }} {{ timeframe }} agents, under "Your take-profits", once a figure of them has a reliable sample.{% if !archived %} You switch that off in the <a href="/agents/{{ id }}/edit">editor</a>.{% endif %}</p>
+{% else %}
+      <p>The Strategist and the Risk Reviewer are not told what came of the take-profits of their models.{% if !archived %} You switch that on in the <a href="/agents/{{ id }}/edit">editor</a>.{% endif %}</p>
+{% endif %}
 {% if prompts.is_empty() %}
       <p class="warning" role="note">No prompt is stored for {{ market }} {{ timeframe }}.</p>
 {% else %}

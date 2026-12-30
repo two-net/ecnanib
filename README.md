@@ -152,6 +152,23 @@ be placed is counted and left out of every rate. No position is closed at a
 loss limit. Moves and these measurements are recorded from the release that
 adds them on: nothing is filled in for older positions.
 
+Every take-profit is on record the same way, and counts for the Strategist
+that proposed it or moved it last and for the Risk Reviewer that approved
+that proposal. The service reports how far from the entry it stood, in
+percent and as the planned reward-to-risk ratio, how often it closed its
+position, and what the closed positions came to beside what they planned. It
+also reports how far the price went on after a take-profit closed a position,
+how much of the furthest move in their favor the positions kept that ended in
+profit, and what the price reached first after a decision closed a position
+in profit. A position that closed without reaching its take-profit counts as
+a near miss where the price had covered at least
+`experience.near_miss_percent` of the way to it and the position then closed
+further from it. For a take-profit that was moved, only what the price did
+after its last move counts: that is measured from this release on, and an
+older position whose take-profit was moved is left out of that one rate. A
+`config.toml` from 0.6.0 or earlier has no `near_miss_percent`: add it from
+the template, or the service names the setting and does not start.
+
 The model catalog of a provider is read with the key that an Administrator
 stores for it on the API keys page: `config.toml` holds no key of a provider.
 The catalog is synchronized at every start, every

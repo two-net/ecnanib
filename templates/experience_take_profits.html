@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+
+{% block title %}{% if let Some(agent) = head.agent %}Take-profit experience of {{ agent.1 }}{% else %}Take-profit experience{% endif %} · Ecnanib{% endblock %}
+
+{% block content %}
+{% include "experience_head.html" %}
+{% if let Some(agent) = head.agent %}
+      <p class="hint">How far from the entry the take-profits of this agent stood, whether they were reached, and how much of the move its positions kept, for each model that set or approved them. <a href="/experience/take-profits">The take-profits of all your agents</a></p>
+{% else %}
+      <p class="hint">How far from the entry the take-profits of your agents stood, whether they were reached, and how much of the move their positions kept, for each model that set or approved them. The page of an agent leads to a report of that agent alone.</p>
+{% endif %}
+{% include "experience_filters.html" %}
+    <div class="sheet">
+{% if sections.is_empty() %}
+{% if head.narrowed %}
+      <section><p>No take-profit is recorded in {{ head.mode }} mode for this choice. <a href="{{ head.address }}?mode={{ head.mode.slug() }}">Show everything</a></p></section>
+{% else %}
+      <section><p>No take-profit is recorded in {{ head.mode }} mode yet. A decision cycle records one when its Strategist proposes to open a position, and what came of it is measured once the position has closed and its follow-up window has passed.</p></section>
+{% endif %}
+{% endif %}
+{% for section in sections %}
+
+      <section aria-labelledby="{{ section.role.slug() }}">
+        <h2 id="{{ section.role.slug() }}">{{ section.role }}</h2>
+        <p class="hint">{{ section.hint }}</p>
+{% for table in section.tables %}
+{% if let Some(heading) = table.heading %}
+        <h3 id="{{ section.role.slug() }}-{{ heading.0 }}">{{ heading.1 }}</h3>
+{% endif %}
+{% if table.hypothetical %}
+        <p class="hint"><strong>Hypothetical.</strong> The unmoved result did not occur. It is what the stop-loss and the take-profit that each position was opened with would have come to, computed from the prices that followed, had neither been moved.</p>
+{% endif %}
+        <div class="scroll" role="region" aria-label="{{ section.role }}{% if let Some(heading) = table.heading %}: {{ heading.1 }}{% endif %}" tabindex="0">
+          <table class="experience cards">
+            <thead>
+              <tr>
+                <th scope="col">Model</th>
+                <th scope="col" class="number">{{ table.counts }}</th>
+{% for column in table.columns %}
+                <th scope="col" class="number">{{ column }}</th>
+{% endfor %}
+              </tr>
+            </thead>
+            <tbody>
+{% for row in table.rows %}
+              <tr>
+                <th scope="row"><span class="holder"><span class="key {{ row.provider.hue() }}"></span>{{ row.model }}</span> <small>{{ row.provider }}</small></th>
+                <td class="number" data-label="{{ table.counts }}">{{ row.counted }}</td>
+{% for cell in row.cells %}{% let named = table.columns[loop.index0] %}
+                {% include "experience_cell.html" %}
+{% endfor %}
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+{% endfor %}
+      </section>
+{% endfor %}
+
+      <section aria-labelledby="measured">
+        <h2 id="measured">How this is measured</h2>
+        <p>The system records every take-profit from its proposal to the close of its position, and measures what came of it itself, from exchange candles that are shorter than the agent's timeframe: {{ measured_from }}. No model measures its own take-profits. This is version {{ rule_version }} of the rule, and a measurement names the version that made it.</p>
+        <p>A position has one take-profit. It counts for the Strategist that proposed it and for the Risk Reviewer that approved the proposal. Once a decision of the agent moves it, it counts for the Strategist and the Risk Reviewer of the decision that moved it last. A decision that moves the stop-loss alone changes nothing of that. A position counts by the candle close at which its opening was decided, as in the Entries and the Stop-losses reports.</p>
+        <dl>
+          <dt>Take-profits set</dt>
+          <dd>The positions that were opened. Each was opened with a take-profit.</dd>
+          <dt>R</dt>
+          <dd>The distance from the average fill price of the entry to the stop-loss that the position was opened with, whatever the stop-loss was moved to later. A result in R is the result after fees and funding, by what the position stood to lose at that stop-loss.</dd>
+          <dt>Median distance</dt>
+          <dd>How far from the entry the first take-profit stood: half of them stood within it. In percent of the fill price, and in R, which is the reward-to-risk ratio that the position planned.</dd>
+          <dt>Moved</dt>
+          <dd>The positions whose take-profit a decision of the agent moved at least once.</dd>
+          <dt>Closed by take-profit</dt>
+          <dd>The positions that their take-profit closed, of those that the stop-loss, the take-profit or a decision closed.</dd>
+          <dt>Average result and planned reward-to-risk</dt>
+          <dd>What those closed positions came to on average, in R, beside the reward-to-risk ratio that the same positions planned on average: the distance to their first take-profit in R. The two are of the same positions, so they can be set against each other.</dd>
+          <dt>Too far</dt>
+          <dd>The positions that closed without reaching their take-profit although the price nearly reached it: it covered at least {{ near_miss }}% of the way from the entry to the take-profit that was in force, and the position then closed further from the take-profit than that. Of the positions that their stop-loss or a decision closed. Where the take-profit was moved, only what the price did after its last move counts.</dd>
+          <dt>Kept of the best move</dt>
+          <dd>Of the positions that ended in profit after fees and funding: their result for each unit as a share of the furthest that the price went in their favor while they were open. Half of them kept at most this much. At 100% a position closed at its best price and paid nothing.</dd>
+          <dt>Further move and too near</dt>
+          <dd>How far beyond the take-profit the price went in the {{ follow_up }} candles of the agent's timeframe after a take-profit closed a position, in R: half of them went at most this far, and one that never came back to the take-profit went 0R. Too near: the price went at least 1R beyond the take-profit.</dd>
+          <dt>Closed in profit by a decision</dt>
+          <dd>The positions that a decision of the agent closed in profit after fees and funding, before their take-profit was reached. Take-profit first, stop-loss first and neither first say which of the two that were in force the price reached first in the {{ follow_up }} candles after the close. Where one candle reached both, the stop-loss counts as first, and the position is counted as ambiguous.</dd>
+          <dt>Actual result and hypothetical unmoved result</dt>
+          <dd>Of the positions whose take-profit was moved: what they came to on average, beside what the stop-loss and the take-profit that they were opened with would have come to, left as they were, until {{ follow_up }} candles after the position closed. The second is hypothetical: it is computed from the entry as it was filled, with the fees, the slippage and the funding that Paper mode assumes, and a position that reached neither price is valued at the price at the end of the window.</dd>
+          <dt>Left out of the rates</dt>
+          <dd>The positions that you closed, that were closed outside Ecnanib, or that the system closed because no stop-loss could be placed. They tell nothing of the take-profit that a model set, so they are counted here and in no rate, average or median. No position is closed at a loss limit: a limit pauses or stops the agent, and its position stays under its stop-loss.</dd>
+        </dl>
+        <p class="hint">Under a rate, an average or a median is the sample that it is taken from. One from fewer than {{ min_sample }} is marked as not yet reliable. What follows the close of a position is measured once its follow-up window has passed. A move of a take-profit and what follows a close are recorded since version 2 of the rule, and how far the price went after a take-profit was moved since version 3: an older position counts in the figures that do not need them.</p>
+      </section>
+    </div>
+{% endblock %}

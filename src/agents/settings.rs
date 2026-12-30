@@ -148,7 +148,7 @@ pub struct Submitted {
     pub sentiment_news_analyst: String,
     pub strategist: String,
     pub risk_reviewer: String,
-    // Six boxes. One that is not ticked sends nothing.
+    // Seven boxes. One that is not ticked sends nothing.
     /// The explicit choice to let one provider hold more than one role
     /// (TEAM-008).
     pub same_provider: String,
@@ -165,6 +165,9 @@ pub struct Submitted {
     /// The Strategist and the Risk Reviewer are told what came of the
     /// stop-losses of their model (SLX-010).
     pub stop_losses_in_prompts: String,
+    /// The Strategist and the Risk Reviewer are told what came of the
+    /// take-profits of their model (TPX-010).
+    pub take_profits_in_prompts: String,
 }
 
 /// What a ticked box sends.
@@ -174,11 +177,12 @@ impl Submitted {
     /// What the form of a new agent holds before anything is typed: a pair,
     /// a capital and a daily AI budget to begin with, and the defaults of the
     /// Aggressive profile (RSK-003). The name is the user's to give, and the
-    /// models are those of the team that it is proposed. Four boxes are
+    /// models are those of the team that it is proposed. Five boxes are
     /// ticked: the roles are told their record (DXP-007), and the Strategist
     /// and the Risk Reviewer the latest trades and lessons (TXP-005), their
-    /// entry experience (ENX-011) and their stop-loss experience (SLX-010),
-    /// unless the user switches that off.
+    /// entry experience (ENX-011), their stop-loss experience (SLX-010) and
+    /// their take-profit experience (TPX-010), unless the user switches that
+    /// off.
     /// Automatic role assignment is off unless the user switches it on
     /// (TEAM-007).
     pub fn new(risk: &RiskSettings) -> Self {
@@ -198,6 +202,7 @@ impl Submitted {
             lessons_in_prompts: TICKED.to_owned(),
             entries_in_prompts: TICKED.to_owned(),
             stop_losses_in_prompts: TICKED.to_owned(),
+            take_profits_in_prompts: TICKED.to_owned(),
             ..Default::default()
         }
     }
@@ -229,6 +234,7 @@ impl Submitted {
             lessons_in_prompts: ticked(agent.lessons_in_prompts),
             entries_in_prompts: ticked(agent.entries_in_prompts),
             stop_losses_in_prompts: ticked(agent.stop_losses_in_prompts),
+            take_profits_in_prompts: ticked(agent.take_profits_in_prompts),
             ..Default::default()
         };
         for (role, model) in models {
@@ -251,6 +257,7 @@ impl Submitted {
                 &form.lessons_in_prompts,
                 &form.entries_in_prompts,
                 &form.stop_losses_in_prompts,
+                &form.take_profits_in_prompts,
             ]
             .map(|typed| typed.trim().to_owned())
         };
@@ -328,6 +335,9 @@ pub struct Settings {
     /// Whether the prompts of the Strategist and the Risk Reviewer tell
     /// what came of the stop-losses of their model (SLX-010).
     pub stop_losses_in_prompts: bool,
+    /// Whether the prompts of the Strategist and the Risk Reviewer tell
+    /// what came of the take-profits of their model (TPX-010).
+    pub take_profits_in_prompts: bool,
 }
 
 impl Settings {
@@ -352,6 +362,7 @@ impl Settings {
         row.lessons_in_prompts = Set(self.lessons_in_prompts);
         row.entries_in_prompts = Set(self.entries_in_prompts);
         row.stop_losses_in_prompts = Set(self.stop_losses_in_prompts);
+        row.take_profits_in_prompts = Set(self.take_profits_in_prompts);
     }
 }
 
@@ -429,6 +440,7 @@ pub fn validate(submitted: &Submitted, risk: &RiskSettings) -> Result<Settings, 
         lessons_in_prompts: is_ticked(&submitted.lessons_in_prompts),
         entries_in_prompts: is_ticked(&submitted.entries_in_prompts),
         stop_losses_in_prompts: is_ticked(&submitted.stop_losses_in_prompts),
+        take_profits_in_prompts: is_ticked(&submitted.take_profits_in_prompts),
     })
 }
 
@@ -576,11 +588,13 @@ pub mod tests {
         }
         // DXP-007: the roles are told their record unless the user switches
         // that off. TXP-005: so are the latest trades and lessons. ENX-011,
-        // SLX-010: and the entry and the stop-loss experience.
+        // SLX-010, TPX-010: and the entry, the stop-loss and the take-profit
+        // experience.
         assert_eq!(proposed.experience_in_prompts, "yes");
         assert_eq!(proposed.lessons_in_prompts, "yes");
         assert_eq!(proposed.entries_in_prompts, "yes");
         assert_eq!(proposed.stop_losses_in_prompts, "yes");
+        assert_eq!(proposed.take_profits_in_prompts, "yes");
 
         // What most leave as it is proposed differs once any of it does, and
         // not by the settings that everybody sees.
@@ -600,6 +614,7 @@ pub mod tests {
             |form| form.lessons_in_prompts = String::new(),
             |form| form.entries_in_prompts = String::new(),
             |form| form.stop_losses_in_prompts = String::new(),
+            |form| form.take_profits_in_prompts = String::new(),
         ] {
             let mut typed = proposed.clone();
             change(&mut typed);
@@ -644,6 +659,7 @@ pub mod tests {
             lessons_in_prompts: String::new(),
             entries_in_prompts: String::new(),
             stop_losses_in_prompts: String::new(),
+            take_profits_in_prompts: String::new(),
         };
         // AGT-006: what it is meant to trade in is no setting of it.
         assert!(submitted.wants_live());
@@ -719,6 +735,15 @@ pub mod tests {
         };
         let settings = validate(&stop_losses, &risk).unwrap();
         assert!(settings.stop_losses_in_prompts && !settings.entries_in_prompts);
+        // TPX-010: and for the take-profit experience, apart from the four.
+        assert!(proposed.take_profits_in_prompts);
+        assert!(!settings.take_profits_in_prompts);
+        let take_profits = Submitted {
+            take_profits_in_prompts: "yes".to_owned(),
+            ..submitted.clone()
+        };
+        let settings = validate(&take_profits, &risk).unwrap();
+        assert!(settings.take_profits_in_prompts && !settings.stop_losses_in_prompts);
 
         // Every timeframe is selectable (AGT-003).
         for timeframe in Timeframe::ALL {

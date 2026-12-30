@@ -1,7 +1,9 @@
 //! Trade measurement: how the price moved while a position was open, and in
 //! the follow-up window after it closed (ENX-002 to ENX-005), what the price
-//! reached first after its exit (SLX-004, SLX-007), and what its first
-//! levels would have come to, had they been left unchanged (SLX-006).
+//! reached first after its exit (SLX-004, SLX-007, TPX-008), what its first
+//! levels would have come to, had they been left unchanged (SLX-006,
+//! TPX-007), and how far the price went in its favor since its take-profit
+//! was moved last (TPX-005).
 //!
 //! A closed trade has one, written once its follow-up window has passed. It
 //! holds the measured values and the version of the rule that measured them,
@@ -70,6 +72,13 @@ pub struct Model {
     /// (EXC-011). A position that neither level closed is valued at the last
     /// price of the window.
     pub unmoved_result: Option<Decimal>,
+    /// The furthest that the price went in favor of the position since its
+    /// take-profit was moved last, while it was open: while the take-profit
+    /// that was in force at its close stood (TPX-005). 0 if it never did.
+    /// Null of a position whose take-profit was never moved, of which
+    /// `favorable_excursion` says the same, and of one that version 1 or 2
+    /// of the rule measured.
+    pub favorable_since_move: Option<Decimal>,
     /// The version of the rule that measured it.
     pub rule_version: i32,
     pub measured_at: DateTimeUtc,

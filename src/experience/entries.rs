@@ -22,7 +22,9 @@
 //!   none what it would have come to (ENX-002 to ENX-005). Of a position it
 //!   measures as well what the price reached first after its exit, and what
 //!   its first levels would have come to where one of them was moved: what
-//!   [stop-loss experience](super::stop_losses) reports (SLX-002).
+//!   [stop-loss experience](super::stop_losses) reports (SLX-002). Where its
+//!   take-profit was moved, it measures how far the price went in its favor
+//!   since, for [take-profit experience](super::take_profits) (TPX-002).
 //! - **Reported.** [`report`] counts what is measured of each model in each
 //!   role (ENX-007 to ENX-010), and by provider for the comparison
 //!   (ENX-012).
@@ -84,7 +86,8 @@ use crate::{
         agent,
         decision::{self, Action, Status},
         entry_proposal::{self, Cause, EntryType},
-        order, protective_order_change,
+        order,
+        protective_order_change::{self, Level},
         trade::{self, Direction, ExitReason},
         trade_measurement,
     },
@@ -818,13 +821,25 @@ async fn measure_position(
         .exit_reason
         .and_then(|reason| measuring::after_exit(&judged, reason, in_force, candles, window));
 
+    // The moves of its levels, the oldest first.
+    let changes = protective_order_change::Entity::find()
+        .filter(protective_order_change::Column::TradeId.eq(position.trade_id))
+        .order_by_asc(protective_order_change::Column::ChangedAt)
+        .order_by_asc(protective_order_change::Column::Id)
+        .all(db)
+        .await?;
+    // TPX-005: how far the price went in its favor while the take-profit
+    // stood that was in force at its close, where that one was moved.
+    let take_profit_moved_at = changes
+        .iter()
+        .rfind(|change| change.level == Level::TakeProfit)
+        .map(|change| change.changed_at);
+    let favorable_since_move = take_profit_moved_at
+        .map(|since| measuring::favorable_since(&judged, since, candles, interval));
+
     // SLX-006: what the levels that it was opened with would have come to,
     // where one of them was moved.
-    let moved = protective_order_change::Entity::find()
-        .filter(protective_order_change::Column::TradeId.eq(position.trade_id))
-        .one(db)
-        .await?
-        .is_some();
+    let moved = !changes.is_empty();
     let mut unmoved = None;
     if moved {
         let settings = &state.settings;
@@ -866,6 +881,7 @@ async fn measure_position(
         unmoved_first: Set(unmoved.map(|(first, _, _)| first)),
         unmoved_ambiguous: Set(unmoved.map(|(_, ambiguous, _)| ambiguous)),
         unmoved_result: Set(unmoved.map(|(_, _, result)| result)),
+        favorable_since_move: Set(favorable_since_move),
         rule_version: Set(measuring::RULE_VERSION),
         measured_at: Set(now),
         ..Default::default()
@@ -1692,6 +1708,8 @@ pub mod tests {
             (None, None)
         );
         assert_eq!(stored.unmoved_result, None);
+        // TPX-005: its take-profit stood where it was set.
+        assert_eq!(stored.favorable_since_move, None);
 
         // A position is measured once.
         let before = reads(&desk).len();
@@ -1793,7 +1811,120 @@ pub mod tests {
             (Some(Reached::StopLoss), Some(false))
         );
         assert_eq!(stored.unmoved_result, Some(decimal("-1150.00275075")));
-        assert_eq!(stored.rule_version, 2);
+        // TPX-005: its take-profit was not moved, so the favorable
+        // excursion is of the take-profit that was in force.
+        assert_eq!(stored.favorable_since_move, None);
+        assert_eq!(stored.rule_version, 3);
+    }
+
+    /// TPX-005, TPX-007: a position whose take-profit a cycle moved is
+    /// measured by how far the price went in its favor since that move,
+    /// apart from how far it went while the position was open, and by what
+    /// the levels that it was opened with would have come to.
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_moved_take_profit_is_measured_by_the_move_in_favor_since() {
+        use trade_measurement::AfterExit;
+
+        let _turn = testing::TURN.lock().await;
+        let desk = desk().await;
+        let db = &desk.state.db;
+        desk.agree();
+        // Long from 50026.50075, with the stop-loss at 49000 and the
+        // take-profit at 52000.
+        desk.run(close(), TimeDelta::seconds(2)).await;
+        let opened = orders::position(db, desk.ready.agent.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(opened.entry_price, decimal("50026.50075"));
+        // The next cycle moves the take-profit out to 53000, and leaves the
+        // stop-loss where it is.
+        let further = r#"{"stance": "bullish", "confidence": 0.65, "rationale": "The trend holds.", "action": "adjust", "stop_loss": "49000", "take_profit": "53000"}"#;
+        desk.role(Role::Strategist).always(further);
+        desk.candle(close() + hours(1));
+        desk.run(close() + hours(1), TimeDelta::seconds(2)).await;
+        let moved = orders::position(db, opened.agent_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (moved.stop_loss, moved.take_profit),
+            (Some(decimal("49000")), Some(decimal("53000")))
+        );
+        let changes = protective_order_change::Entity::find()
+            .filter(protective_order_change::Column::TradeId.eq(opened.id))
+            .all(db)
+            .await
+            .unwrap();
+        // The stop-loss stayed where it stood, which is no change.
+        let [change] = changes.as_slice() else {
+            panic!("one change: {changes:?}");
+        };
+        assert_eq!(change.level, Level::TakeProfit);
+        assert_eq!(
+            (change.old_price, change.new_price),
+            (Some(decimal("52000")), decimal("53000"))
+        );
+        assert!(change.changed_at >= close() + hours(1));
+        assert!(change.changed_at < close() + minutes(62));
+
+        let candles = vec![
+            minute(1, ["50030", "50100", "49950", "50050"]),
+            // Before the move: the highest that the price went, short of
+            // the take-profit that stood then.
+            minute(30, ["50050", "51800", "50040", "51700"]),
+            // After the move: short of that high, and far from 53000.
+            minute(62, ["51700", "51750", "51000", "51100"]),
+            // Reaches the stop-loss: the position is closed when this
+            // candle closes.
+            minute(63, ["51100", "51200", "48900", "48950"]),
+            // After the exit: neither the take-profit nor a further 1R.
+            minute(64, ["48950", "49100", "48800", "49000"]),
+            minute(360, ["49000", "49200", "48900", "49100"]),
+        ];
+        hold(&desk, close() + hours(1), candles);
+        followed(&desk, close() + minutes(64) + TimeDelta::seconds(5)).await;
+        let closed = trade::Entity::find_by_id(opened.id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed.exit_reason, Some(ExitReason::StopLoss));
+        assert_eq!(closed.closed_at, Some(close() + minutes(64)));
+        // The level stays as it was when the position closed.
+        assert_eq!(closed.take_profit, Some(decimal("53000")));
+
+        let due = close() + minutes(64) + hours(12) + minutes(1) + SETTLE;
+        let measured = Swept {
+            measured: 1,
+            ..Swept::default()
+        };
+        assert_eq!(swept(&desk, due).await, measured);
+        let stored = trade_measurement::Entity::find().all(db).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        let stored = &stored[0];
+        assert_eq!(stored.trade_id, opened.id);
+        // While it was open the price went to 51800, from 50026.50075.
+        assert_eq!(stored.favorable_excursion, decimal("1773.49925"));
+        // Since the take-profit stood at 53000 it went to 51750.
+        assert_eq!(stored.favorable_since_move, Some(decimal("1723.49925")));
+        assert_eq!(
+            (stored.after_exit, stored.after_exit_ambiguous),
+            (Some(AfterExit::Neither), Some(false))
+        );
+        // TPX-007: the take-profit that it was opened with was not reached
+        // either, and its stop-loss stood where it was set. It would have
+        // come to what it came to: sold at 49000 worse by the slippage of
+        // 0.05%, with the two fees of 0.1%.
+        assert_eq!(
+            (stored.unmoved_first, stored.unmoved_ambiguous),
+            (Some(Reached::StopLoss), Some(false))
+        );
+        assert_eq!(stored.unmoved_result, Some(decimal("-1150.00275075")));
+        // ENX-005.
+        assert_eq!(stored.rule_version, 3);
+        assert_eq!(measuring::RULE_VERSION, 3);
     }
 
     /// ENX-004, ENX-008, DXP-004: a proposal that the Risk Reviewer

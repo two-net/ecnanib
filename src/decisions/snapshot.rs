@@ -508,6 +508,7 @@ pub mod tests {
             lessons_in_prompts: true,
             entries_in_prompts: true,
             stop_losses_in_prompts: true,
+            take_profits_in_prompts: true,
             state: State::Running,
             archived_at: None,
             paused_until: None,

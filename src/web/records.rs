@@ -368,5 +368,15 @@ fn shown_settings(agent: &agent::Model, assets: &Assets) -> Vec<(&'static str, S
             }
             .to_owned(),
         ),
+        // TPX-010.
+        (
+            "Take-profit experience in prompts",
+            if agent.take_profits_in_prompts {
+                "On"
+            } else {
+                "Off"
+            }
+            .to_owned(),
+        ),
     ]
 }

@@ -84,6 +84,7 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, JoinType, QueryFilter,
     QueryOrder, QuerySelect, QueryTrait, RelationDef, RelationTrait,
     prelude::{Decimal, Expr},
+    sea_query::SelectStatement,
 };
 
 use super::super::{
@@ -273,21 +274,64 @@ impl Row {
     }
 }
 
-/// A move of a stop-loss, with the models of the cycle that moved it.
+/// A move of a stop-loss or of a take-profit, with the models of the cycle
+/// that moved it.
 #[derive(Debug, Clone, FromQueryResult)]
-struct Move {
+pub(in crate::experience) struct Move {
     trade_id: i64,
     strategist_model_id: Option<i64>,
     risk_reviewer_model_id: Option<i64>,
 }
 
 impl Move {
-    fn model(&self, role: Role) -> Option<i64> {
+    /// The model of the cycle in `role`. None where its calls are no longer
+    /// on record.
+    pub(in crate::experience) fn model(&self, role: Role) -> Option<i64> {
         match role {
             Role::RiskReviewer => self.risk_reviewer_model_id,
             _ => self.strategist_model_id,
         }
     }
+}
+
+/// The trades of the positions of the user `user_id` that `filter` counts:
+/// those that a counted proposal opened.
+pub(in crate::experience) fn positions(filter: &Filter, user_id: i64) -> SelectStatement {
+    filter
+        .proposals(user_id)
+        .select_only()
+        .column(entry_proposal::Column::TradeId)
+        .filter(entry_proposal::Column::TradeId.is_not_null())
+        .into_query()
+}
+
+/// The last move of `level` of each of those positions, by its trade
+/// (SLX-002, TPX-002): the time of a move decides, and then the order in
+/// which the moves were recorded.
+pub(in crate::experience) async fn last_moves(
+    db: &impl ConnectionTrait,
+    user_id: i64,
+    filter: &Filter,
+    level: Level,
+) -> Result<HashMap<i64, Move>, DbErr> {
+    let moves: Vec<Move> = protective_order_change::Entity::find()
+        .select_only()
+        .column(protective_order_change::Column::TradeId)
+        .column(protective_order_change::Column::StrategistModelId)
+        .column(protective_order_change::Column::RiskReviewerModelId)
+        .filter(protective_order_change::Column::UserId.eq(user_id))
+        .filter(protective_order_change::Column::Level.eq(level))
+        .filter(protective_order_change::Column::TradeId.in_subquery(positions(filter, user_id)))
+        .order_by_asc(protective_order_change::Column::ChangedAt)
+        .order_by_asc(protective_order_change::Column::Id)
+        .into_model()
+        .all(db)
+        .await?;
+    // A later move takes the place of an earlier one.
+    Ok(moves
+        .into_iter()
+        .map(|moved| (moved.trade_id, moved))
+        .collect())
 }
 
 /// A stop-loss order that was filled.
@@ -499,18 +543,44 @@ impl Counted {
 type Place = (Option<usize>, Option<usize>, i64);
 
 /// What is counted for each line of a report by `by`: in the order of the
-/// roles and of the providers.
-struct Tally {
+/// roles and of the providers. `Counted` is what a report counts of a line.
+pub(in crate::experience) struct Tally<Counted> {
     by: By,
     /// The provider of each model.
     providers: HashMap<i64, ProviderId>,
     counted: BTreeMap<Place, (Key, Counted)>,
 }
 
-impl Tally {
+impl<Counted: Default> Tally<Counted> {
+    /// Nothing counted yet, for a report by `by`.
+    pub(in crate::experience) async fn new(
+        db: &impl ConnectionTrait,
+        by: By,
+    ) -> Result<Self, DbErr> {
+        let providers: HashMap<i64, ProviderId> = provider_model::Entity::find()
+            .select_only()
+            .column(provider_model::Column::Id)
+            .column(provider_model::Column::Provider)
+            .into_tuple()
+            .all(db)
+            .await?
+            .into_iter()
+            .collect();
+        Ok(Self {
+            by,
+            providers,
+            counted: BTreeMap::new(),
+        })
+    }
+
+    /// What is counted, each with the group of the report that it is of.
+    pub(in crate::experience) fn counted(self) -> impl Iterator<Item = (Key, Counted)> {
+        self.counted.into_values()
+    }
+
     /// What is counted of the model `model` in `role`, or of its provider.
     /// None of a model that is no longer stored.
-    fn of(&mut self, role: Role, model: i64) -> Option<&mut Counted> {
+    pub(in crate::experience) fn of(&mut self, role: Role, model: i64) -> Option<&mut Counted> {
         let provider = *self.providers.get(&model)?;
         let model = match self.by {
             By::Model => model,
@@ -607,33 +677,8 @@ pub async fn report(
         .all(db)
         .await?;
 
-    // The positions that are counted.
-    let positions = || {
-        filter
-            .proposals(user_id)
-            .select_only()
-            .column(Proposal::TradeId)
-            .filter(Proposal::TradeId.is_not_null())
-            .into_query()
-    };
     // SLX-002: the models of the cycle that moved a stop-loss last.
-    let moves: Vec<Move> = protective_order_change::Entity::find()
-        .select_only()
-        .column(protective_order_change::Column::TradeId)
-        .column(protective_order_change::Column::StrategistModelId)
-        .column(protective_order_change::Column::RiskReviewerModelId)
-        .filter(protective_order_change::Column::UserId.eq(user_id))
-        .filter(protective_order_change::Column::Level.eq(Level::StopLoss))
-        .filter(protective_order_change::Column::TradeId.in_subquery(positions()))
-        .order_by_asc(protective_order_change::Column::ChangedAt)
-        .order_by_asc(protective_order_change::Column::Id)
-        .into_model()
-        .all(db)
-        .await?;
-    let last_moves: HashMap<i64, Move> = moves
-        .into_iter()
-        .map(|moved| (moved.trade_id, moved))
-        .collect();
+    let last_moves = last_moves(db, user_id, filter, Level::StopLoss).await?;
     let stop_orders: Vec<StopOrder> = order::Entity::find()
         .select_only()
         .column(order::Column::TradeId)
@@ -645,27 +690,14 @@ pub async fn report(
         .filter(order::Column::FilledQuantity.gt(Decimal::ZERO))
         .filter(order::Column::StopPrice.is_not_null())
         .filter(order::Column::AveragePrice.is_not_null())
-        .filter(order::Column::TradeId.in_subquery(positions()))
+        .filter(order::Column::TradeId.in_subquery(positions(filter, user_id)))
         .order_by_asc(order::Column::Id)
         .into_model()
         .all(db)
         .await?;
-    let providers: HashMap<i64, ProviderId> = provider_model::Entity::find()
-        .select_only()
-        .column(provider_model::Column::Id)
-        .column(provider_model::Column::Provider)
-        .into_tuple()
-        .all(db)
-        .await?
-        .into_iter()
-        .collect();
 
     let asked = |role: &Role| filter.role.is_none_or(|asked| asked == *role);
-    let mut tally = Tally {
-        by,
-        providers,
-        counted: BTreeMap::new(),
-    };
+    let mut tally: Tally<Counted> = Tally::new(db, by).await?;
     let mut risks = HashMap::new();
     let mut safeguard = 0;
     for row in &rows {
@@ -691,11 +723,11 @@ pub async fn report(
         }
     }
 
-    let counted = tally.counted;
-    let keys = counted.values().map(|(key, _)| *key);
+    let counted: Vec<(Key, Counted)> = tally.counted().collect();
+    let keys = counted.iter().map(|(key, _)| *key);
     let mut subjects = report::subjects(db, by, keys).await?;
     let mut lines: Vec<Line> = counted
-        .into_values()
+        .into_iter()
         .filter_map(|(key, counted)| Some(counted.line(key.0, subjects.remove(&key)?)))
         // A proposal that is not settled, or that the Risk Guard refused
         // before the rule was recorded, tells nothing yet.

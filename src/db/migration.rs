@@ -32,6 +32,7 @@ mod m20261225_000019_key_models;
 mod m20261229_000020_model_effort;
 mod m20261230_000021_entry_experience;
 mod m20261230_000022_stop_loss_experience;
+mod m20261230_000023_take_profit_experience;
 
 pub struct Migrator;
 
@@ -61,6 +62,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261229_000020_model_effort::Migration),
             Box::new(m20261230_000021_entry_experience::Migration),
             Box::new(m20261230_000022_stop_loss_experience::Migration),
+            Box::new(m20261230_000023_take_profit_experience::Migration),
         ]
     }
 }

@@ -244,6 +244,7 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         lessons_in_prompts: Set(true),
         entries_in_prompts: Set(true),
         stop_losses_in_prompts: Set(true),
+        take_profits_in_prompts: Set(true),
         state: Set(agent::State::Draft),
         archived_at: Set(None),
         paused_until: Set(Some(at)),
@@ -519,7 +520,8 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         unmoved_first: Set(Some(entry_proposal::Reached::StopLoss)),
         unmoved_ambiguous: Set(Some(false)),
         unmoved_result: Set(Some(decimal("-1190.2468"))),
-        rule_version: Set(2),
+        favorable_since_move: Set(Some(decimal("812.3456"))),
+        rule_version: Set(3),
         measured_at: Set(at),
         ..Default::default()
     }

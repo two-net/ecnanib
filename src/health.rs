@@ -962,7 +962,7 @@ mod tests {
         assert_eq!(fresh.itself.started_at, now());
         assert_eq!(
             fresh.itself.migration.as_deref(),
-            Some("m20261230_000022_stop_loss_experience")
+            Some("m20261230_000023_take_profit_experience")
         );
         assert_eq!(fresh.itself.halt, None);
 

@@ -597,6 +597,8 @@ pub struct TeamSettings {
 /// of the latest trades, and which results are set against AI cost. Entry
 /// experience (ENX-002, ENX-004, ENX-007): what the price after an entry is
 /// measured from, for how long, and when a stop-out counts as early.
+/// Take-profit experience (TPX-005): how near a take-profit that was not
+/// reached the price must have come for it to count as a near miss.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExperienceSettings {
@@ -628,6 +630,10 @@ pub struct ExperienceSettings {
     /// position that its stop-loss closed counts as stopped out early
     /// (ENX-007).
     pub early_stop_candles: NonZeroU32,
+    /// How much of the distance from its entry to its take-profit the price
+    /// must have covered for a position that closed without reaching it to
+    /// count as a near miss, in percent: 80 is 80% (TPX-005).
+    pub near_miss_percent: Decimal,
     pub measure_interval: MeasureIntervals,
 }
 
@@ -1042,6 +1048,14 @@ impl Settings {
                 ));
             }
         }
+        // TPX-005: a part of the distance to a take-profit.
+        let near_miss = experience.near_miss_percent;
+        if near_miss <= Decimal::ZERO || near_miss > Decimal::ONE_HUNDRED {
+            return Err(invalid(
+                "experience.near_miss_percent",
+                "must be above 0 and at most 100",
+            ));
+        }
         for timeframe in Timeframe::ALL {
             // ENX-002: candles shorter than the agent's, a whole number of
             // which make one of the agent's.
@@ -1429,6 +1443,7 @@ mod tests {
         );
         assert_eq!(settings.experience.follow_up_candles.get(), 12);
         assert_eq!(settings.experience.early_stop_candles.get(), 2);
+        assert_eq!(settings.experience.near_miss_percent, Decimal::from(80));
         let measured = Timeframe::ALL.map(|timeframe| {
             let interval = settings.experience.measure_interval.get(timeframe);
             interval.to_string()
@@ -2670,6 +2685,29 @@ mod tests {
         let experience = Settings::parse(&text).unwrap().experience;
         assert_eq!(experience.horizon_candles.get(), 100);
         assert_eq!(experience.min_move_atr, Decimal::ZERO);
+    }
+
+    /// TPX-005: the part of the distance to a take-profit that makes a near
+    /// miss is a percentage above 0, and no more than the whole distance.
+    #[test]
+    fn the_near_miss_share_is_a_part_of_the_distance() {
+        let set = "near_miss_percent = 80";
+        for wrong in ["0", "-42.5", "100.5", "4242"] {
+            let error = error_after(set, &format!("near_miss_percent = {wrong}"));
+            assert_names(&error, "experience.near_miss_percent", "42");
+        }
+        let error = error_after(set, "near_miss_percent = \"most\"");
+        assert_names(&error, "experience.near_miss_percent", "most");
+        let error = error_after(set, "");
+        assert!(error.contains("near_miss_percent"), "{error}");
+
+        // Any part of it, as the file writes it, and all of it.
+        for (written, taken) in [("0.5", "0.5"), ("62.5", "62.5"), ("100", "100")] {
+            let to = format!("near_miss_percent = {written}");
+            let text = testutil::config_text().replace(set, &to);
+            let experience = Settings::parse(&text).unwrap().experience;
+            assert_eq!(experience.near_miss_percent, taken.parse().unwrap());
+        }
     }
 
     /// TXP-005: a prompt tells a bounded number of trades. TXP-002: the
