@@ -66,11 +66,12 @@
   --accent-tint: light-dark(#ffecd9, #1d3320);
   --rise-tint: light-dark(#d8f7eb, #163630);
 
-  /* One hue for each AI provider, as on every page of the service. */
-  --blue: light-dark(#257de0, #338ced);
-  --orange: light-dark(#e8611c, #e76624);
-  --violet: light-dark(#6a4ce2, #9887ef);
-  --pink: light-dark(#e0608f, #e24d8b);
+  /* The color of its brand for each AI provider, as on every page of the
+   * service. */
+  --orange: light-dark(#c15f3c, #d97757);
+  --blue: light-dark(#4285f4, #4285f4);
+  --teal: light-dark(#1a7f64, #10a37f);
+  --mono: light-dark(#000000, #ffffff);
 
   --focus: light-dark(#1e2329, #55af53);
 
@@ -233,20 +234,20 @@ pre {
 
 /* ---- The marks of the service ---- */
 
-.blue {
-  --hue: var(--blue);
-}
-
 .orange {
   --hue: var(--orange);
 }
 
-.violet {
-  --hue: var(--violet);
+.blue {
+  --hue: var(--blue);
 }
 
-.pink {
-  --hue: var(--pink);
+.teal {
+  --hue: var(--teal);
+}
+
+.mono {
+  --hue: var(--mono);
 }
 
 .key {
@@ -1039,7 +1040,7 @@ html:not(.js) #replay {
 
   <main id="content" tabindex="-1">
     <section class="hero wrap" aria-labelledby="desk-at-work">
-      <h1 id="desk-at-work"><span class="line"><span class="by"><span class="key blue" aria-hidden="true"></span>Claude,</span> <span class="by"><span class="key orange" aria-hidden="true"></span>Gemini,</span> <span class="by"><span class="key violet" aria-hidden="true"></span>GPT</span> and <span class="by"><span class="key pink" aria-hidden="true"></span>Grok,</span></span> <span class="line">working as one trading desk</span></h1>
+      <h1 id="desk-at-work"><span class="line"><span class="by"><span class="key orange" aria-hidden="true"></span>Claude,</span> <span class="by"><span class="key blue" aria-hidden="true"></span>Gemini,</span> <span class="by"><span class="key teal" aria-hidden="true"></span>GPT</span> and <span class="by"><span class="key mono" aria-hidden="true"></span>Grok,</span></span> <span class="line">working as one trading desk</span></h1>
       <div class="pitch">
         <div>
           <p class="lede">Ecnanib runs AI cryptocurrency trading agents on your own Binance account. At every candle close, two models analyze, one proposes and one reviews. Fixed limits then check the order before anything is sent.</p>
@@ -1077,23 +1078,23 @@ html:not(.js) #replay {
             </button>
             <div class="pair" role="none">
               <button type="button" class="step" role="tab" id="step-market" aria-controls="said-market" aria-selected="false" tabindex="-1">
-                <span class="lamp orange"></span><span class="name">Market Analyst</span>
+                <span class="lamp blue"></span><span class="name">Market Analyst</span>
                 <span class="sub">Gemini</span>
                 <span class="out">▼ Bearish 0.74</span>
               </button>
               <button type="button" class="step" role="tab" id="step-sentiment" aria-controls="said-sentiment" aria-selected="false" tabindex="-1">
-                <span class="lamp pink"></span><span class="name">Sentiment &amp; News Analyst</span>
+                <span class="lamp mono"></span><span class="name">Sentiment &amp; News Analyst</span>
                 <span class="sub">Grok</span>
                 <span class="out">▼ Bearish 0.66</span>
               </button>
             </div>
             <button type="button" class="step" role="tab" id="step-strategist" aria-controls="said-strategist" aria-selected="true" tabindex="0">
-              <span class="lamp violet"></span><span class="name">Strategist</span>
+              <span class="lamp teal"></span><span class="name">Strategist</span>
               <span class="sub">GPT</span>
               <span class="out">Open short</span>
             </button>
             <button type="button" class="step" role="tab" id="step-reviewer" aria-controls="said-reviewer" aria-selected="false" tabindex="-1">
-              <span class="lamp blue"></span><span class="name">Risk Reviewer</span>
+              <span class="lamp orange"></span><span class="name">Risk Reviewer</span>
               <span class="sub">Claude</span>
               <span class="out">Approve</span>
             </button>
@@ -1121,7 +1122,7 @@ html:not(.js) #replay {
                 <div><dt>EMA(50)</dt><dd>49,764.6</dd></div>
               </dl>
             </section>
-            <section role="tabpanel" id="said-market" aria-labelledby="step-market" class="orange">
+            <section role="tabpanel" id="said-market" aria-labelledby="step-market" class="blue">
               <h3><span class="lamp" aria-hidden="true"></span>Market Analyst <span class="sub">Gemini</span></h3>
               <p class="does">Reads trend, structure and volatility from the snapshot.</p>
               <dl class="fields">
@@ -1130,7 +1131,7 @@ html:not(.js) #replay {
               </dl>
               <blockquote>Price lost the 20 EMA (49898) and closed at 49512.9. RSI dropped to 38 and volume on the last candle is 1.31 times its average. The 50 EMA (49764.6) gave way too, and now caps a bounce.</blockquote>
             </section>
-            <section role="tabpanel" id="said-sentiment" aria-labelledby="step-sentiment" class="pink">
+            <section role="tabpanel" id="said-sentiment" aria-labelledby="step-sentiment" class="mono">
               <h3><span class="lamp" aria-hidden="true"></span>Sentiment &amp; News Analyst <span class="sub">Grok</span></h3>
               <p class="does">Summarizes current news and social sentiment for the pair, using the model's live search where it has one.</p>
               <dl class="fields">
@@ -1139,7 +1140,7 @@ html:not(.js) #replay {
               </dl>
               <blockquote>Funding is elevated and rising while the price stalls. Sentiment is complacent, not fearful, and a flush of late longs is the likelier next move.</blockquote>
             </section>
-            <section role="tabpanel" id="said-strategist" aria-labelledby="step-strategist" class="violet shown">
+            <section role="tabpanel" id="said-strategist" aria-labelledby="step-strategist" class="teal shown">
               <h3><span class="lamp" aria-hidden="true"></span>Strategist <span class="sub">GPT</span></h3>
               <p class="does">Is given both analyses and proposes one action: open a position, close it, adjust its protective orders, or hold.</p>
               <dl class="fields">
@@ -1152,7 +1153,7 @@ html:not(.js) #replay {
               </dl>
               <blockquote>Both analysts lean down, and the close at 49512.9 is the entry I was waiting for. Entering at market with the stop above the last swing at 50043.9 and the target at 48692.3 gives 1.55 to 1 before fees, which covers the costs of this timeframe.</blockquote>
             </section>
-            <section role="tabpanel" id="said-reviewer" aria-labelledby="step-reviewer" class="blue">
+            <section role="tabpanel" id="said-reviewer" aria-labelledby="step-reviewer" class="orange">
               <h3><span class="lamp" aria-hidden="true"></span>Risk Reviewer <span class="sub">Claude</span></h3>
               <p class="does">Is given everything before it. It challenges the proposal, then approves it, approves it with reduced risk, or rejects it.</p>
               <dl class="fields">
@@ -1202,7 +1203,7 @@ html:not(.js) #replay {
       </figure>
       <figure class="screen" role="tabpanel" id="screen-dashboard" aria-labelledby="tab-dashboard">
         <figcaption><strong>The Dashboard.</strong> Equity across agents, each agent with its position, result, equity line and AI cost, the AI cost by provider, and the latest decisions.</figcaption>
-        <a href="docs/screenshots/dashboard-light.webp" title="Open the image at full size"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dashboard-dark.webp"><img src="docs/screenshots/dashboard-light.webp" width="2160" height="2261" loading="lazy" alt="The Dashboard: equity across agents, each agent with its position, result, equity line and AI cost, the AI cost by provider, and the latest decisions"></picture></a>
+        <a href="docs/screenshots/dashboard-light.webp" title="Open the image at full size"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dashboard-dark.webp"><img src="docs/screenshots/dashboard-light.webp" width="2160" height="2262" loading="lazy" alt="The Dashboard: equity across agents, each agent with its position, result, equity line and AI cost, the AI cost by provider, and the latest decisions"></picture></a>
       </figure>
       <figure class="screen" role="tabpanel" id="screen-decision" aria-labelledby="tab-decision">
         <figcaption><strong>A decision, role by role.</strong> The stance, the confidence and the reasoning of each of the four roles, with the prompt as it was sent.</figcaption>
@@ -1210,11 +1211,11 @@ html:not(.js) #replay {
       </figure>
       <figure class="screen" role="tabpanel" id="screen-providers" aria-labelledby="tab-providers">
         <figcaption><strong>Provider experience.</strong> How often each model was correct in a role, how sure it was, and what a decision cost. Every stance is scored against the price move that followed, whether an agent traded on it or not.</figcaption>
-        <a href="docs/screenshots/providers-light.webp" title="Open the image at full size"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/providers-dark.webp"><img src="docs/screenshots/providers-light.webp" width="2160" height="2135" loading="lazy" alt="Provider experience: how often each model was correct in a role, how sure it was, and what a decision cost"></picture></a>
+        <a href="docs/screenshots/providers-light.webp" title="Open the image at full size"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/providers-dark.webp"><img src="docs/screenshots/providers-light.webp" width="2160" height="2289" loading="lazy" alt="Provider experience: how often each model was correct in a role, how sure it was, and what a decision cost"></picture></a>
       </figure>
       <figure class="screen" role="tabpanel" id="screen-home" aria-labelledby="tab-home">
         <figcaption><strong>The home page.</strong> The number of decisions made so far, prices on Binance Spot, the suggested roles, how to start, and what the service is and is not.</figcaption>
-        <a href="docs/screenshots/home-light.webp" title="Open the image at full size"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/home-dark.webp"><img src="docs/screenshots/home-light.webp" width="2160" height="1961" loading="lazy" alt="The home page: the number of decisions made so far, prices on Binance Spot, the suggested roles, how to start, and what the service is and is not"></picture></a>
+        <a href="docs/screenshots/home-light.webp" title="Open the image at full size"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/home-dark.webp"><img src="docs/screenshots/home-light.webp" width="2160" height="1962" loading="lazy" alt="The home page: the number of decisions made so far, prices on Binance Spot, the suggested roles, how to start, and what the service is and is not"></picture></a>
       </figure>
     </section>
 

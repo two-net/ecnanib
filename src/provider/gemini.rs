@@ -31,7 +31,7 @@ pub struct Gemini {
 impl Adapter for Gemini {
     const NAME: &'static str = "Gemini";
     const ISSUER: &'static str = "Google";
-    const HUE: &'static str = "orange";
+    const HUE: &'static str = "blue";
 
     /// The limit for one call is the one that `http` keeps.
     fn new(settings: &ProviderSettings, http: reqwest::Client, _timeout: Duration) -> Self {

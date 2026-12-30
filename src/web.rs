@@ -2081,7 +2081,7 @@ pub mod tests {
     /// What is drawn and has to be told from what it is on: a candle, an
     /// average, the direction of a price, the hue of a provider.
     const DRAWN: [&str; 8] = [
-        "rise", "fall", "near", "far", "blue", "orange", "violet", "pink",
+        "rise", "fall", "near", "far", "orange", "blue", "teal", "mono",
     ];
 
     /// What tells nothing: a line that parts two things, the rim of a

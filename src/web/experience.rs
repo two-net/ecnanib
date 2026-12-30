@@ -4922,7 +4922,7 @@ mod tests {
         assert!(page.contains(r#"<th scope="row">Profit factor</th>"#));
         assert!(
             page.contains(
-                r#"<td class="number"><svg class="share" aria-hidden="true"><rect class="violet" width="62%" height="8" rx="2"/></svg>62%<span class="measured">28 of 45</span></td>"#
+                r#"<td class="number"><svg class="share" aria-hidden="true"><rect class="teal" width="62%" height="8" rx="2"/></svg>62%<span class="measured">28 of 45</span></td>"#
             ),
             "{page}"
         );

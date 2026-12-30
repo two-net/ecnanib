@@ -62,9 +62,9 @@ pub trait Adapter: Provider + Sized + 'static {
     const NAME: &'static str;
     /// The company that gives out its keys.
     const ISSUER: &'static str;
-    /// The hue that marks the provider beside its name on a page: one that
-    /// `static/app.css` names, and no other provider has. A provider that
-    /// names none of them is marked in gray.
+    /// The hue that marks the provider beside its name on a page, which is
+    /// the color of its brand: one that `static/app.css` names, and no other
+    /// provider has. A provider that names none of them is marked in gray.
     const HUE: &'static str;
 
     /// The adapter that asks at the address of `settings`, with `http`.

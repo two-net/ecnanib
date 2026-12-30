@@ -2,8 +2,8 @@
  *
  * Panels on a quieter page, one accent for what is done and what is chosen,
  * orange in Light and green in Dark, and green and red for the direction of
- * a price and for what went well or wrong. Each AI provider has a hue of its
- * own.
+ * a price and for what went well or wrong. Each AI provider is marked in the
+ * color of its own brand.
  *
  * Every color is a pair, one for Light and one for Dark (THM-004), and is
  * named here once. The tests of `src/web.rs` measure the pairs: whoever
@@ -73,10 +73,10 @@
   --fall: light-dark(#f6465d, #f6465d);
   --near: light-dark(#9a7300, #f0b90b);
   --far: light-dark(#7e4fe0, #b385f8);
-  --blue: light-dark(#257de0, #338ced);
-  --orange: light-dark(#e8611c, #e76624);
-  --violet: light-dark(#6a4ce2, #9887ef);
-  --pink: light-dark(#e0608f, #e24d8b);
+  --orange: light-dark(#c15f3c, #d97757);
+  --blue: light-dark(#4285f4, #4285f4);
+  --teal: light-dark(#1a7f64, #10a37f);
+  --mono: light-dark(#000000, #ffffff);
 
   /* What lies over a page. */
   --focus: light-dark(#1e2329, #55af53);
@@ -920,7 +920,9 @@ button.plain {
   transform: rotate(45deg);
 }
 
-/* The hue of a provider, next to its name and never alone. */
+/* The hue of a provider, which is the color of its brand, next to its name
+ * and never alone. A brand that has no color of its own is marked in black
+ * on a light page, and in white on a dark one. */
 .key {
   display: inline-block;
   flex: none;
@@ -930,20 +932,20 @@ button.plain {
   background: var(--muted);
 }
 
-.key.blue {
-  background: var(--blue);
-}
-
 .key.orange {
   background: var(--orange);
 }
 
-.key.violet {
-  background: var(--violet);
+.key.blue {
+  background: var(--blue);
 }
 
-.key.pink {
-  background: var(--pink);
+.key.teal {
+  background: var(--teal);
+}
+
+.key.mono {
+  background: var(--mono);
 }
 
 .holder {
@@ -1380,24 +1382,24 @@ ul.plain small,
   fill: var(--muted);
 }
 
-.bar .blue,
-.share .blue {
-  fill: var(--blue);
-}
-
 .bar .orange,
 .share .orange {
   fill: var(--orange);
 }
 
-.bar .violet,
-.share .violet {
-  fill: var(--violet);
+.bar .blue,
+.share .blue {
+  fill: var(--blue);
 }
 
-.bar .pink,
-.share .pink {
-  fill: var(--pink);
+.bar .teal,
+.share .teal {
+  fill: var(--teal);
+}
+
+.bar .mono,
+.share .mono {
+  fill: var(--mono);
 }
 
 /* A bar within a cell, before its figure. */
@@ -2272,15 +2274,12 @@ dd code {
   border-width: 0.09375rem;
 }
 
+/* A step that the system takes itself is gray, which is told from the black
+ * and the white of a provider. */
 .lamp.completed,
 .lamp.running {
-  border-color: var(--soft);
-  background: var(--soft);
-}
-
-.lamp.blue:is(.completed, .running) {
-  border-color: var(--blue);
-  background: var(--blue);
+  border-color: var(--muted);
+  background: var(--muted);
 }
 
 .lamp.orange:is(.completed, .running) {
@@ -2288,14 +2287,19 @@ dd code {
   background: var(--orange);
 }
 
-.lamp.violet:is(.completed, .running) {
-  border-color: var(--violet);
-  background: var(--violet);
+.lamp.blue:is(.completed, .running) {
+  border-color: var(--blue);
+  background: var(--blue);
 }
 
-.lamp.pink:is(.completed, .running) {
-  border-color: var(--pink);
-  background: var(--pink);
+.lamp.teal:is(.completed, .running) {
+  border-color: var(--teal);
+  background: var(--teal);
+}
+
+.lamp.mono:is(.completed, .running) {
+  border-color: var(--mono);
+  background: var(--mono);
 }
 
 .lamp.failed {

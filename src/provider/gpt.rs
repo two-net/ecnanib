@@ -19,7 +19,7 @@ pub struct Gpt {
 impl Adapter for Gpt {
     const NAME: &'static str = "GPT";
     const ISSUER: &'static str = "OpenAI";
-    const HUE: &'static str = "violet";
+    const HUE: &'static str = "teal";
 
     /// The limit for one call is the one that `http` keeps.
     fn new(settings: &ProviderSettings, http: reqwest::Client, _timeout: Duration) -> Self {
