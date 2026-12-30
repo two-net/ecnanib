@@ -1585,7 +1585,7 @@ VIEWS.providers = () => {
   <label>Role <select id="x-role" data-f="role">${opt('all', 'All roles', f.role)}${ROLES.map(r => opt(r.k, r.name, f.role)).join('')}</select></label>
   <label>Market <select id="x-market" data-f="market">${opt('all', 'Spot and Futures', f.market)}${opt('Spot', 'Spot', f.market)}${opt('Futures', 'Futures', f.market)}</select></label>
   <label>Timeframe <select id="x-tf" data-f="tf">${opt('all', 'All timeframes', f.tf)}${Object.keys(TF).map(t => opt(t, t, f.tf)).join('')}</select></label>
-  <span class="seg" role="group" aria-label="Mode"><button type="button" aria-pressed="true">Paper</button><button type="button" aria-pressed="false" disabled title="This demo has no Live data">Live</button></span>
+  <span class="seg" role="group" aria-label="Mode"><button type="button" aria-pressed="false" disabled title="This demo has no Live data">Live</button><button type="button" aria-pressed="true">Paper</button></span>
 </div>
 <div id="prov-body" class="stack"></div>`;
 };

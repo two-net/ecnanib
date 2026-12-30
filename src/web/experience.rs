@@ -2314,7 +2314,7 @@ fn head<'a>(
             }
         })
         .collect();
-    let tabs = [Mode::Paper, Mode::Live]
+    let tabs = [Mode::Live, Mode::Paper]
         .into_iter()
         .map(|tab| Tab {
             mode: tab,
@@ -2585,11 +2585,11 @@ async fn show(
         };
         let pairs = report::pairs(db, user, agent_id).await?;
         // Where the address names no mode: the one that the agent is in, or
-        // Paper.
+        // Live.
         let mode = chosen
             .mode
             .or(agent.as_ref().map(|agent| agent.mode))
-            .unwrap_or(Mode::Paper);
+            .unwrap_or(Mode::Live);
         let filter = chosen.filter(agent_id, mode, now);
         let settings = &state.settings.experience;
         let report = match view_asked {
@@ -3013,7 +3013,7 @@ mod tests {
     }
 
     /// DXP-008, UI-004: a report without a record says so, in the mode that
-    /// it is of. Paper and Live are two tabs.
+    /// it is of. Live and Paper are two tabs, Live first.
     #[test]
     fn a_report_without_a_record_says_so() {
         let settings = testutil::settings();
@@ -3023,14 +3023,9 @@ mod tests {
         let empty = decisions_page(&settings, ADA, nothing, &[], Vec::new());
         let page = empty.render().unwrap();
         assert!(page.contains("<h1>Provider experience</h1>"), "{page}");
-        assert!(
-            page.contains(r#"<a href="/experience?mode=paper" aria-current="page">Paper</a>"#),
-            "{page}"
-        );
-        assert!(
-            page.contains(r#"<a href="/experience?mode=live">Live</a>"#),
-            "{page}"
-        );
+        let live = page.find(r#"<a href="/experience?mode=live">Live</a>"#);
+        let paper = page.find(r#"<a href="/experience?mode=paper" aria-current="page">Paper</a>"#);
+        assert!(live.is_some() && live < paper, "{page}");
         assert!(
             page.contains(r#"<span class="mode paper">Paper</span>"#),
             "{page}"
@@ -3219,7 +3214,7 @@ mod tests {
         );
         // The other mode keeps them, and the other reports leave them out.
         assert_eq!(
-            of_entries.tabs[0].address,
+            of_entries.tabs[1].address,
             "/experience/entries?mode=paper&role=strategist&period=7&direction=long&entry=limit"
         );
         assert_eq!(
@@ -3333,14 +3328,14 @@ mod tests {
             tabs,
             [
                 (
-                    Mode::Paper,
-                    "/experience/trading?mode=paper&role=strategist&period=7",
-                    false
-                ),
-                (
                     Mode::Live,
                     "/experience/trading?mode=live&role=strategist&period=7",
                     true
+                ),
+                (
+                    Mode::Paper,
+                    "/experience/trading?mode=paper&role=strategist&period=7",
+                    false
                 ),
             ]
         );
@@ -5063,8 +5058,20 @@ mod tests {
             assert_eq!(headers[header::LOCATION], "/sign-in");
         }
 
+        // An address that names no mode is of Live, the first of the two
+        // tabs.
+        let (status, _, page) = get(&state, "/experience", Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(
+            page.contains("traded with real funds.") && !page.contains(r#"<span class="mode "#),
+            "{page}"
+        );
+        let live = page.find(r#"<a href="/experience?mode=live" aria-current="page">Live</a>"#);
+        let paper = page.find(r#"<a href="/experience?mode=paper">Paper</a>"#);
+        assert!(live.is_some() && live < paper, "{page}");
+
         // All of Ada's agents, on paper.
-        let (status, headers, page) = get(&state, "/experience", Some(&ada)).await;
+        let (status, headers, page) = get(&state, "/experience?mode=paper", Some(&ada)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         assert!(
@@ -5219,7 +5226,7 @@ mod tests {
         let other_tab = "<a href=\"/experience?mode=live&#38;role=risk_reviewer&#38;market=spot\
                          &#38;timeframe=1H&#38;pair=BTCUSDT\">Live</a>";
         assert!(page.contains(other_tab), "{page}");
-        let elsewhere = "/experience?market=futures&timeframe=4H&pair=ETHUSDT";
+        let elsewhere = "/experience?mode=paper&market=futures&timeframe=4H&pair=ETHUSDT";
         let (_, _, page) = get(&state, elsewhere, Some(&ada)).await;
         assert_eq!(
             count(&page, r#"<table class="experience cards">"#),
@@ -5387,7 +5394,7 @@ mod tests {
 
         // All of Ada's agents. The trade of the second agent recorded no
         // asset: it has a line of its own, and is set against no cost.
-        let (status, _, page) = get(&state, "/experience/trading", Some(&ada)).await;
+        let (status, _, page) = get(&state, "/experience/trading?mode=paper", Some(&ada)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         let measured = row(section(&page, "strategist"), &gpt.display_name);
         assert!(
@@ -5454,7 +5461,7 @@ mod tests {
         );
         assert!(page.contains(r#"<h2 id="risk_reviewer">Risk Reviewer</h2>"#));
         assert!(page.contains(r#"<option value="risk_reviewer" selected>Risk Reviewer</option>"#));
-        let elsewhere = "/experience/trading?market=futures";
+        let elsewhere = "/experience/trading?mode=paper&market=futures";
         let (status, _, page) = get(&state, elsewhere, Some(&ada)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         assert!(
@@ -5543,7 +5550,7 @@ mod tests {
         );
         assert!(!strategist.contains("Rejected, would have"), "{strategist}");
         // Across all agents Claude was Strategist once, beside GPT.
-        let (status, _, page) = get(&state, "/experience/comparison", Some(&ada)).await;
+        let (status, _, page) = get(&state, "/experience/comparison?mode=paper", Some(&ada)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         let strategist = section(&page, "strategist");
         let decisions = measure(strategist, "Decisions");
@@ -5630,7 +5637,8 @@ mod tests {
         }
 
         // The stop-losses of all of Ada's agents, on paper.
-        let (status, headers, page) = get(&state, "/experience/stop-losses", Some(&ada)).await;
+        let (status, headers, page) =
+            get(&state, "/experience/stop-losses?mode=paper", Some(&ada)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         assert!(page.contains("<h1>Provider experience</h1>"), "{page}");
@@ -5785,7 +5793,7 @@ mod tests {
         let other_tab =
             "<a href=\"/experience/stop-losses?mode=live&#38;direction=short\">Live</a>";
         assert!(page.contains(other_tab), "{page}");
-        let long = "/experience/stop-losses?direction=long&role=risk_reviewer";
+        let long = "/experience/stop-losses?mode=paper&direction=long&role=risk_reviewer";
         let (status, _, page) = get(&state, long, Some(&ada)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         assert!(page.contains(">Both roles</option>"), "{page}");
@@ -5796,14 +5804,14 @@ mod tests {
         let longs = row(section(&page, "risk_reviewer"), &claude.display_name);
         assert!(longs.contains(&figure("0%", &["0 of 1"], true)), "{longs}");
         // A choice that only another report offers narrows nothing here.
-        let others = "/experience/stop-losses?entry=limit&role=market_analyst";
+        let others = "/experience/stop-losses?mode=paper&entry=limit&role=market_analyst";
         let (status, _, page) = get(&state, others, Some(&ada)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         assert_eq!(tables(&page), 3 + 3 + 1, "{page}");
 
         // SLX-010: the comparison sets the providers side by side on their
         // stop-losses too.
-        let (status, _, page) = get(&state, "/experience/comparison", Some(&ada)).await;
+        let (status, _, page) = get(&state, "/experience/comparison?mode=paper", Some(&ada)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         let group = r#"<th scope="rowgroup" colspan="5" id="strategist-stop-losses">Stop-loss experience</th>"#;
         assert!(page.contains(group), "{page}");
@@ -5889,7 +5897,8 @@ mod tests {
         }
 
         // The take-profits of all of Ada's agents, on paper.
-        let (status, headers, page) = get(&state, "/experience/take-profits", Some(&ada)).await;
+        let (status, headers, page) =
+            get(&state, "/experience/take-profits?mode=paper", Some(&ada)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         assert!(page.contains("<h1>Provider experience</h1>"), "{page}");
@@ -6057,7 +6066,7 @@ mod tests {
         let other_tab =
             "<a href=\"/experience/take-profits?mode=live&#38;direction=short\">Live</a>";
         assert!(page.contains(other_tab), "{page}");
-        let long = "/experience/take-profits?direction=long&role=risk_reviewer";
+        let long = "/experience/take-profits?mode=paper&direction=long&role=risk_reviewer";
         let (status, _, page) = get(&state, long, Some(&ada)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         assert!(page.contains(">Both roles</option>"), "{page}");
@@ -6073,14 +6082,14 @@ mod tests {
             "{longs}"
         );
         // A choice that only another report offers narrows nothing here.
-        let others = "/experience/take-profits?entry=limit&role=market_analyst";
+        let others = "/experience/take-profits?mode=paper&entry=limit&role=market_analyst";
         let (status, _, page) = get(&state, others, Some(&ada)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         assert_eq!(tables(&page), 3 + 3, "{page}");
 
         // TPX-010: the comparison sets the providers side by side on their
         // take-profits too.
-        let (status, _, page) = get(&state, "/experience/comparison", Some(&ada)).await;
+        let (status, _, page) = get(&state, "/experience/comparison?mode=paper", Some(&ada)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         for role in ["strategist", "risk_reviewer"] {
             let group = format!(
@@ -6185,7 +6194,8 @@ mod tests {
         }
 
         // The entries of all of Ada's agents, on paper.
-        let (status, headers, page) = get(&state, "/experience/entries", Some(&ada)).await;
+        let (status, headers, page) =
+            get(&state, "/experience/entries?mode=paper", Some(&ada)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         assert!(page.contains("<h1>Provider experience</h1>"), "{page}");
@@ -6322,7 +6332,12 @@ mod tests {
         // The other tab is the same choice in the other mode.
         let other_tab = "<a href=\"/experience/entries?mode=live&#38;direction=short\">Live</a>";
         assert!(page.contains(other_tab), "{page}");
-        let (status, _, page) = get(&state, "/experience/entries?entry=limit", Some(&ada)).await;
+        let (status, _, page) = get(
+            &state,
+            "/experience/entries?mode=paper&entry=limit",
+            Some(&ada),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{page}");
         assert!(page.contains(r#"<option value="limit" selected>Limit</option>"#));
         assert!(
@@ -6333,15 +6348,19 @@ mod tests {
         );
         assert_eq!(count(&page, "<table"), 0, "{page}");
         // The other reports are not narrowed by them, and offer neither.
-        let (status, _, page) =
-            get(&state, "/experience/trading?direction=short", Some(&ada)).await;
+        let (status, _, page) = get(
+            &state,
+            "/experience/trading?mode=paper&direction=short",
+            Some(&ada),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{page}");
         assert!(!page.contains(r#"name="direction""#), "{page}");
         assert!(page.contains(r#"<a href="/experience/entries?mode=paper">Entries</a>"#));
 
         // ENX-012: the comparison sets the providers side by side on their
         // entries too.
-        let (status, _, page) = get(&state, "/experience/comparison", Some(&ada)).await;
+        let (status, _, page) = get(&state, "/experience/comparison?mode=paper", Some(&ada)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         let group =
             r#"<th scope="rowgroup" colspan="5" id="strategist-entries">Entry experience</th>"#;
