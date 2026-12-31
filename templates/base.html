@@ -13,7 +13,7 @@
 <body{% block stream %}{% if account.is_some() %} data-stream="/stream"{% endif %}{% endblock %}>
   <a class="skip" href="#content">Skip to the content</a>
   <header class="top">
-    <a class="brand" href="{% if account.is_some() %}/agents{% else %}/{% endif %}"><svg viewBox="0 0 26 26" aria-hidden="true"><rect x="2.5" y="12" width="4.2" height="11" rx="1.6"/><rect x="8.2" y="5" width="4.2" height="18" rx="1.6"/><rect x="13.9" y="9" width="4.2" height="14" rx="1.6"/><rect x="19.6" y="2.5" width="4.2" height="20.5" rx="1.6"/></svg>Ecnanib</a>
+    <a class="brand" href="/"><svg viewBox="0 0 26 26" aria-hidden="true"><rect x="2.5" y="12" width="4.2" height="11" rx="1.6"/><rect x="8.2" y="5" width="4.2" height="18" rx="1.6"/><rect x="13.9" y="9" width="4.2" height="14" rx="1.6"/><rect x="19.6" y="2.5" width="4.2" height="20.5" rx="1.6"/></svg>Ecnanib</a>
 {% if let Some(account) = account %}
     <nav aria-label="Screens">
       <ul>

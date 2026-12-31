@@ -2356,6 +2356,8 @@ pub mod tests {
         assert!(page.contains(DASHBOARD), "{page}");
         assert!(!page.contains(SIGN_UP), "{page}");
         assert!(page.contains(steps[1]), "{page}");
+        // The product name leads here from every page, signed in or not.
+        assert!(under_the_product_name(&page, "/"), "{page}");
     }
 
     /// UI-003: every time that a page tells is written in UTC in one of
@@ -2576,7 +2578,7 @@ pub mod tests {
                 .map(|found| found[1].to_owned())
                 .collect();
             assert_eq!(headings, [heading], "{path}: {page}");
-            assert!(under_the_product_name(&page, "/agents"), "{path}: {page}");
+            assert!(under_the_product_name(&page, "/"), "{path}: {page}");
             let title = format!("<title>{heading} · Ecnanib</title>");
             assert!(page.contains(&title), "{path}: {page}");
             for part in header_of_every_page {
