@@ -8,7 +8,7 @@ use sea_orm::prelude::Decimal;
 use serde::Deserialize;
 
 use super::{
-    Adapter, ModelInfo, Provider, ProviderError, ProviderId, Question, Reply, TokenPrice,
+    Adapter, Effort, ModelInfo, Provider, ProviderError, ProviderId, Question, Reply, TokenPrice,
     fetch_json, responses, token_type,
 };
 use crate::config::{ProviderSettings, Secret};
@@ -50,6 +50,29 @@ struct Model {
     prompt_text_token_price: Option<i64>,
     cached_prompt_text_token_price: Option<i64>,
     completion_text_token_price: Option<i64>,
+    // What the model can be told. The list tells it of some models only.
+    capabilities: Option<Capabilities>,
+}
+
+#[derive(Deserialize)]
+struct Capabilities {
+    /// The efforts that a question may name to the model, in the words of
+    /// the API. A model that reasons as it does whatever it is told has
+    /// none.
+    reasoning_effort: Option<Vec<String>>,
+}
+
+impl Capabilities {
+    /// Every level that a question may name: a model that lacks one of them
+    /// refuses the question that names it.
+    fn effort(&self) -> bool {
+        let named = self.reasoning_effort.as_deref().unwrap_or_default();
+        Effort::ALL.into_iter().all(|effort| {
+            named
+                .iter()
+                .any(|level| level == responses::effort_level(effort))
+        })
+    }
 }
 
 /// A price as the API tells it, in US cents for 100 million tokens, as US
@@ -79,9 +102,11 @@ impl Provider for Grok {
         ]
     }
 
-    /// The list tells a model's context size and its prices (CAT-004). It
-    /// tells no stage of life, and nothing of structured output or live
-    /// search. The prices of a longer context are not taken.
+    /// The list tells a model's context size and its prices (CAT-004), and
+    /// of a model that can be told how much effort to take, the efforts it
+    /// can be told (PRF-002). It tells no stage of life, and nothing of
+    /// structured output or live search. The prices of a longer context are
+    /// not taken.
     async fn list_models(&self, key: &Secret) -> Result<Vec<ModelInfo>, ProviderError> {
         let request = self
             .http
@@ -108,6 +133,7 @@ impl Provider for Grok {
             Some(ModelInfo {
                 // The API gives a model no name other than its identifier.
                 display_name: model.id.clone(),
+                effort: model.capabilities.as_ref().map(Capabilities::effort),
                 context_tokens: model.context_length,
                 prices: prices.collect(),
                 id: model.id,
@@ -242,7 +268,11 @@ mod tests {
                 "aliases": ["grok-test"], "context_length": 2000000,
                 "prompt_text_token_price": 12500, "cached_prompt_text_token_price": 2000,
                 "completion_text_token_price": 25000, "prompt_image_token_price": 0,
-                "prompt_text_token_price_long_context": 25000, "long_context_threshold": 200000
+                "prompt_text_token_price_long_context": 25000, "long_context_threshold": 200000,
+                "capabilities": {
+                    "reasoning_effort": ["low", "medium", "high", "xhigh"],
+                    "default_reasoning_effort": "high"
+                }
             }, {
                 "id": "grok-test-2", "object": "model", "created": 2, "owned_by": "xai",
                 "aliases": [], "context_length": null,
@@ -265,8 +295,9 @@ mod tests {
         )
     }
 
-    /// CAT-001, CAT-004: the list tells the context size and the prices. A
-    /// model that makes pictures is not offered.
+    /// CAT-001, CAT-004: the list tells the context size and the prices,
+    /// and whether the model can be told its effort. A model that makes
+    /// pictures is not offered.
     #[tokio::test]
     async fn lists_the_text_models_with_their_prices() {
         let grok = grok(Router::new().route("/v1/models", get(models))).await;
@@ -281,6 +312,7 @@ mod tests {
                 ModelInfo {
                     id: "grok-test-1".into(),
                     display_name: "grok-test-1".into(),
+                    effort: Some(true),
                     context_tokens: Some(2_000_000),
                     prices: vec![
                         price(token_type::INPUT, "1.25"),
@@ -304,6 +336,67 @@ mod tests {
         assert_eq!(models[0].structured_output, None);
         assert_eq!(models[0].live_search, None);
         assert!(!models[0].deprecated);
+    }
+
+    /// PRF-002: a model can be told its effort when the list names every
+    /// level that a question may name. Of a model that the list tells no
+    /// capabilities of, it is not known.
+    #[tokio::test]
+    async fn lists_which_models_can_be_told_their_effort() {
+        let listed = |capabilities: serde_json::Value| async move {
+            let model = json!({
+                "id": "grok-test-1", "object": "model", "created": 1, "owned_by": "xai",
+                "context_length": 500000, "prompt_text_token_price": 20000,
+                "completion_text_token_price": 60000, "capabilities": capabilities
+            });
+            let list = json!({ "object": "list", "data": [model] });
+            let router = Router::new().route("/v1/models", get(|| async { Json(list) }));
+            let models = grok(router).await.list_models(&testutil::key()).await;
+            models.unwrap()[0].effort
+        };
+        let levels = |levels: &[&str]| json!({ "reasoning_effort": levels });
+
+        assert_eq!(listed(levels(&["low", "medium", "high"])).await, Some(true));
+        let more = ["none", "low", "medium", "high", "xhigh"];
+        assert_eq!(listed(levels(&more)).await, Some(true));
+        // A level that a question may name is missing: the model would
+        // refuse the question that names it.
+        assert_eq!(listed(levels(&["low", "high", "xhigh"])).await, Some(false));
+        assert_eq!(listed(levels(&[])).await, Some(false));
+        assert_eq!(
+            listed(json!({ "reasoning_effort": null })).await,
+            Some(false)
+        );
+        assert_eq!(listed(json!({})).await, Some(false));
+        assert_eq!(listed(json!(null)).await, None);
+    }
+
+    /// PRF-002: a question with an effort names it to the model, at the
+    /// level the API has for it. A question without one names none: the
+    /// model then reasons as its provider has it reason.
+    #[tokio::test]
+    async fn tells_a_model_how_much_effort_to_take() {
+        let usage = json!({ "input_tokens": 10, "output_tokens": 5 });
+        let (router, received) = api::server(api::completed("{}", usage));
+        let grok = grok(router).await;
+
+        for (effort, level) in [
+            (Effort::Low, "low"),
+            (Effort::Medium, "medium"),
+            (Effort::High, "high"),
+        ] {
+            let told = Question {
+                effort: Some(effort),
+                ..question(false)
+            };
+            grok.ask(&testutil::key(), &told).await.unwrap();
+            let sent = received.lock().unwrap().last().unwrap().clone();
+            assert_eq!(sent["reasoning"], json!({ "effort": level }), "{sent}");
+        }
+
+        grok.ask(&testutil::key(), &question(false)).await.unwrap();
+        let sent = received.lock().unwrap().last().unwrap().clone();
+        assert!(sent.get("reasoning").is_none(), "{sent}");
     }
 
     /// The API tells a price in US cents for 100 million tokens.

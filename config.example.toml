@@ -222,8 +222,8 @@ key_calls_per_minute = 60
 # deadline, so with too much effort a cycle misses it and ends as hold. Told
 # nothing, a model takes as much as its provider has it take, which differs
 # from model to model and may be its highest. Only a model whose provider
-# lists that it can be told is told: today the models of Claude that have the
-# setting. Every other model is asked as if this were "".
+# lists that it can be told is told: today the models of Claude and of Grok
+# that have the setting. Every other model is asked as if this were "".
 [decision.effort]
 15m = "medium"
 1H = ""

@@ -7,7 +7,9 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{MAX_OUTPUT_TOKENS, ProviderError, Question, Reply, fetch_json, tokens_by_type};
+use super::{
+    Effort, MAX_OUTPUT_TOKENS, ProviderError, Question, Reply, fetch_json, tokens_by_type,
+};
 use crate::config::Secret;
 
 #[derive(Deserialize)]
@@ -51,9 +53,20 @@ struct OutputDetails {
     reasoning_tokens: i64,
 }
 
+/// An effort as the API names it.
+pub(super) fn effort_level(effort: Effort) -> &'static str {
+    match effort {
+        Effort::Low => "low",
+        Effort::Medium => "medium",
+        Effort::High => "high",
+    }
+}
+
 /// Asks `question` of the provider at `base_url`. `search_tools` are the
 /// types of the provider's own search tools, which the model gets when the
-/// question allows a search.
+/// question allows a search. A question with an effort tells the model how
+/// long to reason before it answers (PRF-002): told nothing, a model
+/// reasons as long as its provider has it reason, which may be its longest.
 pub(super) async fn ask(
     http: &reqwest::Client,
     base_url: &str,
@@ -77,6 +90,9 @@ pub(super) async fn ask(
             .map(|tool| json!({ "type": tool }))
             .collect();
         body["tools"] = Value::Array(tools);
+    }
+    if let Some(effort) = question.effort {
+        body["reasoning"] = json!({ "effort": effort_level(effort) });
     }
     let request = http
         .post(format!("{base_url}/v1/responses"))
