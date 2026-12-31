@@ -1662,8 +1662,10 @@ function runValidate(k) {
 }
 
 /* notifications */
-VIEWS.notifications = () => `<section class="card" aria-label="Notification list"><div class="ch"><span>${state.notes.filter(n => !n.read).length} unread</span><span class="chr"><button class="btn sm" type="button" data-act="readall">Mark all as read</button></span></div>
-${state.notes.length ? `<ol class="feed notes">${state.notes.map(n => { const a = byId(n.aid); return `<li class="${n.read ? '' : 'unread'}"><span class="ft">${clock(n.t)}</span><span>${esc(n.text)}</span><span>${a ? `<a href="#agent-${a.id}">Open agent</a>` : ''}</span></li>`; }).join('')}</ol>` : empty('Nothing yet', 'Position changes, pauses, budget alerts and model changes appear here.')}</section>`;
+// Opening the list reads all of it. What was unread then keeps its mark for as long as the list stays open.
+const fresh = new Set();
+function readNotes() { state.notes.forEach(n => { if (!n.read) { n.read = true; fresh.add(n.id); } }); updBell(); }
+VIEWS.notifications = () => `<section class="card" aria-label="Notification list">${state.notes.length ? `<ol class="feed notes">${state.notes.map(n => { const a = byId(n.aid); return `<li class="${fresh.has(n.id) ? 'unread' : ''}"><span class="ft">${clock(n.t)}</span><span>${esc(n.text)}</span><span>${a ? `<a href="#agent-${a.id}">Open agent</a>` : ''}</span></li>`; }).join('')}</ol>` : empty('Nothing yet', 'Position changes, pauses, budget alerts and model changes appear here.')}</section>`;
 
 /* settings */
 VIEWS.preferences = () => {
@@ -1720,6 +1722,8 @@ function parseHash() {
 }
 function paint(nav) {
   const r = parseHash(), v = $('#view');
+  if (nav !== undefined) fresh.clear();
+  if (r.view === 'notifications') readNotes();
   cur = r; hideTip(); themeMenu(false);
   document.body.dataset.view = r.view;
   $$('[data-v]').forEach(el => { if (el.dataset.v === r.view || (r.view === 'agent' && el.dataset.v === 'dashboard')) el.setAttribute('aria-current', 'page'); else el.removeAttribute('aria-current'); });
@@ -1786,7 +1790,6 @@ document.addEventListener('click', e => {
     case 'dlg-close': closeDlg(); break;
     case 'sync': runSync(); break;
     case 'validate': runValidate(b.dataset.k); break;
-    case 'readall': state.notes.forEach(n => { n.read = true; }); updBell(); paint(); break;
     case 'pview': { const fake = {market: b.dataset.m, tf: b.dataset.tf, pair: 'BTCUSDT', lev: 5, riskPct: 2}; openDlg(`${fake.market} ${fake.tf} prompt set, version ${PVER[fake.market][fake.tf]}`, `<p><span class="sample">Sample prompt text</span></p>${ROLES.map(r => `<div><h3>${r.name}</h3><pre>${esc(promptText(fake, r.k))}</pre></div>`).join('')}`); break; }
   }
 });

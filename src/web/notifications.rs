@@ -4,8 +4,11 @@
 //! - **The list** holds every notification of the account, or the unread
 //!   ones, by page. A notification tells when it was written, what it is
 //!   about, and where the user acts on it.
-//! - **Read and unread.** A notification is unread until its user marks it
-//!   as read: that one, or all of them. Reading the page changes nothing.
+//! - **Read and unread.** A notification is unread until its user opens the
+//!   list at its latest: that marks all of them as read. The page that
+//!   marked them still tells them as unread, and so does every page that
+//!   it leads to, so that the user sees what is new to them. The list that
+//!   is opened anew tells them as read.
 //!
 //! The header of every page tells how many are unread, with the link that
 //! leads here: [`Account`]. The list and that number are kept current while
@@ -20,13 +23,14 @@
 
 use askama::Template;
 use axum::{
-    Form, Router,
-    extract::{Path, Query, State},
+    Router,
+    extract::{Query, State},
     http::StatusCode,
-    response::{IntoResponse, Redirect, Response},
-    routing::{get, post},
+    response::{IntoResponse, Response},
+    routing::get,
 };
-use chrono::Utc;
+use chrono::{DateTime, SubsecRound, Utc};
+use sea_orm::DbErr;
 use serde::Deserialize;
 
 use super::{
@@ -44,10 +48,7 @@ use crate::{
 };
 
 pub fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/notifications", get(notifications_page))
-        .route("/notifications/read-all", post(read_all))
-        .route("/notifications/{id}/read", post(read))
+    Router::new().route("/notifications", get(notifications_page))
 }
 
 /// Which notifications a list holds.
@@ -57,47 +58,44 @@ enum Show {
     Unread,
 }
 
-/// The list that an address names: which notifications, and which page of
-/// them.
+/// The list that an address names: which notifications, which page of them,
+/// and when its user opened it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct View {
     show: Show,
     /// The notification that the page starts before. None: the latest.
     before: Option<i64>,
+    /// When the user opened the list, to the millisecond: what they read
+    /// then or later is still told as unread. None: the list is opened
+    /// anew.
+    since: Option<DateTime<Utc>>,
 }
 
 impl View {
     /// The address of the list.
     fn address(self) -> String {
-        let mut address = "/notifications".to_owned();
-        let mut join = '?';
-        for (name, value) in self.fields() {
-            address.push_str(&format!("{join}{name}={value}"));
-            join = '&';
-        }
-        address
-    }
-
-    /// What the address holds, and what a form holds that leads back to
-    /// the list: a word of this module, and a number.
-    fn fields(self) -> Vec<(&'static str, String)> {
         let show = match self.show {
             Show::All => None,
-            Show::Unread => Some(("show", "unread".to_owned())),
+            Show::Unread => Some("show=unread".to_owned()),
         };
-        let before = self.before.map(|before| ("before", before.to_string()));
-        show.into_iter().chain(before).collect()
+        let before = self.before.map(|before| format!("before={before}"));
+        let since = self.since.map(|since| since.timestamp_millis());
+        let since = since.map(|since| format!("since={since}"));
+        // What the address holds: words of this module, and numbers.
+        let asked: Vec<String> = show.into_iter().chain(before).chain(since).collect();
+        if asked.is_empty() {
+            return "/notifications".to_owned();
+        }
+        format!("/notifications?{}", asked.join("&"))
     }
 }
 
-/// What the address of the list says, and a form that was sent from it.
+/// What the address of the list says.
 #[derive(Deserialize)]
 struct Asked {
     show: Option<String>,
     before: Option<String>,
-    /// In the form that marks all as read: the newest notification that its
-    /// page showed.
-    through: Option<String>,
+    since: Option<String>,
 }
 
 impl Asked {
@@ -113,7 +111,15 @@ impl Asked {
             None => None,
             Some(before) => Some(identifier(before)?),
         };
-        Some(View { show, before })
+        let since = match self.since.as_deref() {
+            None => None,
+            Some(since) => Some(DateTime::from_timestamp_millis(identifier(since)?)?),
+        };
+        Some(View {
+            show,
+            before,
+            since,
+        })
     }
 }
 
@@ -124,21 +130,16 @@ struct NotificationsPage<'a> {
     tabs: [Tab; 2],
     /// Whether the list holds the unread ones only.
     only_unread: bool,
-    /// How many are unread, in words, while any is.
-    unread: Option<String>,
-    /// The newest notification of the page, where "Mark all as read" is
-    /// offered: it marks through that one, and nothing that was written
-    /// since.
-    mark_all: Option<i64>,
     lines: Vec<Line>,
     /// Whether the page holds the latest of its list.
     latest: bool,
+    /// The address that the script asks for to keep the list current: this
+    /// page, as the user who opened the list when this one did is told it.
+    live: String,
     /// The address of the list from its start.
     first: String,
     /// The address of the page of older ones, if there are any.
     older: Option<String>,
-    /// What a form says of the list, so that it leads back to this page.
-    fields: Vec<(&'static str, String)>,
 }
 
 /// One of the two lists, as the page offers it.
@@ -160,20 +161,23 @@ struct Line {
     /// written before the mode was recorded.
     mode: Option<Mode>,
     message: String,
+    /// Whether it is unread to the user who opened the list when this one
+    /// did.
     unread: bool,
     /// Where the user acts on it: the address, and what the link says.
     link: Option<(String, &'static str)>,
 }
 
 impl Line {
-    fn of(notification: &notification::Model) -> Self {
+    /// `notification` as the list tells it that its user opened at `since`.
+    fn of(notification: &notification::Model, since: Option<DateTime<Utc>>) -> Self {
         Self {
             id: notification.id,
             at: minute(notification.created_at),
             kind: kind(notification.event),
             mode: notification.mode,
             message: notification.message.clone(),
-            unread: notification.read_at.is_none(),
+            unread: notifications::unread_at(notification.read_at, since),
             link: link(notification),
         }
     }
@@ -233,22 +237,24 @@ fn link(notification: &notification::Model) -> Option<(String, &'static str)> {
 
 /// The page of the list `view` for `account`. `found` are its notifications,
 /// the newest first, and `more` says whether older ones follow.
+///
+/// Every address of the page says when the list was opened, as `view` does:
+/// so what was unread then is unread on the page that the address leads to.
 fn list_view<'a>(
     account: Account<'a>,
     view: View,
     found: &[notification::Model],
     more: bool,
 ) -> NotificationsPage<'a> {
-    let latest = view.before.is_none();
     let tab = |label, show| Tab {
         label,
-        address: View { show, before: None }.address(),
+        address: View {
+            show,
+            before: None,
+            ..view
+        }
+        .address(),
         current: view.show == show,
-    };
-    let unread = match account.unread {
-        0 => None,
-        1 => Some("1 notification is unread.".to_owned()),
-        unread => Some(format!("{unread} notifications are unread.")),
     };
     let older = found.last().filter(|_| more).map(|last| View {
         before: Some(last.id),
@@ -258,49 +264,59 @@ fn list_view<'a>(
         account: Some(account),
         tabs: [tab("All", Show::All), tab("Unread", Show::Unread)],
         only_unread: view.show == Show::Unread,
-        mark_all: found
-            .first()
-            .filter(|_| latest && unread.is_some())
-            .map(|newest| newest.id),
-        unread,
-        lines: found.iter().map(Line::of).collect(),
-        latest,
+        lines: found
+            .iter()
+            .map(|found| Line::of(found, view.since))
+            .collect(),
+        latest: view.before.is_none(),
+        live: view.address(),
         first: View {
             before: None,
             ..view
         }
         .address(),
         older: older.map(View::address),
-        fields: view.fields(),
     }
 }
 
+/// NTF-002: the list, which its latest page marks as read.
+///
+/// The page that marks tells what it marked as unread: it says in its
+/// addresses when the list was opened, and the script that keeps it current
+/// asks with that. So does a page of older ones that it leads to, which
+/// marks nothing: what is written while the user reads there is not on it.
 async fn notifications_page(
     State(state): State<AppState>,
     current: CurrentUser,
     Query(asked): Query<Asked>,
 ) -> Response {
-    let Some(view) = asked.view() else {
+    let Some(mut view) = asked.view() else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let (db, user) = (&state.db, current.user.id);
     let only_unread = view.show == Show::Unread;
-    // One more than a page holds tells whether another follows.
-    let found = notifications::list(
-        &state.db,
-        current.user.id,
-        only_unread,
-        view.before,
-        PAGE + 1,
-    )
-    .await;
-    match found {
-        Ok(mut found) => {
+    // As an address tells it, so that the page says when it marked.
+    let now = Utc::now().trunc_subsecs(3);
+    let read = async {
+        let mut marked = 0;
+        if view.before.is_none() {
+            // Before the list is read: nothing is marked that is not in it.
+            marked = notifications::mark_all_read(db, user, now).await?;
+            view.since = view.since.or(Some(now));
+        }
+        // One more than a page holds tells whether another follows.
+        let limit = PAGE + 1;
+        let found = notifications::list(db, user, only_unread, view.since, view.before, limit);
+        Ok::<_, DbErr>((marked, found.await?))
+    };
+    match read.await {
+        Ok((marked, mut found)) => {
             let more = found.len() as u64 > PAGE;
             found.truncate(PAGE as usize);
-            page(
-                StatusCode::OK,
-                &list_view(current.account(), view, &found, more),
-            )
+            // The header counted before the list was marked.
+            let mut account = current.account();
+            account.unread = account.unread.saturating_sub(marked);
+            page(StatusCode::OK, &list_view(account, view, &found, more))
         }
         Err(error) => {
             tracing::error!(%error, "reading the notifications of an account");
@@ -309,56 +325,10 @@ async fn notifications_page(
     }
 }
 
-/// NTF-002: marks one notification as read, and leads back to the list
-/// that the form was sent from.
-async fn read(
-    State(state): State<AppState>,
-    current: CurrentUser,
-    Path(id): Path<String>,
-    Form(asked): Form<Asked>,
-) -> Response {
-    // An address that holds no number names no notification.
-    let Some(id) = identifier(&id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let Some(view) = asked.view() else {
-        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
-    };
-    match notifications::mark_read(&state.db, current.user.id, id, Utc::now()).await {
-        Ok(true) => Redirect::to(&view.address()).into_response(),
-        // The user has none with this number.
-        Ok(false) => StatusCode::NOT_FOUND.into_response(),
-        Err(error) => {
-            tracing::error!(%error, "marking a notification as read");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
-    }
-}
-
-/// NTF-002: marks as read all that the user was shown, and leads back to
-/// the list that the form was sent from.
-async fn read_all(
-    State(state): State<AppState>,
-    current: CurrentUser,
-    Form(asked): Form<Asked>,
-) -> Response {
-    let through = asked.through.as_deref().and_then(identifier);
-    let (Some(through), Some(view)) = (through, asked.view()) else {
-        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
-    };
-    let user = current.user.id;
-    match notifications::mark_all_read(&state.db, user, through, Utc::now()).await {
-        Ok(_) => Redirect::to(&view.address()).into_response(),
-        Err(error) => {
-            tracing::error!(%error, "marking the notifications of an account as read");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use axum::http::{HeaderMap, header};
+    use chrono::TimeDelta;
     use sea_orm::{ColumnTrait, EntityTrait, Iterable, QueryFilter};
 
     use super::*;
@@ -371,7 +341,6 @@ mod tests {
 
     const PASSWORD: &str = "correct horse battery";
     const UNREAD: &str = r#"<span class="state unread">Unread</span>"#;
-    const MARK_ALL: &str = r#"<form class="end" method="post" action="/notifications/read-all">"#;
 
     fn count(page: &str, part: &str) -> usize {
         page.matches(part).count()
@@ -393,13 +362,22 @@ mod tests {
         View {
             show: Show::All,
             before: None,
+            since: None,
         }
     }
 
     fn only_unread() -> View {
         View {
             show: Show::Unread,
-            before: None,
+            ..all()
+        }
+    }
+
+    /// `view` as the user is told it who opened the list at `since`.
+    fn opened(view: View, since: DateTime<Utc>) -> View {
+        View {
+            since: Some(since),
+            ..view
         }
     }
 
@@ -418,11 +396,11 @@ mod tests {
         }
     }
 
-    fn asked(show: Option<&str>, before: Option<&str>) -> Asked {
+    fn asked(show: Option<&str>, before: Option<&str>, since: Option<&str>) -> Asked {
         Asked {
             show: show.map(str::to_owned),
             before: before.map(str::to_owned),
-            through: None,
+            since: since.map(str::to_owned),
         }
     }
 
@@ -430,25 +408,34 @@ mod tests {
     /// address reaches a page or a redirect.
     #[test]
     fn an_address_names_a_list_or_none() {
-        assert_eq!(asked(None, None).view(), Some(all()));
-        assert_eq!(asked(Some("unread"), None).view(), Some(only_unread()));
+        assert_eq!(asked(None, None, None).view(), Some(all()));
+        let unread = asked(Some("unread"), None, None);
+        assert_eq!(unread.view(), Some(only_unread()));
         let paged = View {
-            show: Show::Unread,
             before: Some(12),
+            ..only_unread()
         };
-        assert_eq!(asked(Some("unread"), Some("12")).view(), Some(paged));
-        for (show, before) in [
-            (Some("all"), None),
-            (Some(""), None),
-            (Some("Unread"), None),
-            (Some("<script>"), None),
-            (None, Some("")),
-            (None, Some("-1")),
-            (None, Some("1 OR 1=1")),
-            (None, Some("//evil.example")),
-            (Some("unread"), Some("twelve")),
+        let older = asked(Some("unread"), Some("12"), None);
+        assert_eq!(older.view(), Some(paged));
+        for (show, before, since) in [
+            (Some("all"), None, None),
+            (Some(""), None, None),
+            (Some("Unread"), None, None),
+            (Some("<script>"), None, None),
+            (None, Some(""), None),
+            (None, Some("-1"), None),
+            (None, Some("1 OR 1=1"), None),
+            (None, Some("//evil.example"), None),
+            (Some("unread"), Some("twelve"), None),
+            (None, None, Some("")),
+            (None, None, Some("-1")),
+            (None, None, Some("now")),
+            (None, None, Some("2026-12-21T16:20:00Z")),
+            // No time is that far.
+            (None, None, Some("999999999999999999")),
         ] {
-            assert!(asked(show, before).view().is_none(), "{show:?} {before:?}");
+            let asked = asked(show, before, since);
+            assert!(asked.view().is_none(), "{show:?} {before:?} {since:?}");
         }
 
         // A list is written as it is read.
@@ -456,11 +443,32 @@ mod tests {
         assert_eq!(only_unread().address(), "/notifications?show=unread");
         assert_eq!(paged.address(), "/notifications?show=unread&before=12");
         let earlier = View {
-            show: Show::All,
             before: Some(7),
+            ..all()
         };
         assert_eq!(earlier.address(), "/notifications?before=7");
-        assert_eq!(asked(None, Some("7")).view(), Some(earlier));
+        assert_eq!(asked(None, Some("7"), None).view(), Some(earlier));
+
+        // With the time that it was opened at, to the millisecond.
+        let at = testutil::exchange_time() + TimeDelta::milliseconds(123);
+        let time = at.timestamp_millis().to_string();
+        assert!(time.ends_with("123"), "{time}");
+        assert_eq!(
+            opened(all(), at).address(),
+            format!("/notifications?since={time}")
+        );
+        assert_eq!(
+            opened(paged, at).address(),
+            format!("/notifications?show=unread&before=12&since={time}")
+        );
+        assert_eq!(
+            asked(None, None, Some(&time)).view(),
+            Some(opened(all(), at))
+        );
+        assert_eq!(
+            asked(Some("unread"), Some("12"), Some(&time)).view(),
+            Some(opened(paged, at))
+        );
     }
 
     /// NTF-001: every event has its words, and each notification leads to
@@ -495,7 +503,7 @@ mod tests {
     }
 
     /// NTF-002: the list tells what is read and what is unread, by word and
-    /// by look, and offers to mark what is unread.
+    /// by look. Nothing on it marks: opening it did.
     #[test]
     fn the_list_tells_read_from_unread() {
         let found = [
@@ -535,38 +543,64 @@ mod tests {
             "<br>Notification 3.</p>",
             r#"<a href="/agents/7">Go to the agent</a>"#,
             r#"<a href="/credentials">Go to API keys</a>"#,
-            "2 notifications are unread.",
+            "A notification is unread until you open this page.",
         ] {
             assert!(page.contains(part), "`{part}` is not in:\n{page}");
         }
-        // What is unread can be marked, and what is read cannot.
-        for (id, offered) in [(3, 1), (2, 0), (1, 1)] {
-            let form = format!(r#"<form method="post" action="/notifications/{id}/read">"#);
-            assert_eq!(count(&page, &form), offered, "{id}: {page}");
-        }
-        assert_eq!(count(&page, "Mark as read</button>"), 2, "{page}");
-        // All of them, through the newest that the page shows.
-        assert_eq!(count(&page, MARK_ALL), 1, "{page}");
-        assert!(
-            page.contains(r#"<input type="hidden" name="through" value="3">"#),
-            "{page}"
-        );
-        // The first page of all: a form says nothing else of the list.
-        assert!(!page.contains(r#"name="show""#), "{page}");
-        assert!(!page.contains(r#"name="before""#), "{page}");
+        // The user marks nothing: the page has nothing to mark with.
+        let main = crate::web::tests::main_of(&page);
+        assert!(!main.contains("<form"), "{main}");
+        assert!(!main.contains("<button"), "{main}");
+        assert!(!main.contains("as read"), "{main}");
+        // The first page of a short list leads to no other.
         assert!(!page.contains(r#"class="pages""#), "{page}");
 
-        // With one unread, in the singular.
-        let page = list_view(ada(1), all(), &found[1..], false);
-        let page = page.render().unwrap();
-        assert!(page.contains("1 notification is unread."), "{page}");
-
-        // With nothing unread there is nothing to mark.
+        // With nothing unread, no line says that it is.
         let read = [told(2, Event::CredentialInvalid, None, true)];
         let page = list_view(ada(0), all(), &read, false).render().unwrap();
-        assert!(!page.contains("unread."), "{page}");
         assert!(!page.contains(UNREAD), "{page}");
-        assert_eq!(count(&page, r#" action="/notifications"#), 0, "{page}");
+        assert_eq!(count(&page, r#"<li data-key="2">"#), 1, "{page}");
+    }
+
+    /// NTF-002: the page that marked the list tells as unread what it
+    /// marked, and what was marked while it stayed open. What was read
+    /// before is read, and the list that is opened anew tells as unread
+    /// only what is.
+    #[test]
+    fn what_opening_the_list_marked_is_unread_on_its_page() {
+        let at = testutil::exchange_time();
+        let read_at = |id, read_at| notification::Model {
+            read_at: Some(read_at),
+            ..told(id, Event::PositionOpened, Some(7), false)
+        };
+        let found = [
+            // Written since, and not marked yet.
+            told(4, Event::PositionClosed, Some(7), false),
+            // Marked while the page was open, and when it was opened.
+            read_at(3, at + TimeDelta::seconds(5)),
+            read_at(2, at),
+            // Read before.
+            read_at(1, at - TimeDelta::milliseconds(1)),
+        ];
+        let unread = |page: &str| -> Vec<i64> {
+            let unread = (1..=4).filter(|id| {
+                let line = format!(r#"<li class="unread" data-key="{id}">"#);
+                page.contains(&line)
+            });
+            unread.collect()
+        };
+
+        let page = list_view(ada(0), opened(all(), at), &found, false);
+        let page = page.render().unwrap();
+        assert_eq!(unread(&page), [2, 3, 4], "{page}");
+        assert_eq!(count(&page, UNREAD), 3, "{page}");
+        assert_eq!(count(&page, r#"<li data-key="1">"#), 1, "{page}");
+        // They are read: the header counts none.
+        assert!(!page.contains(r#"class="count""#), "{page}");
+
+        let page = list_view(ada(1), all(), &found, false).render().unwrap();
+        assert_eq!(unread(&page), [4], "{page}");
+        assert_eq!(count(&page, UNREAD), 1, "{page}");
     }
 
     /// UI-004: a notification about an agent tells the mode that the agent
@@ -592,7 +626,8 @@ mod tests {
             before_it_was_recorded,
             told(1, Event::CredentialInvalid, None, true),
         ];
-        let lines: Vec<Option<Mode>> = found.iter().map(|told| Line::of(told).mode).collect();
+        let lines = found.iter().map(|told| Line::of(told, None).mode);
+        let lines: Vec<Option<Mode>> = lines.collect();
         assert_eq!(lines, [Some(Mode::Paper), Some(Mode::Live), None, None]);
 
         let page = list_view(ada(1), all(), &found, false).render().unwrap();
@@ -602,20 +637,26 @@ mod tests {
         assert!(page.contains(r#"<b>Agent paused</b><br>"#), "{page}");
     }
 
-    /// UI-002: the list is kept current while the page is open, with what
-    /// marks it as read: a form marks through the newest that is shown.
+    /// UI-002: the list is kept current while the page is open. The script
+    /// asks for it as the user is told it who opened the list when the page
+    /// did: what the page marked stays unread on it.
     #[test]
     fn the_list_is_a_part_that_is_kept_current() {
+        let at = testutil::exchange_time();
+        let time = at.timestamp_millis();
         let found = [told(3, Event::AgentError, Some(7), false)];
-        let page = list_view(ada(1), all(), &found, false).render().unwrap();
-        const LIST: &str = r#" aria-label="Notification list" data-live="notifications">"#;
-        assert_eq!(count(&page, LIST), 1, "{page}");
-        let list = &page[page.find(LIST).unwrap()..];
+        let page = list_view(ada(0), opened(all(), at), &found, false);
+        let page = page.render().unwrap();
+        let list = format!(
+            r#" aria-label="Notification list" data-live="notifications" data-live-src="/notifications?since={time}">"#
+        );
+        assert_eq!(count(&page, &list), 1, "{page}");
+        assert_eq!(count(&page, "data-live-src="), 1, "{page}");
+        let list = &page[page.find(&list).unwrap()..];
         let list = &list[..list.find("</main>").unwrap()];
         for part in [
-            r#"<input type="hidden" name="through" value="3">"#,
             r#"<ol class="feed notes" role="list">"#,
-            "1 notification is unread.",
+            r#"<li class="unread" data-key="3">"#,
         ] {
             assert_eq!(count(list, part), 1, "{part}: {list}");
         }
@@ -623,54 +664,77 @@ mod tests {
         assert!(!list.contains(r#"<nav class="tabs""#), "{list}");
         // The number in the header is another part, on every page.
         assert_eq!(count(&page, r#"<span data-live="unread">"#), 1, "{page}");
+
+        // A page of older ones, of the unread alone: all that it says.
+        let earlier = View {
+            before: Some(8),
+            ..opened(only_unread(), at)
+        };
+        let page = list_view(ada(0), earlier, &found, false).render().unwrap();
+        let asks = format!(
+            r#" data-live-src="/notifications?show=unread&#38;before=8&#38;since={time}">"#
+        );
+        assert_eq!(count(&page, &asks), 1, "{page}");
+        // One that is opened anew says no time.
+        let earlier = View {
+            before: Some(8),
+            ..all()
+        };
+        let page = list_view(ada(1), earlier, &found, false).render().unwrap();
+        let asks = r#" data-live-src="/notifications?before=8">"#;
+        assert_eq!(count(&page, asks), 1, "{page}");
     }
 
-    /// NTF-002: the unread ones alone, and the pages of a long list. A form
-    /// leads back to the list that it was sent from.
+    /// NTF-002: the unread ones alone, and the pages of a long list. Each
+    /// address says when the list was opened, so that the page it leads to
+    /// tells as unread what this one does.
     #[test]
     fn the_list_is_narrowed_and_paged() {
+        let at = testutil::exchange_time();
+        let time = at.timestamp_millis();
         let found = [
             told(9, Event::PositionOpened, Some(7), false),
             told(8, Event::PositionClosed, Some(7), false),
         ];
+        let page = list_view(ada(0), opened(only_unread(), at), &found, true);
+        let page = page.render().unwrap();
+        for part in [
+            format!(
+                r#"<a href="/notifications?show=unread&#38;since={time}" aria-current="page">Unread</a>"#
+            ),
+            format!(r#"<a href="/notifications?since={time}">All</a>"#),
+            // Older ones follow the last of the page.
+            format!(
+                r#"<a href="/notifications?show=unread&#38;before=8&#38;since={time}">Older</a>"#
+            ),
+        ] {
+            assert!(page.contains(&part), "`{part}` is not in:\n{page}");
+        }
+        assert!(!page.contains(">Latest</a>"), "{page}");
+
+        // A page of older ones: it leads to the latest, and to nothing
+        // older where nothing is.
+        let earlier = View {
+            before: Some(10),
+            ..opened(only_unread(), at)
+        };
+        let page = list_view(ada(0), earlier, &found, false).render().unwrap();
+        let latest = format!(r#"<a href="/notifications?show=unread&#38;since={time}">Latest</a>"#);
+        assert!(page.contains(&latest), "{page}");
+        assert!(!page.contains(">Older</a>"), "{page}");
+
+        // A list that is opened anew says no time: the page that it leads
+        // to says when it opened the list.
         let page = list_view(ada(5), only_unread(), &found, true);
         let page = page.render().unwrap();
-        assert!(
-            page.contains(r#"<a href="/notifications?show=unread" aria-current="page">Unread</a>"#),
-            "{page}"
-        );
-        assert!(
-            page.contains(r#"<a href="/notifications">All</a>"#),
-            "{page}"
-        );
-        // Older ones follow the last of the page.
-        assert!(
-            page.contains(r#"<a href="/notifications?show=unread&#38;before=8">Older</a>"#),
-            "{page}"
-        );
-        assert!(!page.contains(">Latest</a>"), "{page}");
-        // Every form says which list it was sent from: three of them.
-        let show = r#"<input type="hidden" name="show" value="unread">"#;
-        assert_eq!(count(&page, show), 3, "{page}");
-        assert!(!page.contains(r#"name="before""#), "{page}");
-        assert_eq!(count(&page, MARK_ALL), 1, "{page}");
-
-        // A page of older ones: it leads to the latest, says where it is,
-        // and does not offer to mark all, which it does not show.
-        let earlier = View {
-            show: Show::Unread,
-            before: Some(10),
-        };
-        let page = list_view(ada(5), earlier, &found, false).render().unwrap();
-        assert!(
-            page.contains(r#"<a href="/notifications?show=unread">Latest</a>"#),
-            "{page}"
-        );
-        assert!(!page.contains(">Older</a>"), "{page}");
-        assert_eq!(count(&page, MARK_ALL), 0, "{page}");
-        let before = r#"<input type="hidden" name="before" value="10">"#;
-        assert_eq!((count(&page, show), count(&page, before)), (2, 2), "{page}");
-        assert!(page.contains("5 notifications are unread."), "{page}");
+        for part in [
+            r#"<a href="/notifications?show=unread" aria-current="page">Unread</a>"#,
+            r#"<a href="/notifications">All</a>"#,
+            r#"<a href="/notifications?show=unread&#38;before=8">Older</a>"#,
+        ] {
+            assert!(page.contains(part), "`{part}` is not in:\n{page}");
+        }
+        assert!(!page.contains("since="), "{page}");
     }
 
     /// A list that holds nothing says so, and says which nothing it is.
@@ -680,7 +744,6 @@ mod tests {
         assert!(page.contains("You have no notification yet."), "{page}");
         let main = crate::web::tests::main_of(&page);
         assert!(!main.contains("<li"), "{main}");
-        assert_eq!(count(&page, MARK_ALL), 0, "{page}");
 
         let page = list_view(ada(0), only_unread(), &[], false);
         let page = page.render().unwrap();
@@ -688,8 +751,8 @@ mod tests {
         assert!(!page.contains("You have no notification yet."), "{page}");
 
         let earlier = View {
-            show: Show::All,
             before: Some(1),
+            ..all()
         };
         let page = list_view(ada(0), earlier, &[], false).render().unwrap();
         assert!(page.contains("There is no earlier notification."), "{page}");
@@ -781,12 +844,33 @@ mod tests {
         Some(count.trim().parse().expect("a number"))
     }
 
+    /// The list of a page: the part that the script keeps current.
+    fn list_of(page: &str) -> &str {
+        let list = &page[page.find(r#" data-live="notifications""#).unwrap()..];
+        &list[..list.find("</main>").unwrap()]
+    }
+
+    /// The address that the script asks for to keep the list of a page
+    /// current.
+    fn asks(page: &str) -> String {
+        let (_, rest) = page.split_once(r#" data-live-src=""#).unwrap();
+        let (address, _) = rest.split_once('"').expect("the address ends");
+        address.replace("&#38;", "&")
+    }
+
+    /// When the list was opened, as the addresses of a page say it.
+    fn since(page: &str) -> String {
+        let asks = asks(page);
+        let (_, time) = asks.rsplit_once("since=").expect("the page says when");
+        time.to_owned()
+    }
+
     /// NTF-001, NTF-002: a user is told on every page how many
-    /// notifications are unread, reads them in the list, and marks them as
-    /// read, one by one or all that the page showed.
+    /// notifications are unread. Opening the list marks them all as read,
+    /// and its page still tells which ones the user had not read.
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
-    async fn a_user_reads_notifications_and_marks_them_as_read() {
+    async fn a_user_reads_notifications_by_opening_the_list() {
         let _turn = testing::TURN.lock().await;
         let (state, _) = service().await;
         // Not without signing in.
@@ -806,104 +890,79 @@ mod tests {
             assert_eq!(in_header(&state, path, token).await, None, "{path}");
         }
 
-        // Three are written: every page tells of them.
+        // Three are written: every other page tells of them, and reading
+        // one of those changes nothing.
         let at = testutil::exchange_time();
-        let ids = written(&state.db, ada.id, 3, at).await;
-        for path in ["/", "/agents", "/credentials", "/notifications"] {
+        written(&state.db, ada.id, 3, at).await;
+        for path in ["/", "/agents", "/credentials", "/agents"] {
             assert_eq!(in_header(&state, path, token).await, Some(3), "{path}");
         }
-        // The list holds the newest first, all unread. Reading it changes
-        // nothing.
-        let (_, _, body) = get(&state, "/notifications", Some(token)).await;
+        // The list holds the newest first, all unread: and opening it
+        // marked them all, so that no header counts them any more.
+        let (_, _, first) = get(&state, "/notifications", Some(token)).await;
+        assert_eq!(listed(&first), [2, 1, 0]);
+        assert_eq!(count(&first, UNREAD), 3, "{first}");
+        assert!(!first.contains(r#"class="count""#), "{first}");
+        assert_eq!(notifications::unread(&state.db, ada.id).await.unwrap(), 0);
+        assert_eq!(in_header(&state, "/agents", token).await, None);
+
+        // The page says when it opened the list. The script that keeps it
+        // current asks with that, and is told what the page tells.
+        let live = asks(&first);
+        let time = since(&first);
+        assert_eq!(live, format!("/notifications?since={time}"));
+        let (status, _, body) = get(&state, &live, Some(token)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list_of(&body), list_of(&first));
+        // So are the unread ones alone, as the page leads to them.
+        let unread = format!("/notifications?show=unread&since={time}");
+        let tab = format!(r#"<a href="{}">Unread</a>"#, unread.replace('&', "&#38;"));
+        assert!(first.contains(&tab), "{first}");
+        let (_, _, body) = get(&state, &unread, Some(token)).await;
         assert_eq!(listed(&body), [2, 1, 0]);
         assert_eq!(count(&body, UNREAD), 3, "{body}");
-        assert!(body.contains("3 notifications are unread."), "{body}");
-        assert_eq!(in_header(&state, "/notifications", token).await, Some(3));
 
-        // One is marked: the form leads back to the list.
-        let path = format!("/notifications/{}/read", ids[1]);
-        let (status, headers, _) = post(&state, &path, Some(token), &[]).await;
-        assert_eq!(status, StatusCode::SEE_OTHER);
-        assert_eq!(headers[header::LOCATION], "/notifications");
+        // Opened anew, the list tells them as read, and none is unread.
         let (_, _, body) = get(&state, "/notifications", Some(token)).await;
         assert_eq!(listed(&body), [2, 1, 0]);
-        assert_eq!(count(&body, UNREAD), 2, "{body}");
-        assert_eq!(count(&body, &format!(r#"action="{path}""#)), 0, "{body}");
-        assert_eq!(in_header(&state, "/agents", token).await, Some(2));
-        // Marked again, nothing changes.
-        let (status, _, _) = post(&state, &path, Some(token), &[]).await;
-        assert_eq!(status, StatusCode::SEE_OTHER);
-        assert_eq!(in_header(&state, "/agents", token).await, Some(2));
-
-        // The unread ones alone, and back to them from their form.
-        let (_, _, body) = get(&state, "/notifications?show=unread", Some(token)).await;
-        assert_eq!(listed(&body), [2, 0]);
-        let path = format!("/notifications/{}/read", ids[0]);
-        let fields = [("show", "unread")];
-        let (status, headers, _) = post(&state, &path, Some(token), &fields).await;
-        assert_eq!(status, StatusCode::SEE_OTHER);
-        assert_eq!(headers[header::LOCATION], "/notifications?show=unread");
-        let (_, _, body) = get(&state, "/notifications?show=unread", Some(token)).await;
-        assert_eq!(listed(&body), [2]);
-
-        // All that the page showed. One that is written after the page was
-        // built stays unread: nobody saw it.
-        let through = ids[2].to_string();
-        let later = written(&state.db, ada.id, 1, at).await;
-        let fields = [("through", through.as_str())];
-        let (status, headers, _) =
-            post(&state, "/notifications/read-all", Some(token), &fields).await;
-        assert_eq!(status, StatusCode::SEE_OTHER);
-        assert_eq!(headers[header::LOCATION], "/notifications");
-        assert_eq!(in_header(&state, "/agents", token).await, Some(1));
-        let (_, _, body) = get(&state, "/notifications", Some(token)).await;
-        assert_eq!(count(&body, UNREAD), 1, "{body}");
-        assert!(body.contains("1 notification is unread."), "{body}");
-        let form = format!(r#"action="/notifications/{}/read""#, later[0]);
-        assert_eq!(count(&body, &form), 1, "{body}");
-        // Then that one too: the count goes, and the list stays.
-        let through = later[0].to_string();
-        let fields = [("through", through.as_str()), ("show", "unread")];
-        let (status, headers, _) =
-            post(&state, "/notifications/read-all", Some(token), &fields).await;
-        assert_eq!(status, StatusCode::SEE_OTHER);
-        assert_eq!(headers[header::LOCATION], "/notifications?show=unread");
-        assert_eq!(in_header(&state, "/agents", token).await, None);
+        assert_eq!(count(&body, UNREAD), 0, "{body}");
         let (_, _, body) = get(&state, "/notifications?show=unread", Some(token)).await;
         assert!(body.contains("You have no unread notification."), "{body}");
+
+        // One is written while the first page is still open. The other
+        // pages count it, until the first page is kept current: that
+        // marks it, and tells it as unread with those of before.
+        written(&state.db, ada.id, 1, at).await;
+        assert_eq!(in_header(&state, "/agents", token).await, Some(1));
+        let (_, _, kept) = get(&state, &live, Some(token)).await;
+        assert_eq!(listed(&kept), [0, 2, 1, 0]);
+        assert_eq!(count(&kept, UNREAD), 4, "{kept}");
+        assert!(!kept.contains(r#"class="count""#), "{kept}");
+        assert_eq!(in_header(&state, "/agents", token).await, None);
+        // It stays so for as long as the page is open.
+        let (_, _, body) = get(&state, &live, Some(token)).await;
+        assert_eq!(list_of(&body), list_of(&kept));
+        // Opened anew, all four are read, and still in the list.
         let (_, _, body) = get(&state, "/notifications", Some(token)).await;
-        assert_eq!(listed(&body).len(), 4);
+        assert_eq!(listed(&body), [0, 2, 1, 0]);
         assert_eq!(count(&body, UNREAD), 0, "{body}");
 
-        // What names no list, no notification or no bound does nothing.
+        // What names no list, no bound or no time does nothing.
         for path in [
             "/notifications?show=all",
             "/notifications?before=x",
             "/notifications?show=unread&before=-1",
+            "/notifications?since=now",
+            "/notifications?since=-1",
         ] {
             let (status, _, _) = get(&state, path, Some(token)).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
         }
-        let (status, _, _) = post(&state, "/notifications/x/read", Some(token), &[]).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        let (status, _, _) = post(&state, "/notifications/999999/read", Some(token), &[]).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        let path = format!("/notifications/{}/read", ids[0]);
-        let fields = [("show", "https://evil.example")];
-        let (status, headers, _) = post(&state, &path, Some(token), &fields).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(!headers.contains_key(header::LOCATION));
-        for fields in [vec![], vec![("through", "all")], vec![("through", "")]] {
-            let (status, _, _) =
-                post(&state, "/notifications/read-all", Some(token), &fields).await;
-            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{fields:?}");
-        }
-        // A page has no form that sends it from elsewhere.
-        let (status, _, _) = get(&state, "/notifications/read-all", Some(token)).await;
-        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
     }
 
-    /// NTF-002: a long list is read by page, the newest first.
+    /// NTF-002: a long list is read by page, the newest first. Opening it
+    /// marks all of it, and each of its pages tells what the user had not
+    /// read. A page of older ones marks nothing.
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
     async fn a_long_list_is_read_by_page() {
@@ -917,31 +976,49 @@ mod tests {
         let (_, _, body) = get(&state, "/notifications", Some(token)).await;
         let first: Vec<i64> = (5..total).rev().collect();
         assert_eq!(listed(&body), first);
+        assert_eq!(count(&body, UNREAD), first.len(), "{body}");
         assert!(!body.contains(">Latest</a>"), "{body}");
-        // The page of older ones starts before the last of this one.
-        let older = format!("/notifications?before={}", ids[5]);
-        assert!(
-            body.contains(&format!(r#"<a href="{older}">Older</a>"#)),
-            "{body}"
-        );
+        // All are marked, those of the older page too.
+        assert_eq!(in_header(&state, "/agents", token).await, None);
+        // The page of older ones starts before the last of this one, and
+        // says when the list was opened.
+        let time = since(&body);
+        let older = format!("/notifications?before={}&since={time}", ids[5]);
+        let leads = format!(r#"<a href="{}">Older</a>"#, older.replace('&', "&#38;"));
+        assert!(body.contains(&leads), "{body}");
 
+        // There, the user reads the others for the first time: unread.
         let (status, _, body) = get(&state, &older, Some(token)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(listed(&body), [4, 3, 2, 1, 0]);
+        assert_eq!(count(&body, UNREAD), 5, "{body}");
+        let latest = format!("/notifications?since={time}");
+        assert!(
+            body.contains(&format!(r#"<a href="{latest}">Latest</a>"#)),
+            "{body}"
+        );
+        assert!(!body.contains(">Older</a>"), "{body}");
+        // Opened anew, that page tells them as read.
+        let anew = format!("/notifications?before={}", ids[5]);
+        let (_, _, body) = get(&state, &anew, Some(token)).await;
+        assert_eq!(listed(&body), [4, 3, 2, 1, 0]);
+        assert_eq!(count(&body, UNREAD), 0, "{body}");
         assert!(
             body.contains(r#"<a href="/notifications">Latest</a>"#),
             "{body}"
         );
-        assert!(!body.contains(">Older</a>"), "{body}");
-        // Marked from there, the form leads back there.
-        let path = format!("/notifications/{}/read", ids[2]);
-        let before = ids[5].to_string();
-        let fields = [("before", before.as_str())];
-        let (status, headers, _) = post(&state, &path, Some(token), &fields).await;
-        assert_eq!(status, StatusCode::SEE_OTHER);
-        assert_eq!(headers[header::LOCATION], older.as_str());
-        let (_, _, body) = get(&state, &older, Some(token)).await;
-        assert_eq!(count(&body, UNREAD), 4, "{body}");
+
+        // One is written while the user reads older ones. It is not on
+        // their page, which does not mark it: its header counts it.
+        written(&state.db, ada.id, 1, testutil::exchange_time()).await;
+        assert_eq!(in_header(&state, &older, token).await, Some(1));
+        assert_eq!(in_header(&state, &anew, token).await, Some(1));
+        // The latest page holds it, and marks it: unread there, with the
+        // others that the user had not read when they opened the list.
+        let (_, _, body) = get(&state, &latest, Some(token)).await;
+        assert_eq!(listed(&body)[..2], [0, total - 1]);
+        assert_eq!(count(&body, UNREAD), first.len(), "{body}");
+        assert_eq!(in_header(&state, &older, token).await, None);
     }
 
     /// ACC-004, SEC-003: another user's notifications are not listed, not
@@ -954,31 +1031,27 @@ mod tests {
         let (ada_token, ada) = signed_up(&state, "ada@example.com").await;
         let (bob_token, bob) = signed_up(&state, "bob@example.com").await;
         let at = testutil::exchange_time();
-        let of_ada = written(&state.db, ada.id, 2, at).await;
-        let of_bob = written(&state.db, bob.id, 1, at).await;
+        written(&state.db, ada.id, 2, at).await;
+        written(&state.db, bob.id, 1, at).await;
+        assert_eq!(in_header(&state, "/agents", &bob_token).await, Some(1));
 
         let (_, _, body) = get(&state, "/notifications", Some(&bob_token)).await;
         assert_eq!(listed(&body), [0]);
         assert!(body.contains(&format!("of user {}.", bob.id)), "{body}");
         assert!(!body.contains(&format!("of user {}.", ada.id)), "{body}");
-        assert_eq!(in_header(&state, "/agents", &bob_token).await, Some(1));
-
-        // By its number either: it is not found, and stays unread.
-        let path = format!("/notifications/{}/read", of_ada[0]);
-        let (status, _, _) = post(&state, &path, Some(&bob_token), &[]).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        // Nor by marking all, through a number beyond theirs.
-        let through = (of_ada[1].max(of_bob[0]) + 10).to_string();
-        let fields = [("through", through.as_str())];
-        let (status, _, _) =
-            post(&state, "/notifications/read-all", Some(&bob_token), &fields).await;
-        assert_eq!(status, StatusCode::SEE_OTHER);
+        // Opening the list marked what is Bob's, and nothing of Ada's.
         assert_eq!(in_header(&state, "/agents", &bob_token).await, None);
+        assert_eq!(in_header(&state, "/agents", &ada_token).await, Some(2));
+        // Nor does the time that Bob opened it at tell him anything of
+        // hers.
+        let unread = format!("/notifications?show=unread&since={}", since(&body));
+        let (_, _, body) = get(&state, &unread, Some(&bob_token)).await;
+        assert_eq!(listed(&body), [0]);
+        assert!(!body.contains(&format!("of user {}.", ada.id)), "{body}");
         assert_eq!(in_header(&state, "/agents", &ada_token).await, Some(2));
 
         // Nor without a session: nothing is marked.
-        let path = format!("/notifications/{}/read", of_ada[0]);
-        let (status, headers, _) = post(&state, &path, None, &[]).await;
+        let (status, headers, _) = get(&state, "/notifications", None).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(headers[header::LOCATION], "/sign-in");
         assert_eq!(in_header(&state, "/agents", &ada_token).await, Some(2));

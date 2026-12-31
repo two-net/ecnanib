@@ -1030,19 +1030,14 @@ pub mod tests {
             assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
             assert_eq!(headers[header::LOCATION], "/sign-in", "{path}");
         }
-        // The notifications, and what marks them as read (NTF-002).
+        // The notifications, which opening their list marks as read
+        // (NTF-002).
         for path in ["/notifications", "/notifications?show=unread"] {
             let request = testutil::page(path, None);
             let (status, headers, body) = testutil::send(state.clone(), request).await;
             assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
             assert_eq!(headers[header::LOCATION], "/sign-in", "{path}");
             assert_eq!(body, "", "{path}");
-        }
-        for path in ["/notifications/1/read", "/notifications/read-all"] {
-            let request = testutil::form(path, None, &[("through", "1")]);
-            let (status, headers, _) = testutil::send(state.clone(), request).await;
-            assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
-            assert_eq!(headers[header::LOCATION], "/sign-in", "{path}");
         }
         // The Administration screen, and what is done with an account
         // there (ADM-001).

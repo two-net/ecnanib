@@ -6,28 +6,14 @@
 {% block content %}
     <div class="head">
       <h1>Notifications</h1>
-      <p class="hint">What Ecnanib tells you about your agents, your positions, your keys and the models that your agents use. A notification stays unread until you mark it as read.</p>
+      <p class="hint">What Ecnanib tells you about your agents, your positions, your keys and the models that your agents use. A notification is unread until you open this page.</p>
     </div>
     <nav class="tabs" aria-label="Notifications">
 {% for tab in tabs %}
       <a href="{{ tab.address }}"{% if tab.current %} aria-current="page"{% endif %}>{{ tab.label }}</a>
 {% endfor %}
     </nav>
-    <section class="card" aria-label="Notification list" data-live="notifications">
-{% if let Some(unread) = unread %}
-      <div class="top-line">
-        <span>{{ unread }}</span>
-{% if let Some(through) = mark_all %}
-        <form class="end" method="post" action="/notifications/read-all">
-          <input type="hidden" name="through" value="{{ through }}">
-{% for field in fields %}
-          <input type="hidden" name="{{ field.0 }}" value="{{ field.1 }}">
-{% endfor %}
-          <button type="submit" class="small quiet">Mark all as read</button>
-        </form>
-{% endif %}
-      </div>
-{% endif %}
+    <section class="card" aria-label="Notification list" data-live="notifications" data-live-src="{{ live }}">
 {% if lines.is_empty() %}
 {% if !latest %}
       <p>There is no earlier notification.</p>
@@ -45,14 +31,6 @@
           <div class="end">
 {% if let Some(link) = line.link %}
             <a href="{{ link.0 }}">{{ link.1 }}</a>
-{% endif %}
-{% if line.unread %}
-            <form method="post" action="/notifications/{{ line.id }}/read">
-{% for field in fields %}
-              <input type="hidden" name="{{ field.0 }}" value="{{ field.1 }}">
-{% endfor %}
-              <button type="submit" class="small quiet">Mark as read</button>
-            </form>
 {% endif %}
           </div>
         </li>

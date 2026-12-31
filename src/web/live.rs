@@ -308,7 +308,9 @@ impl Stream {
         };
         let db = &self.state.db;
         let unread = notifications::unread(db, user).await?;
-        let newest = notifications::list(db, user, false, None, 1).await?.pop();
+        let newest = notifications::list(db, user, false, None, None, 1)
+            .await?
+            .pop();
         let now = (unread, newest.as_ref().map(|newest| newest.id));
         let before = self.unread.replace(now);
         let Some(before) = before.filter(|before| *before != now) else {

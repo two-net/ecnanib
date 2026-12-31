@@ -2,16 +2,20 @@
 //! interface, and whether the user has read it.
 //!
 //! A notification is written where its event happens, in the transaction
-//! that the event is part of. It is unread until its user marks it as read:
-//! nothing else changes it, and nothing removes it while the account lasts.
+//! that the event is part of. It is unread until its user opens the list:
+//! that marks all of them as read. Nothing else changes it, and nothing
+//! removes it while the account lasts.
+//!
+//! The list still tells its user which ones they had not read when they
+//! opened it: [`unread_at`].
 //!
 //! Every page tells how many are unread, and `web::notifications` shows the
 //! list.
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, prelude::Expr, sea_query::Func,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, prelude::Expr,
 };
 
 use crate::db::entity::{Owned, agent::Mode, notification};
@@ -54,13 +58,25 @@ pub async fn unread(db: &impl ConnectionTrait, user_id: i64) -> Result<u64, DbEr
         .await
 }
 
+/// Whether a notification that was read at `read_at`, if it was, is unread
+/// to the user who opened the list at `since` (NTF-002).
+///
+/// Opening the list marks all as read, and what it marks is still told as
+/// unread while the user stays: so is one that was read at `since` or
+/// later. Without `since`, one that is unread.
+pub fn unread_at(read_at: Option<DateTime<Utc>>, since: Option<DateTime<Utc>>) -> bool {
+    read_at.is_none_or(|read_at| since.is_some_and(|since| read_at >= since))
+}
+
 /// The notifications of the user `user_id`, the newest first and at most
 /// `limit`: those before the notification `before`, or the latest. With
-/// `only_unread`, the unread ones among them.
+/// `only_unread`, the ones among them that are unread to the user who
+/// opened the list at `since`: [`unread_at`].
 pub async fn list(
     db: &impl ConnectionTrait,
     user_id: i64,
     only_unread: bool,
+    since: Option<DateTime<Utc>>,
     before: Option<i64>,
     limit: u64,
 ) -> Result<Vec<notification::Model>, DbErr> {
@@ -68,7 +84,11 @@ pub async fn list(
         .order_by_desc(notification::Column::Id)
         .limit(limit);
     if only_unread {
-        notifications = notifications.filter(notification::Column::ReadAt.is_null());
+        let mut unread = Condition::any().add(notification::Column::ReadAt.is_null());
+        if let Some(since) = since {
+            unread = unread.add(notification::Column::ReadAt.gte(since));
+        }
+        notifications = notifications.filter(unread);
     }
     if let Some(before) = before {
         notifications = notifications.filter(notification::Column::Id.lt(before));
@@ -76,43 +96,21 @@ pub async fn list(
     notifications.all(db).await
 }
 
-/// Marks the notification `id` of the user `user_id` as read (NTF-002), and
-/// says whether the user has such a notification.
+/// Marks the unread notifications of the user `user_id` as read (NTF-002).
+/// Returns how many.
 ///
-/// One that is read already stays as it is, with the time it was first read
-/// at. Another user's notification is not found, and not changed.
-pub async fn mark_read(
-    db: &impl ConnectionTrait,
-    user_id: i64,
-    id: i64,
-    now: DateTime<Utc>,
-) -> Result<bool, DbErr> {
-    let read_at = Func::coalesce([Expr::col(notification::Column::ReadAt), Expr::value(now)]);
-    let marked = notification::Entity::update_many()
-        .col_expr(notification::Column::ReadAt, read_at.into())
-        .filter(notification::Entity::OWNER.eq(user_id))
-        .filter(notification::Column::Id.eq(id))
-        .exec(db)
-        .await?;
-    Ok(marked.rows_affected > 0)
-}
-
-/// Marks the unread notifications of the user `user_id` as read, up to and
-/// including the notification `through` (NTF-002). Returns how many.
-///
-/// `through` is the newest one that the user was shown. What was written
-/// since stays unread: nothing is marked as read that nobody saw.
+/// The list is read after this, so what is marked is in it: nothing is
+/// marked as read that the list does not hold. One that is read already
+/// keeps the time it was first read at.
 pub async fn mark_all_read(
     db: &impl ConnectionTrait,
     user_id: i64,
-    through: i64,
     now: DateTime<Utc>,
 ) -> Result<u64, DbErr> {
     let marked = notification::Entity::update_many()
         .col_expr(notification::Column::ReadAt, Expr::value(Some(now)))
         .filter(notification::Entity::OWNER.eq(user_id))
         .filter(notification::Column::ReadAt.is_null())
-        .filter(notification::Column::Id.lte(through))
         .exec(db)
         .await?;
     Ok(marked.rows_affected)
@@ -162,18 +160,38 @@ pub mod tests {
         db: &DatabaseConnection,
         user_id: i64,
         only_unread: bool,
+        since: Option<DateTime<Utc>>,
         before: Option<i64>,
         limit: u64,
     ) -> Vec<i64> {
-        let found = list(db, user_id, only_unread, before, limit).await;
+        let found = list(db, user_id, only_unread, since, before, limit).await;
         found.unwrap().into_iter().map(|found| found.id).collect()
+    }
+
+    /// NTF-002: the list tells as unread what is unread, and what its user
+    /// read by opening it.
+    #[test]
+    fn what_opening_the_list_marked_is_still_told_as_unread() {
+        let opened = testutil::exchange_time();
+        let earlier = opened - TimeDelta::seconds(1);
+        let later = opened + TimeDelta::seconds(1);
+        // Unread, whenever the list was opened.
+        assert!(unread_at(None, None));
+        assert!(unread_at(None, Some(opened)));
+        // Read when the list was opened, or while it stayed open.
+        assert!(unread_at(Some(opened), Some(opened)));
+        assert!(unread_at(Some(later), Some(opened)));
+        // Read before that, and read at any time to who opens it anew.
+        assert!(!unread_at(Some(earlier), Some(opened)));
+        assert!(!unread_at(Some(earlier), None));
+        assert!(!unread_at(Some(later), None));
     }
 
     // The tests below need the database of `config.toml`:
     // `cargo test -- --ignored`
 
-    /// NTF-002: a notification is unread until its user marks it, and the
-    /// list holds the newest first, by page.
+    /// NTF-002: a notification is unread until all are marked, which
+    /// opening the list does, and the list holds the newest first, by page.
     #[tokio::test]
     #[ignore = "needs a PostgreSQL database"]
     async fn notifications_are_listed_and_marked_as_read() {
@@ -182,53 +200,75 @@ pub mod tests {
         let at = testutil::exchange_time();
         let ada = testing::account(&db, "ada", at).await.id;
         assert_eq!(unread(&db, ada).await.unwrap(), 0);
-        assert_eq!(listed(&db, ada, false, None, 10).await, [0i64; 0]);
+        assert_eq!(listed(&db, ada, false, None, None, 10).await, [0i64; 0]);
 
         let ids = written(&db, ada, 5, at).await;
         assert_eq!(unread(&db, ada).await.unwrap(), 5);
         // The newest first, and no more than asked for.
         let newest_first: Vec<i64> = ids.iter().rev().copied().collect();
-        assert_eq!(listed(&db, ada, false, None, 10).await, newest_first);
-        assert_eq!(listed(&db, ada, false, None, 2).await, newest_first[..2]);
+        assert_eq!(listed(&db, ada, false, None, None, 10).await, newest_first);
+        assert_eq!(
+            listed(&db, ada, false, None, None, 2).await,
+            newest_first[..2]
+        );
         // The page before a notification.
         assert_eq!(
-            listed(&db, ada, false, Some(ids[3]), 2).await,
+            listed(&db, ada, false, None, Some(ids[3]), 2).await,
             [ids[2], ids[1]]
         );
-        assert_eq!(listed(&db, ada, false, Some(ids[0]), 2).await, [0i64; 0]);
-
-        // One is marked, at the time it was marked.
-        let later = at + TimeDelta::hours(1);
-        assert!(mark_read(&db, ada, ids[1], later).await.unwrap());
-        assert_eq!(unread(&db, ada).await.unwrap(), 4);
-        assert_eq!(read_at(&db, ids[1]).await, Some(later));
-        assert_eq!(read_at(&db, ids[2]).await, None);
-        // Marked again, it is still the user's, and keeps its time.
-        let again = later + TimeDelta::hours(1);
-        assert!(mark_read(&db, ada, ids[1], again).await.unwrap());
-        assert_eq!(read_at(&db, ids[1]).await, Some(later));
-        // None has that identifier.
-        assert!(!mark_read(&db, ada, ids[4] + 1000, again).await.unwrap());
-
-        // The unread ones, also by page.
         assert_eq!(
-            listed(&db, ada, true, None, 10).await,
-            [ids[4], ids[3], ids[2], ids[0]]
+            listed(&db, ada, false, None, Some(ids[0]), 2).await,
+            [0i64; 0]
         );
-        assert_eq!(listed(&db, ada, true, Some(ids[2]), 10).await, [ids[0]]);
+        // The unread ones: all of them so far, also by page.
+        assert_eq!(listed(&db, ada, true, None, None, 10).await, newest_first);
+        assert_eq!(
+            listed(&db, ada, true, None, Some(ids[2]), 10).await,
+            [ids[1], ids[0]]
+        );
 
-        // All that were shown: what is newer stays unread, and what was
-        // read keeps its time.
-        assert_eq!(mark_all_read(&db, ada, ids[3], again).await.unwrap(), 3);
-        assert_eq!(unread(&db, ada).await.unwrap(), 1);
-        assert_eq!(listed(&db, ada, true, None, 10).await, [ids[4]]);
-        assert_eq!(read_at(&db, ids[1]).await, Some(later));
-        assert_eq!(read_at(&db, ids[3]).await, Some(again));
-        assert_eq!(mark_all_read(&db, ada, ids[3], again).await.unwrap(), 0);
-        assert_eq!(mark_all_read(&db, ada, ids[4], again).await.unwrap(), 1);
+        // All are marked, at the time they were marked.
+        let later = at + TimeDelta::hours(1);
+        assert_eq!(mark_all_read(&db, ada, later).await.unwrap(), 5);
         assert_eq!(unread(&db, ada).await.unwrap(), 0);
-        // Read, they are all still in the list.
-        assert_eq!(listed(&db, ada, false, None, 10).await, newest_first);
+        assert_eq!(read_at(&db, ids[1]).await, Some(later));
+        // Read, they are all still in the list, and none is unread: but to
+        // the user who opened the list then, they all are, also by page.
+        assert_eq!(listed(&db, ada, false, None, None, 10).await, newest_first);
+        assert_eq!(listed(&db, ada, true, None, None, 10).await, [0i64; 0]);
+        assert_eq!(
+            listed(&db, ada, true, Some(later), None, 10).await,
+            newest_first
+        );
+        assert_eq!(
+            listed(&db, ada, true, Some(later), Some(ids[2]), 10).await,
+            [ids[1], ids[0]]
+        );
+
+        // What is written since is unread, and is marked alone: what was
+        // read keeps its time.
+        let newer = written(&db, ada, 2, later).await;
+        let again = later + TimeDelta::hours(1);
+        assert_eq!(unread(&db, ada).await.unwrap(), 2);
+        assert_eq!(
+            listed(&db, ada, true, None, None, 10).await,
+            [newer[1], newer[0]]
+        );
+        assert_eq!(mark_all_read(&db, ada, again).await.unwrap(), 2);
+        assert_eq!(mark_all_read(&db, ada, again).await.unwrap(), 0);
+        assert_eq!(unread(&db, ada).await.unwrap(), 0);
+        assert_eq!(read_at(&db, ids[1]).await, Some(later));
+        assert_eq!(read_at(&db, newer[0]).await, Some(again));
+        // To the user who stayed, all are unread. To one who opened the
+        // list when the two were marked, those two.
+        let all: Vec<i64> = ids.iter().chain(&newer).rev().copied().collect();
+        assert_eq!(listed(&db, ada, false, None, None, 10).await, all);
+        assert_eq!(listed(&db, ada, true, Some(later), None, 10).await, all);
+        assert_eq!(
+            listed(&db, ada, true, Some(again), None, 10).await,
+            [newer[1], newer[0]]
+        );
+        assert_eq!(listed(&db, ada, true, None, None, 10).await, [0i64; 0]);
     }
 
     /// UI-004: a notification about an agent keeps the mode that it was
@@ -245,7 +285,7 @@ pub mod tests {
         let seed = testing::seed(&db, "ada", at).await;
         let (user, agent) = (seed.user.id, seed.agent.id);
         // What the seed wrote is of the mode of its agent.
-        let seeded = list(&db, user, false, None, 10).await.unwrap();
+        let seeded = list(&db, user, false, None, None, 10).await.unwrap();
         assert!(!seeded.is_empty());
         for told in &seeded {
             assert_eq!(told.mode, Some(seed.agent.mode), "{told:?}");
@@ -261,7 +301,7 @@ pub mod tests {
                 .await
                 .unwrap();
         }
-        let newest = list(&db, user, false, None, 3).await.unwrap();
+        let newest = list(&db, user, false, None, None, 3).await.unwrap();
         let kept: Vec<(Option<i64>, Option<Mode>, &str)> = newest
             .iter()
             .rev()
@@ -293,17 +333,22 @@ pub mod tests {
         assert_eq!(unread(&db, ada).await.unwrap(), 2);
         assert_eq!(unread(&db, bob).await.unwrap(), 3);
         assert_eq!(
-            listed(&db, ada, false, None, 10).await,
+            listed(&db, ada, false, None, None, 10).await,
             [of_ada[1], of_ada[0]]
         );
 
-        // Another user's notification is not found, by its identifier
-        // either, and nothing of theirs is marked.
-        assert!(!mark_read(&db, ada, of_bob[0], at).await.unwrap());
-        assert_eq!(unread(&db, bob).await.unwrap(), 3);
-        let newest = of_bob[2].max(of_ada[1]);
-        assert_eq!(mark_all_read(&db, ada, newest, at).await.unwrap(), 2);
+        // Nothing of another user is marked, and what was marked is told
+        // to its own user alone.
+        assert_eq!(mark_all_read(&db, ada, at).await.unwrap(), 2);
         assert_eq!(unread(&db, ada).await.unwrap(), 0);
         assert_eq!(unread(&db, bob).await.unwrap(), 3);
+        assert_eq!(
+            listed(&db, ada, true, Some(at), None, 10).await,
+            [of_ada[1], of_ada[0]]
+        );
+        assert_eq!(
+            listed(&db, bob, true, Some(at), None, 10).await,
+            [of_bob[2], of_bob[1], of_bob[0]]
+        );
     }
 }
