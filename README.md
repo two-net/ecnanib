@@ -373,17 +373,27 @@ hold, and its calls are paid for all the same. `decision.effort` tells a model
 how much effort to put into an answer, by the agent's timeframe. The template
 tells the models of a 15m cycle to take low effort, and those of the longer
 timeframes nothing: with medium effort, which some models take anyway when
-they are told nothing, the four answers of some providers' models do not fit
-into 90 seconds. Only a model whose provider lists that it can be told is
-told: today the models of Claude and of Grok that have the setting, and the
-models of Gemini that think before they answer. When cycles of a timeframe end
-by their deadline, lower its effort or raise its deadline. A model that is
-told nothing can also take longer over one answer than
-`decision.call_timeout_seconds` allows: its call is then recorded as timed out
-and the cycle as failed, however much of the deadline is left. Lower the
-effort of the timeframe, or raise the limit of a call. A `config.toml` from
-0.5.1 or earlier has no `[decision.effort]` section: add it from the template,
-or the service names the setting and does not start.
+they are told nothing, the four answers of some providers' models take up to
+90 seconds. Only a model whose provider lists that it can be told is told:
+today the models of Claude and of Grok that have the setting, and the models
+of Gemini that think before they answer.
+
+A deadline also has to hold a call that goes wrong. A call that runs into
+`decision.call_timeout_seconds` is given up and made again, and the cycle then
+takes that limit longer than it usually does. The template gives a 15m cycle
+150 seconds: with the slower models at low effort its four answers take up to
+a minute when it holds and up to a minute and a half when it proposes and
+reviews an order, and with one call given up after 40 seconds up to 130
+seconds. When cycles of a timeframe end by their deadline, lower its effort,
+or raise its deadline to what its cycles take at most and the limit of a call
+on top. A model that is told nothing can also take longer over one answer than
+the limit of a call allows: its call is then recorded as timed out and the
+cycle as failed, however much of the deadline is left. Lower the effort of the
+timeframe, or raise the limit of a call. A `config.toml` from 0.5.1 or earlier
+has no `[decision.effort]` section: add it from the template, or the service
+names the setting and does not start. One from 0.8.3 or earlier gives the 15m
+cycle 90 seconds, which a call that is made again uses up: raise
+`decision.deadline_seconds.15m` to 150.
 
 To carry more agents, raise `limits.running_agents` and
 `database.max_connections` together. PostgreSQL must allow one more connection

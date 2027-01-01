@@ -1463,12 +1463,12 @@ mod tests {
         assert!(settings.legal.live_mode_open);
     }
 
-    /// PRF-002: 90 seconds for 15m agents and 300 for the other timeframes.
+    /// PRF-002: 150 seconds for 15m agents and 300 for the other timeframes.
     #[test]
     fn template_holds_the_cycle_deadlines() {
         let deadlines = testutil::settings().decision.deadline_seconds;
         let seconds = Timeframe::ALL.map(|timeframe| deadlines.get(timeframe).as_secs());
-        assert_eq!(seconds, [90, 300, 300, 300]);
+        assert_eq!(seconds, [150, 300, 300, 300]);
     }
 
     /// PRF-002: the cycle with the shortest deadline tells its models to
@@ -1541,14 +1541,14 @@ mod tests {
         );
 
         // Not the whole of the shortest cycle, which is the 15m one.
-        for wrong in ["90", "4242"] {
+        for wrong in ["150", "4242"] {
             let line = format!("call_timeout_seconds = {wrong}");
             let error = error_after("call_timeout_seconds = 40", &line);
             assert_names(&error, "decision.call_timeout_seconds", wrong);
             assert!(error.contains("`decision.deadline_seconds.15m`"), "{error}");
         }
         let text = testutil::config_text()
-            .replace("call_timeout_seconds = 40", "call_timeout_seconds = 89");
+            .replace("call_timeout_seconds = 40", "call_timeout_seconds = 149");
         Settings::parse(&text).unwrap();
         let error = error_after("call_timeout_seconds = 40", "");
         assert!(
@@ -2558,7 +2558,7 @@ mod tests {
                 "sync_interval_hours",
                 "catalog.sync_interval_hours",
             ),
-            ("15m = 90", "15m", "decision.deadline_seconds.15m"),
+            ("15m = 150", "15m", "decision.deadline_seconds.15m"),
             (
                 "call_timeout_seconds = 40",
                 "call_timeout_seconds",
@@ -2657,13 +2657,13 @@ mod tests {
 
     #[test]
     fn a_cycle_deadline_is_shorter_than_its_candle() {
-        let error = error_after("15m = 90", "15m = 900");
+        let error = error_after("15m = 150", "15m = 900");
         assert_names(&error, "decision.deadline_seconds.15m", "900");
 
         let error = error_after("1D = 300", "1D = 86400");
         assert_names(&error, "decision.deadline_seconds.1D", "86400");
 
-        let text = testutil::config_text().replace("15m = 90", "15m = 899");
+        let text = testutil::config_text().replace("15m = 150", "15m = 899");
         Settings::parse(&text).unwrap();
     }
 

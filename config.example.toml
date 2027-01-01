@@ -208,9 +208,14 @@ key_calls_per_minute = 60
 
 # The deadline of one decision cycle, in seconds, by the agent's timeframe. A
 # cycle that misses its deadline ends as hold. A deadline must be shorter than
-# its candle.
+# its candle. Leave it room for a call that runs into call_timeout_seconds and
+# is made again: the cycle then takes that limit longer than it usually does.
+# With the slower models at low effort, the four answers of a 15m cycle take
+# up to a minute when it holds and up to a minute and a half when it proposes
+# and reviews an order, and with one call given up after 40 seconds up to 130
+# seconds.
 [decision.deadline_seconds]
-15m = 90
+15m = 150
 1H = 300
 4H = 300
 1D = 300
@@ -224,9 +229,10 @@ key_calls_per_minute = 60
 # from model to model and may be its highest. Only a model whose provider
 # lists that it can be told is told: today the models of Claude and of Grok
 # that have the setting, and the models of Gemini that think before they
-# answer. Every other model is asked as if this were "". The 15m cycle has 90
-# seconds for its four answers: with "medium", which some models take anyway
-# when they are told nothing, the models of some providers use them up.
+# answer. Every other model is asked as if this were "". The 15m cycle has
+# 150 seconds for its four answers and for one call that is made again: with
+# "medium", which some models take anyway when they are told nothing, the
+# models of some providers leave no room for that call.
 [decision.effort]
 15m = "low"
 1H = ""

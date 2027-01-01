@@ -567,7 +567,7 @@ The system shall store at least the following logical entities.
 | ID | Requirement |
 |---|---|
 | PRF-001 | A decision cycle shall start within 5 seconds of its candle close. |
-| PRF-002 | A cycle shall finish within its deadline: 90 seconds for 15m agents and 300 seconds for the other timeframes (TBC). |
+| PRF-002 | A cycle shall finish within its deadline: 150 seconds for 15m agents and 300 seconds for the other timeframes (TBC). |
 | PRF-003 | The system shall spread provider and exchange calls so that many agents sharing a candle close stay within provider and exchange limits. |
 | PRF-004 | Screens shall respond to user actions within 1 second at the 95th percentile under the target load. |
 | PRF-005 | One instance shall support the target number of concurrently running agents (target TBC). |
