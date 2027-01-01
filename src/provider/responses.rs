@@ -120,17 +120,30 @@ pub(super) async fn ask(
     })
 }
 
-/// The text of the answer: every `output_text` part of every `message`
-/// item. The other items are the model's reasoning and its searches.
+/// The text of the answer: every `output_text` part of the last `message`
+/// item that holds any text. The other items are the model's reasoning and
+/// its searches.
+///
+/// A message before the last one is what the model wrote on its way to the
+/// answer: that it is about to search, or the search itself, written out as
+/// text. It is no part of the answer. Read with it, it would stand before
+/// the answer, and the search that a model wrote out would be taken for it:
+/// a reply is read for its first JSON object (DEC-004).
 fn text(output: &[Value]) -> String {
+    let said = |item: &Value| -> String {
+        let parts = item["content"].as_array().into_iter().flatten();
+        parts
+            .filter(|part| part["type"] == "output_text")
+            .filter_map(|part| part["text"].as_str())
+            .collect()
+    };
     output
         .iter()
+        .rev()
         .filter(|item| item["type"] == "message")
-        .filter_map(|item| item["content"].as_array())
-        .flatten()
-        .filter(|part| part["type"] == "output_text")
-        .filter_map(|part| part["text"].as_str())
-        .collect()
+        .map(said)
+        .find(|text| !text.trim().is_empty())
+        .unwrap_or_default()
 }
 
 fn tokens(usage: &Usage) -> Vec<(&'static str, i64)> {
@@ -234,8 +247,8 @@ pub(super) mod tests {
             "{\"stance\": \"bullish\"}"
         );
 
-        // Several parts and several messages are one answer. A refusal is
-        // no text.
+        // Several parts of a message are one answer. A refusal is no text,
+        // and a message that holds none is not the answer.
         let output = json!([
             { "type": "message", "content": [
                 { "type": "output_text", "text": "{\"a\"" },
@@ -243,10 +256,46 @@ pub(super) mod tests {
                 { "type": "output_text", "text": ": 1}" }
             ] },
             { "type": "message", "content": null },
-            { "type": "message", "content": [{ "type": "output_text", "text": " " }] }
+            { "type": "message", "content": [{ "type": "output_text", "text": " " }] },
+            { "type": "message", "content": [{ "type": "refusal", "refusal": "no" }] }
         ]);
-        assert_eq!(text(output.as_array().unwrap()), "{\"a\": 1} ");
+        assert_eq!(text(output.as_array().unwrap()), "{\"a\": 1}");
         assert_eq!(text(&[]), "");
+        let blank =
+            json!([{ "type": "message", "content": [{ "type": "output_text", "text": " " }] }]);
+        assert_eq!(text(blank.as_array().unwrap()), "");
+    }
+
+    /// DEC-004: the answer is the last message. What a model writes before
+    /// it searches is not: neither that it is about to search, nor the
+    /// search itself, written out as an object of its own. Read with the
+    /// answer, that object would be taken for it.
+    #[test]
+    fn reads_the_last_message_as_the_answer() {
+        let answer =
+            "{\"stance\":\"neutral\",\"confidence\":0.34,\"rationale\":\"No fresh catalyst.\"}";
+        let message = |text: &str| {
+            json!({ "type": "message", "role": "assistant", "status": "completed",
+                    "content": [{ "type": "output_text", "text": text, "annotations": [] }] })
+        };
+        let searched = |before: &str| {
+            json!([
+                { "type": "reasoning", "id": "rs_1", "summary": [] },
+                message(before),
+                { "type": "web_search_call", "id": "ws_1", "status": "completed",
+                  "action": { "type": "search", "query": "Bitcoin BTC news" } },
+                { "type": "custom_tool_call", "name": "x_keyword_search", "status": "completed" },
+                { "type": "reasoning", "id": "rs_2", "summary": [] },
+                message(answer)
+            ])
+        };
+        for before in [
+            "{\"query\":\"Bitcoin BTC news January 1 2027\",\"num_results\":8}",
+            "I'll check recent Bitcoin news and social mood for the 15m holding window.",
+        ] {
+            let output = searched(before);
+            assert_eq!(text(output.as_array().unwrap()), answer, "{before}");
+        }
     }
 
     /// COST-001: tokens by type, as the provider reports them. The cached
