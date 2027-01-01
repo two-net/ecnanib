@@ -380,20 +380,25 @@ of Gemini that think before they answer.
 
 A deadline also has to hold a call that goes wrong. A call that runs into
 `decision.call_timeout_seconds` is given up and made again, and the cycle then
-takes that limit longer than it usually does. The template gives a 15m cycle
-150 seconds: with the slower models at low effort its four answers take up to
-a minute when it holds and up to a minute and a half when it proposes and
-reviews an order, and with one call given up after 40 seconds up to 130
-seconds. When cycles of a timeframe end by their deadline, lower its effort,
-or raise its deadline to what its cycles take at most and the limit of a call
-on top. A model that is told nothing can also take longer over one answer than
-the limit of a call allows: its call is then recorded as timed out and the
-cycle as failed, however much of the deadline is left. Lower the effort of the
-timeframe, or raise the limit of a call. A `config.toml` from 0.5.1 or earlier
-has no `[decision.effort]` section: add it from the template, or the service
-names the setting and does not start. One from 0.8.3 or earlier gives the 15m
-cycle 90 seconds, which a call that is made again uses up: raise
-`decision.deadline_seconds.15m` to 150.
+takes that limit longer than it usually does. The template gives a call 60
+seconds and a 15m cycle 180: with the slower models at low effort its four
+answers take up to 60 seconds when it holds and up to 110 when it proposes and
+reviews an order, and with one call given up after 60 seconds up to 170. When
+cycles of a timeframe end by their deadline, lower its effort, or raise its
+deadline to what its cycles take at most and the limit of a call on top.
+
+A call that is given up was not always stuck. A model that is still reasoning
+when the limit of a call comes is given up all the same: its call is recorded
+as timed out, and asked again it takes as long, so the role often ends without
+an answer and the cycle as failed, however much of the deadline is left. The
+slower models take up to 45 seconds over a proposal at low effort, and longer
+when they are told nothing. Keep the limit of a call above the slowest answer
+of the models in use, or lower the effort of the timeframe. A `config.toml`
+from 0.5.1 or earlier has no `[decision.effort]` section: add it from the
+template, or the service names the setting and does not start. One from 0.8.4
+or earlier gives a call 40 seconds and the 15m cycle 90 or 150: raise
+`decision.call_timeout_seconds` to 60 and `decision.deadline_seconds.15m` to
+180.
 
 To carry more agents, raise `limits.running_agents` and
 `database.max_connections` together. PostgreSQL must allow one more connection
