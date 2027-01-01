@@ -13,14 +13,18 @@
 //!
 //! A text is the one field that is not held to the letter of what a prompt
 //! asks for: it is taken somewhat past the length it is asked for
-//! ([`taken`]). And an answer that is refused is told which fault it has
-//! ([`Invalid`]), so that the answer asked for in its place can mend it.
+//! ([`taken`]), and a link in it is taken as the name it shows, without its
+//! address ([`unlinked`]). And an answer that is refused is told which fault
+//! it has ([`Invalid`]), so that the answer asked for in its place can mend
+//! it.
 
 use std::{
     borrow::Cow,
     fmt::{self, Write as _},
+    sync::LazyLock,
 };
 
+use regex::Regex;
 use sea_orm::{ActiveEnum, Iterable, prelude::Decimal};
 use serde_json::{Map, Value};
 
@@ -76,6 +80,30 @@ pub const LONGEST_REASON: usize = 200;
 /// a text is refused only well past it.
 pub const fn taken(asked: usize) -> usize {
     asked + asked / 4
+}
+
+/// A link as it is written into a text: the name that it shows in square
+/// brackets, then its address in round ones. An address may hold a pair of
+/// round brackets of its own.
+static LINK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\[([^\[\]\n]*)\]\(https?://(?:[^\s()]|\([^\s()]*\))*\)")
+        .expect("the pattern is valid")
+});
+
+/// `text` with every link in it as the name that it shows, and without its
+/// address: `([example.com](https://example.com/news/a-long-path))` is
+/// `(example.com)`.
+///
+/// A model that searches cites what it found, and its provider writes each
+/// citation into the answer as a link. The model does not write the address
+/// and does not count it, and the addresses of three sources are longer
+/// than the rationale that cites them. Counted, they have an answer refused
+/// for its length, and the one asked for in its place (DEC-004) as well: a
+/// model cannot shorten what it did not write. Nor is an address of use in
+/// a decision record, which shows a text as it is written. The name stays,
+/// because it says where a finding comes from.
+fn unlinked(text: &str) -> Cow<'_, str> {
+    LINK.replace_all(text, "$1")
 }
 
 /// One field of an answer.
@@ -347,7 +375,8 @@ pub struct Answer(Map<String, Value>);
 /// its kind can have, because a role that is asked again mends what it is
 /// told. It repeats nothing of the reply: that is a model's text, and may
 /// be anything. How long a text is and how many a list holds are counts of
-/// the reply and none of its text, and are told.
+/// the reply and none of its text, and are told. A text is counted as it is
+/// taken: without the addresses of its links ([`unlinked`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invalid {
     /// The field at fault, where it is one of the format.
@@ -388,7 +417,8 @@ impl Invalid {
 /// The answer is the first JSON object of the reply. What a model puts
 /// around it, such as a code fence or the sources of a search, is not the
 /// answer and is not kept. A field that the object holds as `null` is taken
-/// as left out.
+/// as left out, and a text is kept without the addresses of its links
+/// ([`unlinked`]).
 pub fn checked(role: Role, market: MarketType, reply: &str) -> Result<Answer, Invalid> {
     if reply.len() > LONGEST_REPLY {
         return Err(Invalid::answer("the answer is too long"));
@@ -417,6 +447,7 @@ pub fn checked(role: Role, market: MarketType, reply: &str) -> Result<Answer, In
             (None, true) => return Err(invalid("is missing".into())),
             (Some(_), false) => return Err(invalid("does not belong in this answer".into())),
             (Some(value), true) => {
+                let value = field.kind.unlinked(value);
                 field.kind.check(&value).map_err(invalid)?;
                 answer.insert(field.name.to_owned(), value);
             }
@@ -500,6 +531,23 @@ fn texts(value: &Value, most: usize, longest: usize) -> Result<(), Cow<'static, 
 }
 
 impl Kind {
+    /// `value` as a field of this kind keeps it: a text, and each text of a
+    /// list, without the addresses of its links ([`unlinked`]). What is not
+    /// a text is as it was, and [`Kind::check`] says what is wrong with it.
+    fn unlinked(&self, value: Value) -> Value {
+        let text = |value: Value| match value {
+            Value::String(text) => Value::String(unlinked(&text).into_owned()),
+            other => other,
+        };
+        match (self, value) {
+            (Self::Text(_), value) => text(value),
+            (Self::Texts { .. }, Value::Array(texts)) => {
+                Value::Array(texts.into_iter().map(text).collect())
+            }
+            (_, value) => value,
+        }
+    }
+
     /// What is wrong with `value` for a field of this kind, if anything is.
     fn check(&self, value: &Value) -> Result<(), Cow<'static, str>> {
         let (valid, otherwise) = match self {
@@ -1049,6 +1097,85 @@ mod tests {
             assert_eq!(at, Some(field));
             assert_eq!(said, format!("`{field}` {fault}"));
         }
+    }
+
+    /// A model that searches has its citations written into its rationale as
+    /// links, and their addresses are most of what the rationale then holds.
+    /// The answer is taken, and kept with the names of its sources and none
+    /// of their addresses: a text is counted without them.
+    #[test]
+    fn a_link_in_a_text_is_kept_as_its_name() {
+        let futures = MarketType::Futures;
+        let rationale = |reply: &str| {
+            let answer = checked(Role::SentimentNewsAnalyst, futures, reply).unwrap();
+            answer.to_json()["rationale"].clone()
+        };
+        let sentiment = |text: &str| {
+            changed(Role::SentimentNewsAnalyst, |answer| {
+                drop(answer.insert("rationale".into(), json!(text)));
+            })
+        };
+
+        // A rationale of some 300 characters, as a provider returned it:
+        // with its three citations it is past what a rationale is taken
+        // with.
+        let written = "Net taker selling, falling open interest and long-heavy liquidations by \
+            01:37 UTC. ([blockmetric.example](https://blockmetric.example/bitcoin-today)) Forums \
+            were mixed; extreme fear and funding at -0.0039% temper the bearish lean by raising \
+            squeeze risk. ([forum.example](https://www.forum.example/r/Bitcoin/comments/1yxxope/\
+            daily_discussion_december_31_2026_what_is_everyone_watching_into_the_new_year/\
+            ?utm_source=openai)) The mining draft is no immediate catalyst, and no release is \
+            due on Jan 1. ([yyglxxbsgw.ministry.example](https://yyglxxbsgw.ministry.example/\
+            htmls/article/wap-article.html?articleId=2c97d16c-9ff00a63-01a2-a153fe06-003e\
+            &channel=policy-drafts-for-public-comment&language=en&utm_source=openai)) \
+            ([calendar.example](https://www.calendar.example/schedule/news_release/2027_sched.htm\
+            ?utm_source=openai#january-releases-and-federal-holidays))";
+        assert!(written.chars().count() > taken(LONGEST_RATIONALE));
+        assert_eq!(
+            rationale(&sentiment(written)),
+            "Net taker selling, falling open interest and long-heavy liquidations by 01:37 UTC. \
+             (blockmetric.example) Forums were mixed; extreme fear and funding at -0.0039% \
+             temper the bearish lean by raising squeeze risk. (forum.example) The mining draft \
+             is no immediate catalyst, and no release is due on Jan 1. \
+             (yyglxxbsgw.ministry.example) (calendar.example)"
+        );
+
+        // An address may hold round brackets of its own, and a link may be
+        // in any text of an answer.
+        let reasons = json!([
+            "Crowded longs [Desk](https://desk.example/wiki/Funding_(finance)?a=1).",
+            "Stop is [tight](http://b.example)."
+        ]);
+        let reply = changed(Role::RiskReviewer, |answer| {
+            drop(answer.insert("reasons".into(), reasons));
+        });
+        let answer = checked(Role::RiskReviewer, futures, &reply).unwrap();
+        assert_eq!(
+            answer.to_json()["reasons"],
+            json!(["Crowded longs Desk.", "Stop is tight."])
+        );
+
+        // What is no link with an address of the web is as it was written.
+        let plain = "See [1] (https://a.example), [note](later), [a\nb](https://c.example) and \
+                     https://d.example/e_(f).";
+        assert_eq!(rationale(&sentiment(plain)), plain);
+
+        // A text that is too long without its addresses is refused, and is
+        // told how long it is without them.
+        let long = format!("{} [s](https://s.example/p)", "x".repeat(751));
+        let (at, said) = refusal(Role::SentimentNewsAnalyst, futures, &sentiment(&long));
+        assert_eq!(at, Some("rationale"));
+        assert_eq!(
+            said,
+            "`rationale` is too long: 753 characters, where the format asks for at most 600"
+        );
+        // Nothing is left of a text that was a link with no name.
+        let (_, said) = refusal(
+            Role::SentimentNewsAnalyst,
+            futures,
+            &sentiment("[](https://s.example/p)"),
+        );
+        assert_eq!(said, "`rationale` is empty");
     }
 
     /// The answer is the one JSON object of the reply, whatever a model
