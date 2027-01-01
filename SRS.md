@@ -4,8 +4,8 @@
 |---|---|
 | Product | Ecnanib, AI cryptocurrency trading agents |
 | Document | SRS.md |
-| Version | 0.2, draft for review |
-| Date | 2026-12-29 |
+| Version | 0.3, draft for review |
+| Date | 2027-01-02 |
 
 ## 1. Introduction
 
@@ -23,7 +23,7 @@ Ecnanib is a free, hosted web service in which a registered user creates AI trad
 - Each agent works on one timeframe: 15 minutes, 1 hour, 4 hours or 1 day.
 - Each agent's decisions are made by four AI providers (Claude, Gemini, GPT and Grok) working together, each in the role that suits its strengths.
 - Users bring their own exchange and AI provider keys, which the service stores encrypted.
-- The service measures what each provider costs, how well it decides and how well it trades, down to the entries, stop-losses and take-profits it sets.
+- The service measures what each provider costs, how well it decides and how well it trades, down to the actions it chooses and the entries, stop-losses and take-profits it sets.
 
 The service is used through its web interface. An Android app goes with it: a user signs in to it with the same account and sees their agents (4.4).
 
@@ -41,10 +41,14 @@ The service is used through its web interface. An Android app goes with it: a us
 | BYOK | Bring your own key: the user supplies their own exchange and provider keys. |
 | Paper, Live | Simulated orders, or real orders on the user's Binance account. |
 | Risk Guard | The system's own fixed checks on every order, independent of any AI output. |
-| Experience | A provider's accumulated, measured record of decisions and trades, and of the entries, stop-losses and take-profits of positions. |
+| Experience | A provider's accumulated, measured record of decisions and their actions, of trades, and of the entries, stop-losses and take-profits of positions. |
 | R | The price distance between a position's entry and its initial stop-loss: the planned risk of the trade. Moves and results are stated as multiples of it. |
 | Excursion | The largest move of the price against an open position (adverse) or in its favor (favorable). |
 | Follow-up window | The time after a position closes, or after an entry proposal opens no position, in which the system keeps measuring the price. |
+| Action | What a decision does: open long, open short, close, adjust protective orders or hold (DEC-007). |
+| Verdict | The Risk Reviewer's answer to a proposal: approve, approve with reduced risk or reject (DEC-008). |
+| Situation | What the agent holds when a decision is made: no position, a long position or a short position. An agent holds one position at most (assumption). |
+| Decisive move | A move of the price, from the price at a decision, of at least a set multiple of the volatility measure in the snapshot (ACX-003). |
 
 ### 1.4 Conventions
 
@@ -95,6 +99,8 @@ One decision cycle runs as follows:
 7. The catalog is synchronized with the provider keys that Administrators store as their own. For the catalog they list models only.
 8. The interface is in English.
 9. "Entry experience", "stop-loss experience" and "take-profit experience" mean each provider's measured record on the three prices set for a position: where it was entered, where its stop-loss stood and where its take-profit stood. They are shown to the user and fed back into prompts in the same way as the experience of assumption 3 (3.12 to 3.14).
+10. "Decision experience, action" means each provider's measured record on the action of each decision: what it proposed to do, whether that was carried out, and what the price did next. It extends the decision experience of assumption 3, which scores stances, and is shown to the user and fed back into prompts in the same way (3.15).
+11. An agent holds one position at most. With no position its actions are open and hold. With a position they are close, adjust protective orders and hold. A proposal outside these is an invalid output (3.15, DEC-004).
 
 ### 2.5 Dependencies
 
@@ -354,7 +360,28 @@ Take-profit experience is each provider's measured record on take-profits: how f
 | TPX-009 | SLX-009 shall hold for the rates of TPX-003 to TPX-008. |
 | TPX-010 | ENX-010 to ENX-012 shall hold for take-profit experience, with the filter by entry type left out. |
 
-### 3.15 AI cost tracking
+### 3.15 Provider action experience
+
+Action experience is each provider's measured record on the action of a decision: what it proposed to do, whether that was carried out, and what the price did next. It is the part of decision experience that 3.10 leaves open: 3.10 scores the stance a provider stated, and this section scores what it did about it. It judges direction and timing alone. The prices of a proposal are judged by entry, stop-loss and take-profit experience (3.12 to 3.14). All four roles gain it: the Strategist for the actions it proposed, the Risk Reviewer for its verdicts on them, and the two analysts through their stances at the decision.
+
+| ID | Requirement |
+|---|---|
+| ACX-001 | For every cycle the system shall record: the model in each role; market type, timeframe and pair; the agent's situation; the price at the decision and the volatility measure in the snapshot (DEC-002); the action the Strategist proposed, with its stance and confidence; the Risk Reviewer's verdict and, for an approval with reduced risk, the risk as proposed and as approved; the Risk Guard result; and the action that was carried out. Where a proposal other than hold was not carried out, the system shall record the cause, as ENX-001 names the causes for an entry. |
+| ACX-002 | Action experience shall be measured on the action as proposed, whether or not it was carried out. A cycle in which the Strategist returned no valid proposal (a failed call, a missed deadline or a skipped cycle, DEC-010 to DEC-012) shall be counted by cause and shall enter no provider's action rates. So shall a proposal that does not fit the agent's situation, an open with a position or a close or an adjustment without one, which is an invalid output under DEC-004 (assumption). DXP-003 reports those failures. |
+| ACX-003 | After the evaluation horizon of DXP-002 the system shall classify what the price did from the price at the decision: a decisive move up came first, a decisive move down came first, or neither came. A decisive move is a move of at least a configurable multiple of the volatility measure recorded under ACX-001 (default 1, TBC). The system shall read the moves from the candles, and on Futures from the price, that ENX-002 names. Where those candles cannot tell which move came first, it shall count the one that scores the proposed action lower and shall flag the measurement as ambiguous (ENX-003). ENX-005 shall hold for the classification and for the scores made from it. |
+| ACX-004 | The system shall score each proposed action as correct, incorrect or neutral against that classification, under a documented and versioned rule (DXP-002). An action that leaves the agent long (an open long, or a hold or an adjustment with a long position) shall be scored correct when the decisive move up came first, incorrect when the decisive move down came first and neutral when neither came. An action that leaves it short shall be scored the opposite way. |
+| ACX-005 | A close shall be scored correct when the first decisive move went against the position it closed, incorrect when it went in its favor and neutral when neither came. A hold with no position shall be scored incorrect when the first decisive move went in a direction the agent could have opened (up on Spot, up or down on Futures) and correct otherwise. |
+| ACX-006 | For each provider and model in the Strategist role the system shall report: the number of decisions; the share of each action, separately for decisions made with no position and with a position; the share of proposals other than hold that were carried out, and the rest by cause (ACX-001); and for each action the shares scored correct, incorrect and neutral, separately for proposals that were carried out and for those that were not. |
+| ACX-007 | For holds with no position the system shall report the share scored incorrect (a hold that missed a move) and, for those, the median distance the price went in that direction within the evaluation horizon, in percent and as a multiple of the volatility measure. For holds with a position it shall report the median further move of the price in the position's favor, from the price at the decision to the close of the position, in R, and the share in which the price moved against the position instead (a hold that gave back). |
+| ACX-008 | The system shall report the share of decisions in which the Strategist's action went against its own stance: a hold with no position on a bullish stance or, on Futures, a bearish one, stated with a confidence at or above the minimum of Table 3 (a setup it saw and did not take); an open long on a bearish stance or an open short on a bullish one; and a hold with a position on a stance against that position. Each shall be shown with its scores under ACX-004 and ACX-005. |
+| ACX-009 | The prices that go with an action are judged elsewhere and shall not be measured a second time: the figures of ENX-007 and ENX-008 shall be shown with a proposal to open, those of SLX-007 and TPX-008 with a close, and those of SLX-006 and TPX-007 with an adjustment. The system shall also report the share of positions that the agent closed by its own decision within a configurable number of candles after entry (default two, TBC), with their average result in R. |
+| ACX-010 | For each provider and model in the Risk Reviewer role the system shall report: the number of proposals reviewed; the shares approved, approved with reduced risk and rejected, by the action proposed; for each verdict, the shares of those proposed actions scored correct, incorrect and neutral; and for approvals with reduced risk, the median reduction as a share of the proposed risk, and the result that the removed part would have had, taken from the result of the position and labeled hypothetical (ENX-004). For rejected proposals to open, these figures shall be shown beside those of DXP-004 and ENX-008. |
+| ACX-011 | For each provider and model in the two analyst roles the system shall report the scores of ACX-004 for the proposed actions that leave the agent long or short, separately by whether the analyst's stance at the decision agreed with that direction, opposed it or was neutral (ENX-009). |
+| ACX-012 | Beside the scores of ACX-006 the system shall show the scores that three fixed behaviors would have had on the same decisions: never holding a position, always long and, on Futures, always short. They shall be computed by the system under the same rule and labeled as references. |
+| ACX-013 | A close or another change that the user, a risk limit or an external change made (AGT-008, RSK-006, EXC-008) is no provider's action. It shall be counted and shown, and shall be left out of the rates of ACX-006 to ACX-012 (SLX-009). A position that its stop-loss or its take-profit closed is no action of a cycle either: it changes the agent's situation for the next one. |
+| ACX-014 | ENX-010 to ENX-012 shall hold for action experience, with the filters by direction and entry type replaced by filters by action and by situation. |
+
+### 3.16 AI cost tracking
 
 | ID | Requirement |
 |---|---|
@@ -367,14 +394,14 @@ Take-profit experience is each provider's measured record on take-profits: how f
 | COST-007 | Costs shall be labeled as estimates. The provider's own invoice is authoritative. |
 | COST-008 | A user should be able to export cost records. |
 
-### 3.16 Notifications
+### 3.17 Notifications
 
 | ID | Requirement |
 |---|---|
 | NTF-001 | The system shall notify a user in the interface when: a position opens or closes; an agent is paused, stopped or enters Error; a credential becomes invalid; a model is deprecated or removed; a budget threshold is reached; a risk limit is hit; or reconciliation finds a difference. |
 | NTF-002 | Notifications shall be kept in a list with read and unread state. |
 
-### 3.17 Administration
+### 3.18 Administration
 
 | ID | Requirement |
 |---|---|
@@ -404,7 +431,7 @@ Take-profit experience is each provider's measured record on take-profits: how f
 | Agent detail | Team at work, open position, decision timeline, trades, AI cost, experience. |
 | Credentials | Binance and provider keys, masked, with validation state. |
 | Models | The synchronized catalog with status and pricing. |
-| Provider experience | Decision experience, trading experience, entry, stop-loss and take-profit experience, and the four-provider comparison. |
+| Provider experience | Decision experience and its action experience, trading experience, entry, stop-loss and take-profit experience, and the four-provider comparison. |
 | Notifications | The notification list. |
 | Settings | Theme, motion and account. |
 | Administration | The functions of ADM-001. |
@@ -539,6 +566,7 @@ The system shall store at least the following logical entities.
 | Order | Exchange and client identifiers, state, fills and fees. |
 | Trade | A position from entry to exit: result, fees, funding and attribution. |
 | Experience score | A scored stance of one provider in one cycle. |
+| Action record | The content of ACX-001, with the classification and the scores of ACX-003 to ACX-005 and the rule version. |
 | Entry proposal | The content of ENX-001. |
 | Protective order change | A change of a stop-loss or a take-profit: old and new price, time, cause and attribution (SLX-001, TPX-001). |
 | Trade measurement | A trade's excursions, its follow-up after exit and its hypothetical results, with the rule version (ENX-002 to ENX-005). |
@@ -648,6 +676,7 @@ The system shall store at least the following logical entities.
 | Not in the brief, asked for after it: AI providers entry experience | ENX-001 to ENX-012 |
 | Not in the brief, asked for after it: AI providers stop-loss experience | SLX-001 to SLX-010 |
 | Not in the brief, asked for after it: AI providers take-profit experience | TPX-001 to TPX-010 |
+| Not in the brief, asked for after it: AI providers decision experience, action | ACX-001 to ACX-014 |
 
 ## 11. Open questions
 
@@ -671,3 +700,9 @@ The system shall store at least the following logical entities.
 18. May the Risk Reviewer change a stop-loss or a take-profit when it approves with reduced risk (DEC-008)? The attribution of SLX-002 assumes it approves or rejects them as proposed.
 19. Should entry, stop-loss and take-profit experience enter the strength score of TEAM-006 (ENX-012)?
 20. Does the Android app show them as part of the experience of the team (APP-009, API-005)?
+21. Is the reading of "decision experience, action" in 3.15 the intended one?
+22. Are the scoring values right for an action: the evaluation horizon of DXP-002, the size of a decisive move (ACX-003) and the early-close count (ACX-009)?
+23. What is a proposal to open while the agent holds a position, or to close or adjust while it holds none? Section 3.7 does not say. Section 3.15 assumes one position at most and treats such a proposal as an invalid output (ACX-002).
+24. Does the Risk Reviewer review a proposal to hold (DEC-006, DEC-008)? ACX-010 expects verdicts on the other actions only.
+25. On Futures, is it right to score a hold with no position as incorrect after a decisive move in either direction (ACX-005)?
+26. Should action experience enter the strength score of TEAM-006, and does the Android app show it with the experience of the team (ACX-014, APP-009, API-005)?
