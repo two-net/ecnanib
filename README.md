@@ -371,16 +371,19 @@ The roles of a cycle answer one after the other within that deadline. A model
 that reasons at length before it answers can use it up: the cycle then ends as
 hold, and its calls are paid for all the same. `decision.effort` tells a model
 how much effort to put into an answer, by the agent's timeframe. The template
-tells the models of a 15m cycle to take medium effort, and those of the longer
-timeframes nothing. Only a model whose provider lists that it can be told is
-told: today the models of Claude and of Grok that have the setting. When
-cycles of a timeframe end by their deadline, lower its effort or raise its
-deadline. A model that is told nothing can also take longer over one answer
-than `decision.call_timeout_seconds` allows: its call is then recorded as
-timed out and the cycle as failed, however much of the deadline is left. Lower
-the effort of the timeframe, or raise the limit of a call. A
-`config.toml` from 0.5.1 or earlier has no `[decision.effort]` section: add it
-from the template, or the service names the setting and does not start.
+tells the models of a 15m cycle to take low effort, and those of the longer
+timeframes nothing: with medium effort, which some models take anyway when
+they are told nothing, the four answers of some providers' models do not fit
+into 90 seconds. Only a model whose provider lists that it can be told is
+told: today the models of Claude and of Grok that have the setting, and the
+models of Gemini that think before they answer. When cycles of a timeframe end
+by their deadline, lower its effort or raise its deadline. A model that is
+told nothing can also take longer over one answer than
+`decision.call_timeout_seconds` allows: its call is then recorded as timed out
+and the cycle as failed, however much of the deadline is left. Lower the
+effort of the timeframe, or raise the limit of a call. A `config.toml` from
+0.5.1 or earlier has no `[decision.effort]` section: add it from the template,
+or the service names the setting and does not start.
 
 To carry more agents, raise `limits.running_agents` and
 `database.max_connections` together. PostgreSQL must allow one more connection

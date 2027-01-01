@@ -223,9 +223,12 @@ key_calls_per_minute = 60
 # nothing, a model takes as much as its provider has it take, which differs
 # from model to model and may be its highest. Only a model whose provider
 # lists that it can be told is told: today the models of Claude and of Grok
-# that have the setting. Every other model is asked as if this were "".
+# that have the setting, and the models of Gemini that think before they
+# answer. Every other model is asked as if this were "". The 15m cycle has 90
+# seconds for its four answers: with "medium", which some models take anyway
+# when they are told nothing, the models of some providers use them up.
 [decision.effort]
-15m = "medium"
+15m = "low"
 1H = ""
 4H = ""
 1D = ""

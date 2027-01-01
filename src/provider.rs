@@ -298,7 +298,9 @@ pub struct ModelInfo {
 /// costs. A cycle that has little time tells its models (PRF-002,
 /// `decision.effort`).
 ///
-/// These are the levels that every model has which can be told at all.
+/// These are the levels that a model has which can be told at all. Where a
+/// provider's list does not tell the levels of a model, its adapter says
+/// how it asks a model that lacks one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effort {
     Low,
@@ -428,6 +430,15 @@ async fn fetch_json<T: DeserializeOwned>(
     rejects_key: fn(StatusCode, &str) -> bool,
 ) -> Result<T, ProviderError> {
     let response = request.send().await.map_err(transport_error)?;
+    read_json(response, rejects_key).await
+}
+
+/// Decodes the JSON body of a successful `response`, or says what another
+/// one means. For an adapter that looks at a response before it is read.
+async fn read_json<T: DeserializeOwned>(
+    response: reqwest::Response,
+    rejects_key: fn(StatusCode, &str) -> bool,
+) -> Result<T, ProviderError> {
     let status = response.status();
     if status.is_success() {
         return response.json().await.map_err(transport_error);

@@ -3574,7 +3574,7 @@ pub mod tests {
         desk.agree();
         let efforts = &desk.state.settings.decision.effort;
         assert_eq!(efforts.get(Timeframe::H1), None);
-        assert_eq!(efforts.get(Timeframe::M15), Some(Effort::Medium));
+        assert_eq!(efforts.get(Timeframe::M15), Some(Effort::Low));
         // The catalog knows it of three of the four models: the Sentiment &
         // News Analyst's and the Risk Reviewer's can be told, the
         // Strategist's cannot. The provider of the Market Analyst's did not
@@ -3614,8 +3614,8 @@ pub mod tests {
         )
         .await;
         assert_eq!(desk.asked(), [2; 4]);
-        let medium = Some(Effort::Medium);
-        assert_eq!(asked(1), [None, medium, None, medium]);
+        let low = Some(Effort::Low);
+        assert_eq!(asked(1), [None, low, None, low]);
         let decided = desk.decisions().await;
         assert_eq!(decided.len(), 2);
         assert_eq!(decided[1].status, Status::Completed);

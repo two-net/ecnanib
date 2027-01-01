@@ -1472,7 +1472,7 @@ mod tests {
     }
 
     /// PRF-002: the cycle with the shortest deadline tells its models to
-    /// take medium effort. The others tell theirs nothing.
+    /// take low effort. The others tell theirs nothing.
     #[test]
     fn template_holds_the_effort_of_each_timeframe() {
         let efforts = |text: &str| {
@@ -1480,10 +1480,10 @@ mod tests {
             Timeframe::ALL.map(|timeframe| effort.get(timeframe))
         };
         let template = testutil::config_text();
-        assert_eq!(efforts(&template), [Some(Effort::Medium), None, None, None]);
+        assert_eq!(efforts(&template), [Some(Effort::Low), None, None, None]);
 
         // Each timeframe has its own, by name. An empty text is none.
-        let told = "15m = \"medium\"";
+        let told = "15m = \"low\"";
         for (name, effort) in [
             ("low", Some(Effort::Low)),
             ("medium", Some(Effort::Medium)),
@@ -1495,10 +1495,10 @@ mod tests {
             let text = template.replace(told, &format!("15m = \"{name}\""));
             assert_eq!(efforts(&text), [effort, None, None, None], "{name}");
         }
-        let text = template.replace("1D = \"\"", "1D = \"low\"");
+        let text = template.replace("1D = \"\"", "1D = \"high\"");
         assert_eq!(
             efforts(&text),
-            [Some(Effort::Medium), None, None, Some(Effort::Low)]
+            [Some(Effort::Low), None, None, Some(Effort::High)]
         );
 
         // No other level, and no other kind of value.
