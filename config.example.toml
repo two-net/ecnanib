@@ -300,6 +300,15 @@ early_stop_candles = 2
 # near miss: its take-profit stood too far. In percent: 80 is 80%. Above 0,
 # at most 100.
 near_miss_percent = 80
+# How far the price must go from the price at a decision for the move to be
+# decisive, as a multiple of the volatility measure in the snapshot of the
+# decision, the average true range of the 14 candles before it: 1 is once that
+# measure. The action that the Strategist proposed is scored by which decisive
+# move came first within `horizon_candles`, up or down. Above 0.
+decisive_move_atr = 1
+# Within how many candles of the agent's timeframe after its entry a position
+# that a decision of the agent closed counts as closed early. 1 to 100.
+early_close_candles = 2
 
 # The candles that the price after an entry is measured from, by the agent's
 # timeframe: "1m", "15m", "1H" or "4H", shorter than the timeframe. Shorter

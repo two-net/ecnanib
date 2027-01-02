@@ -65,6 +65,10 @@ pub struct Model {
     /// of their model's own take-profit experience in their prompts
     /// (TPX-010). On unless the user switches it off.
     pub take_profits_in_prompts: bool,
+    /// Whether the Strategist and the Risk Reviewer are told a short summary
+    /// of their model's own action experience in their prompts (ACX-014). On
+    /// unless the user switches it off.
+    pub actions_in_prompts: bool,
     pub state: State,
     /// When the user archived the agent (AGT-001). An archived agent keeps
     /// its records, is shown apart and takes no further action. Archiving is

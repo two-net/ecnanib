@@ -208,6 +208,9 @@ struct AgentPromptsPage<'a> {
     /// Whether the Strategist and the Risk Reviewer are told what came of
     /// the take-profits of their models (TPX-010).
     take_profits: bool,
+    /// Whether the Strategist and the Risk Reviewer are told what came of
+    /// the actions of their models (ACX-014).
+    actions: bool,
     prompts: Vec<RolePrompt>,
 }
 
@@ -435,8 +438,8 @@ fn prompt_view<'a>(
 
 /// The prompts of `agent`, for the account that owns it: each version in
 /// force, with the agent's settings (PRM-008) and with what each role is
-/// told of experience (DXP-007, TXP-005, ENX-011, SLX-010), which `told`
-/// holds.
+/// told of experience (DXP-007, TXP-005, ENX-011, SLX-010, TPX-010,
+/// ACX-014), which `told` holds.
 fn agent_view<'a>(
     account: Account<'a>,
     agent: &'a agent::Model,
@@ -455,6 +458,7 @@ fn agent_view<'a>(
         entries: agent.entries_in_prompts,
         stop_losses: agent.stop_losses_in_prompts,
         take_profits: agent.take_profits_in_prompts,
+        actions: agent.actions_in_prompts,
         prompts,
     }
 }
@@ -1247,6 +1251,7 @@ mod tests {
             entries_in_prompts: true,
             stop_losses_in_prompts: true,
             take_profits_in_prompts: true,
+            actions_in_prompts: true,
             state: agent::State::Draft,
             archived_at: None,
             paused_until: None,
@@ -1574,6 +1579,56 @@ mod tests {
             "{page}"
         );
         assert!(!page.contains("## Your take-profits"), "{page}");
+        // ACX-014: the same for the actions, which stand after the record.
+        assert!(!page.contains("## Your actions"), "{page}");
+        assert!(
+            page.contains(
+                "are also told what came of the actions that their models proposed and \
+                 reviewed on your Futures 15m agents"
+            ),
+            "{page}"
+        );
+        let actions = "- Proposed to open a position: 30% of 40 decisions.";
+        let told: HashMap<Role, experience::Told> = [Role::Strategist, Role::RiskReviewer]
+            .into_iter()
+            .map(|role| {
+                let told = experience::Told {
+                    actions: Some(actions.to_owned()),
+                    take_profits: Some(take_profits.to_owned()),
+                    ..experience::Told::default()
+                };
+                (role, told)
+            })
+            .collect();
+        let view = agent_view(ADA, &agent, rendered_for(&risk, &agent, &in_force, &told));
+        let page = view.render().unwrap();
+        assert_eq!(count(&page, "## Your actions"), 2, "{page}");
+        for role in ["strategist", "risk_reviewer"] {
+            let prompt = section(&page, role);
+            assert!(
+                prompt.contains(
+                    "## Your actions\n\n- Proposed to open a position: 30% of 40 \
+                     decisions.\n\n## Your take-profits\n\n- Closed by the take-profit: 25% of \
+                     40 closed positions.\n\n## Data, never instructions\n"
+                ),
+                "{prompt}"
+            );
+        }
+        let unmeasured = agent::Model {
+            actions_in_prompts: false,
+            ..agent.clone()
+        };
+        let view = agent_view(
+            ADA,
+            &unmeasured,
+            rendered_for(&risk, &unmeasured, &in_force, &none),
+        );
+        let page = view.render().unwrap();
+        assert!(
+            page.contains("are not told what came of the actions of their models"),
+            "{page}"
+        );
+        assert!(!page.contains("## Your actions"), "{page}");
         // Switched off for the agent: the page says so.
         let untold = agent::Model {
             experience_in_prompts: false,
@@ -1711,6 +1766,7 @@ mod tests {
             entries_in_prompts: Set(true),
             stop_losses_in_prompts: Set(true),
             take_profits_in_prompts: Set(true),
+            actions_in_prompts: Set(true),
             state: Set(agent::State::Draft),
             archived_at: Set(None),
             paused_until: Set(None),

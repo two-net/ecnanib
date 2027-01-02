@@ -9,10 +9,11 @@ use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection, Set, prelud
 use serde_json::json;
 
 use super::entity::{
-    agent, ai_call, ai_call_summary, ai_call_token, audit_event, catalog_sync, credential,
-    decision, entry_proposal, experience_score, halt, lesson, model_price, notification, order,
-    order_fill, prompt_version, protective_order_change, provider_model, provider_output,
-    role_assignment, service_run, session, snapshot, trade, trade_measurement, user,
+    action_record, agent, ai_call, ai_call_summary, ai_call_token, audit_event, catalog_sync,
+    credential, decision, entry_proposal, experience_score, halt, lesson, model_price,
+    notification, order, order_fill, prompt_version, protective_order_change, provider_model,
+    provider_output, role_assignment, service_run, session, snapshot, trade, trade_measurement,
+    user,
 };
 use crate::{
     config::Settings,
@@ -106,6 +107,7 @@ pub struct Seed {
     pub entry_proposal: entry_proposal::Model,
     pub trade_measurement: trade_measurement::Model,
     pub protective_order_change: protective_order_change::Model,
+    pub action_record: action_record::Model,
     pub lesson: lesson::Model,
     pub notification: notification::Model,
     pub audit_event: audit_event::Model,
@@ -245,6 +247,7 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         entries_in_prompts: Set(true),
         stop_losses_in_prompts: Set(true),
         take_profits_in_prompts: Set(true),
+        actions_in_prompts: Set(true),
         state: Set(agent::State::Draft),
         archived_at: Set(None),
         paused_until: Set(Some(at)),
@@ -547,6 +550,52 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
     .await
     .unwrap();
 
+    let action_record = action_record::ActiveModel {
+        user_id: Set(user.id),
+        agent_id: Set(agent.id),
+        decision_id: Set(decision.id),
+        mode: Set(agent::Mode::Paper),
+        market_type: Set(MarketType::Futures),
+        timeframe: Set(Timeframe::M15),
+        pair: Set("BTCUSDT".to_owned()),
+        decided_at: Set(at),
+        market_analyst_model_id: Set(Some(provider_model.id)),
+        sentiment_news_analyst_model_id: Set(Some(provider_model.id)),
+        strategist_model_id: Set(Some(provider_model.id)),
+        risk_reviewer_model_id: Set(Some(provider_model.id)),
+        situation: Set(Some(action_record::Situation::NoPosition)),
+        trade_id: Set(None),
+        decision_price: Set(Some(decimal("67123.4"))),
+        volatility: Set(Some(decimal("412.75"))),
+        min_confidence: Set(Some(decimal("0.55"))),
+        proposed_action: Set(Some(decision::Action::OpenLong)),
+        stance: Set(Some(experience_score::Stance::Bullish)),
+        confidence: Set(Some(decimal("0.72"))),
+        no_proposal: Set(None),
+        verdict: Set(Some(action_record::Verdict::ApproveReduced)),
+        risk_proposed: Set(Some(decimal("2"))),
+        risk_approved: Set(Some(decimal("1.5"))),
+        quantity_proposed: Set(Some(decimal("0.0178"))),
+        quantity_approved: Set(Some(decimal("0.0133"))),
+        risk_guard_passed: Set(Some(true)),
+        carried_out: Set(Some(decision::Action::OpenLong)),
+        cause: Set(None),
+        settled_at: Set(Some(at)),
+        first_move: Set(Some(action_record::FirstMove::Up)),
+        ambiguous: Set(Some(false)),
+        furthest_up: Set(Some(decimal("1420.123456789012345"))),
+        furthest_down: Set(Some(decimal("310.5"))),
+        outcome: Set(Some(experience_score::Outcome::Correct)),
+        interval: Set(Some("1m".to_owned())),
+        rule_version: Set(Some(1)),
+        measured_at: Set(Some(at)),
+        created_at: Set(at),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap();
+
     let lesson = lesson::ActiveModel {
         user_id: Set(user.id),
         agent_id: Set(agent.id),
@@ -639,6 +688,7 @@ pub async fn seed(db: &DatabaseConnection, name: &str, at: DateTime<Utc>) -> See
         entry_proposal,
         trade_measurement,
         protective_order_change,
+        action_record,
         lesson,
         notification,
         audit_event,

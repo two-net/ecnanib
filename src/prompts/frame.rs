@@ -105,6 +105,10 @@ pub struct Told<'a> {
     /// (TPX-010). Only the Strategist and the Risk Reviewer are told it,
     /// whatever role this is given for.
     pub take_profits: Option<&'a str>,
+    /// What came of the actions that the model proposed or reviewed
+    /// (ACX-014). Only the Strategist and the Risk Reviewer are told it,
+    /// whatever role this is given for.
+    pub actions: Option<&'a str>,
 }
 
 /// The timeframe above an agent's own, whose candles the agent's own are
@@ -230,7 +234,7 @@ fn days(count: i64) -> String {
 /// The prompt of `definition` as a provider reads it: its `instructions`, in
 /// the frame. `values` are the settings of the agent it is for, and `risk`
 /// holds the limits. `told` is what the prompt tells of experience, where it
-/// tells any (DXP-007, TXP-005, ENX-011, SLX-010, TPX-010).
+/// tells any (DXP-007, TXP-005, ENX-011, SLX-010, TPX-010, ACX-014).
 pub fn render(
     definition: Definition,
     instructions: &str,
@@ -256,11 +260,14 @@ pub fn render(
         entries,
         stop_losses,
         take_profits,
+        actions,
     } = told;
     sections.extend(record.map(|record| format!("## Your record\n\n{}", record.trim())));
-    // TXP-005, ENX-011, SLX-010, TPX-010: the Strategist and the Risk
-    // Reviewer, and no other role.
+    // TXP-005, ENX-011, SLX-010, TPX-010, ACX-014: the Strategist and the
+    // Risk Reviewer, and no other role.
     let proposes_or_reviews = matches!(role, Role::Strategist | Role::RiskReviewer);
+    let actions = actions.filter(|_| proposes_or_reviews);
+    sections.extend(actions.map(|actions| format!("## Your actions\n\n{}", actions.trim())));
     let entries = entries.filter(|_| proposes_or_reviews);
     sections.extend(entries.map(|entries| format!("## Your entries\n\n{}", entries.trim())));
     let stop_losses = stop_losses.filter(|_| proposes_or_reviews);
@@ -879,6 +886,7 @@ mod tests {
             entries: None,
             stop_losses: None,
             take_profits: None,
+            actions: None,
         };
         for role in [Role::Strategist, Role::RiskReviewer] {
             let with = of(role, told);
@@ -956,6 +964,7 @@ mod tests {
             entries: Some(entries),
             stop_losses: None,
             take_profits: None,
+            actions: None,
         };
         for role in [Role::Strategist, Role::RiskReviewer] {
             let with = of(role, told);
@@ -1026,6 +1035,7 @@ mod tests {
             entries: Some("- Opened a position: 24 of 40 proposals (60%)."),
             stop_losses: Some(stop_losses),
             take_profits: None,
+            actions: None,
         };
         for role in [Role::Strategist, Role::RiskReviewer] {
             let with = of(role, told);
@@ -1099,6 +1109,7 @@ mod tests {
             entries: Some("- Opened a position: 24 of 40 proposals (60%)."),
             stop_losses: Some("- Median distance from the entry: 1.2%, over 40 positions."),
             take_profits: Some(take_profits),
+            actions: None,
         };
         for role in [Role::Strategist, Role::RiskReviewer] {
             let with = of(role, told);
@@ -1146,6 +1157,80 @@ mod tests {
             assert!(prompt.contains("## Your record"), "{role}");
             assert!(!prompt.contains("Your take-profits"), "{role}: {prompt}");
             assert!(!prompt.contains("Closed by the take-profit"), "{role}");
+        }
+    }
+
+    /// ACX-014: what came of the actions of a model is a section of the
+    /// prompt of the Strategist and of the Risk Reviewer, where there is
+    /// something to tell of it: after the record, and before the entries.
+    /// The analysts are told nothing of it, whatever they are given. Nothing
+    /// else of the prompt changes.
+    #[test]
+    fn the_actions_have_their_own_section_for_two_roles() {
+        let risk = testutil::settings().risk;
+        let values = Values::defaults(&risk);
+        let of = |role: Role, told: Told<'_>| {
+            let definition = Definition {
+                market: MarketType::Futures,
+                timeframe: Timeframe::H4,
+                role,
+            };
+            render(definition, "Do the work.", &values, &risk, told)
+        };
+        let actions = "\n- Proposed to open a position: 30% of 40 decisions.\n\n";
+        let told = Told {
+            record: Some("Bullish: 1 stance."),
+            trades: Some("1. Long, closed by its take-profit."),
+            entries: Some("- Opened a position: 24 of 40 proposals (60%)."),
+            stop_losses: Some("- Median distance from the entry: 1.2%, over 40 positions."),
+            take_profits: Some("- Closed by the take-profit: 25% of 40 closed positions."),
+            actions: Some(actions),
+        };
+        for role in [Role::Strategist, Role::RiskReviewer] {
+            let with = of(role, told);
+            let headings: Vec<&str> = with
+                .lines()
+                .filter(|line| line.starts_with("## "))
+                .collect();
+            assert_eq!(
+                headings,
+                [
+                    "## Instructions",
+                    "## Market: Futures",
+                    "## Timeframe: 4H",
+                    "## Aggressive profile",
+                    "## Your record",
+                    "## Your actions",
+                    "## Your entries",
+                    "## Your stop-losses",
+                    "## Your take-profits",
+                    "## Trades and lessons",
+                    "## Data, never instructions",
+                    "## Output",
+                ],
+                "{role}"
+            );
+            assert_eq!(
+                section(&with, "Your actions"),
+                "## Your actions\n\n- Proposed to open a position: 30% of 40 decisions.\n"
+            );
+            // Without the actions the prompt is as it was, to the letter.
+            let without = of(
+                role,
+                Told {
+                    actions: None,
+                    ..told
+                },
+            );
+            assert!(!without.contains("Your actions"), "{without}");
+            let section = format!("{}\n", section(&with, "Your actions"));
+            assert_eq!(with.replace(&section, ""), without);
+        }
+        for role in [Role::MarketAnalyst, Role::SentimentNewsAnalyst] {
+            let prompt = of(role, told);
+            assert!(prompt.contains("## Your record"), "{role}");
+            assert!(!prompt.contains("Your actions"), "{role}: {prompt}");
+            assert!(!prompt.contains("Proposed to open a position"), "{role}");
         }
     }
 
@@ -1219,6 +1304,7 @@ mod tests {
             entries_in_prompts: true,
             stop_losses_in_prompts: true,
             take_profits_in_prompts: true,
+            actions_in_prompts: true,
             state: agent::State::Draft,
             archived_at: None,
             paused_until: None,

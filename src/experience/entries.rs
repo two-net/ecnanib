@@ -110,12 +110,12 @@ pub const EVERY: TimeDelta = TimeDelta::minutes(1);
 
 /// How long after the last candle of a follow-up window has closed its
 /// entry is measured: the exchange has the candle by then.
-const SETTLE: TimeDelta = TimeDelta::seconds(30);
+pub(super) const SETTLE: TimeDelta = TimeDelta::seconds(30);
 
 /// How long after its follow-up window an entry is still measured, and how
 /// long after its cycle a proposal is still settled. One that could not be
 /// by then is left as it is.
-const GIVE_UP: TimeDelta = TimeDelta::days(30);
+pub(super) const GIVE_UP: TimeDelta = TimeDelta::days(30);
 
 /// How many candles one read asks the exchange for: within what one request
 /// returns.
@@ -125,7 +125,7 @@ const CHUNK: u32 = 900;
 /// next one: the request limit of the exchange serves the decision cycles
 /// and the orders first (EXC-009). The reads of entries that share them are
 /// finished.
-const MOST_READS: u32 = 60;
+pub(super) const MOST_READS: u32 = 60;
 
 /// What a Strategist proposes where it proposes to open a position, as it
 /// wrote it.
@@ -562,7 +562,7 @@ pub async fn sweep(
     // sweep.
     let mut held_back = false;
     for ((_, pair, _), (market, interval, entries)) in together {
-        for cluster in clusters(entries, interval) {
+        for cluster in clusters(entries, interval, |entry| (entry.from, entry.until)) {
             let waits = cluster.len() as u64;
             if held_back || reads >= MOST_READS || shutdown.is_cancelled() {
                 swept.waiting += waits;
@@ -633,17 +633,23 @@ pub async fn sweep(
 
 /// `entries` in groups whose times overlap or follow each other within one
 /// candle, so that one read of the candles serves each group: in the order
-/// of their times.
-fn clusters(mut entries: Vec<Due>, interval: Interval) -> Vec<Vec<Due>> {
-    entries.sort_by_key(|entry| (entry.from, entry.until));
-    let mut clusters: Vec<(DateTime<Utc>, Vec<Due>)> = Vec::new();
+/// of their times. `times` tells from when until when the candles of an
+/// entry are needed.
+pub(super) fn clusters<T>(
+    mut entries: Vec<T>,
+    interval: Interval,
+    times: impl Fn(&T) -> (DateTime<Utc>, DateTime<Utc>),
+) -> Vec<Vec<T>> {
+    entries.sort_by_key(&times);
+    let mut clusters: Vec<(DateTime<Utc>, Vec<T>)> = Vec::new();
     for entry in entries {
+        let (from, entry_until) = times(&entry);
         match clusters.last_mut() {
-            Some((until, cluster)) if entry.from <= *until + interval.length() => {
-                *until = std::cmp::max(*until, entry.until);
+            Some((until, cluster)) if from <= *until + interval.length() => {
+                *until = std::cmp::max(*until, entry_until);
                 cluster.push(entry);
             }
-            _ => clusters.push((entry.until, vec![entry])),
+            _ => clusters.push((entry_until, vec![entry])),
         }
     }
     clusters.into_iter().map(|(_, cluster)| cluster).collect()
@@ -653,7 +659,7 @@ fn clusters(mut entries: Vec<Due>, interval: Interval) -> Vec<Vec<Due>> {
 /// after it and have closed by `until`, as the exchange holds them: the
 /// oldest first. It is asked for [`CHUNK`] candles at a time, from the
 /// latest back, and `reads` counts the answers.
-async fn candles(
+pub(super) async fn candles(
     state: &AppState,
     market: MarketType,
     pair: &str,
@@ -1256,7 +1262,7 @@ pub mod tests {
                 Subject::Position(position) => position.trade_id,
                 Subject::Proposal(proposal) => proposal.id,
             };
-            clusters(entries, Interval::M1)
+            clusters(entries, Interval::M1, |entry| (entry.from, entry.until))
                 .iter()
                 .map(|cluster| cluster.iter().map(trade).collect())
                 .collect()

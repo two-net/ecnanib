@@ -5,9 +5,9 @@
 {% block content %}
 {% include "experience_head.html" %}
 {% if let Some(agent) = head.agent %}
-      <p class="hint">How the models that decide for this agent have done in their roles. Every stance that a role gave is recorded and scored against the price move that followed, whether the agent traded on it or not. <a href="/experience">The experience of all your agents</a></p>
+      <p class="hint">How the models that decide for this agent have done in their roles. Every stance that a role gave is recorded and scored against the price move that followed, whether the agent traded on it or not. What a model proposed to do is scored in the <a href="{{ head.views[1].address }}">Actions</a> report. <a href="/experience">The experience of all your agents</a></p>
 {% else %}
-      <p class="hint">How the models that decide for your agents have done in their roles, across all your agents. Every stance that a role gave is recorded and scored against the price move that followed, whether an agent traded on it or not. The page of an agent leads to a report of that agent alone.</p>
+      <p class="hint">How the models that decide for your agents have done in their roles, across all your agents. Every stance that a role gave is recorded and scored against the price move that followed, whether an agent traded on it or not. What a model proposed to do is scored in the <a href="{{ head.views[1].address }}">Actions</a> report. The page of an agent leads to a report of that agent alone.</p>
 {% endif %}
 {% include "experience_filters.html" %}
     <div class="sheet">

@@ -51,6 +51,7 @@ use sea_orm::{
 use crate::{
     db::entity::{
         Owned,
+        action_record::{self, Situation},
         agent::Mode,
         ai_call,
         decision::{self, Action, Status},
@@ -84,6 +85,12 @@ pub struct Filter {
     /// Of entries, those of this entry type (ENX-010). The other reports
     /// pass over it.
     pub entry: Option<EntryType>,
+    /// Of actions, the proposals of this action (ACX-014). The other
+    /// reports pass over it.
+    pub action: Option<Action>,
+    /// Of actions, those that were decided on while the agent held this
+    /// (ACX-014). The other reports pass over it.
+    pub situation: Option<Situation>,
 }
 
 impl Filter {
@@ -99,6 +106,8 @@ impl Filter {
             since: None,
             direction: None,
             entry: None,
+            action: None,
+            situation: None,
         }
     }
 
@@ -213,6 +222,66 @@ impl Filter {
             proposals = proposals.filter(Proposal::Direction.eq(direction));
         }
         proposals
+    }
+
+    /// The stances of the cycles of the user `user_id` that are counted, each
+    /// with the action record of its cycle (ACX-001): an action counts for
+    /// each role of its cycle, and by the candle close that the cycle
+    /// decided at. A cycle from before action records were kept has none.
+    pub(super) fn acted(&self, user_id: i64) -> Select<experience_score::Entity> {
+        use action_record::Column as Record;
+
+        let acted_in: RelationDef = experience_score::Entity::belongs_to(action_record::Entity)
+            .from(experience_score::Column::DecisionId)
+            .to(Record::DecisionId)
+            .into();
+        let mut acted = self
+            .of_any_time(user_id)
+            .join(JoinType::InnerJoin, acted_in)
+            .filter(Record::UserId.eq(user_id));
+        if let Some(since) = self.since {
+            acted = acted.filter(Record::DecidedAt.gte(since));
+        }
+        if let Some(action) = self.action {
+            acted = acted.filter(Record::ProposedAction.eq(action));
+        }
+        if let Some(situation) = self.situation {
+            acted = acted.filter(Record::Situation.eq(situation));
+        }
+        acted
+    }
+
+    /// The action records of the user `user_id` that are counted, each once
+    /// and whenever their cycle decided: whatever role, action and situation
+    /// are asked for, which a cycle without a proposal has none of
+    /// (ACX-002).
+    pub(super) fn cycles_of_any_time(&self, user_id: i64) -> Select<action_record::Entity> {
+        use action_record::Column as Record;
+
+        let mut cycles =
+            action_record::Entity::owned_by(user_id).filter(Record::Mode.eq(self.mode));
+        if let Some(agent) = self.agent {
+            cycles = cycles.filter(Record::AgentId.eq(agent));
+        }
+        if let Some(market) = self.market {
+            cycles = cycles.filter(Record::MarketType.eq(market));
+        }
+        if let Some(timeframe) = self.timeframe {
+            cycles = cycles.filter(Record::Timeframe.eq(timeframe));
+        }
+        if let Some(pair) = &self.pair {
+            cycles = cycles.filter(Record::Pair.eq(pair.as_str()));
+        }
+        cycles
+    }
+
+    /// Those of them whose cycle decided in the period.
+    pub(super) fn cycles(&self, user_id: i64) -> Select<action_record::Entity> {
+        let mut cycles = self.cycles_of_any_time(user_id);
+        if let Some(since) = self.since {
+            cycles = cycles.filter(action_record::Column::DecidedAt.gte(since));
+        }
+        cycles
     }
 
     /// The stances of the cycles that opened those trades, each once.

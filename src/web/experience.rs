@@ -1,12 +1,15 @@
 //! The provider experience pages (DXP-003 to DXP-006, DXP-008, TXP-002,
 //! TXP-003, TXP-006, ENX-007 to ENX-010, ENX-012, SLX-003 to SLX-010,
-//! TPX-003 to TPX-010): how the models that decide for a user's agents have
-//! done in their roles.
+//! TPX-003 to TPX-010, ACX-006 to ACX-014): how the models that decide for a
+//! user's agents have done in their roles.
 //!
-//! Six reports, each on a page of its own:
+//! Seven reports, each on a page of its own:
 //!
 //! - **Decisions**: how the stances of each model were scored, whether or
 //!   not a trade followed (DXP-003, DXP-004).
+//! - **Actions**: what each model proposed to do, reviewed or gave its
+//!   stance on, whether that was carried out, and which way the price went
+//!   first afterwards (ACX-006 to ACX-013).
 //! - **Trading**: what the trades came to that each model held a role for
 //!   when they were opened (TXP-002).
 //! - **Entries**: what became of the entries that each model proposed,
@@ -19,7 +22,7 @@
 //!   each model set or approved, whether they were reached, and how much of
 //!   the move their positions kept (TPX-003 to TPX-009).
 //! - **Comparison**: the four providers side by side in each role, on all
-//!   five (TXP-006, ENX-012, SLX-010, TPX-010).
+//!   six (TXP-006, ENX-012, SLX-010, TPX-010, ACX-014).
 //!
 //! Each is there for every signed-in user, across all of their agents, and
 //! for the owner of an agent, of that agent alone. Another user's agent
@@ -28,18 +31,23 @@
 //! A report is of Paper or of Live, and never of both (DXP-008, TXP-003):
 //! the two are tabs, told apart by word and color (UI-004). The
 //! address narrows it by role, market type, timeframe, pair and period
-//! (DXP-005, TXP-003), and the six reports of one choice lead to each
+//! (DXP-005, TXP-003), and the seven reports of one choice lead to each
 //! other. The report of the entries is narrowed by direction and entry type
-//! too (ENX-010), and those of the stop-losses and of the take-profits by
-//! direction (SLX-010, TPX-010). A stop-loss and a take-profit count for the
+//! too (ENX-010), those of the stop-losses and of the take-profits by
+//! direction (SLX-010, TPX-010), and that of the actions by action and by
+//! situation (ACX-014). A stop-loss and a take-profit count for the
 //! Strategist and for the Risk Reviewer, so their reports are of those two
 //! roles. An address that names a report, a mode, a
-//! role, a market type, a timeframe, a pair, a period, a direction or an
-//! entry type that there is none of does not exist.
+//! role, a market type, a timeframe, a pair, a period, a direction, an
+//! entry type, an action or a situation that there is none of does not
+//! exist.
 //!
 //! What a proposal that opened no position would have come to did not
 //! occur, and neither did what the first levels of a position would have
 //! come to: wherever either is shown, it is labeled hypothetical (ENX-004).
+//! So is what the part of a position that a Risk Reviewer took off would
+//! have come to (ACX-010). What a fixed behavior would have been scored as
+//! is labeled a reference (ACX-012).
 //!
 //! Every rate is shown with the sample that it is taken from, and marked as
 //! not yet reliable below `experience.min_sample` (DXP-006). An average is
@@ -74,14 +82,20 @@ use crate::{
     amounts::{Shown, in_risk_units, places_of, signed_to, to_places, tone, usd},
     config::Settings,
     db::entity::{
+        action_record::{Situation, Verdict},
         agent::{self, Mode},
         credential::Service,
+        decision::Action,
         entry_proposal::{Cause, EntryType},
         trade::Direction,
     },
     exchange::MarketType,
     experience::{
         self,
+        actions::{
+            self,
+            report::{Kind, ReviewLine, Scores},
+        },
         entries::{
             self,
             report::{AnalystLine, Entered, Unopened},
@@ -109,10 +123,11 @@ pub fn routes() -> Router<AppState> {
 /// The periods that a report can be narrowed to, in days.
 const PERIODS: [u32; 3] = [7, 30, 90];
 
-/// The six reports of provider experience.
+/// The seven reports of provider experience.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
     Decisions,
+    Actions,
     Trading,
     Entries,
     StopLosses,
@@ -121,8 +136,9 @@ enum View {
 }
 
 impl View {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Decisions,
+        Self::Actions,
         Self::Trading,
         Self::Entries,
         Self::StopLosses,
@@ -135,6 +151,7 @@ impl View {
     fn path(self) -> &'static str {
         match self {
             Self::Decisions => "",
+            Self::Actions => "/actions",
             Self::Trading => "/trading",
             Self::Entries => "/entries",
             Self::StopLosses => "/stop-losses",
@@ -146,6 +163,7 @@ impl View {
     /// The report that an address names after that of provider experience.
     fn named(name: &str) -> Option<Self> {
         match name {
+            "actions" => Some(Self::Actions),
             "trading" => Some(Self::Trading),
             "entries" => Some(Self::Entries),
             "stop-losses" => Some(Self::StopLosses),
@@ -158,6 +176,7 @@ impl View {
     fn label(self) -> &'static str {
         match self {
             Self::Decisions => "Decisions",
+            Self::Actions => "Actions",
             Self::Trading => "Trading",
             Self::Entries => "Entries",
             Self::StopLosses => "Stop-losses",
@@ -176,6 +195,12 @@ impl View {
     /// the stop-losses and of the take-profits are not (SLX-010, TPX-010).
     fn tells_entry_types_apart(self) -> bool {
         self == Self::Entries
+    }
+
+    /// Whether the report is narrowed by action and by situation, in place
+    /// of direction and entry type (ACX-014).
+    fn tells_actions_apart(self) -> bool {
+        self == Self::Actions
     }
 
     /// Whether the report is of the two roles that set and approve the
@@ -204,6 +229,8 @@ struct Asked {
     period: String,
     direction: String,
     entry: String,
+    action: String,
+    situation: String,
 }
 
 /// What a report counts, as its address chose it. All of them where it
@@ -223,6 +250,11 @@ struct Chosen {
     /// this entry type. The other reports are not narrowed by them.
     direction: Option<Direction>,
     entry: Option<EntryType>,
+    /// Of the actions: those of this action, and those that were proposed
+    /// in this situation (ACX-014). The other reports are not narrowed by
+    /// them.
+    action: Option<Action>,
+    situation: Option<Situation>,
 }
 
 impl Chosen {
@@ -257,6 +289,12 @@ impl Chosen {
                 .into_iter()
                 .find(|entry| entry.slug() == text)
         };
+        let action = |text: &str| Action::ALL.into_iter().find(|action| action.slug() == text);
+        let situation = |text: &str| {
+            Situation::ALL
+                .into_iter()
+                .find(|situation| situation.slug() == text)
+        };
         Some(Self {
             mode: chosen(&asked.mode, mode)?,
             role: chosen(&asked.role, Role::named)?,
@@ -266,18 +304,23 @@ impl Chosen {
             days: chosen(&asked.period, days)?,
             direction: chosen(&asked.direction, direction)?,
             entry: chosen(&asked.entry, entry)?,
+            action: chosen(&asked.action, action)?,
+            situation: chosen(&asked.situation, situation)?,
         })
     }
 
     /// The choice as the report `view` takes it: only those of the entries,
     /// of the stop-losses and of the take-profits are narrowed by direction,
-    /// only that of the entries by entry type, and those of the stop-losses
-    /// and of the take-profits are of no analyst.
+    /// only that of the entries by entry type, only that of the actions by
+    /// action and by situation, and those of the stop-losses and of the
+    /// take-profits are of no analyst.
     fn seen_by(&self, view: View) -> Self {
         Self {
             role: self.role.filter(|role| view.tells_of(*role)),
             direction: self.direction.filter(|_| view.tells_directions_apart()),
             entry: self.entry.filter(|_| view.tells_entry_types_apart()),
+            action: self.action.filter(|_| view.tells_actions_apart()),
+            situation: self.situation.filter(|_| view.tells_actions_apart()),
             ..self.clone()
         }
     }
@@ -293,6 +336,8 @@ impl Chosen {
             days,
             direction,
             entry,
+            action,
+            situation,
         } = self;
         role.is_some()
             || market.is_some()
@@ -301,6 +346,8 @@ impl Chosen {
             || days.is_some()
             || direction.is_some()
             || entry.is_some()
+            || action.is_some()
+            || situation.is_some()
     }
 
     /// What the report of `mode` counts at `now`: of the agent `agent`, or
@@ -315,6 +362,8 @@ impl Chosen {
             since: self.days.map(|days| now - TimeDelta::days(days.into())),
             direction: self.direction,
             entry: self.entry,
+            action: self.action,
+            situation: self.situation,
             ..Filter::of(mode)
         }
     }
@@ -341,11 +390,16 @@ impl Chosen {
             self.direction.map(|direction| direction.word().to_owned()),
         );
         add("entry", self.entry.map(|entry| entry.slug().to_owned()));
+        add("action", self.action.map(|action| action.slug().to_owned()));
+        add(
+            "situation",
+            self.situation.map(|situation| situation.slug().to_owned()),
+        );
         address
     }
 }
 
-/// What the pages of the six reports share: whose experience it is, which
+/// What the pages of the seven reports share: whose experience it is, which
 /// report and which mode is shown, and the form that narrows it.
 struct Head<'a> {
     /// The agent that the report is of, where it is of one: its identifier
@@ -353,7 +407,7 @@ struct Head<'a> {
     agent: Option<(i64, &'a str)>,
     /// Where the form is sent.
     address: String,
-    /// The six reports of the same choice.
+    /// The seven reports of the same choice.
     views: Vec<Link>,
     mode: Mode,
     tabs: Vec<Tab>,
@@ -362,7 +416,7 @@ struct Head<'a> {
     narrowed: bool,
 }
 
-/// One of the six reports, of the same choice.
+/// One of the seven reports, of the same choice.
 struct Link {
     label: &'static str,
     address: String,
@@ -459,6 +513,8 @@ struct ComparisonPage<'a> {
     tables: Vec<Compared>,
     /// The scoring rule, as the settings make it.
     rule: String,
+    /// The rule that scores an action, as they make it.
+    action_rule: String,
     min_sample: u32,
     /// The assets that count as US dollars, in words.
     dollars: String,
@@ -521,8 +577,40 @@ struct TakeProfitsPage<'a> {
     rule_version: i32,
 }
 
+#[derive(Template)]
+#[template(path = "experience_actions.html")]
+struct ActionsPage<'a> {
+    account: Option<Account<'a>>,
+    head: Head<'a>,
+    /// What is measured in each role that an action counts for.
+    sections: Vec<Section>,
+    /// What is no provider's action (ACX-002, ACX-013). None where there
+    /// is nothing to tell of it.
+    apart: Option<Apart>,
+    min_sample: u32,
+    /// The rule, as the settings make it.
+    rule: String,
+    rule_version: i32,
+    /// Within how many candles after its entry a close is early.
+    early: u32,
+    /// The candles that an action is measured from, in words.
+    measured_from: String,
+}
+
+/// What is counted beside the report of the actions, and for no model
+/// (ACX-002, ACX-013).
+struct Apart {
+    /// The decision cycles that an action record is kept of.
+    cycles: u64,
+    /// Those without a valid proposal, by cause.
+    unproposed: Option<Carried>,
+    /// The positions that something other than a decision closed, by what
+    /// closed them.
+    closed: Option<Carried>,
+}
+
 /// How the stop-loss orders were carried out: no record of a provider
-/// (SLX-008).
+/// (SLX-008). Or what else is counted for no model.
 struct Carried {
     columns: Vec<&'static str>,
     cells: Vec<Cell>,
@@ -1954,6 +2042,765 @@ fn take_profit_sections(
         .collect()
 }
 
+/// What a set of actions was scored as (ACX-004, ACX-005).
+const SCORED: [&str; 3] = ["Correct", "Incorrect", "Neither"];
+
+/// What the Strategist is measured by on its actions after [`SCORED`]
+/// (ACX-006, ACX-009).
+const ACTED: [&str; 3] = ["Carried out", "Did not fit", "Closed early"];
+
+/// What the proposals of one action are measured by (ACX-006).
+const BY_ACTION: [&str; 7] = [
+    "Of its decisions",
+    "Carried out: correct",
+    "Carried out: incorrect",
+    "Carried out: neither",
+    "Not carried out: correct",
+    "Not carried out: incorrect",
+    "Not carried out: neither",
+];
+
+/// What the proposals that were not carried out for one cause are measured
+/// by (ACX-006).
+const NOT_CARRIED_OUT: [&str; 1] = ["Of the proposals"];
+
+/// What the holds of a Strategist are measured by (ACX-007).
+const HELD: [&str; 4] = [
+    "Missed a move",
+    "Distance missed",
+    "Held further",
+    "Gave back",
+];
+
+/// What the decisions against the Strategist's own stance are measured by
+/// (ACX-008).
+const AGAINST: [&str; 4] = ["Of the decisions", "Correct", "Incorrect", "Neither"];
+
+/// The verdicts of a Risk Reviewer (ACX-010).
+const VERDICTS: [&str; 3] = ["Approved", "Approved with reduced risk", "Rejected"];
+
+/// What the approvals with reduced risk are measured by (ACX-010). The
+/// second did not occur.
+const REDUCED: [&str; 2] = [
+    "Median reduction",
+    "Hypothetical result of the removed part",
+];
+
+/// What the comparison tells of a Strategist on its actions (ACX-014).
+const ACTIONS_PROPOSED: [&str; 14] = [
+    "Valid proposals",
+    "Correct",
+    "Incorrect",
+    "Neither",
+    "Carried out",
+    "Missed a move",
+    "Gave back",
+    "Saw a setup, stayed out",
+    "Opened against its stance",
+    "Held against its stance",
+    "Closed early",
+    "Reference, never holding: correct",
+    "Reference, always long: correct",
+    "Reference, always short: correct",
+];
+
+/// What it tells of a Risk Reviewer.
+const ACTIONS_REVIEWED: [&str; 8] = [
+    "Proposals reviewed",
+    "Approved",
+    "Approved with reduced risk",
+    "Rejected",
+    "Approved: correct",
+    "Approved with reduced risk: correct",
+    "Rejected: correct",
+    "Median reduction",
+];
+
+/// What it tells of an analyst, for each way that its stance stood to the
+/// actions (ACX-011).
+const ACTIONS_BY_STANCE: [&str; 6] = [
+    "Agreed: correct",
+    "Agreed: incorrect",
+    "Opposed: correct",
+    "Opposed: incorrect",
+    "Neutral: correct",
+    "Neutral: incorrect",
+];
+
+/// What `scores` tell under [`SCORED`]. An action that one candle did not
+/// tell of counts as incorrect, and says so (ENX-003).
+fn scored_cells(scores: &Scores, min_sample: NonZeroU32) -> Vec<Cell> {
+    vec![
+        rate(scores.correct, min_sample),
+        rate_of_two(scores.incorrect, scores.ambiguous, min_sample),
+        rate(scores.neutral, min_sample),
+    ]
+}
+
+/// The positions that a proposal to close closed early, with what they
+/// came to on average under it (ACX-009).
+fn closed_early(line: &actions::report::Line, min_sample: NonZeroU32) -> Cell {
+    let result = line.closed_early_r.map(|result| Shown {
+        text: format!("{} on average", in_risk_units(result.value)),
+        tone: tone(result.value.round_dp(2)),
+    });
+    Cell {
+        others: result.into_iter().collect(),
+        ..rate(line.closed_early, min_sample)
+    }
+}
+
+/// How far the price went the way of a move that a hold missed, as a
+/// median: in percent of the price at the decision, with the same as a
+/// multiple of the volatility measure under it (ACX-007).
+fn missed_distance(line: &actions::report::Line, min_sample: NonZeroU32) -> Cell {
+    let Some(percent) = line.missed_percent else {
+        return Cell::none();
+    };
+    let ranges = line.missed_volatility.map(|ranges| {
+        let told = format!("{} × ATR", to_places(ranges.value, 2));
+        // Fewer have a volatility measure than have a price.
+        match ranges.of == percent.of {
+            true => told,
+            false => format!("{told} ({})", counted(ranges.of, "hold")),
+        }
+    });
+    Cell {
+        others: ranges.into_iter().map(Shown::from).collect(),
+        sample: Some(counted(percent.of, "hold")),
+        unreliable: !percent.is_reliable(min_sample),
+        ..Cell::of(format!("{}%", to_places(percent.value, 2)))
+    }
+}
+
+/// How far the price went in favor of a position after a decision to hold
+/// it, as a median in R: below 0 where it went against it (ACX-007).
+fn held_further(held: Option<entries::report::Measure>, min_sample: NonZeroU32) -> Cell {
+    match held {
+        Some(held) => Cell {
+            sample: Some(counted(held.of, "hold")),
+            unreliable: !held.is_reliable(min_sample),
+            ..Cell::of(Shown {
+                text: in_risk_units(held.value),
+                tone: tone(held.value.round_dp(2)),
+            })
+        },
+        None => Cell::none(),
+    }
+}
+
+/// How much of the proposed risk a Risk Reviewer took off, as a median in
+/// percent (ACX-010).
+fn reduction(share: Option<entries::report::Measure>, min_sample: NonZeroU32) -> Cell {
+    match share {
+        Some(share) => Cell {
+            sample: Some(counted(share.of, "proposal")),
+            unreliable: !share.is_reliable(min_sample),
+            ..Cell::of(format!("{}%", to_places(share.value, 0)))
+        },
+        None => Cell::none(),
+    }
+}
+
+/// The holds that missed a move, of those with no position that are scored
+/// (ACX-007).
+fn missed_a_move(line: &actions::report::Line, min_sample: NonZeroU32) -> Cell {
+    let scores = line.kind(Kind::HoldWithout).scores();
+    rate_of_two(scores.incorrect, scores.ambiguous, min_sample)
+}
+
+/// What a role has to do with an action.
+fn part_in_actions(role: Role) -> &'static str {
+    match role {
+        Role::Strategist => {
+            "The actions that the model proposed as Strategist, whether or not they were \
+             carried out, and which way the price went first afterwards."
+        }
+        Role::RiskReviewer => {
+            "The proposals other than hold that the model gave its verdict on as Risk Reviewer, \
+             and which way the price went first after them."
+        }
+        _ => {
+            "The proposed actions that leave the agent long or short after the model gave its \
+             stance in this role, apart by how that stance stood to that direction."
+        }
+    }
+}
+
+/// The tables of the Strategist in the report of the actions (ACX-006 to
+/// ACX-009, ACX-012).
+fn strategist_tables(lines: &[&actions::report::Line], min_sample: NonZeroU32) -> Vec<Told> {
+    type Line = actions::report::Line;
+    let row = |line: &Line, of: &'static str, counted: u64, cells: Vec<Cell>| {
+        let (model, provider) = named(&line.subject);
+        ToldRow {
+            model,
+            provider,
+            of,
+            counted,
+            cells,
+        }
+    };
+    let mut columns = SCORED.to_vec();
+    columns.extend(ACTED);
+    let mut tables = vec![Told {
+        heading: None,
+        hypothetical: false,
+        by: "",
+        counts: "Decisions",
+        columns,
+        rows: lines
+            .iter()
+            .map(|line| {
+                let mut cells = scored_cells(&line.scores, min_sample);
+                cells[0] = drawn(line.scores.correct, line.subject.provider(), min_sample);
+                cells.push(rate(line.carried_out, min_sample));
+                cells.push(Cell::of(line.unfit.to_string()));
+                cells.push(closed_early(line, min_sample));
+                row(line, "", line.decisions, cells)
+            })
+            .collect(),
+    }];
+    // A table for each of the rest that a model has anything of.
+    let mut further = |heading, by, counts, columns: &[&'static str], rows: Vec<ToldRow>| {
+        if !rows.is_empty() {
+            tables.push(Told {
+                heading: Some(heading),
+                hypothetical: false,
+                by,
+                counts,
+                columns: columns.to_vec(),
+                rows,
+            });
+        }
+    };
+
+    // ACX-006: each action, by the situation that it was proposed in.
+    let by_action = lines.iter().flat_map(|line| {
+        let proposed = line.kinds.iter().filter(|of| of.share.part > 0);
+        proposed.map(|of| {
+            let mut cells = vec![rate(of.share, min_sample)];
+            cells.extend(scored_cells(&of.carried_out, min_sample));
+            cells.extend(scored_cells(&of.not_carried_out, min_sample));
+            row(line, of.kind.name(), of.share.part, cells)
+        })
+    });
+    further(
+        ("actions", "By action"),
+        "Action",
+        "Proposals",
+        &BY_ACTION,
+        by_action.collect(),
+    );
+    let by_cause = lines.iter().flat_map(|line| {
+        line.not_carried_out.iter().map(|(cause, share)| {
+            let cells = vec![rate(*share, min_sample)];
+            row(line, cause.name(), share.part, cells)
+        })
+    });
+    further(
+        ("causes", "Proposals that were not carried out"),
+        "Cause",
+        "Proposals",
+        &NOT_CARRIED_OUT,
+        by_cause.collect(),
+    );
+
+    // ACX-007.
+    let holds = |line: &Line| {
+        line.kind(Kind::HoldWithout).share.part + line.kind(Kind::HoldWith).share.part
+    };
+    let held = lines.iter().filter(|line| holds(line) > 0).map(|line| {
+        let cells = vec![
+            missed_a_move(line, min_sample),
+            missed_distance(line, min_sample),
+            held_further(line.held_r, min_sample),
+            rate(line.gave_back, min_sample),
+        ];
+        row(line, "", holds(line), cells)
+    });
+    further(("holds", "Holds"), "", "Holds", &HELD, held.collect());
+
+    // ACX-008.
+    let against = lines.iter().flat_map(|line| {
+        let contrary = line.against.iter().filter(|of| of.share.part > 0);
+        contrary.map(|of| {
+            let mut cells = vec![rate(of.share, min_sample)];
+            cells.extend(scored_cells(&of.scores, min_sample));
+            row(line, of.contrary.name(), of.share.part, cells)
+        })
+    });
+    further(
+        ("against", "Against its own stance"),
+        "Decision",
+        "Decisions",
+        &AGAINST,
+        against.collect(),
+    );
+
+    // ACX-012: the model, and under it what each fixed behavior would have
+    // been scored as on the same decisions.
+    let references = lines
+        .iter()
+        .filter(|line| line.scores.scored() > 0)
+        .flat_map(|line| {
+            let own = row(
+                line,
+                "The model",
+                line.scores.scored(),
+                scored_cells(&line.scores, min_sample),
+            );
+            let fixed = line.references.iter();
+            let fixed = fixed.filter(|(_, scores)| scores.scored() > 0);
+            let fixed = fixed.map(|(reference, scores)| {
+                row(
+                    line,
+                    reference.name(),
+                    scores.scored(),
+                    scored_cells(scores, min_sample),
+                )
+            });
+            std::iter::once(own).chain(fixed).collect::<Vec<_>>()
+        });
+    further(
+        ("references", "Beside fixed behaviors"),
+        "Behavior",
+        "Scored decisions",
+        &SCORED,
+        references.collect(),
+    );
+    tables
+}
+
+/// The tables of the Risk Reviewer in the report of the actions (ACX-010).
+/// `decisions` and `entered` are the reports that tell what the proposals
+/// to open that it rejected would have come to (DXP-004, ENX-008).
+fn review_tables(
+    lines: &[&ReviewLine],
+    decisions: &[Line],
+    entered: &entries::report::Report,
+    min_sample: NonZeroU32,
+) -> Vec<Told> {
+    let row = |line: &ReviewLine, of: &'static str, counted: u64, cells: Vec<Cell>| {
+        let (model, provider) = named(&line.subject);
+        ToldRow {
+            model,
+            provider,
+            of,
+            counted,
+            cells,
+        }
+    };
+    let verdicts = |of: &actions::report::Reviewed| {
+        vec![
+            rate(of.approved, min_sample),
+            rate(of.reduced, min_sample),
+            rate(of.rejected, min_sample),
+        ]
+    };
+    let mut tables = vec![Told {
+        heading: None,
+        hypothetical: false,
+        by: "",
+        counts: "Reviewed",
+        columns: VERDICTS.to_vec(),
+        rows: lines
+            .iter()
+            .map(|line| row(line, "", line.reviewed, verdicts(&line.verdicts)))
+            .collect(),
+    }];
+    let mut further =
+        |heading, hypothetical, by, counts, columns: Vec<&'static str>, rows: Vec<ToldRow>| {
+            if !rows.is_empty() {
+                tables.push(Told {
+                    heading: Some(heading),
+                    hypothetical,
+                    by,
+                    counts,
+                    columns,
+                    rows,
+                });
+            }
+        };
+
+    let by_action = lines.iter().flat_map(|line| {
+        let reviewed = line.by_action.iter().filter(|of| of.approved.of > 0);
+        reviewed.map(|of| row(line, of.action.name(), of.approved.of, verdicts(of)))
+    });
+    further(
+        ("actions", "By action"),
+        false,
+        "Action",
+        "Reviewed",
+        VERDICTS.to_vec(),
+        by_action.collect(),
+    );
+    let given = |line: &ReviewLine, verdict: Verdict| match verdict {
+        Verdict::Approve => line.verdicts.approved.part,
+        Verdict::ApproveReduced => line.verdicts.reduced.part,
+        Verdict::Reject => line.verdicts.rejected.part,
+    };
+    let by_verdict = lines.iter().flat_map(|line| {
+        let with_any = line.by_verdict.iter();
+        let with_any = with_any.filter(|(verdict, _)| given(line, *verdict) > 0);
+        with_any.map(|(verdict, scores)| {
+            let cells = scored_cells(scores, min_sample);
+            row(line, verdict.name(), given(line, *verdict), cells)
+        })
+    });
+    further(
+        ("verdicts", "By verdict"),
+        false,
+        "Verdict",
+        "Proposals",
+        SCORED.to_vec(),
+        by_verdict.collect(),
+    );
+    let reduced = lines
+        .iter()
+        .filter(|line| given(line, Verdict::ApproveReduced) > 0)
+        .map(|line| {
+            let cells = vec![
+                reduction(line.reduction_percent, min_sample),
+                average_r(line.removed_r, min_sample),
+            ];
+            row(line, "", given(line, Verdict::ApproveReduced), cells)
+        });
+    further(
+        ("reduced", "Approved with reduced risk"),
+        true,
+        "",
+        "Proposals",
+        REDUCED.to_vec(),
+        reduced.collect(),
+    );
+
+    // The proposals to open that it rejected, beside what they would have
+    // come to: as the Decisions and the Entries reports tell it.
+    let mut columns = SCORED.to_vec();
+    columns.extend(REJECTED);
+    columns.extend(&UNOPENED[1..]);
+    let rejected = lines
+        .iter()
+        .filter(|line| line.opens_rejected() > 0)
+        .map(|line| {
+            let decided = decisions
+                .iter()
+                .find(|other| other.role == line.role && other.subject == line.subject);
+            let proposed = entered
+                .lines
+                .iter()
+                .find(|other| other.role == line.role && other.subject == line.subject);
+            let unopened = proposed.and_then(|other| other.unopened_for(Cause::Rejected));
+            let mut cells = scored_cells(&line.rejected_opens, min_sample);
+            cells.extend(match decided {
+                Some(decided) => vec![
+                    rate(decided.rejected_lost, min_sample),
+                    rate(decided.rejected_won, min_sample),
+                ],
+                None => REJECTED.iter().map(|_| Cell::none()).collect(),
+            });
+            cells.extend(match unopened {
+                Some(unopened) => self::unopened(unopened, min_sample).split_off(1),
+                None => UNOPENED[1..].iter().map(|_| Cell::none()).collect(),
+            });
+            row(line, "", line.opens_rejected(), cells)
+        });
+    further(
+        ("rejected", "Rejected proposals to open"),
+        true,
+        "",
+        "Rejected",
+        columns,
+        rejected.collect(),
+    );
+    tables
+}
+
+/// The table of an analyst role in the report of the actions (ACX-011): a
+/// row for each way that the stance of a model stood to the actions that it
+/// has any of that are scored. None where there is no such action.
+fn stance_table(lines: &[&actions::report::AnalystLine], min_sample: NonZeroU32) -> Option<Told> {
+    let rows: Vec<ToldRow> = lines
+        .iter()
+        .flat_map(|line| {
+            let stood = line.by_stance.iter();
+            stood
+                .filter(|(_, scores)| scores.scored() > 0)
+                .map(|(agreement, scores)| {
+                    let (model, provider) = named(&line.subject);
+                    ToldRow {
+                        model,
+                        provider,
+                        of: agreement.name(),
+                        counted: scores.scored(),
+                        cells: scored_cells(scores, min_sample),
+                    }
+                })
+        })
+        .collect();
+    (!rows.is_empty()).then(|| Told {
+        heading: None,
+        hypothetical: false,
+        by: "Stance at the decision",
+        counts: "Scored actions",
+        columns: SCORED.to_vec(),
+        rows,
+    })
+}
+
+/// Which of the prices that go with an action the report of the actions
+/// shows (ACX-009): those of the actions and of the situations that it is
+/// narrowed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Priced {
+    /// With a proposal to open: what became of the entries.
+    opens: bool,
+    /// With a close: what the positions that a decision closed came to.
+    closes: bool,
+    /// With an adjustment: what the positions whose levels were moved came
+    /// to.
+    adjustments: bool,
+}
+
+impl Priced {
+    fn of(action: Option<Action>, situation: Option<Situation>) -> Self {
+        let proposed = |one: Action| action.is_none_or(|action| action == one);
+        let holds = situation != Some(Situation::NoPosition);
+        Self {
+            opens: matches!(action, None | Some(Action::OpenLong | Action::OpenShort))
+                && matches!(situation, None | Some(Situation::NoPosition)),
+            closes: proposed(Action::Close) && holds,
+            adjustments: proposed(Action::Adjust) && holds,
+        }
+    }
+
+    /// The direction of the entries that go with `action`, where it names
+    /// one.
+    fn opened(action: Option<Action>) -> Option<Direction> {
+        match action {
+            Some(Action::OpenLong) => Some(Direction::Long),
+            Some(Action::OpenShort) => Some(Direction::Short),
+            Some(Action::Close | Action::Adjust | Action::Hold) | None => None,
+        }
+    }
+}
+
+/// What the report of the actions is made of: the actions, and the reports
+/// that judge the prices that go with them, which are not measured a second
+/// time (ACX-009, ACX-010).
+struct Acted {
+    actions: actions::report::Report,
+    /// DXP-004.
+    decisions: Vec<Line>,
+    /// ENX-007, ENX-008.
+    entered: entries::report::Report,
+    /// SLX-006, SLX-007.
+    stops: stop_losses::report::Report,
+    /// TPX-007, TPX-008.
+    takes: Vec<take_profits::report::Line>,
+    priced: Priced,
+}
+
+/// The tables that show the prices that go with the actions of `role`, for
+/// the models that `acted` in it (ACX-009): as the reports of the entries,
+/// of the stop-losses and of the take-profits tell them.
+fn priced_tables(
+    role: Role,
+    acted: &dyn Fn(&report::Subject) -> bool,
+    report: &Acted,
+    min_sample: NonZeroU32,
+) -> Vec<Told> {
+    let mut tables = Vec::new();
+    if report.priced.opens {
+        let entered = report.entered.lines.iter();
+        let lines: Vec<_> = entered
+            .filter(|line| line.role == role && acted(&line.subject))
+            .collect();
+        if !lines.is_empty() {
+            let headings = [
+                ("open", "With a proposal to open"),
+                ("unopened", "Proposals to open that opened no position"),
+            ];
+            let told = proposed_tables(&lines, min_sample);
+            tables.extend(told.into_iter().zip(headings).map(|(table, heading)| Told {
+                heading: Some(heading),
+                ..table
+            }));
+        }
+    }
+    let stops: Vec<_> = report
+        .stops
+        .lines
+        .iter()
+        .filter(|line| line.role == role && acted(&line.subject))
+        .collect();
+    let takes: Vec<_> = report
+        .takes
+        .iter()
+        .filter(|line| line.role == role && acted(&line.subject))
+        .collect();
+    let row = |subject: &report::Subject, counted: u64, cells: Vec<Cell>| {
+        let (model, provider) = named(subject);
+        ToldRow {
+            model,
+            provider,
+            of: "",
+            counted,
+            cells,
+        }
+    };
+    let mut further =
+        |heading, hypothetical, counts, columns: &[&'static str], rows: Vec<ToldRow>| {
+            if !rows.is_empty() {
+                tables.push(Told {
+                    heading: Some(heading),
+                    hypothetical,
+                    by: "",
+                    counts,
+                    columns: columns.to_vec(),
+                    rows,
+                });
+            }
+        };
+    if report.priced.closes {
+        let at_a_loss = stops.iter().filter(|line| line.cut.closes > 0);
+        let at_a_loss = at_a_loss.map(|line| {
+            let cells = cut_cells(&line.cut, min_sample);
+            row(&line.subject, line.cut.closes, cells)
+        });
+        further(
+            ("cut", "With a close: closed at a loss"),
+            false,
+            "Closes",
+            &CUT,
+            at_a_loss.collect(),
+        );
+        let in_profit = takes.iter().filter(|line| line.early.closes > 0);
+        let in_profit = in_profit.map(|line| {
+            let cells = early_cells(&line.early, min_sample);
+            row(&line.subject, line.early.closes, cells)
+        });
+        further(
+            ("early", "With a close: closed in profit"),
+            false,
+            "Closes",
+            &EARLY,
+            in_profit.collect(),
+        );
+    }
+    if report.priced.adjustments {
+        let moved = stops.iter().filter(|line| line.moved > 0);
+        let moved = moved.map(|line| {
+            let cells = moved_cells(line, min_sample);
+            row(&line.subject, line.moved, cells)
+        });
+        further(
+            (
+                "stops-moved",
+                "With an adjustment: stop-losses that were moved",
+            ),
+            true,
+            "Moved",
+            &MOVED,
+            moved.collect(),
+        );
+        let moved = takes.iter().filter(|line| line.moved > 0);
+        let moved = moved.map(|line| {
+            let cells = moved_take_cells(line, min_sample);
+            row(&line.subject, line.moved, cells)
+        });
+        further(
+            (
+                "takes-moved",
+                "With an adjustment: take-profits that were moved",
+            ),
+            true,
+            "Moved",
+            &MOVED,
+            moved.collect(),
+        );
+    }
+    tables
+}
+
+/// The report of the actions, role by role in the order a decision consults
+/// them: each role that there is anything to tell of (ACX-006 to ACX-012).
+fn action_sections(report: &Acted, min_sample: NonZeroU32) -> Vec<Section> {
+    let acted = &report.actions;
+    Role::ALL
+        .into_iter()
+        .filter_map(|role| {
+            let mut tables = Vec::new();
+            match role {
+                Role::Strategist => {
+                    let lines: Vec<_> = acted.lines.iter().collect();
+                    if !lines.is_empty() {
+                        tables.extend(strategist_tables(&lines, min_sample));
+                        let known = |subject: &report::Subject| {
+                            lines.iter().any(|line| line.subject == *subject)
+                        };
+                        tables.extend(priced_tables(role, &known, report, min_sample));
+                    }
+                }
+                Role::RiskReviewer => {
+                    let lines: Vec<_> = acted.reviews.iter().collect();
+                    if !lines.is_empty() {
+                        let (decisions, entered) = (&report.decisions, &report.entered);
+                        tables.extend(review_tables(&lines, decisions, entered, min_sample));
+                        let known = |subject: &report::Subject| {
+                            lines.iter().any(|line| line.subject == *subject)
+                        };
+                        tables.extend(priced_tables(role, &known, report, min_sample));
+                    }
+                }
+                Role::MarketAnalyst | Role::SentimentNewsAnalyst => {
+                    let analysts = acted.analysts.iter();
+                    let lines: Vec<_> = analysts.filter(|line| line.role == role).collect();
+                    tables.extend(stance_table(&lines, min_sample));
+                }
+            }
+            (!tables.is_empty()).then(|| Section {
+                role,
+                hint: part_in_actions(role),
+                tables,
+            })
+        })
+        .collect()
+}
+
+/// What is no provider's action, beside the report of the actions
+/// (ACX-002, ACX-013). None where every cycle had a valid proposal and no
+/// position was closed by anything but a decision.
+fn apart(uncounted: &actions::report::Uncounted) -> Option<Apart> {
+    let carried = |counted: Vec<(&'static str, u64)>| {
+        (!counted.is_empty()).then(|| Carried {
+            columns: counted.iter().map(|(name, _)| *name).collect(),
+            cells: counted
+                .iter()
+                .map(|(_, count)| Cell::of(count.to_string()))
+                .collect(),
+        })
+    };
+    let unproposed = uncounted.no_proposal.iter();
+    let unproposed = carried(
+        unproposed
+            .map(|(cause, count)| (cause.name(), *count))
+            .collect(),
+    );
+    let closed = uncounted.closed.iter();
+    let closed = carried(
+        closed
+            .map(|(reason, count)| (reason.name(), *count))
+            .collect(),
+    );
+    (unproposed.is_some() || closed.is_some()).then_some(Apart {
+        cycles: uncounted.cycles,
+        unproposed,
+        closed,
+    })
+}
+
 /// How the stop-loss orders were carried out (SLX-008). None where no
 /// stop-loss order was filled and no position was closed for lack of one.
 fn carried(execution: &stop_losses::report::Execution, min_sample: NonZeroU32) -> Option<Carried> {
@@ -1970,16 +2817,17 @@ fn carried(execution: &stop_losses::report::Execution, min_sample: NonZeroU32) -
 }
 
 /// The four providers side by side in each role that one of them held
-/// (TXP-006, ENX-012, SLX-010, TPX-010): on their decisions, on their
-/// trades, on their entries, on their stop-losses and on their
-/// take-profits. `decisions`, `trades`, `entered`, `stops` and `takes` are
-/// the five reports by provider.
+/// (TXP-006, ENX-012, SLX-010, TPX-010, ACX-014): on their decisions, on
+/// their actions, on their trades, on their entries, on their stop-losses
+/// and on their take-profits. `decisions`, `trades`, `entered`, `stops`,
+/// `takes` and `acted` are the six reports by provider.
 fn compared(
     decisions: &[Line],
     trades: &[trading::Line],
     entered: &entries::report::Report,
     stops: &stop_losses::report::Report,
     takes: &[take_profits::report::Line],
+    acted: &actions::report::Report,
     min_sample: NonZeroU32,
 ) -> Vec<Compared> {
     Role::ALL
@@ -2018,8 +2866,28 @@ fn compared(
                 };
                 takes.iter().find(of_it)
             };
+            let acted_by = |provider: ProviderId| {
+                let of_it = |line: &&actions::report::Line| {
+                    line.role == role && line.subject.provider() == provider
+                };
+                acted.lines.iter().find(of_it)
+            };
+            let reviewed_by = |provider: ProviderId| {
+                let of_it =
+                    |line: &&ReviewLine| line.role == role && line.subject.provider() == provider;
+                acted.reviews.iter().find(of_it)
+            };
+            let stance_of = |provider: ProviderId| {
+                let of_it = |line: &&actions::report::AnalystLine| {
+                    line.role == role && line.subject.provider() == provider
+                };
+                acted.analysts.iter().find(of_it)
+            };
             let held = |provider: &ProviderId| {
                 decided(*provider).is_some()
+                    || acted_by(*provider).is_some()
+                    || reviewed_by(*provider).is_some()
+                    || stance_of(*provider).is_some()
                     || traded_by(*provider).is_some()
                     || proposed_by(*provider).is_some()
                     || stood_by(*provider).is_some()
@@ -2068,6 +2936,56 @@ fn compared(
                     told
                 }
                 None => decision_names.iter().map(|_| Cell::none()).collect(),
+            };
+            // ACX-014: the Strategist by what it proposed, the Risk
+            // Reviewer by its verdicts, the analysts by how their stance
+            // stood to the actions.
+            let action_names: &[&'static str] = match role {
+                Role::Strategist => &ACTIONS_PROPOSED,
+                Role::RiskReviewer => &ACTIONS_REVIEWED,
+                Role::MarketAnalyst | Role::SentimentNewsAnalyst => &ACTIONS_BY_STANCE,
+            };
+            let of_actions = |provider: ProviderId| {
+                let told = match role {
+                    Role::Strategist => acted_by(provider).map(|line| {
+                        let mut told = vec![Cell::of(line.decisions.to_string())];
+                        told.extend(scored_cells(&line.scores, min_sample));
+                        told.push(rate(line.carried_out, min_sample));
+                        told.push(missed_a_move(line, min_sample));
+                        told.push(rate(line.gave_back, min_sample));
+                        let against = line.against.iter();
+                        told.extend(against.map(|of| rate(of.share, min_sample)));
+                        told.push(closed_early(line, min_sample));
+                        let references = line.references.iter();
+                        told.extend(references.map(|(_, scores)| rate(scores.correct, min_sample)));
+                        told
+                    }),
+                    Role::RiskReviewer => reviewed_by(provider).map(|line| {
+                        let mut told = vec![
+                            Cell::of(line.reviewed.to_string()),
+                            rate(line.verdicts.approved, min_sample),
+                            rate(line.verdicts.reduced, min_sample),
+                            rate(line.verdicts.rejected, min_sample),
+                        ];
+                        let by_verdict = line.by_verdict.iter();
+                        told.extend(by_verdict.map(|(_, scores)| rate(scores.correct, min_sample)));
+                        told.push(reduction(line.reduction_percent, min_sample));
+                        told
+                    }),
+                    Role::MarketAnalyst | Role::SentimentNewsAnalyst => {
+                        stance_of(provider).map(|line| {
+                            let stood = line.by_stance.iter();
+                            let told = stood.flat_map(|(_, scores)| {
+                                [
+                                    rate(scores.correct, min_sample),
+                                    rate_of_two(scores.incorrect, scores.ambiguous, min_sample),
+                                ]
+                            });
+                            told.collect()
+                        })
+                    }
+                };
+                told.unwrap_or_else(|| action_names.iter().map(|_| Cell::none()).collect())
             };
             let of_trades = |provider: ProviderId| match traded_by(provider) {
                 Some(line) => {
@@ -2158,6 +3076,12 @@ fn compared(
                     "decisions",
                     &decision_names,
                     ProviderId::ALL.map(of_decisions).into(),
+                ),
+                group(
+                    "Action experience",
+                    "actions",
+                    action_names,
+                    ProviderId::ALL.map(of_actions).into(),
                 ),
                 group(
                     "Trading experience",
@@ -2287,6 +3211,29 @@ fn selects(chosen: &Chosen, pairs: &[String], view: View) -> Vec<Select> {
             entry_types,
         ));
     }
+    // ACX-014: in place of the two before.
+    if view.tells_actions_apart() {
+        let actions =
+            Action::ALL.map(|action| (action, action.slug().to_owned(), action.name().to_owned()));
+        let situations = Situation::ALL.map(|situation| {
+            let name = situation.name().to_owned();
+            (situation, situation.slug().to_owned(), name)
+        });
+        selects.push(select(
+            "action",
+            "Action",
+            "All actions",
+            chosen.action.as_ref(),
+            actions,
+        ));
+        selects.push(select(
+            "situation",
+            "Situation",
+            "With and without a position",
+            chosen.situation.as_ref(),
+            situations,
+        ));
+    }
     selects
 }
 
@@ -2345,17 +3292,19 @@ pub(super) fn dollars_in_words(settings: &Settings) -> String {
 /// What a report page shows.
 enum Report {
     Decisions(Vec<Line>),
+    Actions(Box<Acted>),
     Trading(Vec<trading::Line>),
     Entries(entries::report::Report),
     StopLosses(stop_losses::report::Report),
     TakeProfits(Vec<take_profits::report::Line>),
-    /// All five, by provider.
+    /// All six, by provider.
     Comparison(
         Vec<Line>,
         Vec<trading::Line>,
         entries::report::Report,
         stop_losses::report::Report,
         Vec<take_profits::report::Line>,
+        Box<actions::report::Report>,
     ),
 }
 
@@ -2378,6 +3327,27 @@ fn decisions_page<'a>(
         calls_days: settings.retention.ai_calls_days.get(),
         recommended,
         min_scored: settings.team.min_scored_decisions.get(),
+    }
+}
+
+/// The page of the actions.
+fn actions_page<'a>(
+    settings: &Settings,
+    account: Account<'a>,
+    head: Head<'a>,
+    report: &Acted,
+) -> ActionsPage<'a> {
+    let min_sample = settings.experience.min_sample;
+    ActionsPage {
+        account: Some(account),
+        head,
+        sections: action_sections(report, min_sample),
+        apart: apart(&report.actions.uncounted),
+        min_sample: min_sample.get(),
+        rule: actions::scoring::in_words(&settings.experience),
+        rule_version: actions::scoring::RULE_VERSION,
+        early: settings.experience.early_close_candles.get(),
+        measured_from: measured_from(settings),
     }
 }
 
@@ -2493,7 +3463,7 @@ fn take_profits_page<'a>(
 }
 
 /// The page that sets the four providers side by side. `decisions`,
-/// `trades`, `entered`, `stops` and `takes` are the five reports by
+/// `trades`, `entered`, `stops`, `takes` and `acted` are the six reports by
 /// provider.
 fn comparison_page<'a>(
     settings: &Settings,
@@ -2502,13 +3472,15 @@ fn comparison_page<'a>(
     (decisions, trades): (&[Line], &[trading::Line]),
     entered: &entries::report::Report,
     (stops, takes): (&stop_losses::report::Report, &[take_profits::report::Line]),
+    acted: &actions::report::Report,
 ) -> ComparisonPage<'a> {
     let min_sample = settings.experience.min_sample;
     ComparisonPage {
         account: Some(account),
         head,
-        tables: compared(decisions, trades, entered, stops, takes, min_sample),
+        tables: compared(decisions, trades, entered, stops, takes, acted, min_sample),
         rule: experience::scoring::in_words(&settings.experience),
+        action_rule: actions::scoring::in_words(&settings.experience),
         min_sample: min_sample.get(),
         dollars: dollars_in_words(settings),
         calls_days: settings.retention.ai_calls_days.get(),
@@ -2596,6 +3568,33 @@ async fn show(
             View::Decisions => {
                 Report::Decisions(report::report(db, user, &filter, By::Model).await?)
             }
+            View::Actions => {
+                let acted = actions::report::report(db, user, &filter, By::Model, settings);
+                let acted = acted.await?;
+                // ACX-009: the prices that go with an action are those of
+                // the other reports: of the entries in the direction that
+                // the action opens, and of the levels of the positions that
+                // the situation names.
+                let priced = Priced::of(chosen.action, chosen.situation);
+                let opened = Filter {
+                    direction: Priced::opened(chosen.action),
+                    ..filter.clone()
+                };
+                let held = Filter {
+                    direction: chosen.situation.and_then(Situation::held),
+                    ..filter.clone()
+                };
+                Report::Actions(Box::new(Acted {
+                    actions: acted,
+                    decisions: report::report(db, user, &filter, By::Model).await?,
+                    entered: entries::report::report(db, user, &opened, By::Model, settings)
+                        .await?,
+                    stops: stop_losses::report::report(db, user, &held, By::Model).await?,
+                    takes: take_profits::report::report(db, user, &held, By::Model, settings)
+                        .await?,
+                    priced,
+                }))
+            }
             View::Trading => {
                 let lines = trading::report(db, user, &filter, By::Model, settings).await?;
                 Report::Trading(lines)
@@ -2619,6 +3618,7 @@ async fn show(
                 entries::report::report(db, user, &filter, By::Provider, settings).await?,
                 stop_losses::report::report(db, user, &filter, By::Provider).await?,
                 take_profits::report::report(db, user, &filter, By::Provider, settings).await?,
+                Box::new(actions::report::report(db, user, &filter, By::Provider, settings).await?),
             ),
         };
         // What the filters narrow is a report. A recommendation is by all
@@ -2649,6 +3649,7 @@ async fn show(
                     ok,
                     &decisions_page(settings, account, head, lines, recommended),
                 ),
+                Report::Actions(report) => page(ok, &actions_page(settings, account, head, report)),
                 Report::Trading(lines) => page(ok, &trading_page(settings, account, head, lines)),
                 Report::Entries(report) => page(ok, &entries_page(settings, account, head, report)),
                 Report::StopLosses(report) => {
@@ -2657,10 +3658,11 @@ async fn show(
                 Report::TakeProfits(lines) => {
                     page(ok, &take_profits_page(settings, account, head, lines))
                 }
-                Report::Comparison(decisions, trades, entered, stops, takes) => {
+                Report::Comparison(decisions, trades, entered, stops, takes, acted) => {
                     let lines = (decisions.as_slice(), trades.as_slice());
                     let levels = (stops, takes.as_slice());
-                    let view = comparison_page(settings, account, head, lines, entered, levels);
+                    let view =
+                        comparison_page(settings, account, head, lines, entered, levels, acted);
                     page(ok, &view)
                 }
             }
@@ -2684,6 +3686,7 @@ mod tests {
         agents::tests::service,
         db::{entity::user, testing},
         experience::{
+            actions::report::tests::seed_actions,
             entries::report::tests::seed_entries,
             report::{
                 Subject,
@@ -2729,6 +3732,8 @@ mod tests {
                 "period" => &mut asked.period,
                 "direction" => &mut asked.direction,
                 "entry" => &mut asked.entry,
+                "action" => &mut asked.action,
+                "situation" => &mut asked.situation,
                 other => panic!("no field `{other}`"),
             };
             *field = (*value).to_owned();
@@ -2789,10 +3794,10 @@ mod tests {
         }
     }
 
-    /// DXP-005, ENX-010: the address of a report narrows it by role, market
-    /// type, timeframe, pair and period, in one mode, and that of the
-    /// entries by direction and entry type too. What names nothing does not
-    /// exist.
+    /// DXP-005, ENX-010, ACX-014: the address of a report narrows it by
+    /// role, market type, timeframe, pair and period, in one mode, that of
+    /// the entries by direction and entry type too, and that of the actions
+    /// by action and by situation. What names nothing does not exist.
     #[test]
     fn an_address_narrows_a_report_by_what_it_names() {
         // Nothing is named, or the form left everything open.
@@ -2816,6 +3821,8 @@ mod tests {
             ("period", "30"),
             ("direction", "short"),
             ("entry", "limit"),
+            ("action", "close"),
+            ("situation", "long"),
         ];
         let chosen = Chosen::of(&asked(&all)).unwrap();
         assert_eq!(
@@ -2829,6 +3836,8 @@ mod tests {
                 days: Some(30),
                 direction: Some(Direction::Short),
                 entry: Some(EntryType::Limit),
+                action: Some(Action::Close),
+                situation: Some(Situation::Long),
             }
         );
         assert!(chosen.narrows());
@@ -2836,7 +3845,7 @@ mod tests {
         assert_eq!(
             chosen.address("/agents/12/experience", Mode::Live),
             "/agents/12/experience?mode=live&role=risk_reviewer&market=futures&timeframe=4H\
-             &pair=ETHUSDT&period=30&direction=short&entry=limit"
+             &pair=ETHUSDT&period=30&direction=short&entry=limit&action=close&situation=long"
         );
         // A period counts back from now, by the candle close of a cycle.
         let now = Utc.with_ymd_and_hms(2026, 12, 23, 9, 0, 0).unwrap();
@@ -2853,20 +3862,43 @@ mod tests {
                 since: Some(Utc.with_ymd_and_hms(2026, 11, 23, 9, 0, 0).unwrap()),
                 direction: Some(Direction::Short),
                 entry: Some(EntryType::Limit),
+                action: Some(Action::Close),
+                situation: Some(Situation::Long),
             }
         );
         assert_eq!(open.filter(None, Mode::Paper, now), Filter::of(Mode::Paper));
         // ENX-010: the report of the entries alone tells the directions
         // and the entry types apart. Another report takes the rest of the
         // choice.
-        assert_eq!(chosen.seen_by(View::Entries), chosen);
+        let of_entries = Chosen {
+            action: None,
+            situation: None,
+            ..chosen.clone()
+        };
+        assert_eq!(chosen.seen_by(View::Entries), of_entries);
         for view in [View::StopLosses, View::TakeProfits] {
             let seen = chosen.seen_by(view);
             assert_eq!((seen.direction, seen.entry), (chosen.direction, None));
+            assert_eq!((seen.action, seen.situation), (None, None), "{view:?}");
         }
+        // ACX-014: the report of the actions alone tells the actions and
+        // the situations apart, in place of the directions and the entry
+        // types.
+        let of_actions = chosen.seen_by(View::Actions);
+        assert_eq!((of_actions.direction, of_actions.entry), (None, None));
+        assert_eq!(
+            (of_actions.action, of_actions.situation),
+            (Some(Action::Close), Some(Situation::Long))
+        );
+        assert_eq!(
+            of_actions.address("/experience/actions", Mode::Paper),
+            "/experience/actions?mode=paper&role=risk_reviewer&market=futures&timeframe=4H\
+             &pair=ETHUSDT&period=30&action=close&situation=long"
+        );
         for view in [View::Decisions, View::Trading, View::Comparison] {
             let seen = chosen.seen_by(view);
             assert_eq!((seen.direction, seen.entry), (None, None), "{view:?}");
+            assert_eq!((seen.action, seen.situation), (None, None), "{view:?}");
             assert_eq!(
                 seen.address("/experience", Mode::Paper),
                 "/experience?mode=paper&role=risk_reviewer&market=futures&timeframe=4H\
@@ -2879,6 +3911,16 @@ mod tests {
         let only_market = Chosen::of(&asked(&[("entry", "market")])).unwrap();
         assert_eq!(only_market.entry, Some(EntryType::Market));
         assert!(only_market.narrows());
+        for action in Action::ALL {
+            let only = Chosen::of(&asked(&[("action", action.slug())])).unwrap();
+            assert_eq!(only.action, Some(action));
+            assert!(only.narrows());
+        }
+        for situation in Situation::ALL {
+            let only = Chosen::of(&asked(&[("situation", situation.slug())])).unwrap();
+            assert_eq!(only.situation, Some(situation));
+            assert!(only.narrows());
+        }
         for days in ["7", "30", "90"] {
             assert!(Chosen::of(&asked(&[("period", days)])).is_some(), "{days}");
         }
@@ -2902,6 +3944,12 @@ mod tests {
             ("direction", "open_long"),
             ("entry", "stop"),
             ("entry", "Market"),
+            ("action", "open"),
+            ("action", "Close"),
+            ("action", "long"),
+            ("situation", "flat"),
+            ("situation", "none"),
+            ("situation", "Long"),
         ] {
             assert_eq!(
                 Chosen::of(&asked(&[named_nothing])),
@@ -3090,10 +4138,12 @@ mod tests {
         assert!(page.contains(r#"<option value="BTCUSDT">BTCUSDT</option>"#));
     }
 
-    /// The six reports of one choice lead to each other, in the same mode
+    /// The seven reports of one choice lead to each other, in the same mode
     /// and narrowed alike. An address names a report, or nothing.
     #[test]
-    fn the_six_reports_of_one_choice_lead_to_each_other() {
+    fn the_seven_reports_of_one_choice_lead_to_each_other() {
+        assert_eq!(View::ALL.len(), 7);
+        assert_eq!(View::named("actions"), Some(View::Actions));
         assert_eq!(View::named("trading"), Some(View::Trading));
         assert_eq!(View::named("entries"), Some(View::Entries));
         assert_eq!(View::named("stop-losses"), Some(View::StopLosses));
@@ -3102,6 +4152,8 @@ mod tests {
         for nothing in [
             "",
             "decisions",
+            "action",
+            "Actions",
             "Trading",
             "trades",
             "trading/",
@@ -3139,6 +4191,11 @@ mod tests {
                 (
                     "Decisions",
                     "/experience?mode=live&role=strategist&period=7",
+                    false
+                ),
+                (
+                    "Actions",
+                    "/experience/actions?mode=live&role=strategist&period=7",
                     false
                 ),
                 (
@@ -3218,23 +4275,71 @@ mod tests {
             "/experience/entries?mode=paper&role=strategist&period=7&direction=long&entry=limit"
         );
         assert_eq!(
-            of_entries.views[2].address,
+            of_entries.views[3].address,
             "/experience/entries?mode=live&role=strategist&period=7&direction=long&entry=limit"
         );
-        assert!(of_entries.views[2].current);
+        assert!(of_entries.views[3].current);
+        assert_eq!(
+            of_entries.views[2].address,
+            "/experience/trading?mode=live&role=strategist&period=7"
+        );
         assert_eq!(
             of_entries.views[1].address,
-            "/experience/trading?mode=live&role=strategist&period=7"
+            "/experience/actions?mode=live&role=strategist&period=7"
         );
         // SLX-010: the report of the stop-losses is narrowed by direction,
         // and not by entry type. TPX-010: so is that of the take-profits.
         assert_eq!(
-            of_entries.views[3].address,
+            of_entries.views[4].address,
             "/experience/stop-losses?mode=live&role=strategist&period=7&direction=long"
         );
         assert_eq!(
-            of_entries.views[4].address,
+            of_entries.views[5].address,
             "/experience/take-profits?mode=live&role=strategist&period=7&direction=long"
+        );
+        // ACX-014: the form of the actions narrows by action and by
+        // situation in their place, and no other form does.
+        let held = Chosen {
+            action: Some(Action::Hold),
+            situation: Some(Situation::Short),
+            direction: Some(Direction::Long),
+            ..chosen.clone()
+        };
+        let held = held.seen_by(View::Actions);
+        assert_eq!(held.direction, None);
+        let of_actions = super::head(None, View::Actions, Mode::Live, &held, &[]);
+        assert_eq!(of_actions.address, "/experience/actions");
+        let mut with_actions = shared.to_vec();
+        with_actions.extend(["action", "situation"]);
+        assert_eq!(names(&of_actions), with_actions);
+        assert_eq!(
+            options(&of_actions.selects[5]),
+            owned(&[
+                ("", "All actions", false),
+                ("open_long", "Open long", false),
+                ("open_short", "Open short", false),
+                ("close", "Close", false),
+                ("adjust", "Adjust", false),
+                ("hold", "Hold", true),
+            ])
+        );
+        assert_eq!(
+            options(&of_actions.selects[6]),
+            owned(&[
+                ("", "With and without a position", false),
+                ("no_position", "No position", false),
+                ("long", "Long position", false),
+                ("short", "Short position", true),
+            ])
+        );
+        assert_eq!(
+            of_actions.tabs[1].address,
+            "/experience/actions?mode=paper&role=strategist&period=7&action=hold&situation=short"
+        );
+        assert!(of_actions.views[1].current);
+        assert_eq!(
+            of_actions.views[3].address,
+            "/experience/entries?mode=live&role=strategist&period=7"
         );
         let short = Chosen {
             direction: Some(Direction::Short),
@@ -3294,7 +4399,7 @@ mod tests {
                 ("risk_reviewer", "Risk Reviewer", true),
             ])
         );
-        assert!(of_takes.views[4].current);
+        assert!(of_takes.views[5].current);
         let of_analyst = Chosen {
             role: Some(Role::MarketAnalyst),
             ..Chosen::default()
@@ -3307,16 +4412,21 @@ mod tests {
         );
         let of_analyst = super::head(None, View::Decisions, Mode::Paper, &of_analyst, &[]);
         assert_eq!(
-            of_analyst.views[3].address,
+            of_analyst.views[4].address,
             "/experience/stop-losses?mode=paper"
         );
         assert_eq!(
-            of_analyst.views[4].address,
+            of_analyst.views[5].address,
             "/experience/take-profits?mode=paper"
         );
         assert_eq!(
-            of_analyst.views[5].address,
+            of_analyst.views[6].address,
             "/experience/comparison?mode=paper&role=market_analyst"
+        );
+        // ACX-011: an action counts for an analyst too.
+        assert_eq!(
+            of_analyst.views[1].address,
+            "/experience/actions?mode=paper&role=market_analyst"
         );
         // The other mode is the same report.
         let tabs: Vec<_> = head
@@ -3353,21 +4463,25 @@ mod tests {
         );
         assert_eq!(
             of_agent.views[1].address,
-            "/agents/12/experience/trading?mode=paper"
+            "/agents/12/experience/actions?mode=paper"
         );
         assert_eq!(
             of_agent.views[2].address,
-            "/agents/12/experience/entries?mode=paper"
+            "/agents/12/experience/trading?mode=paper"
         );
         assert_eq!(
             of_agent.views[3].address,
-            "/agents/12/experience/stop-losses?mode=paper"
+            "/agents/12/experience/entries?mode=paper"
         );
         assert_eq!(
             of_agent.views[4].address,
+            "/agents/12/experience/stop-losses?mode=paper"
+        );
+        assert_eq!(
+            of_agent.views[5].address,
             "/agents/12/experience/take-profits?mode=paper"
         );
-        assert!(of_agent.views[5].current);
+        assert!(of_agent.views[6].current);
     }
 
     fn usdt() -> Unit {
@@ -3922,10 +5036,11 @@ mod tests {
 
         // ENX-012: the comparison tells an analyst by its stance.
         let no_stops = stop_losses::report::Report::default();
-        let compared = compared(&[], &[], &report, &no_stops, &[], min_sample());
+        let unacted = actions::report::Report::default();
+        let compared = compared(&[], &[], &report, &no_stops, &[], &unacted, min_sample());
         let roles: Vec<Role> = compared.iter().map(|table| table.role).collect();
         assert_eq!(roles, [Role::MarketAnalyst, Role::Strategist]);
-        let by_stance = &compared[0].groups[2];
+        let by_stance = &compared[0].groups[3];
         assert_eq!(by_stance.title, "Entry experience");
         let names: Vec<&str> = by_stance
             .measures
@@ -4578,11 +5693,644 @@ mod tests {
         );
     }
 
-    /// TXP-006, ENX-012, SLX-010, TPX-010: the four providers stand side by
-    /// side in each role, on their decisions, on their trades, on their
-    /// entries, on their stop-losses and on their take-profits.
-    /// Where a provider has nothing to measure, the page says nothing of
-    /// it.
+    /// Scores of `correct`, `incorrect` and `neutral` actions, of which
+    /// `ambiguous` are counted as incorrect for a candle that went both
+    /// ways.
+    fn scores(correct: u64, incorrect: u64, neutral: u64, ambiguous: u64) -> Scores {
+        let of = correct + incorrect + neutral;
+        Scores {
+            correct: Rate { part: correct, of },
+            incorrect: Rate {
+                part: incorrect,
+                of,
+            },
+            neutral: Rate { part: neutral, of },
+            ambiguous,
+        }
+    }
+
+    fn measured(value: &str, of: u64) -> Option<entries::report::Measure> {
+        Some(entries::report::Measure {
+            value: decimal(value),
+            of,
+        })
+    }
+
+    /// The action experience of GPT as Strategist: 40 decisions, 24 of them
+    /// with no position and 16 with one, of which 36 are scored. Of its 14
+    /// proposals other than hold, the Risk Reviewer rejected 3.
+    fn acted_line() -> actions::report::Line {
+        use actions::report::{Against, Contrary, OfKind, Reference};
+
+        let none = Scores::default();
+        let kind = |kind, (part, of), carried_out, not_carried_out| OfKind {
+            kind,
+            share: Rate { part, of },
+            carried_out,
+            not_carried_out,
+        };
+        let against = |contrary, part, scores| Against {
+            contrary,
+            share: Rate { part, of: 40 },
+            scores,
+        };
+        actions::report::Line {
+            role: Role::Strategist,
+            subject: Subject::Provider(ProviderId::Gpt),
+            decisions: 40,
+            unfit: 2,
+            scores: scores(18, 12, 6, 1),
+            kinds: [
+                kind(
+                    Kind::OpenLong,
+                    (8, 24),
+                    scores(3, 1, 1, 0),
+                    scores(1, 2, 0, 0),
+                ),
+                kind(Kind::OpenShort, (0, 24), none, none),
+                kind(Kind::HoldWithout, (16, 24), scores(6, 6, 2, 1), none),
+                kind(Kind::Close, (4, 16), scores(2, 1, 0, 0), none),
+                kind(Kind::Adjust, (2, 16), scores(1, 0, 1, 0), none),
+                kind(Kind::HoldWith, (10, 16), scores(5, 2, 2, 0), none),
+            ],
+            carried_out: Rate { part: 11, of: 14 },
+            not_carried_out: vec![(Cause::Rejected, Rate { part: 3, of: 14 })],
+            missed_percent: measured("1.25", 6),
+            missed_volatility: measured("1.8", 5),
+            held_r: measured("0.4", 8),
+            gave_back: Rate { part: 2, of: 8 },
+            against: [
+                against(Contrary::HeldBack, 4, scores(1, 3, 0, 0)),
+                against(Contrary::OpenedAgainst, 0, none),
+                against(Contrary::HeldAgainst, 1, scores(0, 1, 0, 0)),
+            ],
+            closed_early: Rate { part: 1, of: 4 },
+            closed_early_r: measured("-0.3", 1),
+            references: [
+                (Reference::NeverHolding, scores(20, 10, 6, 0)),
+                (Reference::AlwaysLong, scores(15, 15, 6, 0)),
+                // The decisions are on Spot: no agent can be short there.
+                (Reference::AlwaysShort, none),
+            ],
+        }
+    }
+
+    /// The action experience of Claude as Risk Reviewer: its verdicts on
+    /// those 14 proposals.
+    fn review_line() -> ReviewLine {
+        use actions::report::Reviewed;
+
+        let verdicts = |action, approved, reduced, rejected| {
+            let of = approved + reduced + rejected;
+            Reviewed {
+                action,
+                approved: Rate { part: approved, of },
+                reduced: Rate { part: reduced, of },
+                rejected: Rate { part: rejected, of },
+            }
+        };
+        ReviewLine {
+            role: Role::RiskReviewer,
+            subject: Subject::Provider(ProviderId::Claude),
+            reviewed: 14,
+            verdicts: verdicts(Action::Hold, 8, 3, 3),
+            by_action: [
+                verdicts(Action::OpenLong, 4, 1, 3),
+                verdicts(Action::OpenShort, 0, 0, 0),
+                verdicts(Action::Close, 4, 0, 0),
+                verdicts(Action::Adjust, 0, 2, 0),
+            ],
+            by_verdict: [
+                (Verdict::Approve, scores(5, 2, 1, 0)),
+                (Verdict::ApproveReduced, scores(1, 1, 1, 0)),
+                (Verdict::Reject, scores(1, 2, 0, 0)),
+            ],
+            reduction_percent: measured("50", 3),
+            removed_r: measured("0.75", 1),
+            rejected_opens: scores(1, 2, 0, 0),
+        }
+    }
+
+    /// The action experience of those two, of Gemini as Market Analyst, and
+    /// what is no provider's action beside them.
+    fn acted_report() -> actions::report::Report {
+        use crate::db::entity::{action_record::NoProposal, trade::ExitReason};
+        use entries::report::Agreement::{Agreed, Neutral, Opposed};
+
+        actions::report::Report {
+            lines: vec![acted_line()],
+            reviews: vec![review_line()],
+            analysts: vec![actions::report::AnalystLine {
+                role: Role::MarketAnalyst,
+                subject: Subject::Provider(ProviderId::Gemini),
+                by_stance: [
+                    (Agreed, scores(6, 2, 1, 0)),
+                    (Opposed, scores(0, 3, 0, 1)),
+                    (Neutral, Scores::default()),
+                ],
+            }],
+            uncounted: actions::report::Uncounted {
+                cycles: 50,
+                no_proposal: vec![(NoProposal::CallFailed, 3), (NoProposal::DoesNotFit, 2)],
+                closed: vec![(ExitReason::StopLoss, 5), (ExitReason::User, 1)],
+            },
+        }
+    }
+
+    /// ACX-006 to ACX-013, DXP-006: what each model proposed, reviewed and
+    /// gave its stance on is told role by role, each figure with its
+    /// sample. What did not occur is labeled hypothetical, and what a fixed
+    /// behavior would have been scored as a reference. The prices that go
+    /// with an action are those of the other reports (ACX-009).
+    #[test]
+    fn the_actions_of_each_model_are_told_role_by_role() {
+        let settings = testutil::settings();
+        let unreliable = true;
+        let line = acted_line();
+        let lines = [&line];
+        let tables = strategist_tables(&lines, min_sample());
+        let headings: Vec<Option<&str>> = tables
+            .iter()
+            .map(|table| table.heading.map(|(slug, _)| slug))
+            .collect();
+        assert_eq!(
+            headings,
+            [
+                None,
+                Some("actions"),
+                Some("causes"),
+                Some("holds"),
+                Some("against"),
+                Some("references")
+            ]
+        );
+        let [main, by_action, causes, holds, against, references] = tables.as_slice() else {
+            panic!("six tables");
+        };
+        // ACX-006: the decisions, what they were scored as, and how many of
+        // the proposals other than hold were carried out.
+        assert_eq!(main.counts, "Decisions");
+        assert_eq!(
+            main.columns,
+            [
+                "Correct",
+                "Incorrect",
+                "Neither",
+                "Carried out",
+                "Did not fit",
+                "Closed early"
+            ]
+        );
+        assert_eq!(main.rows.len(), 1);
+        assert_eq!(main.rows[0].counted, 40);
+        assert_eq!(
+            main.rows[0].cells,
+            [
+                Cell {
+                    bar: Some(Share {
+                        share: decimal("50"),
+                        hue: ProviderId::Gpt.hue(),
+                    }),
+                    ..cell("50%", Some("18 of 36"), None, false)
+                },
+                // ENX-003.
+                cell("33%", Some("12 of 36"), Some("1 ambiguous"), false),
+                cell("17%", Some("6 of 36"), None, false),
+                cell("79%", Some("11 of 14"), None, unreliable),
+                // ACX-002: counted, and in no rate.
+                cell("2", None, None, false),
+                // ACX-009.
+                Cell {
+                    others: vec![Shown {
+                        text: "\u{2212}0.30R on average".to_owned(),
+                        tone: "fall",
+                    }],
+                    ..cell("25%", Some("1 of 4"), None, unreliable)
+                },
+            ]
+        );
+        // Each action that it proposed, of the decisions in its situation:
+        // apart for those that were carried out and those that were not.
+        let told: Vec<(&str, u64, &str)> = by_action
+            .rows
+            .iter()
+            .map(|row| (row.of, row.counted, row.cells[0].figure.text.as_str()))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("Open long", 8, "33%"),
+                ("Hold, no position", 16, "67%"),
+                ("Close", 4, "25%"),
+                ("Adjust", 2, "13%"),
+                ("Hold, with a position", 10, "63%"),
+            ]
+        );
+        assert_eq!(by_action.columns, BY_ACTION);
+        let open_long = &by_action.rows[0].cells;
+        assert_eq!(open_long[0], cell("33%", Some("8 of 24"), None, unreliable));
+        assert_eq!(open_long[1], cell("60%", Some("3 of 5"), None, unreliable));
+        assert_eq!(open_long[4], cell("33%", Some("1 of 3"), None, unreliable));
+        assert_eq!(open_long[5], cell("67%", Some("2 of 3"), None, unreliable));
+        // A hold is always carried out.
+        let hold = &by_action.rows[1].cells;
+        assert_eq!(
+            hold[2],
+            cell("43%", Some("6 of 14"), Some("1 ambiguous"), unreliable)
+        );
+        assert!(hold[4..].iter().all(|cell| *cell == Cell::none()));
+        assert_eq!(causes.by, "Cause");
+        assert_eq!(causes.rows[0].of, "Rejected by the Risk Reviewer");
+        assert_eq!(
+            causes.rows[0].cells,
+            [cell("21%", Some("3 of 14"), None, unreliable)]
+        );
+        // ACX-007: the holds of both kinds.
+        assert_eq!(holds.columns, HELD);
+        assert_eq!(holds.rows[0].counted, 26);
+        assert_eq!(
+            holds.rows[0].cells,
+            [
+                cell("43%", Some("6 of 14"), Some("1 ambiguous"), unreliable),
+                // Fewer holds have a volatility measure than have a price.
+                Cell {
+                    others: vec![Shown::from("1.80 × ATR (5 holds)".to_owned())],
+                    ..cell("1.25%", Some("6 holds"), None, unreliable)
+                },
+                cell("+0.40R", Some("8 holds"), None, unreliable),
+                cell("25%", Some("2 of 8"), None, unreliable),
+            ]
+        );
+        // ACX-008: the two kinds that it has any of.
+        let told: Vec<(&str, u64)> = against
+            .rows
+            .iter()
+            .map(|row| (row.of, row.counted))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("Saw a setup, stayed out", 4),
+                ("Held against its stance", 1)
+            ]
+        );
+        assert_eq!(
+            against.rows[0].cells,
+            [
+                cell("10%", Some("4 of 40"), None, false),
+                cell("25%", Some("1 of 4"), None, unreliable),
+                cell("75%", Some("3 of 4"), None, unreliable),
+                cell("0%", Some("0 of 4"), None, unreliable),
+            ]
+        );
+        // ACX-012: the model, and the references that can be scored.
+        let told: Vec<(&str, u64, &str)> = references
+            .rows
+            .iter()
+            .map(|row| (row.of, row.counted, row.cells[0].figure.text.as_str()))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("The model", 36, "50%"),
+                ("Reference: never holding a position", 36, "56%"),
+                ("Reference: always long", 36, "42%"),
+            ]
+        );
+
+        // ACX-010: the verdicts of the Risk Reviewer, and beside the
+        // proposals to open that it rejected what they would have come to.
+        let review = review_line();
+        let decided = Line {
+            role: Role::RiskReviewer,
+            subject: Subject::Provider(ProviderId::Claude),
+            decisions: 14,
+            correct: Rate { part: 9, of: 14 },
+            calibration: None,
+            agreement: Rate::default(),
+            failures: Rate::default(),
+            timeouts: Rate::default(),
+            median_response_ms: None,
+            cost: Cost::default(),
+            rejected_lost: Rate { part: 2, of: 3 },
+            rejected_won: Rate { part: 1, of: 3 },
+        };
+        let asked = entries::report::Line {
+            role: Role::RiskReviewer,
+            subject: Subject::Provider(ProviderId::Claude),
+            ..proposed_line()
+        };
+        let entered = entries::report::Report {
+            lines: vec![proposed_line(), asked],
+            analysts: Vec::new(),
+        };
+        let decisions = [decided];
+        let tables = review_tables(&[&review], &decisions, &entered, min_sample());
+        let [main, by_action, by_verdict, reduced, rejected] = tables.as_slice() else {
+            panic!("five tables");
+        };
+        assert_eq!(main.counts, "Reviewed");
+        assert_eq!(main.rows[0].counted, 14);
+        assert_eq!(
+            main.rows[0].cells,
+            [
+                cell("57%", Some("8 of 14"), None, unreliable),
+                cell("21%", Some("3 of 14"), None, unreliable),
+                cell("21%", Some("3 of 14"), None, unreliable),
+            ]
+        );
+        let told: Vec<(&str, u64)> = by_action
+            .rows
+            .iter()
+            .map(|row| (row.of, row.counted))
+            .collect();
+        assert_eq!(told, [("Open long", 8), ("Close", 4), ("Adjust", 2)]);
+        assert_eq!(
+            by_action.rows[0].cells[2],
+            cell("38%", Some("3 of 8"), None, unreliable)
+        );
+        let told: Vec<(&str, u64, &str)> = by_verdict
+            .rows
+            .iter()
+            .map(|row| (row.of, row.counted, row.cells[0].figure.text.as_str()))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("Approved", 8, "63%"),
+                ("Approved with reduced risk", 3, "33%"),
+                ("Rejected", 3, "33%"),
+            ]
+        );
+        // What the removed part would have come to did not occur.
+        assert!(reduced.hypothetical && rejected.hypothetical);
+        assert!(!main.hypothetical && !by_action.hypothetical && !by_verdict.hypothetical);
+        assert_eq!(reduced.rows[0].counted, 3);
+        assert_eq!(
+            reduced.rows[0].cells,
+            [
+                cell("50%", Some("3 proposals"), None, unreliable),
+                cell("+0.75R", Some("1 position"), None, unreliable),
+            ]
+        );
+        assert_eq!(rejected.rows[0].counted, 3);
+        let mut beside = SCORED.to_vec();
+        beside.extend(REJECTED);
+        beside.extend(&UNOPENED[1..]);
+        assert_eq!(rejected.columns, beside);
+        let cells = &rejected.rows[0].cells;
+        assert_eq!(cells.len(), beside.len());
+        assert_eq!(cells[0], cell("33%", Some("1 of 3"), None, unreliable));
+        assert_eq!(cells[1], cell("67%", Some("2 of 3"), None, unreliable));
+        // DXP-004, then ENX-008.
+        assert_eq!(cells[3], cell("67%", Some("2 of 3"), None, unreliable));
+        assert_eq!(cells[4], cell("33%", Some("1 of 3"), None, unreliable));
+        assert_eq!(cells[5], cell("38%", Some("3 of 8"), None, unreliable));
+        assert_eq!(
+            cells[8],
+            cell("\u{2212}0.25R", Some("8 proposals"), None, unreliable)
+        );
+
+        // The page.
+        let report = Acted {
+            actions: acted_report(),
+            decisions: decisions.to_vec(),
+            entered,
+            stops: stop_losses::report::Report {
+                lines: vec![stop_line()],
+                execution: stop_losses::report::Execution::default(),
+            },
+            takes: vec![take_line()],
+            priced: Priced::of(None, None),
+        };
+        let sections = action_sections(&report, min_sample());
+        let roles: Vec<Role> = sections.iter().map(|section| section.role).collect();
+        assert_eq!(
+            roles,
+            [Role::MarketAnalyst, Role::Strategist, Role::RiskReviewer]
+        );
+        // ACX-011: the analyst, by how its stance stood to the actions that
+        // it has any of.
+        let stood = &sections[0].tables[0];
+        assert_eq!(stood.by, "Stance at the decision");
+        let told: Vec<(&str, u64)> = stood.rows.iter().map(|row| (row.of, row.counted)).collect();
+        assert_eq!(told, [("Agreed", 9), ("Opposed", 3)]);
+        assert_eq!(
+            stood.rows[1].cells[1],
+            cell("100%", Some("3 of 3"), Some("1 ambiguous"), unreliable)
+        );
+        // ACX-009: the prices that go with the actions of the Strategist.
+        let slugs = |section: &Section| -> Vec<&str> {
+            let headed = section.tables.iter().filter_map(|table| table.heading);
+            headed.map(|(slug, _)| slug).collect()
+        };
+        assert_eq!(
+            slugs(&sections[1]),
+            [
+                "actions",
+                "causes",
+                "holds",
+                "against",
+                "references",
+                "open",
+                "unopened",
+                "cut",
+                "early",
+                "stops-moved",
+                "takes-moved"
+            ]
+        );
+        // The Risk Reviewer has no stop-loss of its own here.
+        assert_eq!(
+            slugs(&sections[2]),
+            [
+                "actions", "verdicts", "reduced", "rejected", "open", "unopened"
+            ]
+        );
+        let head = head(None, View::Actions, Mode::Paper, &Chosen::default(), &[]);
+        let page = actions_page(&settings, ADA, head, &report)
+            .render()
+            .unwrap();
+        assert!(page.contains("<h1>Provider experience</h1>"), "{page}");
+        let current = r#"<a href="/experience/actions?mode=paper" aria-current="page">Actions</a>"#;
+        assert!(page.contains(current), "{page}");
+        assert!(page.contains("<title>Action experience · Ecnanib</title>"));
+        for heading in [
+            r#"<h2 id="strategist">Strategist</h2>"#,
+            r#"<h3 id="strategist-actions">By action</h3>"#,
+            r#"<h3 id="strategist-causes">Proposals that were not carried out</h3>"#,
+            r#"<h3 id="strategist-holds">Holds</h3>"#,
+            r#"<h3 id="strategist-against">Against its own stance</h3>"#,
+            r#"<h3 id="strategist-references">Beside fixed behaviors</h3>"#,
+            r#"<h3 id="strategist-open">With a proposal to open</h3>"#,
+            r#"<h3 id="strategist-cut">With a close: closed at a loss</h3>"#,
+            r#"<h3 id="strategist-early">With a close: closed in profit</h3>"#,
+            r#"<h3 id="strategist-stops-moved">With an adjustment: stop-losses that were moved</h3>"#,
+            r#"<h3 id="risk_reviewer-verdicts">By verdict</h3>"#,
+            r#"<h3 id="risk_reviewer-reduced">Approved with reduced risk</h3>"#,
+            r#"<h3 id="risk_reviewer-rejected">Rejected proposals to open</h3>"#,
+            r#"<h2 id="apart">No provider's action</h2>"#,
+            r#"<h3 id="apart-unproposed">Cycles without a valid proposal</h3>"#,
+            r#"<h3 id="apart-closed">Positions that no decision closed</h3>"#,
+        ] {
+            assert_eq!(count(&page, heading), 1, "{heading}: {page}");
+        }
+        // 1 table of the analyst, 12 of the Strategist, 7 of the Risk
+        // Reviewer, and 2 of no provider.
+        assert_eq!(
+            count(&page, r#"<table class="experience cards">"#),
+            22,
+            "{page}"
+        );
+        // ACX-012, ENX-004: what is a reference and what did not occur say
+        // so.
+        assert_eq!(count(&page, "<strong>References.</strong>"), 1, "{page}");
+        assert_eq!(count(&page, "<strong>Hypothetical.</strong>"), 6, "{page}");
+        assert!(page.contains("<td data-label=\"Behavior\">Reference: always long</td>"));
+        assert!(
+            page.contains(
+                r#"These are the figures of the <a href="/experience/entries?mode=paper">Entries</a> report"#
+            ),
+            "{page}"
+        );
+        // ACX-002, ACX-013: counted, and of no model.
+        let plain = testutil::unlabelled(&page);
+        let apart = section(&plain, "apart");
+        assert!(apart.contains("Of the 50 decision cycles"), "{apart}");
+        for column in [
+            "A call failed",
+            "Did not fit the situation",
+            "Stop-loss",
+            "Closed by you",
+        ] {
+            let head = format!(r#"<th scope="col" class="number">{column}</th>"#);
+            assert_eq!(count(apart, &head), 1, "{column}: {apart}");
+        }
+        for figure in ["3", "2", "5", "1"] {
+            let cell = format!(r#"<td class="number">{figure}</td>"#);
+            assert_eq!(count(apart, &cell), 1, "{figure}: {apart}");
+        }
+        // The rule, with the settings that make it. A page writes an
+        // apostrophe of what it is given as a reference.
+        let rule = actions::scoring::in_words(&settings.experience).replace('\'', "&#39;");
+        assert!(
+            page.contains(&format!("<p>{rule} This is version 1 of the rule")),
+            "{page}"
+        );
+        assert!(page.contains("within 2 candles of the agent's timeframe after their entry"));
+        assert!(page.contains("One from fewer than 30 is marked as not yet reliable."));
+
+        // ACX-014: narrowed to one action or one situation, the page shows
+        // the prices that go with it alone.
+        let opens = Priced::of(Some(Action::OpenLong), None);
+        assert_eq!(
+            opens,
+            Priced {
+                opens: true,
+                closes: false,
+                adjustments: false
+            }
+        );
+        assert_eq!(
+            Priced::opened(Some(Action::OpenLong)),
+            Some(Direction::Long)
+        );
+        assert_eq!(
+            Priced::opened(Some(Action::OpenShort)),
+            Some(Direction::Short)
+        );
+        assert_eq!(Priced::opened(Some(Action::Hold)), None);
+        assert_eq!(Priced::opened(None), None);
+        let with_position = Priced::of(None, Some(Situation::Long));
+        assert_eq!(
+            with_position,
+            Priced {
+                opens: false,
+                closes: true,
+                adjustments: true
+            }
+        );
+        let without = Priced::of(None, Some(Situation::NoPosition));
+        assert!(without.opens && !without.closes && !without.adjustments);
+        let closes = Priced::of(Some(Action::Close), Some(Situation::Short));
+        assert!(!closes.opens && closes.closes && !closes.adjustments);
+        // No price goes with a hold, and none with what does not fit.
+        for none in [
+            Priced::of(Some(Action::Hold), None),
+            Priced::of(Some(Action::OpenLong), Some(Situation::Long)),
+            Priced::of(Some(Action::Close), Some(Situation::NoPosition)),
+        ] {
+            assert!(!none.opens && !none.closes && !none.adjustments);
+        }
+        let report = Acted {
+            priced: closes,
+            ..report
+        };
+        let sections = action_sections(&report, min_sample());
+        assert_eq!(
+            slugs(&sections[1]),
+            [
+                "actions",
+                "causes",
+                "holds",
+                "against",
+                "references",
+                "cut",
+                "early"
+            ]
+        );
+
+        // Nothing is recorded: the page says so, and how it is measured.
+        let nothing = Acted {
+            actions: actions::report::Report::default(),
+            decisions: Vec::new(),
+            entered: entries::report::Report::default(),
+            stops: stop_losses::report::Report::default(),
+            // An older position has no action: it makes no table here.
+            takes: vec![take_line()],
+            priced: Priced::of(None, None),
+        };
+        let open = Chosen::default();
+        let head = super::head(None, View::Actions, Mode::Live, &open, &[]);
+        let page = actions_page(&settings, ADA, head, &nothing)
+            .render()
+            .unwrap();
+        assert!(
+            page.contains("No action is recorded in Live mode yet."),
+            "{page}"
+        );
+        assert_eq!(count(&page, "<table"), 0, "{page}");
+        assert!(!page.contains(r#"id="apart""#), "{page}");
+        for all in ["All actions", "With and without a position"] {
+            let option = format!(r#"<option value="" selected>{all}</option>"#);
+            assert_eq!(count(&page, &option), 1, "{all}: {page}");
+        }
+        let narrowed = Chosen {
+            action: Some(Action::Adjust),
+            ..Chosen::default()
+        };
+        let agent = Some((12, "Scalper"));
+        let head = super::head(agent, View::Actions, Mode::Live, &narrowed, &[]);
+        let page = actions_page(&settings, ADA, head, &nothing)
+            .render()
+            .unwrap();
+        assert!(page.contains("No action is recorded in Live mode for this choice."));
+        assert!(
+            page.contains(
+                r#"<a href="/agents/12/experience/actions?mode=live">Show everything</a>"#
+            )
+        );
+        assert!(
+            page.contains(r#"<a href="/experience/actions">The actions of all your agents</a>"#)
+        );
+        assert!(page.contains(r#"<option value="adjust" selected>Adjust</option>"#));
+    }
+
+    /// TXP-006, ENX-012, SLX-010, TPX-010, ACX-014: the four providers stand
+    /// side by side in each role, on their decisions, on their actions, on
+    /// their trades, on their entries, on their stop-losses and on their
+    /// take-profits. Where a provider has nothing to measure, the page says
+    /// nothing of it.
     #[test]
     fn the_four_providers_stand_side_by_side_in_each_role() {
         let settings = testutil::settings();
@@ -4623,7 +6371,20 @@ mod tests {
         };
         let takes = [take_line()];
         let lines = [decided, reviewed];
-        let tables = compared(&lines, &[traded], &entered, &stops, &takes, min_sample());
+        // No analyst is measured here.
+        let acted = actions::report::Report {
+            analysts: Vec::new(),
+            ..acted_report()
+        };
+        let tables = compared(
+            &lines,
+            &[traded],
+            &entered,
+            &stops,
+            &takes,
+            &acted,
+            min_sample(),
+        );
         let roles: Vec<Role> = tables.iter().map(|table| table.role).collect();
         assert_eq!(roles, [Role::Strategist, Role::RiskReviewer]);
 
@@ -4634,8 +6395,9 @@ mod tests {
             .map(Service::to_string)
             .collect();
         assert_eq!(providers, ["Claude", "Gemini", "GPT", "Grok"]);
-        let [decisions, trading, entries, stopped, taken] = strategist.groups.as_slice() else {
-            panic!("five groups");
+        let [decisions, actions, trading, entries, stopped, taken] = strategist.groups.as_slice()
+        else {
+            panic!("six groups");
         };
         let names = |group: &Group| -> Vec<&str> {
             group.measures.iter().map(|measure| measure.name).collect()
@@ -4693,9 +6455,56 @@ mod tests {
             trading.measures[9].cells[2],
             cell("+$8.38", Some("$9.12 of AI cost taken off"), None, false)
         );
+        // ACX-014: the Strategist by what it proposed.
+        assert_eq!(actions.title, "Action experience");
+        assert_eq!(names(actions), ACTIONS_PROPOSED);
+        for measure in &actions.measures {
+            assert_eq!(measure.cells.len(), 4, "{}", measure.name);
+            for other in [0, 1, 3] {
+                assert_eq!(measure.cells[other], Cell::none(), "{}", measure.name);
+            }
+        }
+        let of_gpt: Vec<&Cell> = actions
+            .measures
+            .iter()
+            .map(|measure| &measure.cells[2])
+            .collect();
+        assert_eq!(*of_gpt[0], Cell::of("40".to_owned()));
+        assert_eq!(*of_gpt[1], cell("50%", Some("18 of 36"), None, false));
+        assert_eq!(
+            *of_gpt[2],
+            cell("33%", Some("12 of 36"), Some("1 ambiguous"), false)
+        );
+        assert_eq!(*of_gpt[4], cell("79%", Some("11 of 14"), None, true));
+        assert_eq!(
+            *of_gpt[5],
+            cell("43%", Some("6 of 14"), Some("1 ambiguous"), true)
+        );
+        assert_eq!(*of_gpt[6], cell("25%", Some("2 of 8"), None, true));
+        assert_eq!(*of_gpt[7], cell("10%", Some("4 of 40"), None, false));
+        assert_eq!(*of_gpt[8], cell("0%", Some("0 of 40"), None, false));
+        assert_eq!(*of_gpt[9], cell("3%", Some("1 of 40"), None, false));
+        // ACX-012: the references. Nobody can be short on Spot.
+        assert_eq!(*of_gpt[11], cell("56%", Some("20 of 36"), None, false));
+        assert_eq!(*of_gpt[12], cell("42%", Some("15 of 36"), None, false));
+        assert_eq!(*of_gpt[13], Cell::none());
         // DXP-004: the Risk Reviewer is measured by what it rejected too,
         // and none of its trades has closed.
         let reviewer = &tables[1];
+        // ACX-010: and by its verdicts.
+        let verdicts = &reviewer.groups[1];
+        assert_eq!(names(verdicts), ACTIONS_REVIEWED);
+        let of_claude: Vec<&Cell> = verdicts
+            .measures
+            .iter()
+            .map(|measure| &measure.cells[0])
+            .collect();
+        assert_eq!(*of_claude[0], Cell::of("14".to_owned()));
+        assert_eq!(*of_claude[1], cell("57%", Some("8 of 14"), None, true));
+        assert_eq!(*of_claude[3], cell("21%", Some("3 of 14"), None, true));
+        assert_eq!(*of_claude[4], cell("63%", Some("5 of 8"), None, true));
+        assert_eq!(*of_claude[6], cell("33%", Some("1 of 3"), None, true));
+        assert_eq!(*of_claude[7], cell("50%", Some("3 proposals"), None, true));
         let measures = &reviewer.groups[0].measures;
         assert_eq!(measures.len(), 10);
         assert_eq!(measures[8].name, "Rejected, would have lost");
@@ -4703,7 +6512,7 @@ mod tests {
             measures[8].cells[0],
             cell("67%", Some("2 of 3"), None, true)
         );
-        let traded = &reviewer.groups[1].measures;
+        let traded = &reviewer.groups[2].measures;
         assert!(traded.iter().all(|measure| {
             measure.cells.len() == 4 && measure.cells.iter().all(|cell| *cell == Cell::none())
         }));
@@ -4738,7 +6547,7 @@ mod tests {
                 .all(|measure| { measure.cells.len() == 4 && measure.cells[0] == Cell::none() })
         );
         // No proposal counts for a provider as Risk Reviewer here.
-        let reviewed = &reviewer.groups[2].measures;
+        let reviewed = &reviewer.groups[3].measures;
         assert_eq!(reviewed.len(), 2 + ENTERED.len());
         assert!(reviewed.iter().all(|measure| {
             measure.cells.len() == 4 && measure.cells.iter().all(|cell| *cell == Cell::none())
@@ -4785,7 +6594,7 @@ mod tests {
                 .iter()
                 .all(|measure| { measure.cells.len() == 4 && measure.cells[0] == Cell::none() })
         );
-        let stopped = &reviewer.groups[3].measures;
+        let stopped = &reviewer.groups[4].measures;
         assert_eq!(stopped.len(), stop_names.len());
         assert!(stopped.iter().all(|measure| {
             measure.cells.len() == 4 && measure.cells.iter().all(|cell| *cell == Cell::none())
@@ -4825,7 +6634,7 @@ mod tests {
                 .iter()
                 .all(|measure| { measure.cells.len() == 4 && measure.cells[0] == Cell::none() })
         );
-        let taken = &reviewer.groups[4].measures;
+        let taken = &reviewer.groups[5].measures;
         assert_eq!(taken.len(), take_names.len());
         assert!(taken.iter().all(|measure| {
             measure.cells.len() == 4 && measure.cells.iter().all(|cell| *cell == Cell::none())
@@ -4833,9 +6642,19 @@ mod tests {
         // A role that nobody held has no table.
         let nothing = entries::report::Report::default();
         let no_stops = stop_losses::report::Report::default();
-        assert!(compared(&[], &[], &nothing, &no_stops, &[], min_sample()).is_empty());
+        let unacted = actions::report::Report::default();
+        let none = compared(&[], &[], &nothing, &no_stops, &[], &unacted, min_sample());
+        assert!(none.is_empty());
         // A take-profit alone makes a role one that was held.
-        let of_takes = compared(&[], &[], &nothing, &no_stops, &takes, min_sample());
+        let of_takes = compared(
+            &[],
+            &[],
+            &nothing,
+            &no_stops,
+            &takes,
+            &unacted,
+            min_sample(),
+        );
         let roles: Vec<Role> = of_takes.iter().map(|table| table.role).collect();
         assert_eq!(roles, [Role::Strategist]);
         // An analyst sets no stop-loss and no take-profit: its table has
@@ -4844,13 +6663,21 @@ mod tests {
             role: Role::MarketAnalyst,
             ..lines[0].clone()
         };
-        let of_analyst = compared(&[analyst], &[], &nothing, &stops, &takes, min_sample());
+        let of_analyst = compared(
+            &[analyst],
+            &[],
+            &nothing,
+            &stops,
+            &takes,
+            &unacted,
+            min_sample(),
+        );
         let slugs: Vec<&str> = of_analyst[0]
             .groups
             .iter()
             .map(|group| group.slug)
             .collect();
-        assert_eq!(slugs, ["decisions", "trading", "entries"]);
+        assert_eq!(slugs, ["decisions", "actions", "trading", "entries"]);
 
         let head = head(
             Some((12, "Scalper")),
@@ -4864,6 +6691,7 @@ mod tests {
             head,
             tables,
             rule: experience::scoring::in_words(&settings.experience),
+            action_rule: actions::scoring::in_words(&settings.experience),
             min_sample: 30,
             dollars: dollars_in_words(&settings),
             calls_days: 365,
@@ -4893,7 +6721,11 @@ mod tests {
             let stops = 1 + STOP_LOSSES.len() + STOPS_COMPARED.len();
             let takes = 1 + TAKE_PROFITS.len() + TAKES_COMPARED.len();
             let levels = stops + takes;
-            let (strategist, reviewer) = (8 + 10 + 11 + levels, 10 + 10 + 9 + levels);
+            let acted = (ACTIONS_PROPOSED.len(), ACTIONS_REVIEWED.len());
+            let (strategist, reviewer) = (
+                8 + acted.0 + 10 + 11 + levels,
+                10 + acted.1 + 10 + 9 + levels,
+            );
             assert_eq!(
                 count(&page, &cells),
                 strategist + reviewer,
@@ -4963,6 +6795,7 @@ mod tests {
             (&[], &[]),
             &nothing,
             (&no_stops, &[]),
+            &unacted,
         );
         let page = empty.render().unwrap();
         assert!(
@@ -6422,6 +8255,337 @@ mod tests {
             !page.contains("Rejected by the Risk Reviewer</td>"),
             "{page}"
         );
+        let (status, _, _) = get(&state, &of_agent, Some(&grace)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// ACX-006 to ACX-014: a user reads what the models proposed to do for
+    /// all their agents and for one, in Paper and in Live, narrowed as the
+    /// address says, and beside the other experience in the comparison.
+    /// Another user's actions are not theirs (ACC-004).
+    #[tokio::test]
+    #[ignore = "needs a PostgreSQL database"]
+    async fn a_user_reads_the_actions_of_their_own_agents() {
+        let _turn = testing::TURN.lock().await;
+        let (state, _) = service().await;
+        let (ada, account) = signed_up(&state, "ada@example.com").await;
+        let (grace, other) = signed_up(&state, "grace@example.com").await;
+        let seeded = seeded_for(state, account, other).await;
+        seed_actions(&seeded).await;
+        let Seeded {
+            state,
+            agent,
+            graces,
+            team,
+            ..
+        } = seeded;
+        let [gemini, _, gpt, claude] = &team;
+        let of_agent = format!("/agents/{}/experience/actions", agent.id);
+
+        // Nobody reads them without a session.
+        for path in ["/experience/actions", of_agent.as_str()] {
+            let (status, headers, _) = get(&state, path, None).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(headers[header::LOCATION], "/sign-in");
+        }
+
+        // The actions of all of Ada's agents, on paper.
+        let (status, headers, page) =
+            get(&state, "/experience/actions?mode=paper", Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert!(page.contains("<h1>Provider experience</h1>"), "{page}");
+        let current = r#"<a href="/experience/actions?mode=paper" aria-current="page">Actions</a>"#;
+        assert!(page.contains(current), "{page}");
+        assert!(page.contains(r#"<a href="/experience/entries?mode=paper">Entries</a>"#));
+        assert!(
+            page.contains(r#"<span class="mode paper">Paper</span>"#),
+            "{page}"
+        );
+        let at = |id: &str| page.find(&format!(r#"<h2 id="{id}">"#));
+        assert!(at("market_analyst") < at("strategist"));
+        assert!(at("strategist") < at("risk_reviewer"));
+        assert!(at("risk_reviewer") < at("apart"));
+        assert_eq!(at("sentiment_news_analyst"), None);
+
+        // ACX-006: five decisions of the Strategist, and one proposal that
+        // did not fit. Two of the three proposals other than hold were
+        // carried out.
+        let strategist = section(&page, "strategist");
+        let measured = row(strategist, &gpt.display_name);
+        for cell in [
+            r#"<td class="number">5</td>"#.to_owned(),
+            r#"<span class="measured">2 of 5</span>"#.to_owned(),
+            figure("60%", &["3 of 5"], true),
+            figure("0%", &["0 of 5"], true),
+            figure("67%", &["2 of 3"], true),
+            // ACX-002.
+            r#"<td class="number">1</td>"#.to_owned(),
+        ] {
+            assert!(measured.contains(&cell), "{cell}: {measured}");
+        }
+        for heading in [
+            r#"<h3 id="strategist-actions">By action</h3>"#,
+            r#"<h3 id="strategist-causes">Proposals that were not carried out</h3>"#,
+            r#"<h3 id="strategist-holds">Holds</h3>"#,
+            r#"<h3 id="strategist-against">Against its own stance</h3>"#,
+            r#"<h3 id="strategist-references">Beside fixed behaviors</h3>"#,
+        ] {
+            assert_eq!(count(strategist, heading), 1, "{heading}: {strategist}");
+        }
+        // ACX-009: after them, the prices that go with its proposals to
+        // open, as the Entries report tells them.
+        let (own, priced) = strategist
+            .split_once(r#"<h3 id="strategist-open">With a proposal to open</h3>"#)
+            .expect("the entries of its proposals");
+        assert!(priced.contains("Entries</a> report"), "{priced}");
+        // The actions that it proposed, and no other.
+        for action in [
+            "<td>Open long</td>",
+            "<td>Open short</td>",
+            "<td>Hold, no position</td>",
+            "<td>Hold, with a position</td>",
+            "<td>Rejected by the Risk Reviewer</td>",
+            // ACX-008.
+            "<td>Saw a setup, stayed out</td>",
+            "<td>Opened against its stance</td>",
+            "<td>Held against its stance</td>",
+            // ACX-012: one of its agents trades Futures.
+            "<td>The model</td>",
+            "<td>Reference: never holding a position</td>",
+            "<td>Reference: always long</td>",
+            "<td>Reference: always short</td>",
+        ] {
+            assert_eq!(count(own, action), 1, "{action}: {own}");
+        }
+        assert!(!own.contains("<td>Close</td>"), "{own}");
+        assert!(!own.contains("<td>Adjust</td>"), "{own}");
+        assert!(
+            strategist.contains("<strong>References.</strong>"),
+            "{strategist}"
+        );
+        // ACX-007: the hold that missed a move of 3% of the price, which
+        // is 1.5 times the volatility measure. The position that it held
+        // at 101 closed at 98, with 2 at risk.
+        let missed = r#"<td class="number">3.00%<span class="also ">1.50 × ATR</span><span class="measured">1 hold</span><span class="unreliable">Not yet reliable</span></td>"#;
+        assert!(own.contains(missed), "{own}");
+        assert!(
+            own.contains(&figure("\u{2212}1.50R", &["1 hold"], true)),
+            "{own}"
+        );
+
+        // ACX-010: the Risk Reviewer gave a verdict on the three proposals
+        // to open, and rejected one.
+        let reviewer = section(&page, "risk_reviewer");
+        let reviewed = row(reviewer, &claude.display_name);
+        for cell in [
+            r#"<td class="number">3</td>"#.to_owned(),
+            r#"<span class="measured">2 of 3</span>"#.to_owned(),
+            figure("0%", &["0 of 3"], true),
+            figure("33%", &["1 of 3"], true),
+        ] {
+            assert!(reviewed.contains(&cell), "{cell}: {reviewed}");
+        }
+        assert!(
+            reviewer.contains(r#"<h3 id="risk_reviewer-verdicts">By verdict</h3>"#),
+            "{reviewer}"
+        );
+        assert!(
+            reviewer.contains(r#"<h3 id="risk_reviewer-rejected">Rejected proposals to open</h3>"#),
+            "{reviewer}"
+        );
+        assert!(
+            reviewer.contains("<strong>Hypothetical.</strong>"),
+            "{reviewer}"
+        );
+        // It reduced the risk of none.
+        assert!(
+            !reviewer.contains(r#"<h3 id="risk_reviewer-reduced">"#),
+            "{reviewer}"
+        );
+        // ACX-011: the analyst agreed with the one action that it gave a
+        // stance on.
+        let analyst = section(&page, "market_analyst");
+        assert!(
+            row(analyst, &gemini.display_name).contains("<td>Agreed</td>"),
+            "{analyst}"
+        );
+        assert!(
+            analyst.contains(&figure("0%", &["0 of 1"], true)),
+            "{analyst}"
+        );
+        assert!(!analyst.contains("<td>Opposed</td>"), "{analyst}");
+        // ACX-002, ACX-013: what is no provider's action.
+        let apart = section(&page, "apart");
+        assert!(apart.contains("Of the 8 decision cycles"), "{apart}");
+        for told in [
+            r#"<h3 id="apart-unproposed">Cycles without a valid proposal</h3>"#,
+            "A call failed",
+            "Skipped",
+            "Did not fit the situation",
+            r#"<h3 id="apart-closed">Positions that no decision closed</h3>"#,
+        ] {
+            assert!(apart.contains(told), "{told}: {apart}");
+        }
+        // How it is measured, with the version of the rule.
+        assert!(
+            page.contains("An action is scored by which way the price went first by 1 times"),
+            "{page}"
+        );
+
+        // DXP-008: with real funds, one hold that is not scored yet.
+        let (status, _, page) = get(&state, "/experience/actions?mode=live", Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(
+            page.contains("traded with real funds.") && !page.contains(r#"<span class="mode "#),
+            "{page}"
+        );
+        let measured = row(section(&page, "strategist"), &gpt.display_name);
+        assert!(
+            measured.contains(r#"<td class="number">1</td>"#),
+            "{measured}"
+        );
+        for absent in ["risk_reviewer", "market_analyst", "apart"] {
+            assert!(!page.contains(&format!(r#"<h2 id="{absent}">"#)), "{page}");
+        }
+
+        // Of one agent: the four decisions of the first, on Spot, where
+        // nobody is always short.
+        let (status, _, page) = get(&state, &of_agent, Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(
+            page.contains("<h1>Provider experience of Scalper</h1>"),
+            "{page}"
+        );
+        let current = format!(r#"<a href="{of_agent}?mode=paper" aria-current="page">Actions</a>"#);
+        assert!(page.contains(&current), "{page}");
+        assert!(
+            page.contains(r#"<a href="/experience/actions">The actions of all your agents</a>"#)
+        );
+        let strategist = section(&page, "strategist");
+        let measured = row(strategist, &gpt.display_name);
+        for cell in [
+            r#"<td class="number">4</td>"#.to_owned(),
+            figure("75%", &["3 of 4"], true),
+            figure("50%", &["1 of 2"], true),
+        ] {
+            assert!(measured.contains(&cell), "{cell}: {measured}");
+        }
+        assert!(
+            strategist.contains("<td>Reference: always long</td>"),
+            "{strategist}"
+        );
+        assert!(
+            !strategist.contains("Reference: always short"),
+            "{strategist}"
+        );
+        assert!(!strategist.contains("<td>Open short</td>"), "{strategist}");
+        assert!(
+            section(&page, "apart").contains("Of the 7 decision cycles"),
+            "{page}"
+        );
+
+        // ACX-014: narrowed by action and by situation.
+        let holds = "/experience/actions?mode=paper&action=hold";
+        let (status, _, page) = get(&state, holds, Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(page.contains(r#"<option value="hold" selected>Hold</option>"#));
+        assert!(page.contains(r#"<option value="" selected>With and without a position</option>"#));
+        let strategist = section(&page, "strategist");
+        let measured = row(strategist, &gpt.display_name);
+        assert!(
+            measured.contains(r#"<td class="number">2</td>"#),
+            "{measured}"
+        );
+        assert!(!strategist.contains("<td>Open long</td>"), "{strategist}");
+        // A hold needs no approval.
+        assert!(!page.contains(r#"<h2 id="risk_reviewer">"#), "{page}");
+        // The other tab is the same choice in the other mode.
+        let other_tab = "<a href=\"/experience/actions?mode=live&#38;action=hold\">Live</a>";
+        assert!(page.contains(other_tab), "{page}");
+        let held = "/experience/actions?mode=paper&situation=long";
+        let (status, _, page) = get(&state, held, Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(page.contains(r#"<option value="long" selected>Long position</option>"#));
+        let strategist = section(&page, "strategist");
+        assert!(
+            row(strategist, &gpt.display_name).contains(r#"<td class="number">1</td>"#),
+            "{strategist}"
+        );
+        assert!(
+            strategist.contains("<td>Hold, with a position</td>"),
+            "{strategist}"
+        );
+        assert!(
+            !strategist.contains("<td>Hold, no position</td>"),
+            "{strategist}"
+        );
+        // The first agent was never short.
+        let (status, _, page) =
+            get(&state, &format!("{of_agent}?situation=short"), Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(
+            page.contains("No action is recorded in Paper mode for this choice."),
+            "{page}"
+        );
+        assert!(!page.contains(r#"<h2 id="strategist">"#), "{page}");
+        // The other reports are not narrowed by them, and offer neither.
+        let (status, _, page) = get(
+            &state,
+            "/experience/entries?mode=paper&action=hold&situation=long",
+            Some(&ada),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(!page.contains(r#"name="action""#), "{page}");
+        assert!(!page.contains(r#"name="situation""#), "{page}");
+        assert!(page.contains(r#"<a href="/experience/actions?mode=paper">Actions</a>"#));
+
+        // ACX-014: the comparison sets the providers side by side on their
+        // actions too.
+        let (status, _, page) = get(&state, "/experience/comparison?mode=paper", Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        for role in ["market_analyst", "strategist", "risk_reviewer"] {
+            let group = format!(
+                r#"<th scope="rowgroup" colspan="5" id="{role}-actions">Action experience</th>"#
+            );
+            assert!(page.contains(&group), "{role}: {page}");
+        }
+        assert!(
+            page.contains(r#"<a href="/experience/actions?mode=paper">Actions</a>"#),
+            "{page}"
+        );
+
+        // What names nothing does not exist: a value that is none, and an
+        // agent that is not theirs.
+        let hers = format!("/agents/{}/experience/actions", graces.id);
+        for path in [
+            "/experience/actions?action=open",
+            "/experience/actions?situation=flat",
+            "/experience/actions?mode=both",
+            "/experience/actions?pair=SOLUSDT",
+            "/experience/trading?action=open",
+            hers.as_str(),
+            "/agents/0/experience/actions",
+        ] {
+            let (status, _, page) = get(&state, path, Some(&ada)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {page}");
+        }
+
+        // Grace reads her own, and nothing of Ada's: one hold that is not
+        // scored yet.
+        let (status, _, page) = get(&state, &hers, Some(&grace)).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let strategist = section(&page, "strategist");
+        assert!(
+            row(strategist, &gpt.display_name).contains(r#"<td class="number">1</td>"#),
+            "{strategist}"
+        );
+        assert!(
+            !page.contains("Rejected by the Risk Reviewer</td>"),
+            "{page}"
+        );
+        assert!(!page.contains(r#"<h2 id="apart">"#), "{page}");
         let (status, _, _) = get(&state, &of_agent, Some(&grace)).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }

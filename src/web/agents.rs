@@ -2243,6 +2243,7 @@ mod tests {
             ("entries_in_prompts", &form.entries_in_prompts),
             ("stop_losses_in_prompts", &form.stop_losses_in_prompts),
             ("take_profits_in_prompts", &form.take_profits_in_prompts),
+            ("actions_in_prompts", &form.actions_in_prompts),
         ];
         let ticked = boxes
             .into_iter()
@@ -4047,6 +4048,7 @@ mod tests {
     const STOP_LOSSES: &str = r#"<input type="checkbox" name="stop_losses_in_prompts" value="yes""#;
     const TAKE_PROFITS: &str =
         r#"<input type="checkbox" name="take_profits_in_prompts" value="yes""#;
+    const ACTIONS: &str = r#"<input type="checkbox" name="actions_in_prompts" value="yes""#;
 
     /// Whether the page holds the box that `input` begins, and has it
     /// ticked. None if the page holds no such box, or more than one.
@@ -4195,6 +4197,7 @@ mod tests {
         assert!(stored(db, id).await.entries_in_prompts);
         assert!(stored(db, id).await.stop_losses_in_prompts);
         assert!(stored(db, id).await.take_profits_in_prompts);
+        assert!(stored(db, id).await.actions_in_prompts);
 
         // The page of the agent warns of it, and says what is switched on.
         let path = format!("/agents/{id}");
@@ -4396,6 +4399,38 @@ mod tests {
         let (_, _, page) = get(&state, &format!("{path}/prompts"), Some(&ada)).await;
         assert!(
             page.contains("are not told what came of the take-profits of their models"),
+            "{page}"
+        );
+        // The actions are told still: that is another box.
+        assert!(stored(db, id).await.actions_in_prompts);
+        assert!(
+            page.contains(
+                "are also told what came of the actions that their models proposed and reviewed"
+            ),
+            "{page}"
+        );
+
+        // ACX-014: sent without its box, the Strategist and the Risk
+        // Reviewer are no longer told what came of their actions.
+        let unmeasured = Submitted {
+            actions_in_prompts: String::new(),
+            ..proposed.clone()
+        };
+        let (status, _, _) = post(&state, &path, Some(&ada), &fields(&unmeasured)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(!stored(db, id).await.actions_in_prompts);
+        assert!(stored(db, id).await.take_profits_in_prompts);
+        let page = opened(&state, &path, Tab::Settings, &ada).await;
+        assert!(
+            page.contains("<dt>Action experience in prompts</dt><dd>Off</dd>"),
+            "{page}"
+        );
+        let (_, _, page) = get(&state, &format!("{path}/edit"), Some(&ada)).await;
+        assert_eq!(ticked(&page, ACTIONS), Some(false), "{page}");
+        assert_eq!(ticked(&page, TAKE_PROFITS), Some(true), "{page}");
+        let (_, _, page) = get(&state, &format!("{path}/prompts"), Some(&ada)).await;
+        assert!(
+            page.contains("are not told what came of the actions of their models"),
             "{page}"
         );
     }

@@ -288,6 +288,9 @@ async fn run(settings: Settings) -> anyhow::Result<()> {
     // Says what became of every proposal to open a position, and measures
     // the entries whose follow-up window has passed (ENX-001, ENX-002).
     jobs.keep(Some(Job::Measuring), experience::entries::run);
+    // Says what became of the proposal of every cycle, and scores the
+    // actions whose evaluation horizon has passed (ACX-001, ACX-003).
+    jobs.keep(Some(Job::Actions), experience::actions::run);
     jobs.keep(Some(Job::Catalog), catalog::run);
     // Follows the market for the pages that are open (UI-002).
     jobs.keep(None, market::run);

@@ -1,0 +1,172 @@
+{% extends "base.html" %}
+
+{% block title %}{% if let Some(agent) = head.agent %}Action experience of {{ agent.1 }}{% else %}Action experience{% endif %} · Ecnanib{% endblock %}
+
+{% block content %}
+{% include "experience_head.html" %}
+{% if let Some(agent) = head.agent %}
+      <p class="hint">What each model proposed to do for this agent at every decision, whether that was carried out, and which way the price went first afterwards. An action is judged by its direction and its timing, as it was proposed. <a href="/experience/actions">The actions of all your agents</a></p>
+{% else %}
+      <p class="hint">What each model proposed to do for your agents at every decision, whether that was carried out, and which way the price went first afterwards. An action is judged by its direction and its timing, as it was proposed. The page of an agent leads to a report of that agent alone.</p>
+{% endif %}
+{% include "experience_filters.html" %}
+    <div class="sheet">
+{% if sections.is_empty() %}
+{% if head.narrowed %}
+      <section><p>No action is recorded in {{ head.mode }} mode for this choice. <a href="{{ head.address }}?mode={{ head.mode.slug() }}">Show everything</a></p></section>
+{% else %}
+      <section><p>No action is recorded in {{ head.mode }} mode yet. Every decision cycle records the action that its Strategist proposes, and the action is scored once its evaluation horizon has passed.</p></section>
+{% endif %}
+{% endif %}
+{% for section in sections %}
+
+      <section aria-labelledby="{{ section.role.slug() }}">
+        <h2 id="{{ section.role.slug() }}">{{ section.role }}</h2>
+        <p class="hint">{{ section.hint }}</p>
+{% for table in section.tables %}
+{% if let Some(heading) = table.heading %}
+        <h3 id="{{ section.role.slug() }}-{{ heading.0 }}">{{ heading.1 }}</h3>
+{% if heading.0 == "references" %}
+        <p class="hint"><strong>References.</strong> Under each model is what three fixed behaviors would have been scored as on the same decisions, under the same rule: never holding a position, always being long and, on Futures, always being short. No model and no agent did this. The system computes it, so that the scores of a model have something to be read against.</p>
+{% else if heading.0 == "open" %}
+        <p class="hint">The prices that go with an action are judged elsewhere, and are not measured a second time. These are the figures of the <a href="{{ head.views[3].address }}">Entries</a> report for the same models.</p>
+{% else if heading.0 == "cut" %}
+        <p class="hint">The positions that a decision closed at a loss, as the <a href="{{ head.views[4].address }}">Stop-losses</a> report tells them for the same models.</p>
+{% else if heading.0 == "early" %}
+        <p class="hint">The positions that a decision closed in profit, as the <a href="{{ head.views[5].address }}">Take-profits</a> report tells them for the same models.</p>
+{% else if heading.0 == "unopened" %}
+        <p class="hint"><strong>Hypothetical.</strong> None of these proposals opened a position. What each would have reached and come to did not occur: it is computed from the prices that followed, as if the proposal had been entered when its cycle decided.</p>
+{% else if heading.0 == "reduced" %}
+        <p class="hint"><strong>Hypothetical.</strong> The part that the Risk Reviewer took off was never held, so its result did not occur. It is taken from the result of the position that opened, after fees and funding, for the quantity that was removed.</p>
+{% else if heading.0 == "rejected" %}
+        <p class="hint"><strong>Hypothetical.</strong> None of these proposals opened a position. The scores say which way the price went first after them. Beside them is what the proposals would have come to, which did not occur: as the <a href="{{ head.views[0].address }}">Decisions</a> and the <a href="{{ head.views[3].address }}">Entries</a> reports tell it.</p>
+{% else if heading.0 == "stops-moved" %}
+        <p class="hint"><strong>Hypothetical.</strong> The unmoved result did not occur. It is what the stop-loss and the take-profit that each position was opened with would have come to, had neither been moved: as the <a href="{{ head.views[4].address }}">Stop-losses</a> report tells it.</p>
+{% else if heading.0 == "takes-moved" %}
+        <p class="hint"><strong>Hypothetical.</strong> The unmoved result did not occur. It is what the stop-loss and the take-profit that each position was opened with would have come to, had neither been moved: as the <a href="{{ head.views[5].address }}">Take-profits</a> report tells it.</p>
+{% endif %}
+{% endif %}
+        <div class="scroll" role="region" aria-label="{{ section.role }}{% if let Some(heading) = table.heading %}: {{ heading.1 }}{% endif %}" tabindex="0">
+          <table class="experience cards">
+            <thead>
+              <tr>
+                <th scope="col">Model</th>
+{% if !table.by.is_empty() %}
+                <th scope="col">{{ table.by }}</th>
+{% endif %}
+                <th scope="col" class="number">{{ table.counts }}</th>
+{% for column in table.columns %}
+                <th scope="col" class="number">{{ column }}</th>
+{% endfor %}
+              </tr>
+            </thead>
+            <tbody>
+{% for row in table.rows %}
+              <tr>
+                <th scope="row"><span class="holder"><span class="key {{ row.provider.hue() }}"></span>{{ row.model }}</span> <small>{{ row.provider }}</small></th>
+{% if !table.by.is_empty() %}
+                <td data-label="{{ table.by }}">{{ row.of }}</td>
+{% endif %}
+                <td class="number" data-label="{{ table.counts }}">{{ row.counted }}</td>
+{% for cell in row.cells %}{% let named = table.columns[loop.index0] %}
+                {% include "experience_cell.html" %}
+{% endfor %}
+              </tr>
+{% endfor %}
+            </tbody>
+          </table>
+        </div>
+{% endfor %}
+      </section>
+{% endfor %}
+{% if let Some(apart) = apart %}
+
+      <section aria-labelledby="apart">
+        <h2 id="apart">No provider's action</h2>
+        <p class="hint">Counted beside the report: for no model, and in no rate above. Of the {{ apart.cycles }} decision cycle{% if apart.cycles != 1 %}s{% endif %} that an action record is kept of, whatever the role, the action and the situation that the report is narrowed to.</p>
+{% if let Some(unproposed) = apart.unproposed %}
+        <h3 id="apart-unproposed">Cycles without a valid proposal</h3>
+        <div class="scroll" role="region" aria-label="Cycles without a valid proposal" tabindex="0">
+          <table class="experience cards">
+            <thead>
+              <tr>
+{% for column in unproposed.columns %}
+                <th scope="col" class="number">{{ column }}</th>
+{% endfor %}
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+{% for cell in unproposed.cells %}{% let named = unproposed.columns[loop.index0] %}
+                {% include "experience_cell.html" %}
+{% endfor %}
+              </tr>
+            </tbody>
+          </table>
+        </div>
+{% endif %}
+{% if let Some(closed) = apart.closed %}
+        <h3 id="apart-closed">Positions that no decision closed</h3>
+        <p class="hint">A position that its stop-loss or its take-profit closed is no action of a cycle: it changes the situation of the agent for the next one. One that you closed, that was closed outside Ecnanib or that the system closed for lack of a stop-loss is no proposal of a model either.</p>
+        <div class="scroll" role="region" aria-label="Positions that no decision closed" tabindex="0">
+          <table class="experience cards">
+            <thead>
+              <tr>
+{% for column in closed.columns %}
+                <th scope="col" class="number">{{ column }}</th>
+{% endfor %}
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+{% for cell in closed.cells %}{% let named = closed.columns[loop.index0] %}
+                {% include "experience_cell.html" %}
+{% endfor %}
+              </tr>
+            </tbody>
+          </table>
+        </div>
+{% endif %}
+      </section>
+{% endif %}
+
+      <section aria-labelledby="measured">
+        <h2 id="measured">How this is measured</h2>
+        <p>{{ rule }} This is version {{ rule_version }} of the rule, and a score names the version that made it.</p>
+        <p>The system scores every action itself, from exchange candles that are shorter than the agent's timeframe: {{ measured_from }}. No model scores its own actions. Where one candle went both ways that far, the move that scores the action lower counts as first, and the action is counted as ambiguous. An action is scored as it was proposed, whether or not it was carried out. It counts for the Strategist that proposed it, for the Risk Reviewer that gave its verdict on it and for the two analysts whose stances it was proposed on, by the candle close that its cycle decided at. The direction and the timing of an action are judged here. Its prices are judged by the <a href="{{ head.views[3].address }}">Entries</a>, the <a href="{{ head.views[4].address }}">Stop-losses</a> and the <a href="{{ head.views[5].address }}">Take-profits</a> reports.</p>
+        <dl>
+          <dt>Decisions</dt>
+          <dd>The decision cycles in which the Strategist gave a valid proposal. A cycle without one is counted under No provider's action, by cause, and in no rate.</dd>
+          <dt>Correct, incorrect, neither</dt>
+          <dd>What the proposed actions were scored as, of those that are scored.</dd>
+          <dt>Carried out</dt>
+          <dd>The proposals other than hold that were carried out, of those whose outcome is known: an open that opened a position, a close that closed one, an adjustment that the cycle ended with. A hold is always carried out. The others are counted under the cause for which they were not, as the Entries report names the causes.</dd>
+          <dt>Did not fit</dt>
+          <dd>The proposals that did not fit what the agent held: to open a position while it held one, or to close or adjust one while it held none. Such a cycle holds. The proposal is counted here, and in no rate.</dd>
+          <dt>Closed early</dt>
+          <dd>The positions that a proposal to close closed within {{ early }} candle{% if early != 1 %}s{% endif %} of the agent's timeframe after their entry, of those that a proposal to close closed. Under it is what they came to on average after fees and funding, in R.</dd>
+          <dt>R</dt>
+          <dd>The distance from the entry of a position to the stop-loss that it was opened with.</dd>
+          <dt>Of its decisions</dt>
+          <dd>The proposals of an action, of the decisions that were made in the same situation: with no position, or with one.</dd>
+          <dt>Missed a move</dt>
+          <dd>The holds with no position that are scored incorrect: the price then went a way that the agent could have opened a position in. Of the holds with no position that are scored.</dd>
+          <dt>Distance missed</dt>
+          <dd>How far the price went that way within the horizon after a hold that missed a move: half of them stayed within it. In percent of the price at the decision, and as a multiple of the ATR of the agent's timeframe that the decision cycle was given.</dd>
+          <dt>Held further, gave back</dt>
+          <dd>How far the price went in favor of a position from a decision to hold it to the close of that position, in R: half of the holds stayed within it. Gave back: the holds after which the position closed at a worse price than that at the decision. Both are of the holds whose position its stop-loss, its take-profit or a decision closed.</dd>
+          <dt>Against its own stance</dt>
+          <dd>Saw a setup, stayed out: a hold with no position on a bullish stance or, on Futures, a bearish one, stated with at least the minimum confidence of the agent. Opened against its stance: an open long on a bearish stance, or an open short on a bullish one. Held against its stance: a hold of a position on a stance against that position. Each is a share of the decisions.</dd>
+          <dt>Approved, approved with reduced risk, rejected</dt>
+          <dd>The verdicts of the Risk Reviewer on the proposals other than hold. By verdict: what the proposed actions were then scored as. A rejection stands well where the rejected actions are scored incorrect.</dd>
+          <dt>Median reduction</dt>
+          <dd>How much of the proposed risk per trade the Risk Reviewer took off where it approved with reduced risk: half of them stayed within it.</dd>
+          <dt>Hypothetical result of the removed part</dt>
+          <dd>Hypothetical. What the part of a position that was taken off would have come to on average, in R of the position that opened.</dd>
+          <dt>Stance at the decision</dt>
+          <dd>Agreed: the analyst was bullish and the action leaves the agent long, or bearish and the action leaves it short. Opposed: the other way round. Neutral: the analyst took no side.</dd>
+        </dl>
+        <p class="hint">Under a rate, an average or a median is the sample that it is taken from. One from fewer than {{ min_sample }} is marked as not yet reliable. An action is scored once its evaluation horizon has passed. Until then it counts as a decision, and in no score. Actions are recorded since this report exists: nothing is filled in for an older decision.</p>
+      </section>
+    </div>
+{% endblock %}

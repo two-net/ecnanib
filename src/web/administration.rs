@@ -2613,7 +2613,7 @@ mod tests {
             "{page}"
         );
         assert!(
-            page.contains("<dd>m20261230_000023_take_profit_experience</dd>"),
+            page.contains("<dd>m20270102_000024_action_experience</dd>"),
             "{page}"
         );
         assert!(page.contains("<dt>New positions</dt>\n          <dd>Open</dd>"));

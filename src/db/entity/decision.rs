@@ -73,3 +73,36 @@ pub enum Action {
     Adjust,
     Hold,
 }
+
+impl Action {
+    /// Every action, in the order a report shows them.
+    pub const ALL: [Self; 5] = [
+        Self::OpenLong,
+        Self::OpenShort,
+        Self::Close,
+        Self::Adjust,
+        Self::Hold,
+    ];
+
+    /// The action as the database and an address write it.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::OpenLong => "open_long",
+            Self::OpenShort => "open_short",
+            Self::Close => "close",
+            Self::Adjust => "adjust",
+            Self::Hold => "hold",
+        }
+    }
+
+    /// The action as a person reads it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::OpenLong => "Open long",
+            Self::OpenShort => "Open short",
+            Self::Close => "Close",
+            Self::Adjust => "Adjust",
+            Self::Hold => "Hold",
+        }
+    }
+}

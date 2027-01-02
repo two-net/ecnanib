@@ -943,10 +943,17 @@ async fn begin(
         ..Default::default()
     };
     let begun = match running {
-        None => Some(stored(None).insert(&transaction).await?),
+        None => {
+            let begun = stored(None).insert(&transaction).await?;
+            // ACX-001: every cycle has an action record.
+            experience::actions::open(&transaction, agent, &begun, now).await?;
+            Some(begun)
+        }
         Some(previous) => {
             let skipped = stored(Some(&Ending::skipped(previous.id)));
             let skipped = skipped.insert(&transaction).await?;
+            // ACX-002: a skipped cycle has no proposal, and is counted.
+            experience::actions::open(&transaction, agent, &skipped, now).await?;
             let (user, agent_id, cycle) = (agent.user_id, agent.id, skipped.id);
             tracing::warn!(
                 user,
@@ -972,6 +979,7 @@ async fn begin(
                     now,
                 )
                 .await?;
+                experience::actions::settle(&transaction, previous.id, now).await?;
             }
             None
         }
@@ -1040,6 +1048,8 @@ pub async fn abandon_running(db: &DatabaseConnection, now: DateTime<Utc>) -> Res
         if finish(db, id, &Ending::failed(Reason::Restart), now).await? {
             abandoned += 1;
         }
+        // ACX-001: what became of its proposal, if it got to one.
+        experience::actions::settle(db, id, now).await?;
     }
     if abandoned > 0 {
         tracing::warn!(
@@ -1136,6 +1146,13 @@ impl Cycle {
         if let Err(error) = settled.await {
             tracing::warn!(%error, "the entry proposal of the cycle could not be settled");
         }
+        // ACX-001: and of the action that was proposed, after its entry: a
+        // proposal to open a position is carried out where one opened. The
+        // sweep of the actions says it of the others.
+        let settled = experience::actions::settle(&self.state.db, self.decision.id, now);
+        if let Err(error) = settled.await {
+            tracing::warn!(%error, "the action record of the cycle could not be settled");
+        }
         self.tell();
         // PRF-002: how the cycle stood with its deadline, now that its
         // record is written.
@@ -1199,6 +1216,22 @@ impl Cycle {
         // SLX-001: the volatility measure that the roles are given, which the
         // distance of a proposed stop-loss is told by.
         let volatility = snapshot::volatility(&snapshot);
+        // ACX-001: what the cycle decides on, before anyone is asked.
+        let decided = experience::actions::Decided {
+            position: holdings
+                .position
+                .as_ref()
+                .map(|position| (position.id, position.direction)),
+            price: market.price,
+            volatility,
+            models: [
+                market_analyst.model.id,
+                sentiment_analyst.model.id,
+                strategist.model.id,
+                reviewer.model.id,
+            ],
+        };
+        experience::actions::situate(db, &self.agent, self.decision.id, &decided).await?;
         // DEC-006: the two analysts, together.
         let mut data = json!({ "snapshot": snapshot });
         let given = data.to_string();
@@ -1222,6 +1255,10 @@ impl Cycle {
         let position = holdings.position.as_ref();
         let rules = &market.listing.rules;
         let planned = plan_of(&self.agent, &proposal, position, market.price, rules);
+        // ACX-001: the action is recorded as the Strategist proposed it,
+        // whatever becomes of it.
+        let situation = decided.situation();
+        experience::actions::propose(db, self.decision.id, situation, &proposal).await?;
         // ENX-001: a proposal to open a position is recorded as the
         // Strategist wrote it, whatever becomes of it.
         if let Some(proposed) = experience::entries::Proposed::of(&proposal) {

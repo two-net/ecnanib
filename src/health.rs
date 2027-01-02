@@ -95,17 +95,20 @@ pub enum Job {
     Reviews,
     /// Measures the entries whose follow-up window has passed (ENX-002).
     Measuring,
+    /// Scores the actions whose horizon has passed (ACX-003).
+    Actions,
     /// Brings the catalog in line with the providers (CAT-002).
     Catalog,
 }
 
 impl Job {
     /// Every job, in the order a page shows them.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::CandleClock,
         Self::Orders,
         Self::Reconciliation,
         Self::Scoring,
+        Self::Actions,
         Self::Measuring,
         Self::Reviews,
         Self::Catalog,
@@ -122,6 +125,7 @@ impl Job {
             Self::Reviews => 5,
             Self::Catalog => 6,
             Self::Measuring => 7,
+            Self::Actions => 8,
         }
     }
 
@@ -135,6 +139,7 @@ impl Job {
             Self::Scoring => "Experience scoring",
             Self::Reviews => "Post-trade reviews",
             Self::Measuring => "Entry measuring",
+            Self::Actions => "Action scoring",
             Self::Catalog => "Catalog synchronization",
         }
     }
@@ -149,6 +154,7 @@ impl Job {
             Self::Scoring => "Scores the stances whose evaluation horizon has passed.",
             Self::Reviews => "Asks for the lesson of each trade that has closed.",
             Self::Measuring => "Measures the entries whose follow-up window has passed.",
+            Self::Actions => "Scores the actions whose evaluation horizon has passed.",
             Self::Catalog => "Brings the model catalog in line with the providers.",
         }
     }
@@ -167,6 +173,7 @@ impl Job {
             Self::Retention => hours(settings.retention.cleanup_interval_hours),
             Self::Reviews => experience::lessons::EVERY,
             Self::Measuring => experience::entries::EVERY,
+            Self::Actions => experience::actions::EVERY,
             Self::Catalog => hours(settings.catalog.sync_interval_hours),
         }
     }
@@ -828,12 +835,13 @@ mod tests {
         assert_eq!(every(Job::Reconciliation), 300);
         assert_eq!(every(Job::Reviews), 60);
         assert_eq!(every(Job::Measuring), 60);
+        assert_eq!(every(Job::Actions), 60);
         assert_eq!(every(Job::Retention), 24 * 60 * 60);
         assert_eq!(every(Job::Catalog), 24 * 60 * 60);
         // Each has a name and a place of its own.
         let mut places: Vec<usize> = Job::ALL.iter().map(|job| job.index()).collect();
         places.sort_unstable();
-        assert_eq!(places, [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(places, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
         for job in Job::ALL {
             assert!(
                 !job.name().is_empty() && job.does().ends_with('.'),
@@ -962,7 +970,7 @@ mod tests {
         assert_eq!(fresh.itself.started_at, now());
         assert_eq!(
             fresh.itself.migration.as_deref(),
-            Some("m20261230_000023_take_profit_experience")
+            Some("m20270102_000024_action_experience")
         );
         assert_eq!(fresh.itself.halt, None);
 
@@ -1137,6 +1145,7 @@ mod tests {
             tokio::spawn(experience::run(state.clone(), shutdown.clone())),
             tokio::spawn(experience::lessons::run(state.clone(), shutdown.clone())),
             tokio::spawn(experience::entries::run(state.clone(), shutdown.clone())),
+            tokio::spawn(experience::actions::run(state.clone(), shutdown.clone())),
             tokio::spawn(catalog::run(state.clone(), shutdown.clone())),
         ];
         let theirs = [
@@ -1146,6 +1155,7 @@ mod tests {
             Job::Scoring,
             Job::Reviews,
             Job::Measuring,
+            Job::Actions,
             Job::Catalog,
         ];
         let told = |job: &Job| state.work.of(*job).last.is_some();

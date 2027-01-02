@@ -598,7 +598,10 @@ pub struct TeamSettings {
 /// experience (ENX-002, ENX-004, ENX-007): what the price after an entry is
 /// measured from, for how long, and when a stop-out counts as early.
 /// Take-profit experience (TPX-005): how near a take-profit that was not
-/// reached the price must have come for it to count as a near miss.
+/// reached the price must have come for it to count as a near miss. Action
+/// experience (ACX-003, ACX-009): how far the price must go after a decision
+/// for the move to be decisive, and when a close by a decision counts as
+/// early.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExperienceSettings {
@@ -634,6 +637,14 @@ pub struct ExperienceSettings {
     /// must have covered for a position that closed without reaching it to
     /// count as a near miss, in percent: 80 is 80% (TPX-005).
     pub near_miss_percent: Decimal,
+    /// How far the price must go from the price at a decision for the move
+    /// to be decisive, as a multiple of the volatility measure in the
+    /// snapshot of the decision: 1 is once that measure (ACX-003).
+    pub decisive_move_atr: Decimal,
+    /// Within how many candles of the agent's timeframe after its entry a
+    /// position that a decision of the agent closed counts as closed early
+    /// (ACX-009).
+    pub early_close_candles: NonZeroU32,
     pub measure_interval: MeasureIntervals,
 }
 
@@ -646,7 +657,8 @@ impl ExperienceSettings {
     pub const MOST_PROMPT_TRADES: u32 = 20;
 
     /// The longest follow-up window, and the longest time after an entry in
-    /// which a stop-out counts as early, in candles.
+    /// which a stop-out or a close by a decision counts as early, in
+    /// candles.
     pub const LONGEST_FOLLOW_UP: u32 = 100;
 
     /// Whether an amount of `asset` is taken as that many US dollars.
@@ -1040,6 +1052,10 @@ impl Settings {
                 "experience.early_stop_candles",
                 experience.early_stop_candles,
             ),
+            (
+                "experience.early_close_candles",
+                experience.early_close_candles,
+            ),
         ] {
             if candles.get() > ExperienceSettings::LONGEST_FOLLOW_UP {
                 return Err(invalid(
@@ -1055,6 +1071,10 @@ impl Settings {
                 "experience.near_miss_percent",
                 "must be above 0 and at most 100",
             ));
+        }
+        // ACX-003: a move of no length is reached by every candle.
+        if experience.decisive_move_atr <= Decimal::ZERO {
+            return Err(invalid("experience.decisive_move_atr", "must be above 0"));
         }
         for timeframe in Timeframe::ALL {
             // ENX-002: candles shorter than the agent's, a whole number of
@@ -1444,6 +1464,8 @@ mod tests {
         assert_eq!(settings.experience.follow_up_candles.get(), 12);
         assert_eq!(settings.experience.early_stop_candles.get(), 2);
         assert_eq!(settings.experience.near_miss_percent, Decimal::from(80));
+        assert_eq!(settings.experience.decisive_move_atr, Decimal::ONE);
+        assert_eq!(settings.experience.early_close_candles.get(), 2);
         let measured = Timeframe::ALL.map(|timeframe| {
             let interval = settings.experience.measure_interval.get(timeframe);
             interval.to_string()
@@ -2708,6 +2730,42 @@ mod tests {
             let experience = Settings::parse(&text).unwrap().experience;
             assert_eq!(experience.near_miss_percent, taken.parse().unwrap());
         }
+    }
+
+    /// ACX-003: a decisive move is a multiple of the volatility measure above
+    /// 0. ACX-009: the time of an early close by a decision is a bounded
+    /// number of candles.
+    #[test]
+    fn the_measuring_of_an_action_stays_within_its_range() {
+        let set = "decisive_move_atr = 1";
+        for wrong in ["0", "-42.5", "-4242"] {
+            let error = error_after(set, &format!("decisive_move_atr = {wrong}"));
+            assert_names(&error, "experience.decisive_move_atr", "42");
+        }
+        let error = error_after(set, "decisive_move_atr = \"far\"");
+        assert_names(&error, "experience.decisive_move_atr", "far");
+        let error = error_after(set, "");
+        assert!(error.contains("decisive_move_atr"), "{error}");
+        // Any multiple, as the file writes it.
+        for (written, taken) in [("0.25", "0.25"), ("1.5", "1.5"), ("3", "3")] {
+            let to = format!("decisive_move_atr = {written}");
+            let text = testutil::config_text().replace(set, &to);
+            let experience = Settings::parse(&text).unwrap().experience;
+            assert_eq!(experience.decisive_move_atr, taken.parse().unwrap());
+        }
+
+        let set = "early_close_candles = 2";
+        let error = error_after(set, "early_close_candles = 101");
+        assert_names(&error, "experience.early_close_candles", "101");
+        for wrong in ["0", "-4242", "42.42", "\"4242\""] {
+            let error = error_after(set, &format!("early_close_candles = {wrong}"));
+            assert_names(&error, "experience.early_close_candles", "42");
+        }
+        let error = error_after(set, "");
+        assert!(error.contains("early_close_candles"), "{error}");
+        let text = testutil::config_text().replace(set, "early_close_candles = 100");
+        let experience = Settings::parse(&text).unwrap().experience;
+        assert_eq!(experience.early_close_candles.get(), 100);
     }
 
     /// TXP-005: a prompt tells a bounded number of trades. TXP-002: the

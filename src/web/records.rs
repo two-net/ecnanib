@@ -378,5 +378,15 @@ fn shown_settings(agent: &agent::Model, assets: &Assets) -> Vec<(&'static str, S
             }
             .to_owned(),
         ),
+        // ACX-014.
+        (
+            "Action experience in prompts",
+            if agent.actions_in_prompts {
+                "On"
+            } else {
+                "Off"
+            }
+            .to_owned(),
+        ),
     ]
 }

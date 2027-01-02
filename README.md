@@ -169,6 +169,29 @@ older position whose take-profit was moved is left out of that one rate. A
 `config.toml` from 0.6.0 or earlier has no `near_miss_percent`: add it from
 the template, or the service names the setting and does not start.
 
+Every decision cycle also records its action: what the agent held, what the
+Strategist proposed, the Risk Reviewer's verdict, and whether the proposal
+was carried out or the cause for which it was not. Once the evaluation
+horizon of a decision has passed, the service classifies which way the price
+went first by `experience.decisive_move_atr` times the volatility measure of
+that decision, up, down or neither, and scores the proposed action by it,
+whether it was carried out or not. To open or to hold a position is correct
+if the price went its way, to close one if the price then went against it,
+and to hold with no position if the price went no way that the agent could
+have opened a position in. This judges the direction and the timing of an
+action alone: its prices are judged by the entry, stop-loss and take-profit
+experience. The Actions report tells it per model and per provider, with how
+often a model held against its own stance, what a reduced or rejected
+proposal would have come to, which is labeled hypothetical, and the same
+decisions scored for never holding a position and for always being long or
+short. A position that a proposal to close closed within
+`experience.early_close_candles` candles of its entry counts as closed early.
+A cycle whose Strategist returned no valid proposal is counted by its cause
+and enters no rate. Actions are recorded from this release on: nothing is
+filled in for older cycles. A `config.toml` from 0.8.6 or earlier has neither
+setting: add them from the template, or the service names the setting and
+does not start.
+
 The model catalog of a provider is read with the key that an Administrator
 stores for it on the API keys page: `config.toml` holds no key of a provider.
 The catalog is synchronized at every start, every

@@ -75,6 +75,13 @@
 //! take-profit stood, whether it was reached, whether it was moved, and how
 //! much of the move the position kept. It is in [`take_profits`], and is
 //! counted from the same records as stop-loss experience.
+//!
+//! # Action experience (ACX-001 to ACX-014)
+//!
+//! A provider's record on actions: what a Strategist proposed to do,
+//! whether that was carried out, and whether the price then moved for it.
+//! It is in [`actions`], and judges direction and timing alone: the prices
+//! of a proposal are judged by the three kinds of experience before it.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -102,6 +109,7 @@ use crate::{
     scheduler::{self, Timeframe},
 };
 
+pub mod actions;
 pub mod entries;
 pub mod lessons;
 pub mod report;
@@ -127,6 +135,9 @@ pub struct Told {
     /// What came of the take-profits that the model set or approved
     /// (TPX-010).
     pub take_profits: Option<String>,
+    /// What came of the actions that the model proposed or reviewed
+    /// (ACX-014).
+    pub actions: Option<String>,
 }
 
 impl Told {
@@ -138,6 +149,7 @@ impl Told {
             entries: self.entries.as_deref(),
             stop_losses: self.stop_losses.as_deref(),
             take_profits: self.take_profits.as_deref(),
+            actions: self.actions.as_deref(),
         }
     }
 }
@@ -146,8 +158,8 @@ impl Told {
 /// experience: the record of its model (DXP-007) and, for the Strategist and
 /// the Risk Reviewer, the latest trades of the agent with their lessons
 /// (TXP-005) and what came of the entries (ENX-011), of the stop-losses
-/// (SLX-010) and of the take-profits (TPX-010) of its model. A role that is
-/// told nothing is not in it.
+/// (SLX-010), of the take-profits (TPX-010) and of the actions (ACX-014) of
+/// its model. A role that is told nothing is not in it.
 ///
 /// A decision cycle and the page of the agent's prompts both ask here, so
 /// that a person reads what a provider reads.
@@ -162,6 +174,7 @@ pub async fn told(
     let mut entries = entries::summary::of_team(db, agent, team, settings).await?;
     let mut stop_losses = stop_losses::summary::of_team(db, agent, team, settings).await?;
     let mut take_profits = take_profits::summary::of_team(db, agent, team, settings).await?;
+    let mut actions = actions::summary::of_team(db, agent, team, settings).await?;
     let mut told = HashMap::new();
     for role in Role::ALL {
         let of_role = Told {
@@ -172,6 +185,7 @@ pub async fn told(
             entries: entries.remove(&role),
             stop_losses: stop_losses.remove(&role),
             take_profits: take_profits.remove(&role),
+            actions: actions.remove(&role),
         };
         if of_role != Told::default() {
             told.insert(role, of_role);
